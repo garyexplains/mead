@@ -1632,6 +1632,41 @@ pub unsafe extern "win64" fn LoadStringW(
     crate::resources::load_string(id, buffer, max)
 }
 
+/// `FindResourceW` — look up a resource leaf in the guest's `.rsrc` directory by `(type, id)`.
+pub unsafe extern "win64" fn FindResourceW(
+    _module: usize,
+    name: *const u16,
+    kind: *const u16,
+) -> usize {
+    let name_id = name as usize;
+    let kind_id = kind as usize;
+    if name_id <= 0xFFFF && kind_id <= 0xFFFF {
+        if let Some((ptr, _size)) =
+            crate::resources::find_resource_in_memory(kind_id as u32, name_id as u32)
+        {
+            rt::set_guest_last_error(0);
+            return ptr as usize;
+        }
+    }
+    rt::set_guest_last_error(1814); // ERROR_RESOURCE_NAME_NOT_FOUND
+    0
+}
+
+/// `LoadResource` — return the arena-backed resource block pointer from `FindResourceW`.
+pub extern "win64" fn LoadResource(_module: usize, res_info: usize) -> usize {
+    res_info
+}
+
+/// `LockResource` — return the direct pointer to the resource bytes in memory.
+pub extern "win64" fn LockResource(res_data: usize) -> usize {
+    res_data
+}
+
+/// `SizeofResource` — return the byte length of a resource block returned by `FindResourceW`.
+pub extern "win64" fn SizeofResource(_module: usize, res_info: usize) -> u32 {
+    mead_rt::arena().tracked_size(res_info).unwrap_or(0) as u32
+}
+
 /// `SetStdHandle` — accept standard handle reassignment.
 pub extern "win64" fn SetStdHandle(_which: i32, _handle: usize) -> i32 {
     1

@@ -126,3 +126,39 @@ fn win32_menu_sample_binds_completely() {
     );
     assert!(status.complete(), "unbound: {:?}", status.missed);
 }
+
+#[test]
+fn win32_resource_sample_binds_completely() {
+    let path = corpus_path("win32-resource-sample.exe");
+    if !path.exists() {
+        eprintln!("skipping: win32-resource-sample.exe absent");
+        return;
+    }
+    let bytes = std::fs::read(&path).unwrap();
+    let img = Image::parse(&bytes).unwrap();
+
+    let status = bind_image(&img, |_rva, _value| {});
+    assert_eq!(
+        status.bound, 104,
+        "all 104 win32-resource-sample imports must bind"
+    );
+    assert!(status.complete(), "unbound: {:?}", status.missed);
+}
+
+#[test]
+fn win32_comctl_sample_binds_completely() {
+    let path = corpus_path("win32-comctl-sample.exe");
+    if !path.exists() {
+        eprintln!("skipping: win32-comctl-sample.exe absent");
+        return;
+    }
+    let bytes = std::fs::read(&path).unwrap();
+    let img = Image::parse(&bytes).unwrap();
+
+    let status = bind_image(&img, |_rva, _value| {});
+    assert_eq!(
+        status.bound, 104,
+        "all 104 win32-comctl-sample imports must bind"
+    );
+    assert!(status.complete(), "unbound: {:?}", status.missed);
+}

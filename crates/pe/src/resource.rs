@@ -18,10 +18,16 @@ const MAX_DEPTH: usize = 16;
 const MAX_ENTRIES: usize = 65_536;
 const MAX_NAME_UNITS: usize = 32 * 1024;
 
-/// Integer resource type ID for version-information resources (`RT_VERSION`).
-pub const RT_VERSION: u32 = 16;
+/// Integer resource type ID for menu templates (`RT_MENU`).
+pub const RT_MENU: u32 = 4;
+/// Integer resource type ID for dialog-box templates (`RT_DIALOG`).
+pub const RT_DIALOG: u32 = 5;
 /// Integer resource type ID for string-table resources (`RT_STRING`).
 pub const RT_STRING: u32 = 6;
+/// Integer resource type ID for accelerator tables (`RT_ACCELERATOR`).
+pub const RT_ACCELERATOR: u32 = 9;
+/// Integer resource type ID for version-information resources (`RT_VERSION`).
+pub const RT_VERSION: u32 = 16;
 
 /// A resource directory key: either an integer ID or a UTF-16 name.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

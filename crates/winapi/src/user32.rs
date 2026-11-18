@@ -40,6 +40,15 @@ unsafe extern "system" {
     fn host_is_window_visible(window: usize) -> i32;
     #[link_name = "ShowWindow"]
     fn host_show_window(window: usize, command: i32) -> i32;
+    #[link_name = "MoveWindow"]
+    fn host_move_window(
+        window: usize,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        repaint: i32,
+    ) -> i32;
     #[link_name = "SetWindowPos"]
     fn host_set_window_pos(
         window: usize,
@@ -291,6 +300,52 @@ unsafe extern "system" {
     fn host_get_clipboard_data(format: u32) -> usize;
     #[link_name = "RegisterClipboardFormatW"]
     fn host_register_clipboard_format_w(format: *const u16) -> u32;
+    #[link_name = "LoadMenuIndirectW"]
+    fn host_load_menu_indirect_w(template: *const u8) -> usize;
+    #[link_name = "DialogBoxIndirectParamW"]
+    fn host_dialog_box_indirect_param_w(
+        instance: usize,
+        template: *const u8,
+        parent: usize,
+        dialog_proc: usize,
+        init_param: isize,
+    ) -> isize;
+    #[link_name = "CreateDialogIndirectParamW"]
+    fn host_create_dialog_indirect_param_w(
+        instance: usize,
+        template: *const u8,
+        parent: usize,
+        dialog_proc: usize,
+        init_param: isize,
+    ) -> usize;
+    #[link_name = "EndDialog"]
+    fn host_end_dialog(dialog: usize, result: isize) -> i32;
+    #[link_name = "IsDialogMessageW"]
+    fn host_is_dialog_message_w(dialog: usize, msg: *mut u8) -> i32;
+}
+
+#[cfg(windows)]
+#[link(name = "comctl32")]
+unsafe extern "system" {
+    #[link_name = "InitCommonControls"]
+    fn host_init_common_controls();
+    #[link_name = "InitCommonControlsEx"]
+    fn host_init_common_controls_ex(icc: *const u8) -> i32;
+}
+
+#[cfg(windows)]
+#[link(name = "comdlg32")]
+unsafe extern "system" {
+    #[link_name = "GetOpenFileNameW"]
+    fn host_get_open_file_name_w(ofn: *mut u8) -> i32;
+    #[link_name = "GetSaveFileNameW"]
+    fn host_get_save_file_name_w(ofn: *mut u8) -> i32;
+    #[link_name = "CommDlgExtendedError"]
+    fn host_comm_dlg_extended_error() -> u32;
+    #[link_name = "ChooseColorW"]
+    fn host_choose_color_w(cc: *mut u8) -> i32;
+    #[link_name = "ChooseFontW"]
+    fn host_choose_font_w(cf: *mut u8) -> i32;
 }
 
 #[cfg(windows)]
@@ -617,7 +672,8 @@ unsafe fn find_class(id_or_name: *const u16) -> Option<WindowClass> {
     drop(classes);
 
     // Built-in Win32 system control classes (`BUTTON`, `STATIC`, `EDIT`, etc.)
-    // are pre-registered by USER32 and use native control WndProcs (`window_proc = 0`).
+    // and `COMCTL32` common control classes (`msctls_statusbar32`, `msctls_progress32`, etc.)
+    // are pre-registered by USER32/COMCTL32 and use native control WndProcs (`window_proc = 0`).
     let builtin_atom = match name.to_ascii_uppercase().as_str() {
         "BUTTON" => Some(0x8080),
         "EDIT" => Some(0x8081),
@@ -626,6 +682,15 @@ unsafe fn find_class(id_or_name: *const u16) -> Option<WindowClass> {
         "SCROLLBAR" => Some(0x8084),
         "COMBOBOX" => Some(0x8085),
         "MDICLIENT" => Some(0x8086),
+        "MSCTLS_STATUSBAR32" => Some(0x8090),
+        "MSCTLS_PROGRESS32" => Some(0x8091),
+        "MSCTLS_TRACKBAR32" => Some(0x8092),
+        "MSCTLS_UPDOWN32" => Some(0x8093),
+        "SYSLISTVIEW32" => Some(0x8094),
+        "SYSTREEVIEW32" => Some(0x8095),
+        "SYSTABCONTROL32" => Some(0x8096),
+        "TOOLBARWINDOW32" => Some(0x8097),
+        "TOOLTIPS_CLASS32" => Some(0x8098),
         _ => None,
     };
     builtin_atom.map(|atom| WindowClass {
@@ -901,6 +966,25 @@ pub extern "win64" fn ShowWindow(_window: usize, _command: i32) -> i32 {
                 "ShowWindow(hwnd=0x{_window:X}, command={_command}) -> {result}"
             ));
         }
+        return result;
+    }
+    #[allow(unreachable_code)]
+    1
+}
+
+/// `MoveWindow` — change the position and dimensions of the specified window.
+pub extern "win64" fn MoveWindow(
+    _window: usize,
+    _x: i32,
+    _y: i32,
+    _width: i32,
+    _height: i32,
+    _repaint: i32,
+) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_move_window(_window, _x, _y, _width, _height, _repaint) };
+        refresh_guest_tls_after_host_call();
         return result;
     }
     #[allow(unreachable_code)]
@@ -2815,4 +2899,496 @@ pub unsafe extern "win64" fn RegisterClipboardFormatW(format: *const u16) -> u32
     }
     let name = unsafe { rt::wide_to_string(format) }.unwrap_or_default();
     registered_message(&format!("clipboard:{name}"))
+}
+
+// --- Rung 5: .rc Resources (RT_MENU, RT_DIALOG, RT_ACCELERATOR), Dialogs & Accelerators ---
+
+pub unsafe extern "win64" fn LoadMenuIndirectW(template: *const u8) -> usize {
+    if template.is_null() {
+        return 0;
+    }
+    #[cfg(windows)]
+    {
+        let menu = unsafe { host_load_menu_indirect_w(template) };
+        refresh_guest_tls_after_host_call();
+        return menu;
+    }
+    #[cfg(not(windows))]
+    0x1007_0010
+}
+
+pub unsafe extern "win64" fn LoadMenuW(_instance: usize, menu_name: *const u16) -> usize {
+    let raw = menu_name as usize;
+    if raw <= 0xFFFF {
+        if let Some((ptr, _size)) =
+            crate::resources::find_resource_in_memory(mead_pe::RT_MENU, raw as u32)
+        {
+            let menu = unsafe { LoadMenuIndirectW(ptr) };
+            rt::log(format_args!(
+                "LoadMenuW(id={raw}) -> 0x{menu:X} (from guest RT_MENU)"
+            ));
+            return menu;
+        }
+    }
+    rt::set_guest_last_error(1814); // ERROR_RESOURCE_NAME_NOT_FOUND
+    0
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AccelEntry {
+    fvirt: u8,
+    key: u16,
+    cmd: u16,
+}
+
+static ACCEL_TABLES: std::sync::LazyLock<Mutex<std::collections::HashMap<usize, Vec<AccelEntry>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+static NEXT_HACCEL: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0x1008_0001);
+
+pub unsafe extern "win64" fn CreateAcceleratorTableW(entries: *const u8, count: i32) -> usize {
+    if entries.is_null() || count <= 0 {
+        return 0;
+    }
+    // C `ACCEL` struct is 6 bytes (`BYTE fVirt; BYTE pad; WORD key; WORD cmd;`).
+    let mut list = Vec::with_capacity(count as usize);
+    for i in 0..(count as usize) {
+        let base = unsafe { entries.add(i * 6) };
+        let fvirt = unsafe { base.read() };
+        let key = unsafe { base.add(2).cast::<u16>().read_unaligned() };
+        let cmd = unsafe { base.add(4).cast::<u16>().read_unaligned() };
+        list.push(AccelEntry { fvirt, key, cmd });
+    }
+    let handle = NEXT_HACCEL.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    ACCEL_TABLES.lock().unwrap().insert(handle, list);
+    handle
+}
+
+pub extern "win64" fn DestroyAcceleratorTable(haccel: usize) -> i32 {
+    ACCEL_TABLES.lock().unwrap().remove(&haccel).is_some() as i32
+}
+
+pub unsafe extern "win64" fn LoadAcceleratorsW(_instance: usize, table_name: *const u16) -> usize {
+    let raw = table_name as usize;
+    if raw <= 0xFFFF {
+        if let Some((ptr, size)) =
+            crate::resources::find_resource_in_memory(mead_pe::RT_ACCELERATOR, raw as u32)
+        {
+            // PE `RT_ACCELERATOR` entries are 8 bytes: `u16 fFlags, u16 wAnsi, u16 wId, u16 pad`.
+            // Bit 0x80 on `fFlags` marks the final entry in the table.
+            let mut list = Vec::new();
+            let mut offset = 0usize;
+            while offset + 8 <= size {
+                let flags = unsafe { ptr.add(offset).cast::<u16>().read_unaligned() };
+                let key = unsafe { ptr.add(offset + 2).cast::<u16>().read_unaligned() };
+                let cmd = unsafe { ptr.add(offset + 4).cast::<u16>().read_unaligned() };
+                list.push(AccelEntry {
+                    fvirt: (flags & 0x7F) as u8,
+                    key,
+                    cmd,
+                });
+                offset += 8;
+                if flags & 0x80 != 0 {
+                    break;
+                }
+            }
+            let handle = NEXT_HACCEL.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let count = list.len();
+            ACCEL_TABLES.lock().unwrap().insert(handle, list);
+            rt::log(format_args!(
+                "LoadAcceleratorsW(id={raw}) -> 0x{handle:X} ({count} entries)"
+            ));
+            return handle;
+        }
+    }
+    rt::set_guest_last_error(1814); // ERROR_RESOURCE_NAME_NOT_FOUND
+    0
+}
+
+pub unsafe extern "win64" fn TranslateAcceleratorW(
+    window: usize,
+    haccel: usize,
+    msg: *const u8,
+) -> i32 {
+    if window == 0 || haccel == 0 || msg.is_null() {
+        return 0;
+    }
+    // MSG layout on x64: `0x00` hwnd (usize), `0x08` message (u32), `0x10` wParam (usize).
+    let message = unsafe { msg.add(8).cast::<u32>().read_unaligned() };
+    let wp = unsafe { msg.add(16).cast::<usize>().read_unaligned() } as u16;
+
+    const WM_KEYDOWN: u32 = 0x0100;
+    const WM_CHAR: u32 = 0x0102;
+    const WM_SYSKEYDOWN: u32 = 0x0104;
+    const WM_COMMAND: u32 = 0x0111;
+
+    const FVIRTKEY: u8 = 0x01;
+    const FSHIFT: u8 = 0x04;
+    const FCONTROL: u8 = 0x08;
+    const FALT: u8 = 0x10;
+
+    if message != WM_KEYDOWN && message != WM_SYSKEYDOWN && message != WM_CHAR {
+        return 0;
+    }
+
+    let entries = ACCEL_TABLES.lock().unwrap().get(&haccel).cloned();
+    let Some(entries) = entries else {
+        return 0;
+    };
+
+    let ctrl_down = (GetKeyState(0x11 /* VK_CONTROL */) as u16 & 0x8000) != 0;
+    let shift_down = (GetKeyState(0x10 /* VK_SHIFT */) as u16 & 0x8000) != 0;
+    let alt_down =
+        (GetKeyState(0x12 /* VK_MENU */) as u16 & 0x8000) != 0 || message == WM_SYSKEYDOWN;
+
+    for entry in entries {
+        let is_virt = (entry.fvirt & FVIRTKEY) != 0;
+        if is_virt {
+            if message != WM_KEYDOWN && message != WM_SYSKEYDOWN {
+                continue;
+            }
+            if wp != entry.key {
+                continue;
+            }
+            let wants_ctrl = (entry.fvirt & FCONTROL) != 0;
+            let wants_shift = (entry.fvirt & FSHIFT) != 0;
+            let wants_alt = (entry.fvirt & FALT) != 0;
+            if wants_ctrl != ctrl_down || wants_shift != shift_down || wants_alt != alt_down {
+                continue;
+            }
+            let command_wp = (1usize << 16) | (entry.cmd as usize);
+            let _ = SendMessageW(window, WM_COMMAND, command_wp, 0);
+            return 1;
+        } else if message == WM_CHAR && wp == entry.key {
+            let command_wp = (1usize << 16) | (entry.cmd as usize);
+            let _ = SendMessageW(window, WM_COMMAND, command_wp, 0);
+            return 1;
+        }
+    }
+    0
+}
+
+/// Guest DLGPROCs registered with native Windows dialog boxes.
+#[cfg(windows)]
+static GUEST_DIALOG_PROCS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+#[cfg(windows)]
+thread_local! {
+    static PENDING_GUEST_DIALOG_PROC: std::cell::Cell<usize> = const {
+        std::cell::Cell::new(0)
+    };
+}
+
+#[cfg(windows)]
+unsafe extern "win64" fn guest_dialog_proc_proxy(
+    dialog: usize,
+    message: u32,
+    wp: usize,
+    lp: isize,
+) -> isize {
+    refresh_guest_tls_after_host_call();
+    let guest_proc = GUEST_DIALOG_PROCS
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|(hdlg, proc)| (*hdlg == dialog).then_some(*proc))
+        .or_else(|| {
+            PENDING_GUEST_DIALOG_PROC.with(|pending| {
+                let proc = pending.get();
+                (proc != 0).then_some(proc)
+            })
+        })
+        .unwrap_or(0);
+    if guest_proc == 0 {
+        return 0;
+    }
+    {
+        let mut procedures = GUEST_DIALOG_PROCS.lock().unwrap();
+        if !procedures.iter().any(|(hdlg, _)| *hdlg == dialog) {
+            procedures.push((dialog, guest_proc));
+        }
+    }
+    let dlg_proc: unsafe extern "win64" fn(usize, u32, usize, isize) -> isize =
+        unsafe { std::mem::transmute(guest_proc) };
+    let result = unsafe { dlg_proc(dialog, message, wp, lp) };
+    if message == 0x0082
+    /* WM_NCDESTROY */
+    {
+        GUEST_DIALOG_PROCS
+            .lock()
+            .unwrap()
+            .retain(|(hdlg, _)| *hdlg != dialog);
+    }
+    refresh_guest_tls_after_host_call();
+    result
+}
+
+pub unsafe extern "win64" fn DialogBoxIndirectParamW(
+    _instance: usize,
+    template: *const u8,
+    parent: usize,
+    dialog_proc: usize,
+    init_param: isize,
+) -> isize {
+    if template.is_null() {
+        return -1;
+    }
+    #[cfg(windows)]
+    {
+        let result = PENDING_GUEST_DIALOG_PROC.with(|pending| {
+            let previous = pending.replace(dialog_proc);
+            let proxy = if dialog_proc != 0 {
+                guest_dialog_proc_proxy as *const () as usize
+            } else {
+                0
+            };
+            let res =
+                unsafe { host_dialog_box_indirect_param_w(0, template, parent, proxy, init_param) };
+            pending.set(previous);
+            res
+        });
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (parent, dialog_proc, init_param);
+        1
+    }
+}
+
+pub unsafe extern "win64" fn DialogBoxParamW(
+    instance: usize,
+    template_name: *const u16,
+    parent: usize,
+    dialog_proc: usize,
+    init_param: isize,
+) -> isize {
+    let raw = template_name as usize;
+    if raw <= 0xFFFF {
+        if let Some((ptr, _size)) =
+            crate::resources::find_resource_in_memory(mead_pe::RT_DIALOG, raw as u32)
+        {
+            rt::log(format_args!(
+                "DialogBoxParamW(id={raw}) -> launching from guest RT_DIALOG"
+            ));
+            return unsafe {
+                DialogBoxIndirectParamW(instance, ptr, parent, dialog_proc, init_param)
+            };
+        }
+    }
+    rt::set_guest_last_error(1814); // ERROR_RESOURCE_NAME_NOT_FOUND
+    -1
+}
+
+pub unsafe extern "win64" fn CreateDialogIndirectParamW(
+    _instance: usize,
+    template: *const u8,
+    parent: usize,
+    dialog_proc: usize,
+    init_param: isize,
+) -> usize {
+    if template.is_null() {
+        return 0;
+    }
+    #[cfg(windows)]
+    {
+        let dialog = PENDING_GUEST_DIALOG_PROC.with(|pending| {
+            let previous = pending.replace(dialog_proc);
+            let proxy = if dialog_proc != 0 {
+                guest_dialog_proc_proxy as *const () as usize
+            } else {
+                0
+            };
+            let hdlg = unsafe {
+                host_create_dialog_indirect_param_w(0, template, parent, proxy, init_param)
+            };
+            pending.set(previous);
+            hdlg
+        });
+        if dialog != 0 && dialog_proc != 0 {
+            let mut procedures = GUEST_DIALOG_PROCS.lock().unwrap();
+            if let Some(entry) = procedures.iter_mut().find(|(hdlg, _)| *hdlg == dialog) {
+                entry.1 = dialog_proc;
+            } else {
+                procedures.push((dialog, dialog_proc));
+            }
+        }
+        refresh_guest_tls_after_host_call();
+        return dialog;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (parent, dialog_proc, init_param);
+        NEXT_HWND.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+pub unsafe extern "win64" fn CreateDialogParamW(
+    instance: usize,
+    template_name: *const u16,
+    parent: usize,
+    dialog_proc: usize,
+    init_param: isize,
+) -> usize {
+    let raw = template_name as usize;
+    if raw <= 0xFFFF {
+        if let Some((ptr, _size)) =
+            crate::resources::find_resource_in_memory(mead_pe::RT_DIALOG, raw as u32)
+        {
+            rt::log(format_args!(
+                "CreateDialogParamW(id={raw}) -> creating from guest RT_DIALOG"
+            ));
+            return unsafe {
+                CreateDialogIndirectParamW(instance, ptr, parent, dialog_proc, init_param)
+            };
+        }
+    }
+    rt::set_guest_last_error(1814); // ERROR_RESOURCE_NAME_NOT_FOUND
+    0
+}
+
+pub extern "win64" fn EndDialog(_dialog: usize, _result: isize) -> i32 {
+    #[cfg(windows)]
+    {
+        let res = unsafe { host_end_dialog(_dialog, _result) };
+        refresh_guest_tls_after_host_call();
+        return res;
+    }
+    #[cfg(not(windows))]
+    1
+}
+
+pub unsafe extern "win64" fn IsDialogMessageW(_dialog: usize, _msg: *mut u8) -> i32 {
+    #[cfg(windows)]
+    {
+        let res = unsafe { host_is_dialog_message_w(_dialog, _msg) };
+        refresh_guest_tls_after_host_call();
+        return res;
+    }
+    #[cfg(not(windows))]
+    0
+}
+
+// --- Rung 6: Common Controls (COMCTL32) & Common Dialogs (COMDLG32) ---------
+
+pub extern "win64" fn InitCommonControls() {
+    #[cfg(windows)]
+    {
+        unsafe { host_init_common_controls() };
+        refresh_guest_tls_after_host_call();
+    }
+}
+
+pub unsafe extern "win64" fn InitCommonControlsEx(_icc: *const u8) -> i32 {
+    #[cfg(windows)]
+    {
+        let res = unsafe { host_init_common_controls_ex(_icc) };
+        refresh_guest_tls_after_host_call();
+        if res != 0 {
+            return res;
+        }
+    }
+    1
+}
+
+/// Populate `OPENFILENAMEW` (`lpstrFile` at `0x30`, `nMaxFile` at `0x38`,
+/// `nFileOffset` at `0x64`, `nFileExtension` at `0x66`) from a synthetic path
+/// when `MEAD_FILE_DIALOG_PATH` is set.
+unsafe fn populate_openfilename_path(ofn: *mut u8, path: &str) -> i32 {
+    if ofn.is_null() {
+        return 0;
+    }
+    let file_buf = unsafe { ofn.add(0x30).cast::<*mut u16>().read_unaligned() };
+    let max_file = unsafe { ofn.add(0x38).cast::<u32>().read_unaligned() } as usize;
+    if file_buf.is_null() || max_file == 0 {
+        return 0;
+    }
+    let units: Vec<u16> = path.encode_utf16().collect();
+    let count = units.len().min(max_file.saturating_sub(1));
+    unsafe {
+        std::ptr::copy_nonoverlapping(units.as_ptr(), file_buf, count);
+        file_buf.add(count).write(0);
+    }
+    let file_offset = path
+        .rfind(['\\', '/'])
+        .map(|idx| path[..=idx].encode_utf16().count() as u16)
+        .unwrap_or(0);
+    let ext_offset = path
+        .rfind('.')
+        .map(|idx| path[..=idx].encode_utf16().count() as u16)
+        .unwrap_or(0);
+    unsafe {
+        ofn.add(0x64).cast::<u16>().write_unaligned(file_offset);
+        ofn.add(0x66).cast::<u16>().write_unaligned(ext_offset);
+    }
+    1
+}
+
+pub unsafe extern "win64" fn GetOpenFileNameW(ofn: *mut u8) -> i32 {
+    if let Ok(path) = std::env::var("MEAD_FILE_DIALOG_PATH") {
+        rt::log(format_args!(
+            "GetOpenFileNameW -> synthetic path {path:?} (from MEAD_FILE_DIALOG_PATH)"
+        ));
+        return unsafe { populate_openfilename_path(ofn, &path) };
+    }
+    #[cfg(windows)]
+    {
+        let res = unsafe { host_get_open_file_name_w(ofn) };
+        refresh_guest_tls_after_host_call();
+        return res;
+    }
+    #[cfg(not(windows))]
+    0
+}
+
+pub unsafe extern "win64" fn GetSaveFileNameW(ofn: *mut u8) -> i32 {
+    if let Ok(path) = std::env::var("MEAD_FILE_DIALOG_PATH") {
+        rt::log(format_args!(
+            "GetSaveFileNameW -> synthetic path {path:?} (from MEAD_FILE_DIALOG_PATH)"
+        ));
+        return unsafe { populate_openfilename_path(ofn, &path) };
+    }
+    #[cfg(windows)]
+    {
+        let res = unsafe { host_get_save_file_name_w(ofn) };
+        refresh_guest_tls_after_host_call();
+        return res;
+    }
+    #[cfg(not(windows))]
+    0
+}
+
+pub extern "win64" fn CommDlgExtendedError() -> u32 {
+    #[cfg(windows)]
+    {
+        let err = unsafe { host_comm_dlg_extended_error() };
+        refresh_guest_tls_after_host_call();
+        return err;
+    }
+    #[cfg(not(windows))]
+    0
+}
+
+pub unsafe extern "win64" fn ChooseColorW(_cc: *mut u8) -> i32 {
+    #[cfg(windows)]
+    {
+        let res = unsafe { host_choose_color_w(_cc) };
+        refresh_guest_tls_after_host_call();
+        return res;
+    }
+    #[cfg(not(windows))]
+    0
+}
+
+pub unsafe extern "win64" fn ChooseFontW(_cf: *mut u8) -> i32 {
+    #[cfg(windows)]
+    {
+        let res = unsafe { host_choose_font_w(_cf) };
+        refresh_guest_tls_after_host_call();
+        return res;
+    }
+    #[cfg(not(windows))]
+    0
 }

@@ -8,20 +8,68 @@ use mead_pe::{ResourceDirectory, ResourceTarget, RT_STRING};
 use mead_rt as rt;
 
 static STRING_TABLE: OnceLock<Mutex<HashMap<u32, Vec<u16>>>> = OnceLock::new();
+static RAW_RESOURCES: OnceLock<Mutex<HashMap<(u32, u32), usize>>> = OnceLock::new();
 
 fn string_table() -> &'static Mutex<HashMap<u32, Vec<u16>>> {
     STRING_TABLE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Install string-table entries from the guest image's parsed resource tree.
+fn raw_resources() -> &'static Mutex<HashMap<(u32, u32), usize>> {
+    RAW_RESOURCES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Install string-table entries and raw resource leaves (`RT_MENU`, `RT_DIALOG`,
+/// `RT_ACCELERATOR`, etc.) from the guest image's parsed resource tree.
 /// Each RT_STRING resource holds 16 length-prefixed UTF-16 strings. Resource
 /// block ID `n` stores string IDs `(n - 1) * 16 .. (n * 16 - 1)`.
 pub fn install_string_resources(root: Option<&ResourceDirectory<'_>>) -> usize {
     let strings = collect_string_resources(root);
     let count = strings.len();
     *string_table().lock().unwrap() = strings;
+    install_raw_resources(root);
     rt::log(format_args!("installed {count} guest RT_STRING entries"));
     count
+}
+
+fn install_raw_resources(root: Option<&ResourceDirectory<'_>>) {
+    let mut table = raw_resources().lock().unwrap();
+    table.clear();
+    let Some(root) = root else {
+        return;
+    };
+    for type_entry in &root.entries {
+        let Some(type_id) = type_entry.name.id() else {
+            continue;
+        };
+        let Some(id_dir) = type_entry.directory() else {
+            continue;
+        };
+        for item_entry in &id_dir.entries {
+            let Some(item_id) = item_entry.name.id() else {
+                continue;
+            };
+            let data = match &item_entry.target {
+                ResourceTarget::Data(data) => Some(data),
+                ResourceTarget::Directory(directory) => directory.first_data(),
+            };
+            let Some(data) = data else {
+                continue;
+            };
+            let ptr = rt::arena().alloc_tracked(data.bytes.len().max(4), 8);
+            unsafe {
+                std::ptr::copy_nonoverlapping(data.bytes.as_ptr(), ptr, data.bytes.len());
+            }
+            table.insert((type_id, item_id), ptr as usize);
+        }
+    }
+}
+
+/// Look up an arena-backed resource payload by `(type_id, resource_id)` and
+/// return its `(pointer, size_in_bytes)`.
+pub fn find_resource_in_memory(type_id: u32, item_id: u32) -> Option<(*const u8, usize)> {
+    let ptr = *raw_resources().lock().unwrap().get(&(type_id, item_id))?;
+    let size = rt::arena().tracked_size(ptr)?;
+    Some((ptr as *const u8, size))
 }
 
 /// Merge a satellite resource tree into the current guest string table.

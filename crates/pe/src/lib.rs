@@ -42,8 +42,8 @@ pub use image::Image;
 pub use imports::{ImportLibrary, Symbol};
 pub use reloc::{RelocationBlock, RelocationEntry, RelocationType};
 pub use resource::{
-    ResourceData, ResourceDirectory, ResourceEntry, ResourceName, ResourceTarget, RT_STRING,
-    RT_VERSION,
+    ResourceData, ResourceDirectory, ResourceEntry, ResourceName, ResourceTarget, RT_ACCELERATOR,
+    RT_DIALOG, RT_MENU, RT_STRING, RT_VERSION,
 };
 pub use section::SectionHeader;
 pub use tls::TlsDirectory;
