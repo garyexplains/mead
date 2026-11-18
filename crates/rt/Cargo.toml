@@ -1,0 +1,7 @@
+[package]
+name = "mead-rt"
+description = "mead runtime core: guest memory arena, guest globals, call logging"
+publish = false
+
+version.workspace = true
+edition.workspace = true

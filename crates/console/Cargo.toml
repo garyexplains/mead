@@ -1,0 +1,10 @@
+[package]
+name = "mead-console"
+description = "Console subsystem emulation: screen buffer over host console / ANSI terminal"
+publish = false
+
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+mead-rt = { path = "../rt" }

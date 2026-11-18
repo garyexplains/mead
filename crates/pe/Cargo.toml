@@ -1,0 +1,9 @@
+[package]
+name = "mead-pe"
+description = "Pure, dependency-free PE (Portable Executable) image parser for the mead runtime"
+publish = false
+
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

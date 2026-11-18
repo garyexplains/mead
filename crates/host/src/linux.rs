@@ -1,0 +1,600 @@
+//! Linux x86-64 host primitives for the native PE execution path.
+
+use std::ffi::c_void;
+use std::io;
+use std::ptr::NonNull;
+
+const BASE_ALIGNMENT: usize = 0x1_0000;
+const PAGE_SIZE: usize = 0x1000;
+const PROT_READ: i32 = 0x1;
+const PROT_WRITE: i32 = 0x2;
+const PROT_EXEC: i32 = 0x4;
+const MAP_PRIVATE: i32 = 0x02;
+const MAP_ANONYMOUS: i32 = 0x20;
+const MAP_FIXED_NOREPLACE: i32 = 0x100000;
+const ARCH_SET_GS: usize = 0x1001;
+const ARCH_GET_GS: usize = 0x1004;
+const SYS_ARCH_PRCTL: isize = 158; // x86-64 Linux syscall number
+
+unsafe extern "C" {
+    fn mmap(
+        address: *mut c_void,
+        length: usize,
+        protection: i32,
+        flags: i32,
+        fd: i32,
+        offset: i64,
+    ) -> *mut c_void;
+    fn munmap(address: *mut c_void, length: usize) -> i32;
+    fn syscall(number: isize, ...) -> isize;
+}
+
+/// A page-aligned executable mapping owned by mead.
+pub struct ExecutableMapping {
+    base: NonNull<u8>,
+    size: usize,
+}
+
+impl ExecutableMapping {
+    /// Allocate `size` bytes, preferring `preferred` without replacing an
+    /// existing mapping. If it is unavailable, allocate at a 64 KiB-aligned
+    /// address selected by Linux.
+    pub fn allocate(size: usize, preferred: u64) -> io::Result<Self> {
+        if size == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "zero-sized image",
+            ));
+        }
+        let mapped_size = align_up(size, PAGE_SIZE)?;
+        if preferred != 0 && preferred.is_multiple_of(BASE_ALIGNMENT as u64) {
+            let ptr = unsafe {
+                mmap(
+                    preferred as *mut c_void,
+                    mapped_size,
+                    PROT_READ | PROT_WRITE | PROT_EXEC,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+                    -1,
+                    0,
+                )
+            };
+            if !is_map_failed(ptr) {
+                return Ok(Self {
+                    base: NonNull::new(ptr.cast()).expect("mmap returned non-null"),
+                    size: mapped_size,
+                });
+            }
+        }
+
+        // Overallocate, then trim both sides to guarantee Windows' 64 KiB
+        // image-base alignment while keeping the entire returned span mapped.
+        let reserve_size = mapped_size
+            .checked_add(BASE_ALIGNMENT)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "image mapping overflow"))?;
+        let raw = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                reserve_size,
+                PROT_READ | PROT_WRITE | PROT_EXEC,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if is_map_failed(raw) {
+            return Err(io::Error::last_os_error());
+        }
+        let raw_addr = raw as usize;
+        let aligned_addr = align_up(raw_addr, BASE_ALIGNMENT)?;
+        let prefix = aligned_addr - raw_addr;
+        let suffix = reserve_size - prefix - mapped_size;
+        unsafe {
+            if prefix != 0 && munmap(raw, prefix) != 0 {
+                let error = io::Error::last_os_error();
+                munmap(raw, reserve_size);
+                return Err(error);
+            }
+            if suffix != 0 && munmap((aligned_addr + mapped_size) as *mut c_void, suffix) != 0 {
+                let error = io::Error::last_os_error();
+                munmap(aligned_addr as *mut c_void, mapped_size + suffix);
+                return Err(error);
+            }
+        }
+        Ok(Self {
+            base: NonNull::new(aligned_addr as *mut u8).expect("aligned mmap base is non-null"),
+            size: mapped_size,
+        })
+    }
+
+    /// Actual guest image base.
+    pub fn base(&self) -> u64 {
+        self.base.as_ptr() as u64
+    }
+
+    /// Mapped capacity in bytes.
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    /// Mutable image memory for the loader to populate.
+    pub fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.base.as_ptr()
+    }
+}
+
+impl Drop for ExecutableMapping {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = munmap(self.base.as_ptr().cast(), self.size);
+        }
+    }
+}
+
+/// Minimal x64 TEB/PEB backing for guest code that reads GS-relative fields.
+/// It is deliberately a layout scaffold, not a full Windows process model.
+pub struct GuestThreadEnvironment {
+    teb: Box<[u8]>,
+    peb: Box<[u8]>,
+    tls_slots: Box<[usize]>,
+}
+
+impl GuestThreadEnvironment {
+    /// Build TEB/PEB pages for this guest image and host thread.
+    pub fn new(image_base: u64) -> Self {
+        let mut teb = vec![0u8; 0x2000].into_boxed_slice();
+        let mut peb = vec![0u8; 0x1000].into_boxed_slice();
+        let mut tls_slots = vec![0usize; 64].into_boxed_slice();
+        let teb_ptr = teb.as_mut_ptr() as usize;
+        let peb_ptr = peb.as_mut_ptr() as usize;
+        let tls_ptr = tls_slots.as_mut_ptr() as usize;
+        let teb_len = teb.len();
+
+        // x64 TEB layout (the offsets the guest actually reads):
+        //   +0x00 ExceptionList, +0x08 StackBase, +0x10 StackLimit,
+        //   +0x28 StackCookie, +0x30 Self (GS:[0x30]), +0x58 TlsSlots,
+        //   +0x68 ProcessEnvironmentBlock.
+        // Getting these wrong makes the guest read a heap pointer as the PEB and
+        // follow a garbage function pointer.
+        write_usize(&mut teb, 0x08, teb_ptr + teb_len);
+        write_usize(&mut teb, 0x10, teb_ptr);
+        write_usize(&mut teb, 0x28, 0); // security cookie: guest CRT fills it
+        write_usize(&mut teb, 0x30, teb_ptr);
+        write_usize(&mut teb, 0x40, std::process::id() as usize);
+        write_usize(&mut teb, 0x48, current_thread_id() as usize);
+        write_usize(&mut teb, 0x58, tls_ptr);
+        write_usize(&mut teb, 0x68, peb_ptr);
+
+        // PEB: +0x10 ImageBaseAddress, +0x18 Ldr, +0x20 ProcessParameters.
+        write_usize(&mut peb, 0x10, image_base as usize);
+
+        // Ensure this allocation remains observably owned by the environment.
+        tls_slots[0] = 0;
+        Self {
+            teb,
+            peb,
+            tls_slots,
+        }
+    }
+
+    /// TEB base to install as GS base for the guest thread.
+    pub fn teb_base(&self) -> usize {
+        self.teb.as_ptr() as usize
+    }
+
+    /// Populate one static TLS slot and return its guest-visible data block.
+    pub fn install_tls_block(
+        &mut self,
+        index: usize,
+        template: &[u8],
+        zero_fill: usize,
+    ) -> io::Result<*mut u8> {
+        if index >= self.tls_slots.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "TLS index out of range",
+            ));
+        }
+        let total = template
+            .len()
+            .checked_add(zero_fill)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "TLS block overflow"))?;
+        let mut block = vec![0u8; total].into_boxed_slice();
+        block[..template.len()].copy_from_slice(template);
+        // Leak the block for the guest thread lifetime; all guest TLS pointers
+        // must remain stable after the loader hands them out.
+        let ptr = Box::leak(block).as_mut_ptr();
+        self.tls_slots[index] = ptr as usize;
+        write_usize(&mut self.teb, 0x58, self.tls_slots.as_mut_ptr() as usize);
+        Ok(ptr)
+    }
+
+    /// Set the TEB's TLS index for a guest thread.
+    pub fn tls_slot(&self, index: usize) -> Option<usize> {
+        self.tls_slots.get(index).copied()
+    }
+
+    /// Keep the PEB allocation live for the TEB's stored pointer.
+    pub fn peb_base(&self) -> usize {
+        self.peb.as_ptr() as usize
+    }
+
+    /// Install this thread's TEB as GS base and return a guard that restores
+    /// the previous GS value on drop.
+    pub fn activate(&self) -> io::Result<GsBaseGuard> {
+        let mut previous = 0usize;
+        let get_status =
+            unsafe { syscall(SYS_ARCH_PRCTL, ARCH_GET_GS, &mut previous as *mut usize) };
+        if get_status != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let set_status = unsafe { syscall(SYS_ARCH_PRCTL, ARCH_SET_GS, self.teb_base()) };
+        if set_status != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(GsBaseGuard { previous })
+    }
+}
+
+/// Restores the host thread's original GS base.
+pub struct GsBaseGuard {
+    previous: usize,
+}
+
+/// Guest image extent used to annotate crash addresses.
+static mut CRASH_GUEST_BASE: u64 = 0;
+static mut CRASH_GUEST_SIZE: u64 = 0;
+
+/// Record the guest image extent for crash annotation.
+pub fn set_crash_guest_image(base: u64, size: u64) {
+    unsafe {
+        CRASH_GUEST_BASE = base;
+        CRASH_GUEST_SIZE = size;
+    }
+}
+
+const LIBC_SIGSEGV: i32 = 11;
+const LIBC_SIGBUS: i32 = 7;
+const LIBC_SIGTRAP: i32 = 5;
+const LIBC_SA_SIGINFO: u64 = 4;
+const LIBC_SA_NODEFER: u64 = 0x4000_0000;
+
+#[repr(C)]
+struct StackT {
+    ss_sp: u64,
+    ss_flags: u32,
+    _pad: u32,
+    ss_size: u64,
+}
+
+#[repr(C)]
+struct MContext {
+    /// `gregs` holds r8..r15, rdi, rsi, rbp, rbx, rdx, rax, rcx, rsp, rip, eflags.
+    gregs: [u64; 23],
+    _fpregs: [u64; 32],
+    _reserved: [u64; 8],
+}
+
+#[repr(C)]
+struct UContext {
+    uc_flags: u64,
+    uc_link: u64,
+    uc_stack: StackT,
+    uc_mcontext: MContext,
+}
+
+const REG_RSP: usize = 15;
+const REG_RIP: usize = 16;
+
+#[repr(C)]
+struct SigAction {
+    sa_sigaction: usize,
+    sa_mask: u64,
+    sa_flags: u64,
+    sa_restorer: usize,
+}
+
+/// Install a SIGSEGV/SIGBUS handler that reports the faulting address.
+///
+/// The guest shares the host address space, so the handler maps a faulting
+/// instruction pointer back into the guest image. It only uses async-signal-safe
+/// primitives (a fixed buffer plus `write`).
+pub fn install_crash_reporter() {
+    unsafe {
+        let mut action: SigAction = std::mem::zeroed();
+        action.sa_sigaction = crash_handler as usize;
+        action.sa_flags = LIBC_SA_SIGINFO | LIBC_SA_NODEFER;
+        sigaction(LIBC_SIGSEGV, &action, std::ptr::null_mut());
+        sigaction(LIBC_SIGBUS, &action, std::ptr::null_mut());
+    }
+}
+
+/// Signal handler: print the faulting RIP and the guest RVA, then die.
+extern "C" fn crash_handler(signal: i32, _info: *mut u8, context: *mut u8) {
+    unsafe {
+        let (rip, rsp) = if context.is_null() {
+            (0, 0)
+        } else {
+            let context = context.cast::<UContext>();
+            (
+                (*context).uc_mcontext.gregs[REG_RIP],
+                (*context).uc_mcontext.gregs[REG_RSP],
+            )
+        };
+        let (base, size) = (CRASH_GUEST_BASE, CRASH_GUEST_SIZE);
+        let mut buffer = [0u8; 1024];
+        let mut cursor = 0usize;
+        let mut push = |text: &str| {
+            for byte in text.bytes() {
+                if cursor < buffer.len() - 1 {
+                    buffer[cursor] = byte;
+                    cursor += 1;
+                }
+            }
+        };
+        let guest_note = |address: u64| -> String {
+            if base != 0 && address >= base && address < base + size {
+                format!(" (guest rva 0x{:X})", address - base)
+            } else {
+                String::new()
+            }
+        };
+        push(&format!(
+            "[mead] fatal signal {signal} at RIP=0x{rip:X}{}\n",
+            guest_note(rip)
+        ));
+        // Register dump: the first registers usually explain the fault.
+        if !context.is_null() {
+            let context = context.cast::<UContext>();
+            const NAMES: [&str; 16] = [
+                "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "rdi", "rsi", "rbp", "rbx",
+                "rdx", "rax", "rcx", "rsp",
+            ];
+            for (index, name) in NAMES.iter().enumerate() {
+                let value = (*context).uc_mcontext.gregs[index];
+                push(&format!("  {name} = 0x{value:X}{}\n", guest_note(value)));
+            }
+        }
+        // Walk the stack for guest return addresses to reconstruct the call
+        // chain that led here.
+        if rsp != 0 && size > 0 {
+            let mut printed = 0usize;
+            for index in 0..0x800usize {
+                if printed >= 10 {
+                    break;
+                }
+                let value = ((rsp as *const u64).add(index)).read();
+                if base != 0 && value >= base && value < base + size {
+                    push(&format!(
+                        "  guest frame [{index}] = rva 0x{:X}\n",
+                        value - base
+                    ));
+                    printed += 1;
+                }
+            }
+        }
+        libc_write(2, buffer.as_ptr(), cursor);
+        libc_exit(128 + signal);
+    }
+}
+
+unsafe extern "C" {
+    fn write(fd: i32, buffer: *const u8, count: usize) -> isize;
+    fn _exit(code: i32) -> !;
+    fn sigaction(signal: i32, action: *const SigAction, old: *mut SigAction) -> i32;
+}
+
+unsafe fn libc_write(fd: i32, buffer: *const u8, count: usize) {
+    let _ = write(fd, buffer, count);
+}
+
+unsafe fn libc_exit(code: i32) -> ! {
+    _exit(code)
+}
+
+/// Guest watchpoints: int3 breakpoints that log registers on every hit.
+///
+/// The tracer is process-global because it is touched from a signal handler.
+/// Only a single guest thread is supported, matching current mead semantics.
+mod tracer {
+    use super::{libc_exit, libc_write, SigAction, UContext};
+
+    const MAX_WATCH: usize = 16;
+    /// Sentinel meaning "no watchpoint in this slot".
+    const NO_RVA: u64 = u64::MAX;
+    /// x86 EFLAGS single-step bit.
+    const EFLAGS_TF: u64 = 0x100;
+
+    static BASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static WATCH_RVA: [std::sync::atomic::AtomicU64; MAX_WATCH] = {
+        #[allow(clippy::declare_interior_mutable_const)]
+        const NONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(NO_RVA);
+        [NONE; MAX_WATCH]
+    };
+    static WATCH_ORIG: [std::sync::atomic::AtomicU8; MAX_WATCH] = {
+        #[allow(clippy::declare_interior_mutable_const)]
+        const ZERO: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+        [ZERO; MAX_WATCH]
+    };
+    /// Index of the watchpoint un-patched for the current single step.
+    static PENDING: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
+
+    // glibc gregset indices.
+    const REG_R8: usize = 0;
+    const REG_R9: usize = 1;
+    const REG_RDI: usize = 8;
+    const REG_RSI: usize = 9;
+    const REG_RBP: usize = 10;
+    const REG_RBX: usize = 11;
+    const REG_RDX: usize = 12;
+    const REG_RAX: usize = 13;
+    const REG_RCX: usize = 14;
+    const REG_EFL: usize = 17;
+
+    /// Arm `rvas` (guest RVAs) as watchpoints and install the SIGTRAP handler.
+    ///
+    /// # Safety
+    /// The image bytes at `base + rva` must be writable and must not run while
+    /// the patches are being installed.
+    pub unsafe fn arm(image_base: u64, rvas: &[u64]) {
+        BASE.store(image_base, std::sync::atomic::Ordering::SeqCst);
+        for (slot, &rva) in rvas.iter().enumerate().take(MAX_WATCH) {
+            let address = (image_base + rva) as *mut u8;
+            WATCH_ORIG[slot].store(address.read(), std::sync::atomic::Ordering::SeqCst);
+            WATCH_RVA[slot].store(rva, std::sync::atomic::Ordering::SeqCst);
+            address.write_volatile(0xCC);
+        }
+        let mut action: SigAction = std::mem::zeroed();
+        action.sa_sigaction = trap_handler as usize;
+        action.sa_flags = super::LIBC_SA_SIGINFO | super::LIBC_SA_NODEFER;
+        super::sigaction(super::LIBC_SIGTRAP, &action, std::ptr::null_mut());
+    }
+
+    fn self_address(rva: u64) -> *mut u8 {
+        let base = BASE.load(std::sync::atomic::Ordering::SeqCst);
+        (base + rva) as *mut u8
+    }
+
+    /// Introspect a value that looks like a guest address: dump its first
+    /// words so payload/location structs can be read at panic time.
+    fn describe(
+        guest_note: &dyn Fn(u64) -> String,
+        value: u64,
+        label: &str,
+        push: &mut dyn FnMut(&str),
+    ) {
+        let base = BASE.load(std::sync::atomic::Ordering::SeqCst);
+        if base == 0 || value < base {
+            return;
+        }
+        let pointer = value as *const u64;
+        let line = format!(
+            "  {label} -> 0x{value:X}{} [0]={:#X} [1]={:#X} [2]={:#X} [3]={:#X}\n",
+            guest_note(value),
+            unsafe { pointer.read() },
+            unsafe { pointer.add(1).read() },
+            unsafe { pointer.add(2).read() },
+            unsafe { pointer.add(3).read() },
+        );
+        push(&line);
+    }
+
+    /// SIGTRAP handler: log the hit, then either re-arm after a single step or
+    /// un-patch, set TF, and re-execute the instruction below the int3.
+    extern "C" fn trap_handler(_signal: i32, _info: *mut u8, context: *mut u8) {
+        unsafe {
+            let context = context.cast::<UContext>();
+            let gregs = &mut (*context).uc_mcontext.gregs;
+            let pending = PENDING.load(std::sync::atomic::Ordering::SeqCst);
+            if pending >= 0 {
+                // Single step finished: re-arm and resume normal execution.
+                let slot = pending as usize;
+                self_address(WATCH_RVA[slot].load(std::sync::atomic::Ordering::SeqCst))
+                    .write_volatile(0xCC);
+                PENDING.store(-1, std::sync::atomic::Ordering::SeqCst);
+                gregs[REG_EFL] &= !EFLAGS_TF;
+                return;
+            }
+
+            let rip = gregs[super::REG_RIP];
+            let hit_address = rip - 1; // int3 leaves RIP after the breakpoint
+            let base = BASE.load(std::sync::atomic::Ordering::SeqCst);
+            let mut slot = None;
+            for (candidate, watch) in WATCH_RVA.iter().enumerate() {
+                let rva = watch.load(std::sync::atomic::Ordering::SeqCst);
+                if rva != NO_RVA && base + rva == hit_address {
+                    slot = Some(candidate);
+                    break;
+                }
+            }
+            let Some(slot) = slot else {
+                // Not ours: print and die so the condition is visible.
+                libc_write(2, b"unknown SIGTRAP\n".as_ptr(), 15);
+                libc_exit(133);
+            };
+
+            let rva = WATCH_RVA[slot].load(std::sync::atomic::Ordering::SeqCst);
+            let mut buffer = [0u8; 512];
+            let mut cursor = 0usize;
+            let mut push = |text: &str| {
+                for byte in text.bytes() {
+                    if cursor < buffer.len() - 1 {
+                        buffer[cursor] = byte;
+                        cursor += 1;
+                    }
+                }
+            };
+            let return_address = (gregs[super::REG_RSP] as *const u64).read_unaligned();
+            push(&format!(
+                "[watch] rva=0x{rva:X} rcx=0x{:X} rdx=0x{:X} r8=0x{:X} r9=0x{:X} rdi=0x{:X} rsi=0x{:X} rbx=0x{:X} rbp=0x{:X} rax=0x{:X} [rsp]=0x{:X}\n",
+                gregs[REG_RCX],
+                gregs[REG_RDX],
+                gregs[REG_R8],
+                gregs[REG_R9],
+                gregs[REG_RDI],
+                gregs[REG_RSI],
+                gregs[REG_RBX],
+                gregs[REG_RBP],
+                gregs[REG_RAX],
+                return_address,
+            ));
+            {
+                let base = BASE.load(std::sync::atomic::Ordering::SeqCst);
+                let size = super::CRASH_GUEST_SIZE;
+                let guest_note = |address: u64| -> String {
+                    if base != 0 && address >= base && address < base + size {
+                        format!(" (guest rva 0x{:X})", address - base)
+                    } else {
+                        String::new()
+                    }
+                };
+                describe(&guest_note, gregs[REG_RCX], "rcx", &mut push);
+                describe(&guest_note, gregs[REG_RDX], "rdx", &mut push);
+            }
+            libc_write(2, buffer.as_ptr(), cursor);
+
+            // Un-patch and single-step over the original instruction.
+            let address = self_address(rva);
+            address.write_volatile(WATCH_ORIG[slot].load(std::sync::atomic::Ordering::SeqCst));
+            gregs[super::REG_RIP] = hit_address;
+            gregs[REG_EFL] |= EFLAGS_TF;
+            PENDING.store(slot as i64, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+/// Arm guest watchpoints (see `tracer`).
+///
+/// # Safety
+/// The image bytes must be writable and not executing during arming.
+pub unsafe fn arm_guest_watchpoints(image_base: u64, rvas: &[u64]) {
+    unsafe { tracer::arm(image_base, rvas) }
+}
+
+impl Drop for GsBaseGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = syscall(SYS_ARCH_PRCTL, ARCH_SET_GS, self.previous);
+        }
+    }
+}
+
+/// Linux host thread ID (`gettid`, x86-64 syscall 186).
+pub fn current_thread_id() -> u32 {
+    unsafe { syscall(186) as u32 }
+}
+
+fn write_usize(buffer: &mut [u8], offset: usize, value: usize) {
+    let bytes = value.to_ne_bytes();
+    buffer[offset..offset + bytes.len()].copy_from_slice(&bytes);
+}
+
+fn align_up(value: usize, alignment: usize) -> io::Result<usize> {
+    value
+        .checked_add(alignment - 1)
+        .map(|value| value & !(alignment - 1))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "alignment overflow"))
+}
+
+fn is_map_failed(ptr: *mut c_void) -> bool {
+    ptr as isize == -1
+}

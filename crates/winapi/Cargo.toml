@@ -1,0 +1,13 @@
+[package]
+name = "mead-winapi"
+description = "Win32 API implementations backing the import tables of mead-run images"
+publish = false
+
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+mead-pe = { path = "../pe" }
+mead-rt = { path = "../rt" }
+mead-console = { path = "../console" }
+mead-host = { path = "../host" }

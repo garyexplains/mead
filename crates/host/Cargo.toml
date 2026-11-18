@@ -1,0 +1,6 @@
+[package]
+name = "mead-host"
+description = "Host OS backends: memory, threads, time, filesystem, GUI"
+publish = false
+version.workspace = true
+edition.workspace = true

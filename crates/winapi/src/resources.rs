@@ -1,0 +1,141 @@
+//! Guest resource helpers currently needed by kernel32's `LoadStringW`.
+
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+use mead_pe::{ResourceDirectory, ResourceTarget, RT_STRING};
+
+use mead_rt as rt;
+
+static STRING_TABLE: OnceLock<Mutex<HashMap<u32, Vec<u16>>>> = OnceLock::new();
+
+fn string_table() -> &'static Mutex<HashMap<u32, Vec<u16>>> {
+    STRING_TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Install string-table entries from the guest image's parsed resource tree.
+/// Each RT_STRING resource holds 16 length-prefixed UTF-16 strings. Resource
+/// block ID `n` stores string IDs `(n - 1) * 16 .. (n * 16 - 1)`.
+pub fn install_string_resources(root: Option<&ResourceDirectory<'_>>) -> usize {
+    let strings = collect_string_resources(root);
+    let count = strings.len();
+    *string_table().lock().unwrap() = strings;
+    rt::log(format_args!("installed {count} guest RT_STRING entries"));
+    count
+}
+
+/// Merge a satellite resource tree into the current guest string table.
+/// Satellite values replace same-ID neutral values, matching language
+/// preference behavior.
+pub fn merge_string_resources(root: Option<&ResourceDirectory<'_>>) -> usize {
+    let strings = collect_string_resources(root);
+    let count = strings.len();
+    string_table().lock().unwrap().extend(strings);
+    count
+}
+
+fn collect_string_resources(root: Option<&ResourceDirectory<'_>>) -> HashMap<u32, Vec<u16>> {
+    let mut strings = HashMap::new();
+    if let Some(root) = root {
+        if let Some(blocks) = root.find_id(RT_STRING).and_then(|entry| entry.directory()) {
+            for block in &blocks.entries {
+                let Some(block_id) = block.name.id() else {
+                    continue;
+                };
+                let data = match &block.target {
+                    ResourceTarget::Data(data) => Some(data),
+                    ResourceTarget::Directory(directory) => directory.first_data(),
+                };
+                let Some(data) = data else { continue };
+                if let Some(decoded) = decode_string_block(block_id, data.bytes) {
+                    strings.extend(decoded);
+                }
+            }
+        }
+    }
+    strings
+}
+
+/// Load one guest resource string into a caller-provided UTF-16 buffer.
+/// Returns the number of code units written, excluding the terminating NUL.
+///
+/// # Safety
+/// If `buffer` is non-null, it must point to writable guest memory containing
+/// at least `capacity` UTF-16 code units.
+pub unsafe fn load_string(id: u32, buffer: *mut u16, capacity: i32) -> i32 {
+    let strings = string_table().lock().unwrap();
+    let Some(text) = strings.get(&id) else {
+        rt::set_guest_last_error(1814); // ERROR_RESOURCE_NAME_NOT_FOUND
+        rt::log(format_args!("LoadStringW(id={id}) -> missing"));
+        return 0;
+    };
+    if buffer.is_null() || capacity <= 0 {
+        rt::set_guest_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+
+    let copied = text.len().min((capacity as usize).saturating_sub(1));
+    for (index, unit) in text.iter().take(copied).enumerate() {
+        buffer.add(index).write(*unit);
+    }
+    buffer.add(copied).write(0);
+    rt::set_guest_last_error(0);
+    let rendered = String::from_utf16_lossy(&text[..copied]);
+    rt::log(format_args!(
+        "LoadStringW(id={id}) -> {copied} chars {rendered:?}"
+    ));
+    copied as i32
+}
+
+fn decode_string_block(block_id: u32, bytes: &[u8]) -> Option<HashMap<u32, Vec<u16>>> {
+    let first_id = block_id.checked_sub(1)?.checked_mul(16)?;
+    let mut cursor = 0usize;
+    let mut decoded = HashMap::with_capacity(16);
+
+    for index in 0..16u32 {
+        let length_end = cursor.checked_add(2)?;
+        let length_bytes = bytes.get(cursor..length_end)?;
+        let length = u16::from_le_bytes([length_bytes[0], length_bytes[1]]) as usize;
+        cursor = length_end;
+
+        let byte_length = length.checked_mul(2)?;
+        let value_end = cursor.checked_add(byte_length)?;
+        let value = bytes.get(cursor..value_end)?;
+        let (pairs, remainder) = value.as_chunks::<2>();
+        if !remainder.is_empty() {
+            return None;
+        }
+        let units = pairs.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
+        decoded.insert(first_id + index, units);
+        cursor = value_end;
+    }
+    Some(decoded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_string_block;
+
+    #[test]
+    fn decodes_the_string_id_block_layout() {
+        let mut bytes = Vec::new();
+        for index in 0..16u16 {
+            if index == 8 {
+                bytes.extend_from_slice(&5u16.to_le_bytes());
+                for unit in "hello".encode_utf16() {
+                    bytes.extend_from_slice(&unit.to_le_bytes());
+                }
+            } else {
+                bytes.extend_from_slice(&0u16.to_le_bytes());
+            }
+        }
+        let strings = decode_string_block(17, &bytes).unwrap();
+        assert_eq!(
+            strings.get(&0x108).unwrap(),
+            &"hello".encode_utf16().collect::<Vec<_>>()
+        );
+        assert_eq!(strings.get(&0x107).unwrap(), &Vec::<u16>::new());
+        assert!(decode_string_block(0, &bytes).is_none());
+        assert!(decode_string_block(17, &bytes[..bytes.len() - 1]).is_none());
+    }
+}

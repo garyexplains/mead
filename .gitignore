@@ -1,0 +1,10 @@
+/target
+/testapps/*.exe
+*.obj
+*.pdb
+/0
+/cdb-*.txt
+/iat-full.txt
+/win-run-*.txt
+/SoftOxideCalculator
+/testapps/SoftOxideCalculator

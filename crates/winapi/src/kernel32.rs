@@ -1,0 +1,1949 @@
+//! kernel32 stubs implemented for `calc.exe`'s surface.
+#![allow(non_snake_case)]
+//!
+//! Rationale notes, quickly:
+//! * `GetCurrentProcess` â€” real pseudo-handle `(HANDLE)-1`.
+//! * `RtlCaptureContext` / unwind helpers â€” only reachable on the crash path;
+//!   no-ops until the crash-reporting milestone.
+//! * exception filter APIs â€” existing-filter indirection, staged to "none".
+
+use crate::host;
+use mead_rt as rt;
+
+/// Reserve a separate range from current host static TLS indices for the
+/// manually-mapped guest's PE TLS block.
+pub const GUEST_STATIC_TLS_INDEX_GAP: u32 = 1024;
+
+#[cfg(windows)]
+pub type GuestTlsLayoutCallback = unsafe extern "win64" fn(*mut u32, *mut usize) -> i32;
+
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+struct GuestStaticTlsContext {
+    index: u32,
+    index_address: usize,
+    block: usize,
+    vector: usize,
+    layout: GuestTlsLayoutCallback,
+}
+
+#[cfg(windows)]
+thread_local! {
+    static GUEST_STATIC_TLS: std::cell::RefCell<Option<GuestStaticTlsContext>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+#[cfg(windows)]
+unsafe fn current_teb_tls_vector() -> *mut *mut usize {
+    let teb: *mut u8;
+    unsafe {
+        std::arch::asm!(
+            "mov {}, gs:[0x30]",
+            out(reg) teb,
+            options(nostack, preserves_flags, readonly)
+        );
+        teb.add(0x58).cast::<*mut usize>()
+    }
+}
+
+/// Register this thread's manually-mapped PE TLS block so it can be restored
+/// after the host loader grows/replaces the static TLS vector.
+#[cfg(windows)]
+pub unsafe fn register_guest_static_tls(
+    index: u32,
+    index_address: *mut u32,
+    block: *mut u8,
+    vector: *mut usize,
+    layout: GuestTlsLayoutCallback,
+) {
+    GUEST_STATIC_TLS.with(|context| {
+        *context.borrow_mut() = Some(GuestStaticTlsContext {
+            index,
+            index_address: index_address as usize,
+            block: block as usize,
+            vector: vector as usize,
+            layout,
+        });
+    });
+}
+
+/// Forget the current thread's guest TLS context after guest entry returns.
+#[cfg(windows)]
+pub fn clear_guest_static_tls() {
+    GUEST_STATIC_TLS.with(|context| *context.borrow_mut() = None);
+}
+
+/// The native loader may replace `TEB.ThreadLocalStoragePointer` while loading
+/// D3D12 or its driver. Rebuild a vector containing the new host entries and
+/// move the guest block/index to a fresh, nonconflicting static slot.
+#[cfg(windows)]
+fn refresh_guest_static_tls() {
+    let Some(context) = GUEST_STATIC_TLS.with(|context| *context.borrow()) else {
+        return;
+    };
+
+    let tls_vector_field = unsafe { current_teb_tls_vector() };
+    let current_vector = unsafe { tls_vector_field.read() };
+    if current_vector as usize == context.vector
+        && !current_vector.is_null()
+        && unsafe { current_vector.add(context.index as usize).read() } == context.block
+    {
+        return;
+    }
+
+    let mut highest_host_index = u32::MAX;
+    let mut host_tls_slots = 0usize;
+    if unsafe { (context.layout)(&mut highest_host_index, &mut host_tls_slots) } == 0 {
+        rt::log(format_args!(
+            "could not refresh guest TLS after host DLL load"
+        ));
+        return;
+    }
+    let host_last = if highest_host_index == u32::MAX {
+        0
+    } else {
+        highest_host_index
+    };
+    let Some(index) = host_last.checked_add(GUEST_STATIC_TLS_INDEX_GAP) else {
+        rt::log(format_args!("guest TLS index overflow after host DLL load"));
+        return;
+    };
+    if index > 65_535 {
+        rt::log(format_args!("guest TLS index {index} exceeds safety limit"));
+        return;
+    }
+
+    let host_vector = current_vector;
+    if host_tls_slots != 0 && host_vector.is_null() {
+        rt::log(format_args!("host loader left a null static TLS vector"));
+        return;
+    }
+    let mut vector = vec![0usize; index as usize + 1].into_boxed_slice();
+    if host_tls_slots != 0 {
+        unsafe {
+            std::ptr::copy_nonoverlapping(host_vector, vector.as_mut_ptr(), host_tls_slots);
+        }
+    }
+    vector[index as usize] = context.block;
+    let vector = Box::leak(vector);
+    unsafe {
+        tls_vector_field.write(vector.as_mut_ptr());
+        (context.index_address as *mut u32).write(index);
+    }
+    GUEST_STATIC_TLS.with(|state| {
+        *state.borrow_mut() = Some(GuestStaticTlsContext {
+            index,
+            index_address: context.index_address,
+            block: context.block,
+            vector: vector.as_mut_ptr() as usize,
+            layout: context.layout,
+        });
+    });
+    rt::log(format_args!(
+        "refreshed guest static TLS after host DLL load: slot {index}, preserved {host_tls_slots} host slots"
+    ));
+}
+
+/// Recheck the current thread after host API calls that can trigger lazy DLL
+/// loads, such as USER32 window creation and DWM initialization.
+#[cfg(windows)]
+pub fn refresh_guest_static_tls_after_host_call() {
+    refresh_guest_static_tls();
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    #[link_name = "LoadLibraryA"]
+    fn host_load_library_a(name: *const u8) -> usize;
+    #[link_name = "LoadLibraryW"]
+    fn host_load_library_w(name: *const u16) -> usize;
+    #[link_name = "LoadLibraryExA"]
+    fn host_load_library_ex_a(name: *const u8, file: usize, flags: u32) -> usize;
+    #[link_name = "LoadLibraryExW"]
+    fn host_load_library_ex_w(name: *const u16, file: usize, flags: u32) -> usize;
+    #[link_name = "GetProcAddress"]
+    fn host_get_proc_address(module: usize, name: *const u8) -> usize;
+    #[link_name = "FreeLibrary"]
+    fn host_free_library(module: usize) -> i32;
+    #[link_name = "GetModuleHandleA"]
+    fn host_get_module_handle_a(name: *const u8) -> usize;
+    #[link_name = "GetModuleHandleW"]
+    fn host_get_module_handle_w(name: *const u16) -> usize;
+}
+
+#[cfg(windows)]
+static HOST_BACKEND_MODULES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<usize>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+#[cfg(windows)]
+static HOST_CREATE_DXGI_FACTORY1: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(windows)]
+static HOST_CREATE_DXGI_FACTORY2: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(windows)]
+static HOST_D3D12_CREATE_DEVICE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(windows)]
+static HOST_DCOMP_CREATE_DEVICE2: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(windows)]
+static HOST_D3D12_CREATE_COMMITTED_RESOURCE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(windows)]
+static HOST_D3D12_CREATE_PLACED_RESOURCE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(windows)]
+static HOST_D3D12_CHECK_FEATURE_SUPPORT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(windows)]
+static D3D12_TRACE_RESOURCE_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// `(HANDLE)-1` â€” the real pseudo-handle for "this process".
+pub extern "win64" fn GetCurrentProcess() -> usize {
+    usize::MAX
+}
+
+pub extern "win64" fn GetCurrentProcessId() -> u32 {
+    unsafe { host::GetCurrentProcessId() }
+}
+
+pub extern "win64" fn GetCurrentThreadId() -> u32 {
+    unsafe { host::GetCurrentThreadId() }
+}
+
+pub unsafe extern "win64" fn GetSystemTimeAsFileTime(out: *mut u64) {
+    unsafe { host::GetSystemTimeAsFileTime(out) }
+    rt::log(format_args!("GetSystemTimeAsFileTime"));
+}
+
+pub extern "win64" fn GetTickCount() -> u32 {
+    rt::log(format_args!("GetTickCount"));
+    unsafe { host::GetTickCount() }
+}
+
+pub unsafe extern "win64" fn QueryPerformanceCounter(out: *mut i64) -> i32 {
+    rt::log(format_args!("QueryPerformanceCounter"));
+    unsafe { host::QueryPerformanceCounter(out) }
+}
+
+/// Unwind machinery for crash paths; a no-op until crash reporting exists.
+pub extern "win64" fn RtlCaptureContext(_context: *mut u8) {}
+
+/// Crash path only â€” report "no function entry".
+pub extern "win64" fn RtlLookupFunctionEntry(
+    _control_pc: u64,
+    _frame: *mut u64,
+    _image_base_out: *mut u64,
+) -> u64 {
+    0
+}
+
+/// Crash path only â€” "no unwind performed".
+pub extern "win64" fn RtlVirtualUnwind(
+    _handler_type: u32,
+    _image_base: u64,
+    _control_pc: u64,
+    _function_entry: usize,
+    _context: *mut u8,
+    _handler_data_out: *mut usize,
+    _establisher_frame_out: *mut u64,
+    _context_pointers: usize,
+) -> u64 {
+    0
+}
+
+pub extern "win64" fn SetUnhandledExceptionFilter(_filter: usize) -> usize {
+    0 // "no previous filter"
+}
+
+/// The configured handler is ours; claim the exception.
+/// `EXCEPTION_EXECUTE_HANDLER = 1`.
+pub extern "win64" fn UnhandledExceptionFilter(_info: *mut u8) -> i32 {
+    rt::log(format_args!("UnhandledExceptionFilter -> claim"));
+    1
+}
+
+pub extern "win64" fn TerminateProcess(_handle: usize, exit_code: u32) -> i32 {
+    rt::log(format_args!("TerminateProcess(code={exit_code})"));
+    rt::set_guest_exit_code(exit_code as i64);
+    std::process::exit(exit_code as i32);
+}
+// --- diskpart surface ---------------------------------------------------
+
+pub unsafe extern "win64" fn GetStdHandle(which: i32) -> usize {
+    match which {
+        -10 => mead_console::HSTD_INPUT,
+        -11 => mead_console::HSTD_OUTPUT,
+        -12 => mead_console::HSTD_ERROR,
+        _ => {
+            rt::log(format_args!("GetStdHandle({which}) -> 0 (unrecognized)"));
+            0
+        }
+    }
+}
+
+pub unsafe extern "win64" fn DeviceIoControl(
+    _handle: usize,
+    code: u32,
+    _in_buf: *const u8,
+    _in_size: u32,
+    _out_buf: *mut u8,
+    _out_size: u32,
+    _returned: *mut u32,
+    _overlapped: *mut u8,
+) -> i32 {
+    rt::set_guest_last_error(1); // ERROR_INVALID_FUNCTION
+    rt::log(format_args!(
+        "DeviceIoControl(code=0x{code:X}) -> not implemented (diskless runtime)"
+    ));
+    0
+}
+
+pub extern "win64" fn ExitProcess(exit_code: u32) -> i32 {
+    crate::msvcrt::trap_backtrace("kernel32!ExitProcess");
+    rt::log(format_args!("ExitProcess(code={exit_code})"));
+    rt::set_guest_exit_code(exit_code as i64);
+    std::process::exit(exit_code as i32);
+}
+
+pub unsafe extern "win64" fn ExpandEnvironmentStringsW(
+    source: *const u16,
+    dest: *mut u16,
+    count: u32,
+) -> u32 {
+    let text = rt::wide_to_string(source).unwrap_or_default();
+    let expanded = expand_env_vars(&text);
+    let units: Vec<u16> = expanded.encode_utf16().collect();
+    let result = (units.len() + 1) as u32;
+    if !dest.is_null() && count >= result {
+        let slice = std::slice::from_raw_parts_mut(dest, result as usize);
+        slice[..units.len()].copy_from_slice(&units);
+        slice[units.len()] = 0;
+    }
+    result
+}
+
+/// The guests' environment for now: exactly the handful of variables the
+/// CRT startup or path expansion actually touches.
+fn expand_env_vars(text: &str) -> String {
+    if !text.contains('%') {
+        return text.to_string();
+    }
+    for (key, value) in [
+        ("SystemRoot", "C:\\Windows"),
+        ("WINDIR", "C:\\Windows"),
+        ("COMPUTERNAME", "MEAD"),
+        ("TEMP", "C:\\Windows\\Temp"),
+        ("TMP", "C:\\Windows\\Temp"),
+    ] {
+        if text.eq_ignore_ascii_case(&(format!("%{key}%"))) {
+            return value.to_string();
+        }
+        let pat = format!("%{key}%");
+        if text.contains(&pat) {
+            return text.replace(&pat, value);
+        }
+    }
+    // Unknown variables expand to nothing (matches empty-env behavior).
+    let mut out = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '%' {
+            let mut inner = String::new();
+            while let Some(&next) = chars.peek() {
+                if next == '%' {
+                    break;
+                }
+                inner.push(next);
+                let _ = chars.next();
+            }
+            chars.next(); // the closing %
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+pub unsafe extern "win64" fn FormatMessageW(
+    flags: u32,
+    _source: *const u8,
+    message_id: u32,
+    _lang: u32,
+    buffer: *mut u16,
+    _count: u32,
+    _args: usize,
+) -> u32 {
+    // Generic system-message shape; enough for guests that surface errors.
+    const FORMAT_MESSAGE_ALLOCATE_BUFFER: u32 = 0x100;
+    if flags & 0x100 == 0 {
+        let text = format!("Mead runtime: error {message_id}");
+        write_wide_zero_terminated(buffer, &text.encode_utf16().collect::<Vec<_>>()).unwrap_or(0)
+    } else {
+        rt::log(format_args!("FormatMessageW(alloc) unimplemented"));
+        let _ = FORMAT_MESSAGE_ALLOCATE_BUFFER;
+        0
+    }
+}
+
+/// Write a wide zero-terminated copy into `buffer`, returning chars written.
+pub unsafe fn write_wide_zero_terminated(buffer: *mut u16, units: &[u16]) -> Option<u32> {
+    if buffer.is_null() {
+        return None;
+    }
+    for (i, v) in units.iter().enumerate() {
+        buffer.add(i).write(*v);
+    }
+    buffer.add(units.len()).write(0);
+    Some(units.len() as u32)
+}
+
+pub unsafe extern "win64" fn GetComputerNameW(buffer: *mut u16, size: *mut u32) -> i32 {
+    static NAME: &str = "MEAD";
+    let units: Vec<u16> = NAME.encode_utf16().collect();
+    unsafe {
+        if !size.is_null() {
+            let needed = units.len() as u32;
+            if buffer.is_null() || *size < needed {
+                *size = needed;
+                return 0;
+            }
+            let _ = write_wide_zero_terminated(buffer, &units);
+        }
+    }
+    1 // TRUE
+}
+
+pub unsafe extern "win64" fn GetConsoleMode(handle: usize, mode: *mut u32) -> i32 {
+    // ENABLE_PROCESSED_INPUT|LINE|ECHO for input; a writable screen for output;
+    // the actual io path is mead-console's, these are just honest defaults.
+    let mode_default = if mead_console::is_std_input(handle) {
+        3
+    } else {
+        2
+    };
+    if !mode.is_null() {
+        unsafe { *mode = mode_default };
+    }
+    1
+}
+
+pub extern "win64" fn GetFileType(handle: usize) -> u32 {
+    crate::storage::GetFileType(handle)
+}
+
+/// The mead console backend writes UTF-8 to the host terminal.
+pub extern "win64" fn GetConsoleOutputCP() -> u32 {
+    65001 // CP_UTF8
+}
+
+/// Guest handle for the mead process heap.
+pub const PROCESS_HEAP: usize = 0x2_0001;
+/// Guest pseudo handle for the current thread.
+pub const CURRENT_THREAD: usize = 0x2_0002;
+
+/// `GetProcessHeap` — the guest's process heap handle.
+pub extern "win64" fn GetProcessHeap() -> usize {
+    PROCESS_HEAP
+}
+
+/// `LoadLibraryW`/`LoadLibraryA` — tokens only for DLLs mead translates.
+///
+/// A NULL return means "module absent", exactly like a missing file: guests
+/// treat optional DLLs as absent and keep their internal fallbacks (winit,
+/// wgpu and DiskPart's COM loader all do). Handing out tokens for
+/// unimplemented DLLs steers guests into code paths that expect exports that
+/// do not exist, so only translated modules get tokens.
+#[cfg(target_os = "linux")]
+fn mead_module(name: &str) -> bool {
+    let lowered = name.to_ascii_lowercase();
+    let file = lowered.rsplit(['\\', '/']).next().unwrap_or(&lowered);
+    file == "vulkan-1.dll"
+}
+
+#[cfg(windows)]
+fn mead_module(name: &str) -> bool {
+    let lowered = name.to_ascii_lowercase();
+    let file = lowered.rsplit(['\\', '/']).next().unwrap_or(&lowered);
+    let stem = file.strip_suffix(".dll").unwrap_or(file);
+    matches!(
+        stem,
+        "kernel32"
+            | "user32"
+            | "ntdll"
+            | "shcore"
+            | "ole32"
+            | "oleaut32"
+            | "uxtheme"
+            | "dwmapi"
+            | "gdi32"
+            | "imm32"
+            | "shell32"
+            | "advapi32"
+    ) || stem.starts_with("api-ms-win-core-")
+        || stem.starts_with("api-ms-win-crt-")
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn mead_module(_name: &str) -> bool {
+    false
+}
+
+/// Backend modules may use the host's native graphics implementation. The
+/// Windows runner forwards D3D12/DXGI to the host; the Linux runner translates
+/// the Vulkan API set to the host loader instead.
+#[cfg(windows)]
+fn host_backend_module(name: &str) -> bool {
+    let lowered = name.to_ascii_lowercase();
+    let file = lowered.rsplit(['\\', '/']).next().unwrap_or(&lowered);
+    matches!(
+        file,
+        "d3d12.dll" | "dxgi.dll" | "d3dcompiler_47.dll" | "dxcompiler.dll" | "dcomp.dll"
+    )
+}
+
+pub unsafe extern "win64" fn LoadLibraryA(name: *const u8) -> usize {
+    let text = ms_string(name);
+    #[cfg(windows)]
+    if host_backend_module(&text) {
+        let module = unsafe { host_load_library_a(name) };
+        if module != 0 {
+            HOST_BACKEND_MODULES.lock().unwrap().insert(module);
+            refresh_guest_static_tls();
+        }
+        rt::log(format_args!(
+            "LoadLibraryA({text:?}) -> host module 0x{module:X}"
+        ));
+        return module;
+    }
+    if !mead_module(&text) {
+        rt::set_guest_last_error(126); // ERROR_MOD_NOT_FOUND
+        rt::log(format_args!("LoadLibraryA({text:?}) -> 0 (not translated)"));
+        return 0;
+    }
+    let token = next_module_token();
+    remember_module(token, &text);
+    rt::log(format_args!("LoadLibraryA({text:?}) -> token 0x{token:X}"));
+    token
+}
+
+/// `LoadLibraryW` — the wide-character form of `LoadLibraryA`.
+pub unsafe extern "win64" fn LoadLibraryW(name: *const u16) -> usize {
+    let text = unsafe { rt::wide_to_string(name) }.unwrap_or_default();
+    #[cfg(windows)]
+    if host_backend_module(&text) {
+        let module = unsafe { host_load_library_w(name) };
+        if module != 0 {
+            HOST_BACKEND_MODULES.lock().unwrap().insert(module);
+            refresh_guest_static_tls();
+        }
+        rt::log(format_args!(
+            "LoadLibraryW({text:?}) -> host module 0x{module:X}"
+        ));
+        return module;
+    }
+    if !mead_module(&text) {
+        rt::set_guest_last_error(126); // ERROR_MOD_NOT_FOUND
+        rt::log(format_args!("LoadLibraryW({text:?}) -> 0 (not translated)"));
+        return 0;
+    }
+    let token = next_module_token();
+    remember_module(token, &text);
+    rt::log(format_args!("LoadLibraryW({text:?}) -> token 0x{token:X}"));
+    token
+}
+
+/// `LoadLibraryExW` — same token semantics.
+pub unsafe extern "win64" fn LoadLibraryExW(name: *const u16, _file: usize, _flags: u32) -> usize {
+    let text = unsafe { rt::wide_to_string(name) }.unwrap_or_default();
+    #[cfg(windows)]
+    if host_backend_module(&text) {
+        let module = unsafe { host_load_library_ex_w(name, _file, _flags) };
+        if module != 0 {
+            HOST_BACKEND_MODULES.lock().unwrap().insert(module);
+            refresh_guest_static_tls();
+        }
+        rt::log(format_args!(
+            "LoadLibraryExW({text:?}) -> host module 0x{module:X}"
+        ));
+        return module;
+    }
+    if !mead_module(&text) {
+        rt::set_guest_last_error(126); // ERROR_MOD_NOT_FOUND
+        rt::log(format_args!(
+            "LoadLibraryExW({text:?}) -> 0 (not translated)"
+        ));
+        return 0;
+    }
+    let token = next_module_token();
+    remember_module(token, &text);
+    rt::log(format_args!(
+        "LoadLibraryExW({text:?}) -> token 0x{token:X}"
+    ));
+    token
+}
+
+/// `LoadLibraryExA` — same token semantics.
+pub unsafe extern "win64" fn LoadLibraryExA(name: *const u8, _file: usize, _flags: u32) -> usize {
+    let text = ms_string(name);
+    #[cfg(windows)]
+    if host_backend_module(&text) {
+        let module = unsafe { host_load_library_ex_a(name, _file, _flags) };
+        if module != 0 {
+            HOST_BACKEND_MODULES.lock().unwrap().insert(module);
+            refresh_guest_static_tls();
+        }
+        rt::log(format_args!(
+            "LoadLibraryExA({text:?}) -> host module 0x{module:X}"
+        ));
+        return module;
+    }
+    if !mead_module(&text) {
+        rt::set_guest_last_error(126); // ERROR_MOD_NOT_FOUND
+        rt::log(format_args!(
+            "LoadLibraryExA({text:?}) -> 0 (not translated)"
+        ));
+        return 0;
+    }
+    let token = next_module_token();
+    remember_module(token, &text);
+    rt::log(format_args!(
+        "LoadLibraryExA({text:?}) -> token 0x{token:X}"
+    ));
+    token
+}
+
+/// `FreeLibrary` — tokens are not real modules.
+pub extern "win64" fn FreeLibrary(_module: usize) -> i32 {
+    #[cfg(windows)]
+    if HOST_BACKEND_MODULES.lock().unwrap().remove(&_module) {
+        let result = unsafe { host_free_library(_module) };
+        refresh_guest_static_tls();
+        return result;
+    }
+    1
+}
+
+/// Sequential module token source.
+fn next_module_token() -> usize {
+    use std::sync::atomic::Ordering;
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0x2_1000);
+    NEXT.fetch_add(1, Ordering::SeqCst)
+}
+
+/// Module token → the DLL name the guest asked to load.
+static MODULE_NAMES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<usize, String>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Record the DLL name a module token stands for.
+fn remember_module(token: usize, name: &str) {
+    MODULE_NAMES
+        .lock()
+        .unwrap()
+        .insert(token, name.to_ascii_lowercase());
+}
+
+/// The DLL name behind a module token, if it was loaded by name.
+#[cfg(target_os = "linux")]
+fn module_dll_name(token: usize) -> Option<String> {
+    MODULE_NAMES.lock().unwrap().get(&token).cloned()
+}
+
+/// Read a NUL-terminated narrow string from guest memory.
+///
+/// # Safety
+/// `bytes` must point at valid guest memory up to a NUL.
+pub(crate) unsafe fn ms_string(bytes: *const u8) -> String {
+    if bytes.is_null() {
+        return String::new();
+    }
+    let mut out = Vec::new();
+    for index in 0..256 {
+        let byte = bytes.add(index).read();
+        if byte == 0 {
+            break;
+        }
+        out.push(byte);
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `GlobalAlloc` — the dumb allocator: fixed arena-backed blocks.
+pub extern "win64" fn GlobalAlloc(_flags: u32, bytes: usize) -> usize {
+    if bytes == 0 {
+        return 0;
+    }
+    mead_rt::arena().alloc_tracked(bytes, 16) as usize
+}
+
+/// `GlobalLock` — the block address itself (no locking state).
+pub extern "win64" fn GlobalLock(pointer: usize) -> usize {
+    pointer
+}
+
+/// `GlobalUnlock` — always considered successful.
+pub extern "win64" fn GlobalUnlock(_pointer: usize) -> i32 {
+    1
+}
+
+/// `GlobalSize` — the size recorded at allocation time.
+pub extern "win64" fn GlobalSize(pointer: usize) -> usize {
+    mead_rt::arena().tracked_size(pointer).unwrap_or(0)
+}
+
+/// `GlobalFree` — the leak pool never reclaims.
+pub extern "win64" fn GlobalFree(_pointer: usize) -> usize {
+    0
+}
+
+/// `lstrlenW` — count UTF-16 units.
+pub unsafe extern "win64" fn lstrlenW(string: *const u16) -> i32 {
+    if string.is_null() {
+        return 0;
+    }
+    let mut length = 0usize;
+    while string.add(length).read() != 0 {
+        length += 1;
+    }
+    length as i32
+}
+
+/// `lstrcpyW` — copy UTF-16.
+pub unsafe extern "win64" fn lstrcpyW(out: *mut u16, input: *const u16) -> *mut u16 {
+    let mut length = 0usize;
+    while input.add(length).read() != 0 {
+        out.add(length).write(input.add(length).read());
+        length += 1;
+    }
+    out.add(length).write(0);
+    out
+}
+
+/// `QueryPerformanceFrequency` — the monotonic tick rate.
+pub unsafe extern "win64" fn QueryPerformanceFrequency(frequency: *mut i64) -> i32 {
+    if frequency.is_null() {
+        return 0;
+    }
+    // crate::host exposes the same constant used by QueryPerformanceCounter.
+    frequency.write(crate::host::performance_frequency());
+    1
+}
+
+/// `GetProcAddress` — resolve a named export the way Windows would.
+///
+/// Mead binds imports by name, so the same resolver backs this: a name mead
+/// implements returns its handler address; anything else returns **NULL**,
+/// exactly like a missing export on Windows. Guests rely on the NULL path to
+/// install their own fallbacks (e.g. `GetTempPath2W` falls back to an internal
+/// `GetTempPathW` when the host lacks it), so a nonzero stub here would
+/// silently hijack those fallbacks with a function that returns zero.
+#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+pub unsafe extern "win64" fn GetProcAddress(module: usize, procedure: *const u8) -> usize {
+    let raw = procedure as usize;
+    if raw < 0x1_0000 {
+        // MAKEINTRESOURCEA: ordinal export. Mead imports by name only.
+        rt::log(format_args!(
+            "GetProcAddress(ordinal {}) -> 0",
+            raw & 0xFFFF
+        ));
+        return 0;
+    }
+    let mut bytes = Vec::new();
+    for index in 0..256usize {
+        let byte = procedure.add(index).read();
+        if byte == 0 {
+            break;
+        }
+        bytes.push(byte);
+    }
+    let name = String::from_utf8_lossy(&bytes).into_owned();
+
+    #[cfg(windows)]
+    if HOST_BACKEND_MODULES.lock().unwrap().contains(&module) {
+        let native_address = unsafe { host_get_proc_address(module, procedure) };
+        let address = match name.as_str() {
+            "CreateDXGIFactory1" if native_address != 0 => {
+                HOST_CREATE_DXGI_FACTORY1
+                    .store(native_address, std::sync::atomic::Ordering::SeqCst);
+                D3DCreateDXGIFactory1 as *const () as usize
+            }
+            "CreateDXGIFactory2" if native_address != 0 => {
+                HOST_CREATE_DXGI_FACTORY2
+                    .store(native_address, std::sync::atomic::Ordering::SeqCst);
+                D3DCreateDXGIFactory2 as *const () as usize
+            }
+            "D3D12CreateDevice" if native_address != 0 => {
+                HOST_D3D12_CREATE_DEVICE.store(native_address, std::sync::atomic::Ordering::SeqCst);
+                D3D12CreateDevice as *const () as usize
+            }
+            "DCompositionCreateDevice2" if native_address != 0 => {
+                HOST_DCOMP_CREATE_DEVICE2
+                    .store(native_address, std::sync::atomic::Ordering::SeqCst);
+                DCompositionCreateDevice2 as *const () as usize
+            }
+            _ => native_address,
+        };
+        rt::log(format_args!(
+            "GetProcAddress(host module 0x{module:X}, {name}) -> 0x{address:X}"
+        ));
+        return address;
+    }
+
+    // Module-specific translation layers (vulkan-1.dll) go through their own
+    // resolver: their exports do not exist in the classic Win32 surface.
+    #[cfg(target_os = "linux")]
+    match module_dll_name(module) {
+        Some(dll) if dll.eq_ignore_ascii_case("vulkan-1.dll") => {
+            if let Some(address) = crate::vulkan::resolve(&name, 0) {
+                rt::log(format_args!("GetProcAddress(vulkan!{name}) -> translated"));
+                return address;
+            }
+            rt::log(format_args!(
+                "GetProcAddress(vulkan!{name}) -> 0 (guest fallback expected)"
+            ));
+            return 0;
+        }
+        _ => {}
+    }
+
+    match crate::resolve_function(&name) {
+        Some(address) => {
+            rt::log(format_args!(
+                "GetProcAddress({name}) -> mead handler 0x{address:X}"
+            ));
+            address
+        }
+        None => {
+            rt::log(format_args!(
+                "GetProcAddress({name}) -> 0 (guest fallback expected)"
+            ));
+            0
+        }
+    }
+}
+
+/// `GetEnvironmentVariableW` — read a variable from the mead environment.
+/// Host DXGI factory wrapper. Loading the factory can load TLS-bearing host
+/// modules, so restore the guest's static TLS vector before returning to it.
+#[cfg(windows)]
+pub unsafe extern "win64" fn D3DCreateDXGIFactory1(
+    iid: *const u8,
+    factory: *mut *mut std::ffi::c_void,
+) -> i32 {
+    let address = HOST_CREATE_DXGI_FACTORY1.load(std::sync::atomic::Ordering::SeqCst);
+    if address == 0 {
+        return 0x8000_4005u32 as i32; // E_FAIL
+    }
+    let create: unsafe extern "win64" fn(*const u8, *mut *mut std::ffi::c_void) -> i32 =
+        unsafe { std::mem::transmute(address) };
+    let status = unsafe { create(iid, factory) };
+    refresh_guest_static_tls();
+    status
+}
+
+/// Host DXGI factory wrapper; see [`D3DCreateDXGIFactory1`].
+#[cfg(windows)]
+pub unsafe extern "win64" fn D3DCreateDXGIFactory2(
+    flags: u32,
+    iid: *const u8,
+    factory: *mut *mut std::ffi::c_void,
+) -> i32 {
+    let address = HOST_CREATE_DXGI_FACTORY2.load(std::sync::atomic::Ordering::SeqCst);
+    if address == 0 {
+        return 0x8000_4005u32 as i32; // E_FAIL
+    }
+    let create: unsafe extern "win64" fn(u32, *const u8, *mut *mut std::ffi::c_void) -> i32 =
+        unsafe { std::mem::transmute(address) };
+    let status = unsafe { create(flags, iid, factory) };
+    refresh_guest_static_tls();
+    status
+}
+
+/// DirectComposition device creation can lazy-load DWM/graphics modules. Keep
+/// the guest's static TLS vector valid after the native call returns.
+#[cfg(windows)]
+pub unsafe extern "win64" fn DCompositionCreateDevice2(
+    rendering_device: *mut std::ffi::c_void,
+    iid: *const u8,
+    composition_device: *mut *mut std::ffi::c_void,
+) -> i32 {
+    let address = HOST_DCOMP_CREATE_DEVICE2.load(std::sync::atomic::Ordering::SeqCst);
+    if address == 0 {
+        return 0x8000_4005u32 as i32; // E_FAIL
+    }
+    let create: unsafe extern "win64" fn(
+        *mut std::ffi::c_void,
+        *const u8,
+        *mut *mut std::ffi::c_void,
+    ) -> i32 = unsafe { std::mem::transmute(address) };
+    let status = unsafe { create(rendering_device, iid, composition_device) };
+    refresh_guest_static_tls();
+    rt::log(format_args!(
+        "DCompositionCreateDevice2 -> 0x{:08X}",
+        status as u32
+    ));
+    status
+}
+
+#[cfg(windows)]
+unsafe fn log_d3d12_resource_result(
+    operation: &str,
+    result: i32,
+    heap_properties: *const u8,
+    descriptor: *const u8,
+) {
+    let sequence = D3D12_TRACE_RESOURCE_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if sequence >= 64 && result >= 0 {
+        return;
+    }
+    let (dimension, width, height, depth, mips, format, samples) = if descriptor.is_null() {
+        (u32::MAX, 0, 0, 0, 0, 0, 0)
+    } else {
+        unsafe {
+            (
+                descriptor.cast::<u32>().read_unaligned(),
+                descriptor.add(16).cast::<u64>().read_unaligned(),
+                descriptor.add(24).cast::<u32>().read_unaligned(),
+                descriptor.add(28).cast::<u16>().read_unaligned(),
+                descriptor.add(30).cast::<u16>().read_unaligned(),
+                descriptor.add(32).cast::<i32>().read_unaligned(),
+                descriptor.add(36).cast::<u32>().read_unaligned(),
+            )
+        }
+    };
+    let heap_type = if heap_properties.is_null() {
+        u32::MAX
+    } else {
+        unsafe { heap_properties.cast::<u32>().read_unaligned() }
+    };
+    rt::log(format_args!(
+        "D3D12 {operation} #{sequence}: HRESULT=0x{:08X}, heap={heap_type}, dimension={dimension}, {width}x{height}x{depth}, mips={mips}, format={format}, samples={samples}",
+        result as u32
+    ));
+}
+
+#[cfg(windows)]
+unsafe extern "win64" fn trace_check_feature_support(
+    this: *mut std::ffi::c_void,
+    feature: u32,
+    data: *mut std::ffi::c_void,
+    data_size: u32,
+) -> i32 {
+    let address = HOST_D3D12_CHECK_FEATURE_SUPPORT.load(std::sync::atomic::Ordering::SeqCst);
+    if address == 0 {
+        return 0x8000_4005u32 as i32;
+    }
+    let check: unsafe extern "win64" fn(
+        *mut std::ffi::c_void,
+        u32,
+        *mut std::ffi::c_void,
+        u32,
+    ) -> i32 = unsafe { std::mem::transmute(address) };
+    let result = unsafe { check(this, feature, data, data_size) };
+    if feature == 3 && !data.is_null() && data_size >= 12 {
+        let values = data.cast::<u32>();
+        let format = unsafe { values.read_unaligned() };
+        let support1 = unsafe { values.add(1).read_unaligned() };
+        let support2 = unsafe { values.add(2).read_unaligned() };
+        rt::log(format_args!(
+            "D3D12 CheckFeatureSupport(FORMAT_SUPPORT, format={format}) -> 0x{:08X}, support1=0x{support1:X}, support2=0x{support2:X}",
+            result as u32
+        ));
+    }
+    result
+}
+
+#[cfg(windows)]
+unsafe extern "win64" fn trace_create_committed_resource(
+    this: *mut std::ffi::c_void,
+    heap_properties: *const u8,
+    heap_flags: u32,
+    descriptor: *const u8,
+    initial_state: u32,
+    clear_value: *const u8,
+    iid: *const u8,
+    resource: *mut *mut std::ffi::c_void,
+) -> i32 {
+    let address = HOST_D3D12_CREATE_COMMITTED_RESOURCE.load(std::sync::atomic::Ordering::SeqCst);
+    if address == 0 {
+        return 0x8000_4005u32 as i32;
+    }
+    let create: unsafe extern "win64" fn(
+        *mut std::ffi::c_void,
+        *const u8,
+        u32,
+        *const u8,
+        u32,
+        *const u8,
+        *const u8,
+        *mut *mut std::ffi::c_void,
+    ) -> i32 = unsafe { std::mem::transmute(address) };
+    let result = unsafe {
+        create(
+            this,
+            heap_properties,
+            heap_flags,
+            descriptor,
+            initial_state,
+            clear_value,
+            iid,
+            resource,
+        )
+    };
+    unsafe {
+        log_d3d12_resource_result(
+            "CreateCommittedResource",
+            result,
+            heap_properties,
+            descriptor,
+        )
+    };
+    result
+}
+
+#[cfg(windows)]
+unsafe extern "win64" fn trace_create_placed_resource(
+    this: *mut std::ffi::c_void,
+    heap: *mut std::ffi::c_void,
+    heap_offset: u64,
+    descriptor: *const u8,
+    initial_state: u32,
+    clear_value: *const u8,
+    iid: *const u8,
+    resource: *mut *mut std::ffi::c_void,
+) -> i32 {
+    let address = HOST_D3D12_CREATE_PLACED_RESOURCE.load(std::sync::atomic::Ordering::SeqCst);
+    if address == 0 {
+        return 0x8000_4005u32 as i32;
+    }
+    let create: unsafe extern "win64" fn(
+        *mut std::ffi::c_void,
+        *mut std::ffi::c_void,
+        u64,
+        *const u8,
+        u32,
+        *const u8,
+        *const u8,
+        *mut *mut std::ffi::c_void,
+    ) -> i32 = unsafe { std::mem::transmute(address) };
+    let result = unsafe {
+        create(
+            this,
+            heap,
+            heap_offset,
+            descriptor,
+            initial_state,
+            clear_value,
+            iid,
+            resource,
+        )
+    };
+    unsafe {
+        log_d3d12_resource_result("CreatePlacedResource", result, std::ptr::null(), descriptor)
+    };
+    result
+}
+
+#[cfg(windows)]
+unsafe fn trace_d3d12_device_vtable(device: *mut std::ffi::c_void) {
+    if device.is_null() {
+        return;
+    }
+    const ID3D12DEVICE_VTABLE_LEN: usize = 44;
+    const CHECK_FEATURE_SUPPORT_SLOT: usize = 13;
+    const CREATE_COMMITTED_RESOURCE_SLOT: usize = 27;
+    const CREATE_PLACED_RESOURCE_SLOT: usize = 29;
+    let vtable_field = device.cast::<*mut usize>();
+    let original = unsafe { vtable_field.read() };
+    if original.is_null() {
+        return;
+    }
+    let committed_wrapper = trace_create_committed_resource as *const () as usize;
+    let placed_wrapper = trace_create_placed_resource as *const () as usize;
+    let feature_wrapper = trace_check_feature_support as *const () as usize;
+    if unsafe { original.add(CREATE_COMMITTED_RESOURCE_SLOT).read() } == committed_wrapper
+        && unsafe { original.add(CREATE_PLACED_RESOURCE_SLOT).read() } == placed_wrapper
+        && unsafe { original.add(CHECK_FEATURE_SUPPORT_SLOT).read() } == feature_wrapper
+    {
+        return;
+    }
+    let mut table =
+        unsafe { std::slice::from_raw_parts(original, ID3D12DEVICE_VTABLE_LEN).to_vec() }
+            .into_boxed_slice();
+    HOST_D3D12_CREATE_COMMITTED_RESOURCE.store(
+        table[CREATE_COMMITTED_RESOURCE_SLOT],
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    HOST_D3D12_CREATE_PLACED_RESOURCE.store(
+        table[CREATE_PLACED_RESOURCE_SLOT],
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    HOST_D3D12_CHECK_FEATURE_SUPPORT.store(
+        table[CHECK_FEATURE_SUPPORT_SLOT],
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    table[CHECK_FEATURE_SUPPORT_SLOT] = feature_wrapper;
+    table[CREATE_COMMITTED_RESOURCE_SLOT] = committed_wrapper;
+    table[CREATE_PLACED_RESOURCE_SLOT] = placed_wrapper;
+    let table = Box::leak(table);
+    unsafe { vtable_field.write(table.as_mut_ptr()) };
+    rt::log(format_args!(
+        "enabled D3D12 resource-call tracing on device 0x{:X}",
+        device as usize
+    ));
+}
+
+/// Host D3D12 device wrapper. Device creation loads the graphics driver (and
+/// often additional TLS-bearing DLLs) from inside D3D12, outside our
+/// LoadLibrary stubs; refresh the guest vector on the way back to guest code.
+#[cfg(windows)]
+pub unsafe extern "win64" fn D3D12CreateDevice(
+    adapter: *mut std::ffi::c_void,
+    minimum_feature_level: u32,
+    iid: *const u8,
+    device: *mut *mut std::ffi::c_void,
+) -> i32 {
+    let address = HOST_D3D12_CREATE_DEVICE.load(std::sync::atomic::Ordering::SeqCst);
+    if address == 0 {
+        return 0x8000_4005u32 as i32; // E_FAIL
+    }
+    let create: unsafe extern "win64" fn(
+        *mut std::ffi::c_void,
+        u32,
+        *const u8,
+        *mut *mut std::ffi::c_void,
+    ) -> i32 = unsafe { std::mem::transmute(address) };
+    let status = unsafe { create(adapter, minimum_feature_level, iid, device) };
+    refresh_guest_static_tls();
+    if status >= 0
+        && !device.is_null()
+        && unsafe { !(*device).is_null() }
+        && std::env::var_os("MEAD_D3D12_TRACE").is_some()
+    {
+        unsafe { trace_d3d12_device_vtable(*device) };
+    }
+    rt::log(format_args!(
+        "D3D12CreateDevice(feature_level=0x{minimum_feature_level:X}, device=0x{:X}) -> 0x{:08X}",
+        if device.is_null() {
+            0
+        } else {
+            unsafe { *device as usize }
+        },
+        status as u32,
+    ));
+    status
+}
+
+pub unsafe extern "win64" fn GetEnvironmentVariableW(
+    name: *const u16,
+    buffer: *mut u16,
+    size: u32,
+) -> u32 {
+    let name = rt::wide_to_string(name).unwrap_or_default();
+    let Ok(value) = std::env::var(&name) else {
+        rt::set_guest_last_error(123); // ERROR_ENVVAR_NOT_FOUND
+        return 0;
+    };
+    let units: Vec<u16> = value.encode_utf16().collect();
+    let needed = units.len() as u32 + 1;
+    if buffer.is_null() {
+        return needed;
+    }
+    if size < needed {
+        rt::set_guest_last_error(122); // ERROR_INSUFFICIENT_BUFFER
+        return needed;
+    }
+    for (index, unit) in units.iter().enumerate() {
+        buffer.add(index).write(*unit);
+    }
+    buffer.add(units.len()).write(0);
+    rt::set_guest_last_error(0);
+    needed
+}
+
+/// `GetTempPathW` — a stable temporary directory for the guest.
+pub unsafe extern "win64" fn GetTempPathW(size: u32, buffer: *mut u16) -> u32 {
+    const TEMP_PATH: &str = "C:\\Windows\\Temp\\";
+    let units: Vec<u16> = TEMP_PATH.encode_utf16().collect();
+    let needed = units.len() as u32 + 1;
+    rt::log(format_args!(
+        "GetTempPathW(size={size}, buffer=0x{:X}, needed={needed})",
+        buffer as usize
+    ));
+    if buffer.is_null() || size < needed {
+        rt::set_guest_last_error(122);
+        return needed;
+    }
+    for (index, unit) in units.iter().enumerate() {
+        buffer.add(index).write(*unit);
+    }
+    buffer.add(units.len()).write(0);
+    rt::set_guest_last_error(0);
+    rt::log(format_args!(
+        "GetTempPathW wrote {} path units",
+        units.len()
+    ));
+    units.len() as u32 // Win32 success length excludes the terminating NUL
+}
+
+/// `GetTempPath2W(buffer_length, buffer)` — Windows 11 temp path API.
+///
+/// This has the same two-argument ABI as `GetTempPathW`. winit/Rust std may
+/// resolve it dynamically and call it directly, so an extra flags argument
+/// here corrupts the size with whatever happened to be in `r8`.
+pub unsafe extern "win64" fn GetTempPath2W(buffer_length: u32, buffer: *mut u16) -> u32 {
+    rt::log(format_args!(
+        "GetTempPath2W(buffer_length={buffer_length}, buffer=0x{:X})",
+        buffer as usize
+    ));
+    let result = GetTempPathW(buffer_length, buffer);
+    rt::log(format_args!("GetTempPath2W -> {result}"));
+    result
+}
+
+/// `SetThreadDescription(thread, description)` — Windows 10+ thread naming.
+///
+/// Thread descriptions are display metadata mead does not persist; the call
+/// still reports success because guests treat failure as fatal during startup.
+pub extern "win64" fn SetThreadDescription(_thread: usize, _description: *const u16) -> i32 {
+    rt::log(format_args!(
+        "SetThreadDescription(thread=0x{_thread:X}) -> S_OK"
+    ));
+    0 // S_OK
+}
+
+/// `GetFullPathNameW` — mead treats the guest path as already absolute.
+pub unsafe extern "win64" fn GetFullPathNameW(
+    path: *const u16,
+    size: u32,
+    buffer: *mut u16,
+    _part: *mut u16,
+) -> u32 {
+    let path = rt::wide_to_string(path).unwrap_or_default();
+    let units: Vec<u16> = path.encode_utf16().collect();
+    let needed = units.len() as u32 + 1;
+    if buffer.is_null() || size < needed {
+        rt::set_guest_last_error(122);
+        return needed;
+    }
+    for (index, unit) in units.iter().enumerate() {
+        buffer.add(index).write(*unit);
+    }
+    buffer.add(units.len()).write(0);
+    rt::set_guest_last_error(0);
+    needed
+}
+
+/// `CreateDirectoryW` — the guest only needs the call to succeed.
+pub extern "win64" fn CreateDirectoryW(_path: *const u16, _security: *const u8) -> i32 {
+    rt::set_guest_last_error(183); // ERROR_ALREADY_EXISTS
+    0
+}
+
+/// `HeapAlloc(heap, flags, bytes)` — arena-backed allocation.
+pub extern "win64" fn HeapAlloc(_heap: usize, _flags: u32, bytes: usize) -> usize {
+    if bytes == 0 {
+        return 0;
+    }
+    mead_rt::arena().alloc_tracked(bytes, 16) as usize
+}
+
+/// `HeapReAlloc` — allocate a new block and copy the old contents.
+///
+/// Only the bytes the old block actually held are copied: the arena records
+/// allocation sizes, so a growing realloc never reads past the old block.
+pub extern "win64" fn HeapReAlloc(heap: usize, _flags: u32, pointer: usize, bytes: usize) -> usize {
+    let new_block = HeapAlloc(heap, 0, bytes);
+    if new_block != 0 && pointer != 0 {
+        let arena = mead_rt::arena();
+        let old_size = arena.tracked_size(pointer).unwrap_or(0);
+        let copy = old_size.min(bytes);
+        if copy > 0 {
+            unsafe {
+                std::ptr::copy_nonoverlapping(pointer as *const u8, new_block as *mut u8, copy);
+            }
+        }
+        arena.forget_tracked(pointer);
+    }
+    new_block
+}
+
+/// `HeapFree` — the leak pool never reclaims, so this always succeeds.
+pub extern "win64" fn HeapFree(_heap: usize, _flags: u32, _pointer: usize) -> i32 {
+    1
+}
+
+/// `HeapSize` — the byte size recorded when `HeapAlloc` / `HeapReAlloc` allocated `pointer`.
+pub extern "win64" fn HeapSize(_heap: usize, _flags: u32, pointer: usize) -> usize {
+    mead_rt::arena().tracked_size(pointer).unwrap_or(0)
+}
+
+/// `GetCurrentThread` — a stable pseudo handle for the current thread.
+pub extern "win64" fn GetCurrentThread() -> usize {
+    CURRENT_THREAD
+}
+
+/// `GetModuleHandleA` — the guest image base for NULL, plus the host handle
+/// for a loaded graphics-backend DLL on Windows.
+pub unsafe extern "win64" fn GetModuleHandleA(module_name: *const u8) -> usize {
+    if module_name.is_null() {
+        return mead_rt::guest_image_base() as usize;
+    }
+    #[cfg(windows)]
+    {
+        let name = unsafe { ms_string(module_name) };
+        if host_backend_module(&name) {
+            return unsafe { host_get_module_handle_a(module_name) };
+        }
+    }
+    0
+}
+
+/// `GetModuleHandleExW` — resolve a module handle into `module`.
+///
+/// Flag semantics the guest relies on:
+/// - `GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS` (0x4): `name` is an *address*
+///   inside a module; mead answers with the guest image base when the address
+///   lands inside the guest image.
+/// - otherwise: `name` is a wide module name; only the executable image is
+///   known, so an exact main-image name succeeds and anything else fails.
+pub unsafe extern "win64" fn GetModuleHandleExW(
+    flags: u32,
+    name: *const u16,
+    module: *mut usize,
+) -> i32 {
+    if module.is_null() {
+        return 0;
+    }
+    if flags & 0x4 != 0 {
+        // FROM_ADDRESS: `name` is a pointer, not a module name.
+        let address = name as usize;
+        let base = mead_rt::guest_image_base() as usize;
+        let size = mead_rt::guest_image_size() as usize;
+        if base != 0 && address >= base && address < base + size {
+            module.write(base);
+            rt::set_guest_last_error(0);
+            return 1;
+        }
+        rt::set_guest_last_error(127); // ERROR_PROC_NOT_FOUND
+        return 0;
+    }
+    if name.is_null() {
+        module.write(mead_rt::guest_image_base() as usize);
+        rt::set_guest_last_error(0);
+        return 1;
+    }
+    let named = rt::wide_to_string(name).unwrap_or_default();
+    #[cfg(windows)]
+    if host_backend_module(&named) {
+        let host_module = unsafe { host_get_module_handle_w(name) };
+        if host_module != 0 {
+            module.write(host_module);
+            rt::set_guest_last_error(0);
+            return 1;
+        }
+    }
+    if named.eq_ignore_ascii_case("mead") || named.to_ascii_lowercase().ends_with(".exe") {
+        module.write(mead_rt::guest_image_base() as usize);
+        rt::set_guest_last_error(0);
+        return 1;
+    }
+    rt::set_guest_last_error(126); // ERROR_MOD_NOT_FOUND
+    0
+}
+
+/// Fiber-local storage slots. The guest's `thread_local!` macros use FLS.
+static FLS_VALUES: std::sync::Mutex<Vec<Option<usize>>> = std::sync::Mutex::new(Vec::new());
+
+/// `FlsAlloc` — reserve a fiber-local storage index.
+pub extern "win64" fn FlsAlloc(_callback: usize) -> u32 {
+    let mut values = FLS_VALUES.lock().unwrap();
+    // Index 0 is reserved by Windows; start at 1.
+    values.push(None);
+    values.len() as u32
+}
+
+/// `FlsFree` — release a fiber-local storage index.
+pub extern "win64" fn FlsFree(index: u32) -> i32 {
+    let mut values = FLS_VALUES.lock().unwrap();
+    if index == 0 || index as usize > values.len() {
+        return 0;
+    }
+    values[index as usize - 1] = None;
+    1
+}
+
+/// `FlsSetValue` — store a value in a fiber-local slot.
+pub extern "win64" fn FlsSetValue(index: u32, value: usize) -> i32 {
+    let mut values = FLS_VALUES.lock().unwrap();
+    if index == 0 || index as usize > values.len() {
+        return 0;
+    }
+    values[index as usize - 1] = Some(value);
+    1
+}
+
+/// `FlsGetValue` — read a fiber-local slot.
+pub extern "win64" fn FlsGetValue(index: u32) -> usize {
+    let values = FLS_VALUES.lock().unwrap();
+    if index == 0 || index as usize > values.len() {
+        return 0;
+    }
+    values[index as usize - 1].unwrap_or(0)
+}
+
+/// `AddVectoredExceptionHandler` — mead does not install guest vectored
+/// handlers yet; return a stable pseudo handle so the guest keeps running.
+pub extern "win64" fn AddVectoredExceptionHandler(_first: u32, _handler: usize) -> usize {
+    0x2_0003
+}
+
+/// `RemoveVectoredExceptionHandler` — no-op.
+pub extern "win64" fn RemoveVectoredExceptionHandler(_handle: usize) -> i32 {
+    1
+}
+
+/// `SetThreadStackGuarantee` — the guest stack is a real host thread stack.
+pub extern "win64" fn SetThreadStackGuarantee(_size: usize) -> i32 {
+    0
+}
+
+/// `InitializeSListHead` — zero the singly-linked list header.
+pub unsafe extern "win64" fn InitializeSListHead(list_head: *mut u8) {
+    if list_head.is_null() {
+        return;
+    }
+    list_head.cast::<usize>().write(0);
+    list_head.add(8).cast::<usize>().write(0);
+}
+
+pub extern "win64" fn GetLastError() -> u32 {
+    rt::guest_last_error()
+}
+
+pub extern "win64" fn SetLastError(code: u32) -> i32 {
+    rt::set_guest_last_error(code);
+    0
+}
+
+pub unsafe extern "win64" fn GetModuleFileNameW(
+    _module: usize,
+    buffer: *mut u16,
+    size: u32,
+) -> u32 {
+    let path = rt::guest_args().first().cloned().unwrap_or_default();
+    let units: Vec<u16> = path.encode_utf16().collect();
+    let result = units.len().min((size as usize).max(1) - 1) as u32;
+    let _ = write_wide_zero_terminated(buffer, &units[..result as usize]);
+    result
+}
+
+pub extern "win64" fn GetVersionExW(info: *mut u8) -> i32 {
+    // OSVERSIONINFOEXW on x64: size field then version fields.
+    unsafe {
+        let base = info as *mut u32;
+        *base.wrapping_add(1) = 10; // dwMajorVersion
+        *base.wrapping_add(2) = 0; // dwMinorVersion
+        *base.wrapping_add(3) = 26100; // dwBuildNumber
+                                       // szCSDVersion (128 UTF-16 units) stays zeroed.
+    }
+    1
+}
+
+pub unsafe extern "win64" fn GetWindowsDirectoryW(buffer: *mut u16, size: u32) -> u32 {
+    crate::storage::GetWindowsDirectoryW(buffer, size)
+}
+
+pub extern "win64" fn HeapSetInformation(
+    _heap: usize,
+    _class: u32,
+    _data: *const u8,
+    _size: usize,
+) -> i32 {
+    1 // TRUE — no heap policies to set
+}
+
+pub extern "win64" fn LocalAlloc(_flags: u32, bytes: usize) -> usize {
+    mead_rt::arena().alloc_bytes_aligned(bytes, 16) as usize
+}
+
+pub extern "win64" fn LocalFree(_mem: usize) -> usize {
+    0 // leak-pool phases never reclaim
+}
+
+pub extern "win64" fn RegisterApplicationRestart(_cmdline: *const u16, _flags: u32) -> i32 {
+    0 // S_OK, but nothing restarts us
+}
+
+pub extern "win64" fn SetConsoleCtrlHandler(_handler: usize, _add: i32) -> i32 {
+    1 // TRUE — registered, but Ctrl+C follows host console semantics for now
+}
+
+pub extern "win64" fn SetThreadUILanguage(_lang: u16) -> u16 {
+    0
+}
+
+pub unsafe extern "win64" fn WriteConsoleW(
+    handle: usize,
+    buffer: *const u16,
+    chars: u32,
+    written: *mut u32,
+    _reserved: *mut u8,
+) -> i32 {
+    if buffer.is_null() {
+        return 0;
+    }
+    if chars == 0 {
+        rt::log(format_args!(
+            "WriteConsoleW received zero chars (handle=0x{handle:X}, buffer=0x{:X}, written=0x{:X})",
+            buffer as usize,
+            written as usize,
+        ));
+        crate::msvcrt::trap_backtrace("kernel32!WriteConsoleW(chars=0)");
+    }
+    let slice = std::slice::from_raw_parts(buffer, chars as usize);
+    if mead_console::is_std_output(handle) {
+        mead_console::write_stdout(slice);
+    } else {
+        mead_console::write_stderr(slice);
+    }
+    if chars <= 160 {
+        let text = mead_console::utf16_to_string(slice);
+        rt::log(format_args!(
+            "WriteConsoleW(h=0x{handle:X}, chars={chars}) text={text:?}"
+        ));
+    } else {
+        rt::log(format_args!("WriteConsoleW(h=0x{handle:X}, chars={chars})"));
+    }
+    if !written.is_null() {
+        *written = chars;
+    }
+    1
+}
+
+pub unsafe extern "win64" fn WideCharToMultiByte(
+    code_page: u32,
+    _flags: u32,
+    wide: *const u16,
+    wide_chars: i32,
+    out: *mut u8,
+    out_bytes: i32,
+    _default_char: *const u8,
+    _used: *mut i32,
+) -> i32 {
+    if wide.is_null() {
+        return 0;
+    }
+    let source = if wide_chars < 0 {
+        rt::wide_to_string(wide).unwrap_or_default()
+    } else {
+        String::from_utf16_lossy(std::slice::from_raw_parts(wide, wide_chars as usize))
+    };
+    // UTF-8 pass-through; other "code pages" degrade to Latin-1-ish bytes.
+    let bytes: Vec<u8> = match code_page {
+        65001 => source.into_bytes(),
+        _ => source
+            .chars()
+            .map(|c| if (c as u32) < 256 { c as u8 } else { b'?' })
+            .collect(),
+    };
+    let needed = bytes.len() as i32 + 1;
+    if out.is_null() {
+        return needed;
+    }
+    if out_bytes < needed {
+        rt::set_guest_last_error(122); // ERROR_INSUFFICIENT_BUFFER
+        return 0;
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len());
+    out.add(bytes.len()).write(0);
+    needed
+}
+
+/// Convert a guest narrow string to UTF-16. CP_UTF8 is used for the console;
+/// other code pages use a lossless Latin-1 fallback for phase 1.
+pub unsafe extern "win64" fn MultiByteToWideChar(
+    code_page: u32,
+    _flags: u32,
+    input: *const u8,
+    input_bytes: i32,
+    output: *mut u16,
+    output_chars: i32,
+) -> i32 {
+    if input.is_null() || input_bytes < -1 || output_chars < 0 {
+        rt::set_guest_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+
+    let (bytes, includes_nul) = if input_bytes == -1 {
+        let mut bytes = Vec::new();
+        for index in 0..(1 << 20) {
+            let byte = input.add(index).read();
+            bytes.push(byte);
+            if byte == 0 {
+                break;
+            }
+        }
+        (bytes, true)
+    } else {
+        (
+            std::slice::from_raw_parts(input, input_bytes as usize).to_vec(),
+            false,
+        )
+    };
+
+    let text = match code_page {
+        65001 => String::from_utf8_lossy(&bytes).into_owned(),
+        _ => bytes.iter().map(|byte| char::from(*byte)).collect(),
+    };
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    if includes_nul {
+        if wide.last() == Some(&0) {
+            // from_utf8_lossy preserves NUL, so its UTF-16 conversion includes it.
+        } else {
+            wide.push(0);
+        }
+    }
+    let required = wide.len();
+    if output.is_null() {
+        return required.min(i32::MAX as usize) as i32;
+    }
+    if (output_chars as usize) < required {
+        rt::set_guest_last_error(122); // ERROR_INSUFFICIENT_BUFFER
+        return 0;
+    }
+    std::ptr::copy_nonoverlapping(wide.as_ptr(), output, required);
+    rt::set_guest_last_error(0);
+    required.min(i32::MAX as usize) as i32
+}
+
+pub unsafe extern "win64" fn LoadStringW(
+    _instance: usize,
+    id: u32,
+    buffer: *mut u16,
+    max: i32,
+) -> i32 {
+    crate::resources::load_string(id, buffer, max)
+}
+
+/// `SetStdHandle` — accept standard handle reassignment.
+pub extern "win64" fn SetStdHandle(_which: i32, _handle: usize) -> i32 {
+    1
+}
+
+/// Dynamic TLS slots (`TlsAlloc` / `TlsGetValue` / `TlsSetValue` / `TlsFree`).
+static TLS_VALUES: std::sync::Mutex<Vec<Option<usize>>> = std::sync::Mutex::new(Vec::new());
+
+pub extern "win64" fn TlsAlloc() -> u32 {
+    let mut values = TLS_VALUES.lock().unwrap();
+    values.push(Some(0));
+    values.len() as u32
+}
+
+pub extern "win64" fn TlsFree(index: u32) -> i32 {
+    let mut values = TLS_VALUES.lock().unwrap();
+    if index == 0 || index as usize > values.len() {
+        return 0;
+    }
+    values[index as usize - 1] = None;
+    1
+}
+
+pub extern "win64" fn TlsSetValue(index: u32, value: usize) -> i32 {
+    let mut values = TLS_VALUES.lock().unwrap();
+    if index == 0 || index as usize > values.len() {
+        return 0;
+    }
+    values[index as usize - 1] = Some(value);
+    1
+}
+
+pub extern "win64" fn TlsGetValue(index: u32) -> usize {
+    rt::set_guest_last_error(0);
+    let values = TLS_VALUES.lock().unwrap();
+    if index == 0 || index as usize > values.len() {
+        return 0;
+    }
+    values[index as usize - 1].unwrap_or(0)
+}
+
+/// Critical section helpers used by MSVC CRT startup and locks.
+pub unsafe extern "win64" fn InitializeCriticalSection(cs: *mut u8) {
+    if !cs.is_null() {
+        std::ptr::write_bytes(cs, 0, 40);
+    }
+}
+
+pub unsafe extern "win64" fn InitializeCriticalSectionAndSpinCount(
+    cs: *mut u8,
+    _spin_count: u32,
+) -> i32 {
+    if !cs.is_null() {
+        std::ptr::write_bytes(cs, 0, 40);
+    }
+    1
+}
+
+pub unsafe extern "win64" fn InitializeCriticalSectionEx(
+    cs: *mut u8,
+    _spin_count: u32,
+    _flags: u32,
+) -> i32 {
+    if !cs.is_null() {
+        std::ptr::write_bytes(cs, 0, 40);
+    }
+    1
+}
+
+pub extern "win64" fn EnterCriticalSection(_cs: *mut u8) {}
+
+pub extern "win64" fn LeaveCriticalSection(_cs: *mut u8) {}
+
+pub extern "win64" fn DeleteCriticalSection(_cs: *mut u8) {}
+
+/// Pointer encoding helpers used by the MSVC CRT (`EncodePointer` / `DecodePointer`).
+pub extern "win64" fn EncodePointer(ptr: usize) -> usize {
+    ptr
+}
+
+pub extern "win64" fn DecodePointer(ptr: usize) -> usize {
+    ptr
+}
+
+/// `IsProcessorFeaturePresent` — report standard x64 baseline features as present.
+pub extern "win64" fn IsProcessorFeaturePresent(feature: u32) -> i32 {
+    match feature {
+        // PF_FLOATING_POINT_PRECISION_ERRATA (0) or unknown exotic flags -> 0
+        0 => 0,
+        // Standard x64 features queried by MSVC CRT (XMMI/SSE/SSE2/XSAVE/FASTFAIL, etc.)
+        _ => 1,
+    }
+}
+
+/// `IsDebuggerPresent` — guest runs without a guest-attached debugger.
+pub extern "win64" fn IsDebuggerPresent() -> i32 {
+    0
+}
+
+fn build_command_line_string() -> String {
+    let args = rt::guest_args();
+    if args.is_empty() {
+        return String::from("guest.exe");
+    }
+    args.iter()
+        .map(|arg| {
+            if arg.contains(' ') {
+                format!("\"{arg}\"")
+            } else {
+                arg.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `GetCommandLineW` — arena-backed UTF-16 command line.
+pub extern "win64" fn GetCommandLineW() -> *const u16 {
+    static CMDLINE_W: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let addr = *CMDLINE_W.get_or_init(|| {
+        let mut units: Vec<u16> = build_command_line_string().encode_utf16().collect();
+        units.push(0);
+        let ptr = mead_rt::arena().alloc_bytes_aligned(units.len() * 2, 2) as *mut u16;
+        unsafe {
+            std::ptr::copy_nonoverlapping(units.as_ptr(), ptr, units.len());
+        }
+        ptr as usize
+    });
+    addr as *const u16
+}
+
+/// `GetCommandLineA` — arena-backed narrow command line.
+pub extern "win64" fn GetCommandLineA() -> *const u8 {
+    static CMDLINE_A: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let addr = *CMDLINE_A.get_or_init(|| {
+        let mut bytes = build_command_line_string().into_bytes();
+        bytes.push(0);
+        let ptr = mead_rt::arena().alloc_bytes_aligned(bytes.len(), 1);
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+        }
+        ptr as usize
+    });
+    addr as *const u8
+}
+
+/// Code page & locale queries used by `libcmt` startup.
+pub extern "win64" fn GetACP() -> u32 {
+    65001 // CP_UTF8
+}
+
+pub extern "win64" fn GetOEMCP() -> u32 {
+    65001 // CP_UTF8
+}
+
+pub extern "win64" fn IsValidCodePage(_code_page: u32) -> i32 {
+    1
+}
+
+/// `GetCPInfo` — fill a 20-byte `CPINFO` struct (`MaxCharSize`, `DefaultChar[2]`, `LeadByte[12]`).
+pub unsafe extern "win64" fn GetCPInfo(_code_page: u32, info: *mut u8) -> i32 {
+    if info.is_null() {
+        return 0;
+    }
+    std::ptr::write_bytes(info, 0, 20);
+    info.cast::<u32>().write_unaligned(1); // MaxCharSize = 1 (single-byte table fast path in CRT)
+    info.add(4).write(b'?');
+    1
+}
+
+/// `LCMapStringW` — map wide string case or copy into `dest`.
+pub unsafe extern "win64" fn LCMapStringW(
+    _locale: *const u16,
+    flags: u32,
+    src: *const u16,
+    src_len: i32,
+    dest: *mut u16,
+    dest_len: i32,
+) -> i32 {
+    if src.is_null() {
+        return 0;
+    }
+    let slice = if src_len < 0 {
+        let mut len = 0usize;
+        while src.add(len).read() != 0 {
+            len += 1;
+        }
+        std::slice::from_raw_parts(src, len + 1)
+    } else {
+        std::slice::from_raw_parts(src, src_len as usize)
+    };
+    const LCMAP_LOWERCASE: u32 = 0x0000_0100;
+    const LCMAP_UPPERCASE: u32 = 0x0000_0200;
+    let mapped: Vec<u16> = slice
+        .iter()
+        .map(|&u| {
+            if let Some(ch) = char::from_u32(u as u32) {
+                if flags & LCMAP_LOWERCASE != 0 {
+                    ch.to_ascii_lowercase() as u16
+                } else if flags & LCMAP_UPPERCASE != 0 {
+                    ch.to_ascii_uppercase() as u16
+                } else {
+                    u
+                }
+            } else {
+                u
+            }
+        })
+        .collect();
+    if dest_len == 0 {
+        return mapped.len() as i32;
+    }
+    if dest.is_null() || (dest_len as usize) < mapped.len() {
+        rt::set_guest_last_error(122); // ERROR_INSUFFICIENT_BUFFER
+        return 0;
+    }
+    std::ptr::copy_nonoverlapping(mapped.as_ptr(), dest, mapped.len());
+    mapped.len() as i32
+}
+
+/// `GetStringTypeW` — classify wide characters (`CT_CTYPE1` flags).
+pub unsafe extern "win64" fn GetStringTypeW(
+    _info_type: u32,
+    src: *const u16,
+    src_len: i32,
+    char_type: *mut u16,
+) -> i32 {
+    if src.is_null() || char_type.is_null() {
+        return 0;
+    }
+    let slice = if src_len < 0 {
+        let mut len = 0usize;
+        while src.add(len).read() != 0 {
+            len += 1;
+        }
+        std::slice::from_raw_parts(src, len + 1)
+    } else {
+        std::slice::from_raw_parts(src, src_len as usize)
+    };
+    for (i, &u) in slice.iter().enumerate() {
+        let mut flags = 0u16;
+        if let Some(ch) = char::from_u32(u as u32) {
+            if ch.is_ascii_uppercase() {
+                flags |= 0x0001 | 0x0100; // C1_UPPER | C1_ALPHA
+            }
+            if ch.is_ascii_lowercase() {
+                flags |= 0x0002 | 0x0100; // C1_LOWER | C1_ALPHA
+            }
+            if ch.is_ascii_digit() {
+                flags |= 0x0004; // C1_DIGIT
+            }
+            if ch.is_ascii_whitespace() {
+                flags |= 0x0008; // C1_SPACE
+            }
+            if ch.is_ascii_punctuation() {
+                flags |= 0x0010; // C1_PUNCT
+            }
+            if ch.is_ascii_control() {
+                flags |= 0x0020; // C1_CNTRL
+            }
+            if ch.is_ascii_hexdigit() {
+                flags |= 0x0080; // C1_XDIGIT
+            }
+        }
+        char_type.add(i).write(flags);
+    }
+    1
+}
+
+/// `VirtualProtect` — guest pages are mapped writable in phase 1; report `PAGE_READWRITE`.
+pub unsafe extern "win64" fn VirtualProtect(
+    _address: usize,
+    _size: usize,
+    _new_protect: u32,
+    old_protect: *mut u32,
+) -> i32 {
+    if !old_protect.is_null() {
+        old_protect.write(0x04); // PAGE_READWRITE
+    }
+    1
+}
+
+/// `RtlPcToFileHeader` — return the mapped image base when `pc` falls inside the guest image.
+pub unsafe extern "win64" fn RtlPcToFileHeader(pc: usize, base_of_image: *mut usize) -> usize {
+    let base = mead_rt::guest_image_base() as usize;
+    let size = mead_rt::guest_image_size() as usize;
+    let resolved = if base != 0 && pc >= base && pc < base + size {
+        base
+    } else {
+        0
+    };
+    if !base_of_image.is_null() {
+        base_of_image.write(resolved);
+    }
+    resolved
+}
+
+/// `RtlUnwindEx` — placeholder unwinder entry point.
+pub extern "win64" fn RtlUnwindEx(
+    _target_frame: usize,
+    _target_ip: usize,
+    _exception_record: usize,
+    _return_value: usize,
+    _context_record: usize,
+    _history_table: usize,
+) {
+    rt::log(format_args!("RtlUnwindEx called"));
+}
+
+/// `RaiseException` — log the raised exception code.
+pub extern "win64" fn RaiseException(code: u32, flags: u32, _num_args: u32, _args: usize) {
+    rt::log(format_args!(
+        "RaiseException(code=0x{code:08X}, flags=0x{flags:X})"
+    ));
+}

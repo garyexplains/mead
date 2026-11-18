@@ -1,0 +1,18 @@
+[package]
+name = "mead-run"
+description = "mead runtime CLI"
+publish = false
+
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+mead-pe = { path = "../pe" }
+mead-loader = { path = "../loader" }
+mead-rt = { path = "../rt" }
+mead-winapi = { path = "../winapi" }
+mead-host = { path = "../host" }
+
+[[bin]]
+name = "mead"
+path = "src/main.rs"

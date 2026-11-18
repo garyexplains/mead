@@ -1,0 +1,1109 @@
+//! Old-style `msvcrt.dll` stubs â€” the CRT startup contract of `calc.exe`.
+#![allow(non_snake_case)]
+//!
+//! The guest's CRT does four things before `main`: type itself to the host
+//! (`__set_app_type`), wire math error handling (`__setusermatherr`), run
+//! initializer tables (`_initterm`), and ask for a parsed command line
+//! (`__wgetmainargs`). We answer all four from mead state.
+
+use mead_rt as rt;
+use std::sync::Mutex;
+use std::sync::OnceLock;
+
+/// `_commode` â€” CRT global: commit mode for stdio (0 = no commit).
+///
+/// **Why the arena and not a `static`**: the guest receives the raw address
+/// and writes through it. A Rust `static` (even an AtomicU32 one) may be
+/// placed in a read-only section by the linker, since LLVM only sees the
+/// crate's own atomic ops â€” the guest's pointer-store would fault. Arena
+/// allocations are process-lifetime stable AND writable.
+static COMMODE: OnceLock<usize> = OnceLock::new();
+static FMODE: OnceLock<usize> = OnceLock::new();
+
+/// `_commode` pointer export: guests read (and write) this *int*.
+pub fn _commode() -> usize {
+    *COMMODE.get_or_init(|| rt::arena().alloc_i32(0) as usize)
+}
+
+/// `_fmode` pointer export: guests read (and write) this *int*.
+pub fn _fmode() -> usize {
+    *FMODE.get_or_init(|| rt::arena().alloc_i32(0) as usize)
+}
+
+/// `_wcmdln` pointer export: address of a `wchar_t*` holding the command line.
+pub fn _wcmdln_ptr(_dll: &str) -> usize {
+    let args = rt::guest_args();
+    let cmdline = args.first().cloned().unwrap_or_default();
+    let wide: Vec<u16> = cmdline.encode_utf16().collect();
+    let line_ptr = rt::arena().alloc_utf16(&wide) as usize;
+    rt::arena().alloc_usize(line_ptr) as usize
+}
+
+pub extern "win64" fn terminate_() {
+    rt::log(format_args!("?terminate@@YAXXZ -> abort run"));
+    rt::set_guest_exit_code(3);
+    std::process::exit(3);
+}
+
+/// Exception-handler dispatch: "search continued" on crash paths.
+pub extern "win64" fn __C_specific_handler(_a: usize, _b: usize) -> usize {
+    1 // EXCEPTION_CONTINUE_SEARCH
+}
+
+pub extern "win64" fn __set_app_type(app_type: i32) {
+    let kind = match app_type {
+        1 => "console",
+        2 => "GUI",
+        _ => "unknown",
+    };
+    rt::log(format_args!("msvcrt!__set_app_type(app={kind})"));
+}
+
+pub extern "win64" fn __setusermatherr(_handler: usize) {
+    rt::log(format_args!("__setusermatherr(handler=0x{_handler:X})"));
+}
+
+/// The heart of CRT startup: hand over `argc`/`argv`/`envp` in CRT shapes.
+///
+/// Safety contract with the guest: `argv` is a NUL-terminated array of
+/// NUL-terminated UTF-16 pointers (C convention), stable for process lifetime.
+pub unsafe extern "win64" fn __wgetmainargs(
+    argc_out: *mut i32,
+    argv_out: *mut *mut *mut u16,
+    env_out: *mut *mut *mut u16,
+    _do_wildcard: i32,
+    _start_info: *mut i32,
+) -> i32 {
+    let args = rt::guest_args();
+    let arena = rt::arena();
+
+    let strings: Vec<*mut u16> = args
+        .iter()
+        .map(|a| arena.alloc_utf16(&a.encode_utf16().collect::<Vec<_>>()))
+        .collect();
+    let mut argv: Vec<*mut u16> = strings;
+    argv.push(std::ptr::null_mut());
+    let argv_ptr = arena.alloc_usize_array(argv.len()) as *mut *mut u16;
+    unsafe {
+        for (i, value) in argv.iter().enumerate() {
+            argv_ptr.add(i).write(*value);
+        }
+    }
+    // envp: one NUL slot -> empty environment
+    let env_ptr = arena.alloc_usize_array(1) as *mut *mut u16;
+    unsafe {
+        env_ptr.write(std::ptr::null_mut());
+    }
+
+    unsafe {
+        argc_out.write(args.len() as i32);
+        argv_out.write(argv_ptr);
+        env_out.write(env_ptr);
+    }
+    rt::log(format_args!(
+        "msvcrt!__wgetmainargs -> argc={} argv={args:?}",
+        args.len()
+    ));
+    0
+}
+
+pub extern "win64" fn _amsg_exit(code: i32) {
+    rt::log(format_args!(
+        "msvcrt!_amsg_exit(code={code}) -> fatal startup failure"
+    ));
+    rt::set_guest_exit_code(3);
+    std::process::exit(3);
+}
+
+/// Run-atexit-without-exit; nothing registered yet, so a no-op.
+pub extern "win64" fn _cexit() {}
+
+pub extern "win64" fn _exit(exit_code: i32) {
+    rt::log(format_args!("msvcrt!_exit(code={exit_code})"));
+    rt::set_guest_exit_code(exit_code as i64);
+    std::process::exit(exit_code);
+}
+
+/// Walk a CRT initializer table, invoking every non-null entry.
+pub extern "win64" fn _initterm(start: *mut usize, end: *mut usize) {
+    if start.is_null() || end.is_null() {
+        return;
+    }
+    let mut count = 0usize;
+    let mut cursor = start;
+    unsafe {
+        while cursor < end {
+            let entry = cursor.read();
+            if entry != 0 {
+                std::mem::transmute::<usize, extern "win64" fn()>(entry)();
+                count += 1;
+            }
+            cursor = cursor.add(1);
+        }
+    }
+    if count > 0 {
+        rt::log(format_args!("msvcrt!_initterm ran {count} initializers"));
+    }
+}
+
+pub extern "win64" fn _XcptFilter(_xcode: u64, _info: *mut u8) -> i64 {
+    1 // EXCEPTION_CONTINUE_SEARCH
+}
+
+#[inline(never)]
+pub unsafe extern "win64" fn exit(exit_code: i32) {
+    trap_backtrace("msvcrt!exit");
+    rt::log(format_args!("msvcrt!exit(code={exit_code})"));
+    rt::set_guest_exit_code(exit_code as i64);
+    std::process::exit(exit_code);
+}
+
+/// Print a full frame chain at a guest trap. The std backtrace covers host
+/// frames; a raw upward stack scan finds the guest return addresses (the
+/// manually mapped image is invisible to the module list, so symbolication
+/// can't see it — but its addresses are right there on the stack).
+pub(crate) fn trap_backtrace(trap: &'static str) {
+    let base = rt::guest_image_base();
+    let size = rt::guest_image_size();
+
+    // Raw stack scan: values in the guest range are guest return addresses.
+    let rsp: usize;
+    unsafe {
+        std::arch::asm!("mov {}, rsp", out(reg) rsp);
+    }
+    let mut guest_hits: Vec<(usize, u64)> = Vec::new();
+    unsafe {
+        for i in 0..1024usize {
+            let addr = rsp + i * 8;
+            let value = *(addr as *const usize) as u64;
+            if base != 0 && value >= base && value < base + size {
+                guest_hits.push((addr, value));
+                if guest_hits.len() >= 12 {
+                    break;
+                }
+            }
+        }
+    }
+
+    let bt = std::backtrace::Backtrace::force_capture();
+    rt::log(format_args!(
+        "--- backtrace at {trap} (guest base 0x{base:X}, size 0x{size:X}) ---"
+    ));
+    for (addr, value) in &guest_hits {
+        rt::log(format_args!(
+            "  guest-ret [stack 0x{addr:X}] -> guest rva 0x{:X}",
+            value - base
+        ));
+    }
+    // Host frame chain, one line each (skip the capture machinery).
+    let text = bt.to_string();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("mead::") || trimmed.starts_with("std::sys::backtrace::__rust_begin")
+        {
+            rt::log(format_args!("  host: {trimmed}"));
+        }
+    }
+}
+
+pub unsafe extern "win64" fn memset(dst: *mut u8, value: i32, count: usize) -> *mut u8 {
+    if !dst.is_null() && count > 0 {
+        unsafe {
+            std::ptr::write_bytes(dst, value as u8, count);
+        }
+    }
+    dst
+}
+
+// --- memcpy family (VCRUNTIME/UCRT/common) ----------------------------
+
+pub unsafe extern "win64" fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+    if !dst.is_null() && !src.is_null() && n > 0 {
+        std::ptr::copy_nonoverlapping(src, dst, n);
+    }
+    dst
+}
+
+pub unsafe extern "win64" fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+    if !dst.is_null() && !src.is_null() && n > 0 {
+        std::ptr::copy(src, dst, n);
+    }
+    dst
+}
+
+pub unsafe extern "win64" fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+    if a.is_null() || b.is_null() {
+        return 0;
+    }
+    for i in 0..n {
+        let (x, y) = (a.add(i).read(), b.add(i).read());
+        if x != y {
+            return x as i32 - y as i32;
+        }
+    }
+    0
+}
+
+// ======================================================================
+// diskpart CRT surface: heap, errno, locale, FILE machinery, wchar
+// helpers, C++ runtime symbols.
+// ======================================================================
+
+pub unsafe extern "win64" fn malloc(size: usize) -> *mut u8 {
+    // Cap runaway allocations; phase 1 never reclaims (leak pool).
+    const MAX_ALLOC: usize = 256 * 1024 * 1024;
+    if size == 0 {
+        return rt::arena().alloc_bytes_aligned(16, 16);
+    }
+    if size > MAX_ALLOC {
+        rt::log(format_args!("malloc({size:#X}) refuses oversized request"));
+        return std::ptr::null_mut();
+    }
+    rt::arena().alloc_bytes_aligned(size, 16)
+}
+
+pub extern "win64" fn free(_ptr: *mut u8) {}
+
+/// `operator delete` — same leak-pool story.
+pub extern "win64" fn operator_delete(_ptr: *mut u8) {}
+
+pub fn _errno() -> usize {
+    static SLOT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *SLOT.get_or_init(|| rt::arena().alloc_i32(0) as usize)
+}
+
+pub fn setlocale() -> usize {
+    static SLOT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *SLOT.get_or_init(|| {
+        let c: &[u8] = b"C\0";
+        rt::arena().alloc_bytes_aligned(c.len(), 1) as usize
+    })
+}
+
+pub extern "win64" fn setvbuf(_file: usize, _buffer: *mut u8, _mode: i32, _size: usize) -> i32 {
+    0
+}
+
+pub extern "win64" fn _lock(_index: i32) {}
+pub extern "win64" fn _unlock(_index: i32) {}
+
+static ONEXIT: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+pub extern "win64" fn _onexit(function: usize) -> usize {
+    if function != 0 {
+        ONEXIT.lock().unwrap().push(function);
+    }
+    function
+}
+
+pub extern "win64" fn __dllonexit(function: usize, _begin: *mut usize, _end: *mut usize) -> usize {
+    _onexit(function)
+}
+
+// --- scalar conversions --------------------------------------------
+
+pub unsafe extern "win64" fn _wtoi(text: *const u16) -> i32 {
+    parse_i64_wide(text).map(|v| v as i32).unwrap_or(0)
+}
+
+pub unsafe extern "win64" fn _wtol(text: *const u16) -> i32 {
+    parse_i64_wide(text).map(|v| v as i32).unwrap_or(0)
+}
+
+pub unsafe extern "win64" fn _wtoi64(text: *const u16) -> i64 {
+    parse_i64_wide(text).unwrap_or(0)
+}
+
+/// `_wcstoui64`: parse unsigned, report end mid-string.
+pub unsafe extern "win64" fn _wcstoui64(text: *const u16, end: *mut *mut u16, _base: i32) -> u64 {
+    let (value, consumed) = parse_u64_wide_scanning(text);
+    if !end.is_null() {
+        *end = text.add(consumed) as *mut u16;
+    }
+    value
+}
+
+pub unsafe extern "win64" fn wcstol(text: *const u16, end: *mut *mut u16, _base: i32) -> i32 {
+    let (value, consumed) = parse_u64_wide_scanning(text);
+    if !end.is_null() {
+        *end = text.add(consumed) as *mut u16;
+    }
+    (value as i64) as i32
+}
+
+pub unsafe extern "win64" fn wcstoul(text: *const u16, end: *mut *mut u16, _base: i32) -> u32 {
+    let (value, consumed) = parse_u64_wide_scanning(text);
+    if !end.is_null() {
+        *end = text.add(consumed) as *mut u16;
+    }
+    value as u32
+}
+
+/// Signed decimal parse (`_wtoi` family).
+unsafe fn parse_i64_wide(text: *const u16) -> Option<i64> {
+    if text.is_null() {
+        return None;
+    }
+    let mut units: Vec<u16> = Vec::new();
+    let mut i = 0;
+    loop {
+        let unit = text.add(i).read();
+        if unit == 0 || units.len() >= 256 {
+            break;
+        }
+        units.push(unit);
+        i += 1;
+    }
+    let text = String::from_utf16_lossy(&units);
+    let trimmed = text.trim_start_matches(char::is_whitespace);
+    let trimmed = trimmed
+        .strip_prefix('+')
+        .or(trimmed.strip_prefix('-'))
+        .unwrap_or(trimmed);
+    trimmed.parse::<i64>().ok()
+}
+
+/// Unsigned parse with sign/whitespace skip; returns `(value, chars_consumed)`.
+unsafe fn parse_u64_wide_scanning(text: *const u16) -> (u64, usize) {
+    if text.is_null() {
+        return (0, 0);
+    }
+    let mut i = 0usize;
+    // Skip leading whitespace.
+    while i < 256 {
+        let unit = text.add(i).read();
+        if unit == 0 || !matches!(unit, 0x09 | 0x0A | 0x0B | 0x0C | 0x0D | 0x20) {
+            break;
+        }
+        i += 1;
+    }
+    let mut negative = false;
+    if i < 256 {
+        let unit = text.add(i).read();
+        if unit == b'+' as u16 {
+            i += 1;
+        } else if unit == b'-' as u16 {
+            negative = true;
+            i += 1;
+        }
+    }
+    let mut digits: u64 = 0;
+    let mut consumed = i;
+    while consumed < 256 {
+        let unit = text.add(consumed).read();
+        if !(0x30..=0x39).contains(&unit) {
+            break;
+        }
+        digits = digits.wrapping_mul(10).wrapping_add((unit - 0x30) as u64);
+        consumed += 1;
+    }
+    (
+        if negative {
+            digits.wrapping_neg()
+        } else {
+            digits
+        },
+        consumed,
+    )
+}
+
+pub unsafe extern "win64" fn _ltow(value: u32, dst: *mut u16, radix: i32) -> *mut u16 {
+    write_radix(value as u64, radix, dst)
+}
+
+pub unsafe extern "win64" fn _ultow(value: u32, dst: *mut u16, radix: i32) -> *mut u16 {
+    write_radix(value as u64, radix, dst)
+}
+
+pub unsafe extern "win64" fn _ui64tow(value: u64, dst: *mut u16, radix: i32) -> *mut u16 {
+    write_radix(value, radix, dst)
+}
+
+unsafe fn write_radix(value: u64, radix: i32, dst: *mut u16) -> *mut u16 {
+    if dst.is_null() {
+        return dst;
+    }
+    let text = match radix {
+        8 => format!("{value:o}"),
+        16 => format!("{value:X}"),
+        _ => format!("{value}"),
+    };
+    let units: Vec<u16> = text.encode_utf16().collect();
+    for (i, w) in units.iter().enumerate() {
+        dst.add(i).write(*w);
+    }
+    dst.add(units.len()).write(0);
+    dst
+}
+
+// --- wchar helpers ---------------------------------------------------
+
+/// A NUL-terminated wide string as lossy text (length-capped for hostile ptrs).
+unsafe fn wide_text(ptr: *const u16) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut out = String::new();
+    for i in 0..(1 << 20) {
+        let unit = ptr.add(i).read();
+        if unit == 0 {
+            break;
+        }
+        out.push(char::from_u32(unit as u32).unwrap_or('\u{FFFD}'));
+    }
+    out
+}
+
+/// Read `n` code units (or until NUL) from a pointer.
+unsafe fn wide_units(ptr: *const u16, max: usize) -> Vec<u16> {
+    let mut out = Vec::new();
+    for i in 0..max {
+        let unit = ptr.add(i).read();
+        if unit == 0 {
+            break;
+        }
+        out.push(unit);
+    }
+    out
+}
+
+pub unsafe extern "win64" fn _wcsicmp(a: *const u16, b: *const u16) -> i32 {
+    let (a, b) = (wide_text(a), wide_text(b));
+    match a.to_lowercase().cmp(&b.to_lowercase()) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    }
+}
+
+pub unsafe extern "win64" fn _wcsnicmp(a: *const u16, b: *const u16, n: usize) -> i32 {
+    let units_a: String = wide_text(a)
+        .chars()
+        .take(n)
+        .collect::<String>()
+        .to_lowercase();
+    let units_b: String = wide_text(b)
+        .chars()
+        .take(n)
+        .collect::<String>()
+        .to_lowercase();
+    match units_a.cmp(&units_b) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    }
+}
+
+pub unsafe extern "win64" fn _wcsupr(text: *mut u16) -> *mut u16 {
+    if text.is_null() {
+        return text;
+    }
+    let original = wide_text(text);
+    let units: Vec<u16> = original.to_uppercase().encode_utf16().collect();
+    for (i, w) in units.iter().enumerate() {
+        text.add(i).write(*w);
+    }
+    text.add(units.len()).write(0);
+    text
+}
+
+pub unsafe extern "win64" fn wcschr(text: *const u16, unit: i32) -> *mut u16 {
+    if text.is_null() {
+        return std::ptr::null_mut();
+    }
+    let units = wide_units(text, 1 << 20);
+    let needle = unit as u16;
+    for (idx, &u) in units.iter().enumerate() {
+        if u == needle {
+            return text.add(idx) as *mut u16;
+        }
+    }
+    std::ptr::null_mut()
+}
+
+pub unsafe extern "win64" fn wcsrchr(text: *const u16, unit: i32) -> *mut u16 {
+    let units = wide_units(text, 1 << 20);
+    for start in (0..units.len()).rev() {
+        if units[start] == unit as u16 {
+            return text.add(start) as *mut u16;
+        }
+    }
+    std::ptr::null_mut()
+}
+
+pub unsafe extern "win64" fn wcsstr(text: *const u16, needle: *const u16) -> *mut u16 {
+    if needle.is_null() {
+        return std::ptr::null_mut();
+    }
+    let needle_text = wide_text(needle);
+    if needle_text.is_empty() {
+        return text as *mut u16;
+    }
+    let haystack = wide_text(text);
+    match haystack.find(&needle_text) {
+        Some(char_idx) => {
+            // map char index to a unit index by re-encoding the prefix
+            let prefix_units: Vec<u16> = haystack[..char_idx].encode_utf16().collect();
+            text.add(prefix_units.len()) as *mut u16
+        }
+        None => std::ptr::null_mut(),
+    }
+}
+
+pub unsafe extern "win64" fn wcspbrk(text: *const u16, chars: *const u16) -> *mut u16 {
+    let set = wide_text(chars);
+    for (idx, unit) in wide_units(text, 1 << 20).iter().enumerate() {
+        match char::from_u32(*unit as u32) {
+            Some(ch) if set.contains(ch) => return text.add(idx) as *mut u16,
+            _ => {}
+        }
+    }
+    std::ptr::null_mut()
+}
+
+pub unsafe extern "win64" fn wcsspn(text: *const u16, chars: *const u16) -> usize {
+    let set: std::collections::HashSet<char> = wide_text(chars).chars().collect();
+    wide_units(text, 1 << 20)
+        .iter()
+        .take_while(|&&unit| set.contains(&char::from_u32(unit as u32).unwrap_or('\u{FFFD}')))
+        .count()
+}
+
+// --- ctype ------------------------------------------------------------
+
+pub extern "win64" fn iswalpha(c: i32) -> i32 {
+    (c >= 0 && char::is_alphabetic(char::from_u32(c as u32).unwrap_or('\u{FFFD}'))) as i32
+}
+
+pub extern "win64" fn towupper(c: i32) -> i32 {
+    let ch = char::from_u32(c as u32).unwrap_or('\u{FFFD}');
+    ch.to_uppercase().next().unwrap_or(ch) as i32
+}
+
+// --- FILE machinery ------------------------------------------------------
+
+// Convention: FILE ids are arena-record addresses: the three standards live
+// at a stable trio; nothing else opens successfully until the storage
+// milestone. `fgetwc` drives the shared input queue fed by host stdin.
+
+/// Stable slots for the three std FILEs (ids 1/2/3 inside the trio).
+pub fn std_files() -> [usize; 3] {
+    static FILES: std::sync::OnceLock<[usize; 3]> = std::sync::OnceLock::new();
+    *FILES.get_or_init(|| {
+        let base = rt::arena().alloc_usize_array(3) as usize;
+        unsafe {
+            *(base as *mut usize) = 1;
+            *(base as *mut usize).add(1) = 2;
+            *(base as *mut usize).add(2) = 3;
+        }
+        [base, base + 8, base + 16]
+    })
+}
+
+pub extern "win64" fn __iob_func() -> usize {
+    std_files()[0]
+}
+
+pub unsafe extern "win64" fn _wfopen(path: *const u16, _mode: *const u16) -> usize {
+    let path_text = rt::wide_to_string(path).unwrap_or_default();
+    let lower = path_text.to_ascii_lowercase();
+    if lower.ends_with("conin$") {
+        rt::log(format_args!("_wfopen({path_text:?}) -> console input"));
+        return std_files()[0];
+    }
+    if lower.ends_with("conout$") {
+        rt::log(format_args!("_wfopen({path_text:?}) -> console output"));
+        return std_files()[1];
+    }
+    rt::log(format_args!(
+        "_wfopen({path_text:?}) -> NULL (storage milestone pending)"
+    ));
+    0
+}
+
+pub extern "win64" fn fclose(_file: usize) -> i32 {
+    0
+}
+
+const WEOF: i32 = -1;
+
+/// Feeding the guest console input via host stdin lazily, one line at a time.
+static INPUT_QUEUE: Mutex<std::collections::VecDeque<i32>> =
+    Mutex::new(std::collections::VecDeque::new());
+
+pub unsafe extern "win64" fn fgetwc(_file: usize) -> i32 {
+    let mut queue = INPUT_QUEUE.lock().unwrap();
+    if queue.is_empty() {
+        rt::log(format_args!("msvcrt!fgetwc waiting for host input"));
+        match mead_console::read_line_stdin() {
+            Some(units) => {
+                rt::log(format_args!(
+                    "msvcrt!fgetwc received {:?}",
+                    String::from_utf16_lossy(&units)
+                ));
+                for unit in units {
+                    queue.push_back(unit as i32);
+                }
+                queue.push_back(b'\n' as i32);
+            }
+            None => return WEOF,
+        }
+    }
+    let value = queue.pop_front().unwrap_or(WEOF);
+    if value == WEOF || value == b'\n' as i32 {
+        rt::log(format_args!("msvcrt!fgetwc -> {value}"));
+    }
+    value
+}
+
+// narrow/wide scan formatting: `swscanf` with up to four conversion slots ---
+// the x64 ABI covers exactly four args beyond (src, fmt) in registers, which
+// covers the practical patterns.
+
+pub unsafe extern "win64" fn swscanf(
+    src: *const u16,
+    fmt: *const u16,
+    a: usize,
+    b: usize,
+    c: usize,
+    d: usize,
+) -> i32 {
+    let text = wide_text(src);
+    let fmt_text = wide_text(fmt);
+    rt::log(format_args!("swscanf(src={text:?}, fmt={fmt_text:?})"));
+    convert_scan(&text, &fmt_text, &[a, b, c, d])
+}
+
+/// Tiny scanf: `%s` `%d` `%x` `%c`, literal chars; returns matches. The x64
+/// register ABI carries four conversion slots beyond `(src, fmt)`, which
+/// covers the practical patterns (Space + digits, `list disk`, …).
+unsafe fn convert_scan(text: &str, fmt: &str, slots: &[usize]) -> i32 {
+    let mut matched = 0;
+    let mut pos = 0usize; // byte cursor into `text` (always at a char boundary)
+    let bytes = text.as_bytes();
+    let skip_ws = |pos: &mut usize| {
+        while *pos < bytes.len() && bytes[*pos].is_ascii_whitespace() {
+            *pos += 1;
+        }
+    };
+
+    let mut args = slots.iter().copied();
+    let mut fmt_chars = fmt.chars().peekable();
+    while let Some(c) = fmt_chars.next() {
+        if c != '%' {
+            if c == ' ' {
+                skip_ws(&mut pos);
+            } else if c.is_ascii() {
+                if pos < bytes.len() && bytes[pos] == c as u8 {
+                    pos += 1;
+                } else {
+                    break;
+                }
+            } else {
+                break; // multi-byte literals unsupported in phase 1
+            }
+            continue;
+        }
+
+        // Parse the spec after '%': 'l'/'h'/'w' modifiers, then the letter.
+        let mut saw_l = false;
+        let spec;
+        loop {
+            match fmt_chars.peek().copied() {
+                Some('l') => {
+                    saw_l = true;
+                    fmt_chars.next();
+                }
+                Some('h') | Some('w') => {
+                    fmt_chars.next();
+                }
+                Some(m @ ('s' | 'S' | 'd' | 'i' | 'u' | 'x' | 'X' | 'c' | 'C')) => {
+                    spec = m;
+                    fmt_chars.next();
+                    break;
+                }
+                _ => {
+                    spec = ' ';
+                    break;
+                }
+            }
+        }
+        if spec == ' ' {
+            break; // '%' with no usable spec
+        }
+
+        let Some(slot) = args.next() else { break };
+        skip_ws(&mut pos);
+        match spec {
+            's' | 'S' => {
+                let start = pos;
+                while pos < bytes.len() && !bytes[pos].is_ascii_whitespace() {
+                    pos += 1;
+                }
+                if start == pos {
+                    break;
+                }
+                if saw_l || spec == 'S' {
+                    write_token_as_wide(slot, &text[start..pos]);
+                } else {
+                    // Narrow string store (raw bytes + NUL).
+                    for (i, byte) in text[start..pos].bytes().enumerate() {
+                        (slot as *mut u8).add(i).write(byte);
+                    }
+                    (slot as *mut u8).add(pos - start).write(0);
+                }
+                matched += 1;
+            }
+            'd' | 'i' => {
+                let start = pos;
+                if pos < bytes.len() && (bytes[pos] == b'-' || bytes[pos] == b'+') {
+                    pos += 1;
+                }
+                while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+                    pos += 1;
+                }
+                if start == pos {
+                    break;
+                }
+                let token = &text[start..pos];
+                (slot as *mut i32).write(token.parse::<i32>().unwrap_or(0));
+                matched += 1;
+            }
+            'x' | 'X' => {
+                if pos + 1 < bytes.len()
+                    && bytes[pos] == b'0'
+                    && (bytes[pos + 1] == b'x' || bytes[pos + 1] == b'X')
+                {
+                    pos += 2;
+                }
+                let start = pos;
+                while pos < bytes.len() && bytes[pos].is_ascii_hexdigit() {
+                    pos += 1;
+                }
+                if start == pos {
+                    break;
+                }
+                let token = &text[start..pos];
+                (slot as *mut u32).write(u64::from_str_radix(token, 16).unwrap_or(0) as u32);
+                matched += 1;
+            }
+            'c' | 'C' => {
+                if pos >= text.len() {
+                    break;
+                }
+                let ch = text[pos..].chars().next().unwrap_or('\u{FFFD}');
+                (slot as *mut u16).write(ch as u16);
+                pos += ch.len_utf8();
+                matched += 1;
+            }
+            _ => break,
+        }
+    }
+    matched
+}
+
+/// Write a token as NUL-terminated wide text into the guest slot.
+unsafe fn write_token_as_wide(slot: usize, token: &str) {
+    let units: Vec<u16> = token.encode_utf16().collect();
+    for (i, w) in units.iter().enumerate() {
+        (slot as *mut u16).add(i).write(*w);
+    }
+    (slot as *mut u16).add(units.len()).write(0);
+}
+
+// --- C++ runtime symbols ---------------------------------------------
+
+const CXX_WHAT_FALLBACK: &str = "mead: msvcrt exception stub";
+
+pub unsafe extern "win64" fn exception_ctor_str(this: *mut u8, what: *const u8) -> *mut u8 {
+    let text = if what.is_null() {
+        CXX_WHAT_FALLBACK.to_string()
+    } else {
+        let mut bytes = Vec::new();
+        for i in 0..1024 {
+            let byte = what.add(i).read();
+            if byte == 0 {
+                break;
+            }
+            bytes.push(byte);
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    exception_set_what(this, &text)
+}
+
+pub unsafe extern "win64" fn exception_ctor_str_int(
+    this: *mut u8,
+    what: *const u8,
+    _no_ref: i32,
+) -> *mut u8 {
+    exception_ctor_str(this, what)
+}
+
+pub unsafe extern "win64" fn exception_ctor_copy(this: *mut u8, source: *const u8) -> *mut u8 {
+    if this.is_null() || source.is_null() {
+        return this;
+    }
+    // Copy the what-pointer slot (this+8).
+    let what = ((source as *mut usize).add(1)).read();
+    (this as *mut usize).add(1).write(what);
+    this
+}
+
+pub extern "win64" fn exception_dtor(_this: *mut u8) {}
+
+/// `?what@exception@@UEBAPEBDXZ` — the stored string pointer at this+8.
+pub unsafe extern "win64" fn exception_what(this: *const u8) -> *const u8 {
+    if this.is_null() {
+        return std::ptr::null();
+    }
+    let slot = (this as *mut usize).add(1).read();
+    if slot == 0 {
+        std::ptr::null()
+    } else {
+        slot as *const u8
+    }
+}
+
+pub extern "win64" fn type_info_dtor(_this: *mut u8) {}
+pub extern "win64" fn operator_delete_sym(_ptr: *mut u8) {}
+pub extern "win64" fn _purecall() -> i32 {
+    rt::log(format_args!("_purecall -> guest bug"));
+    rt::set_guest_exit_code(3);
+    std::process::exit(3);
+}
+
+pub extern "win64" fn _callnewh(_size: usize) -> i32 {
+    0
+}
+
+/// Frame handlers: "not our frame" so foreign frames keep unwinding.
+pub extern "win64" fn __CxxFrameHandler3(_a: usize, _b: usize, _c: usize, _d: usize) -> usize {
+    0
+}
+
+pub extern "win64" fn __CxxFrameHandler4(_a: usize, _b: usize, _c: usize, _d: usize) -> usize {
+    0
+}
+
+pub extern "win64" fn _CxxThrowException(_object: *mut u8, _info: *const u8) -> i32 {
+    rt::log(format_args!(
+        "_CxxThrowException -> C++ throw is fatal in phase 1"
+    ));
+    rt::set_guest_exit_code(3);
+    std::process::exit(3);
+}
+
+pub unsafe extern "win64" fn _vsnwprintf(
+    dst: *mut u16,
+    count: usize,
+    fmt: *const u16,
+    va: usize,
+) -> i32 {
+    let format_text = if fmt.is_null() {
+        String::new()
+    } else {
+        wide_text(fmt)
+    };
+    rt::log(format_args!(
+        "msvcrt!_vsnwprintf(count={count}, fmt={format_text:?}, va=0x{va:X})"
+    ));
+    if dst.is_null() || fmt.is_null() {
+        return -1;
+    }
+    // On Win64, `va_list` is a pointer into the caller's 8-byte argument
+    // slots. The guest calls this via a varargs wrapper which passes the
+    // address of the homed R9 slot; it is NOT the SysV gp_offset/fp_offset
+    // structure. Read exactly as many slots as the format consumes.
+    let argument_count = printf_argument_count(&format_text);
+    if argument_count != 0 && va == 0 {
+        return -1;
+    }
+    let va_slots = va as *const usize;
+    let args = (0..argument_count.min(64))
+        .map(|index| va_slots.add(index).read())
+        .collect::<Vec<_>>();
+    let text = render_wprintf(&format_text, &args);
+    rt::log(format_args!(
+        "msvcrt!_vsnwprintf rendered {} chars: {text:?}",
+        text.encode_utf16().count()
+    ));
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let take = units.len().min(if count == 0 { 0 } else { count - 1 });
+    for (i, w) in units.iter().take(take).enumerate() {
+        dst.add(i).write(*w);
+    }
+    if count > 0 && take < count {
+        dst.add(take).write(0);
+    }
+    if units.len() >= count && count > 0 {
+        -1
+    } else {
+        take as i32
+    }
+}
+
+fn printf_argument_count(fmt: &str) -> usize {
+    let mut chars = fmt.chars().peekable();
+    let mut count = 0;
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
+            continue;
+        }
+        if chars.peek() == Some(&'%') {
+            chars.next();
+            continue;
+        }
+        for spec in chars.by_ref() {
+            if matches!(
+                spec,
+                's' | 'S' | 'd' | 'i' | 'u' | 'x' | 'X' | 'p' | 'c' | 'C'
+            ) {
+                count += 1;
+                break;
+            }
+        }
+    }
+    count
+}
+
+/// `%s` (wide, in wide-printf), `%S`/`%hs` (narrow), `%d/%i/%u/%x/%p`, `%%`.
+unsafe fn render_wprintf(fmt: &str, slot_values: &[usize]) -> String {
+    let mut out = String::new();
+    let mut arg_index = 0usize;
+    let mut chars = fmt.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        if chars.peek() == Some(&'%') {
+            chars.next();
+            out.push('%');
+            continue;
+        }
+        let spec = chars.find(|spec| {
+            matches!(
+                spec,
+                's' | 'S' | 'd' | 'i' | 'u' | 'x' | 'X' | 'p' | 'c' | 'C'
+            )
+        });
+        let Some(spec) = spec else { break };
+        match spec {
+            's' => {
+                let Some(&slot) = slot_values.get(arg_index) else {
+                    break;
+                };
+                arg_index += 1;
+                out.push_str(&wide_text(slot as *const u16));
+            }
+            'S' | 'h' => {
+                let Some(&slot) = slot_values.get(arg_index) else {
+                    break;
+                };
+                arg_index += 1;
+                let mut bytes = Vec::new();
+                for i in 0..1024 {
+                    let byte = (slot as *const u8).add(i).read();
+                    if byte == 0 {
+                        break;
+                    }
+                    bytes.push(byte);
+                }
+                out.push_str(&String::from_utf8_lossy(&bytes));
+            }
+            'd' | 'i' => {
+                let Some(&slot) = slot_values.get(arg_index) else {
+                    break;
+                };
+                arg_index += 1;
+                out.push_str(&format!("{}", slot as i32 as i64));
+            }
+            'u' => {
+                let Some(&slot) = slot_values.get(arg_index) else {
+                    break;
+                };
+                arg_index += 1;
+                out.push_str(&format!("{}", slot as u32 as u64));
+            }
+            'x' | 'X' => {
+                let Some(&slot) = slot_values.get(arg_index) else {
+                    break;
+                };
+                arg_index += 1;
+                out.push_str(&format!("{:X}", slot as u32 as u64));
+            }
+            'p' => {
+                let Some(&slot) = slot_values.get(arg_index) else {
+                    break;
+                };
+                arg_index += 1;
+                out.push_str(&format!("{slot:X}"));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The common `exception_set_what` build for the C++ constructors.
+unsafe fn exception_set_what(this: *mut u8, text: &str) -> *mut u8 {
+    if this.is_null() {
+        return this;
+    }
+    let slot = rt::arena().alloc_usize(0);
+    let bytes = text.as_bytes();
+    let data = rt::arena().alloc_bytes_aligned(bytes.len() + 1, 1);
+    for (i, b) in bytes.iter().enumerate() {
+        data.add(i).write(*b);
+    }
+    data.add(bytes.len()).write(0);
+    slot.write(data as usize);
+    (this as *mut usize).add(1).write(slot as usize);
+    this
+}
+
+#[cfg(test)]
+mod formatting_tests {
+    use super::_vsnwprintf;
+
+    #[test]
+    fn vsnwprintf_walks_win64_homed_argument_slots() {
+        let format: Vec<u16> = "%d.%d.%d.%d".encode_utf16().chain([0]).collect();
+        let args = [10usize, 0, 26100, 1150];
+        let mut output = [0u16; 64];
+        let written = unsafe {
+            _vsnwprintf(
+                output.as_mut_ptr(),
+                output.len(),
+                format.as_ptr(),
+                args.as_ptr() as usize,
+            )
+        };
+        assert_eq!(written, 15);
+        assert_eq!(
+            String::from_utf16_lossy(&output[..written as usize]),
+            "10.0.26100.1150"
+        );
+    }
+
+    #[test]
+    fn vsnwprintf_formats_wide_string_arguments() {
+        let format: Vec<u16> = "On computer: %s\r\n".encode_utf16().chain([0]).collect();
+        let computer: Vec<u16> = "MEAD".encode_utf16().chain([0]).collect();
+        let args = [computer.as_ptr() as usize];
+        let mut output = [0u16; 64];
+        let written = unsafe {
+            _vsnwprintf(
+                output.as_mut_ptr(),
+                output.len(),
+                format.as_ptr(),
+                args.as_ptr() as usize,
+            )
+        };
+        assert_eq!(
+            String::from_utf16_lossy(&output[..written as usize]),
+            "On computer: MEAD\r\n"
+        );
+    }
+}

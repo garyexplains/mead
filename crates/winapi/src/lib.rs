@@ -1,0 +1,604 @@
+//! mead-winapi — the Win32 layer guests import against.
+#![allow(non_snake_case)] // stubs deliberately carry the exact Windows API names
+#![allow(clippy::missing_safety_doc)] // guest-ABI stubs; safety model is documented in lib.rs
+
+pub mod host;
+pub mod kernel32;
+pub mod math;
+pub mod msvcrt;
+pub mod ntdll;
+pub mod ole;
+pub mod prng;
+pub mod resources;
+pub mod rpcrt;
+pub mod shell32;
+pub mod shims;
+pub mod storage;
+pub mod sync;
+pub mod synonyms;
+pub mod trap;
+pub mod ucrt;
+pub mod user32;
+pub mod version;
+#[cfg(target_os = "linux")]
+pub mod vulkan;
+
+pub mod advapi32;
+
+use mead_pe::{Image, Symbol};
+
+/// Cast a typed function item to a host address (two-step per the
+/// `function_casts_as_integer` lint).
+macro_rules! fn_addr {
+    ($f:expr) => {
+        $f as *const () as usize
+    };
+}
+
+/// Allocate an arena-backed NUL-terminated narrow string and return its
+/// pointer. Guest-visible allocations are stable for the process lifetime.
+#[cfg(target_os = "linux")]
+pub(crate) fn alloc_c_string(bytes: &[u8]) -> usize {
+    let ptr = mead_rt::arena().alloc_bytes_aligned(bytes.len() + 1, 1);
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+        ptr.add(bytes.len()).write(0);
+    }
+    ptr as usize
+}
+
+/// Allocate an RWX pool for generated trampolines (the Vulkan forwarding
+/// shims). The mapping is leaked for the process lifetime, matching the
+/// arena's "guest lifetime == process lifetime" rule.
+#[cfg(target_os = "linux")]
+pub fn host_executable_pool(size: usize) -> &'static mut [u8] {
+    let mut pool = mead_host::linux::ExecutableMapping::allocate(size.max(0x1000), 0)
+        .expect("executable pool allocation");
+    let slice = unsafe { std::slice::from_raw_parts_mut(pool.as_mut_ptr(), size.max(0x1000)) };
+    // Keep the mapping for the process lifetime; the slice remains valid.
+    std::mem::forget(pool);
+    slice
+}
+
+/// Outcome of binding one image's whole static import table.
+#[derive(Debug, Clone, Default)]
+pub struct BindStatus {
+    /// Symbols bound to mead handlers.
+    pub bound: usize,
+    /// `(dll, symbol)` pairs that had no handler.
+    pub missed: Vec<(String, String)>,
+}
+
+impl BindStatus {
+    /// All symbols bound?
+    pub fn complete(&self) -> bool {
+        self.missed.is_empty()
+    }
+}
+
+/// Resolve a *function* import by symbol name to a host function address.
+///
+/// Binding is name-keyed: apiset virtual DLLs (`api-ms-win-…`) resolve to the
+/// same handler as their classic parents, which mirrors how the real API-set
+/// indirection works.
+pub fn resolve_function(name: &str) -> Option<usize> {
+    match name {
+        // --- kernel32 -----------------------------------------------------
+        "GetCurrentProcess" => Some(fn_addr!(kernel32::GetCurrentProcess)),
+        "GetCurrentProcessId" => Some(fn_addr!(kernel32::GetCurrentProcessId)),
+        "GetCurrentThreadId" => Some(fn_addr!(kernel32::GetCurrentThreadId)),
+        "GetSystemTimeAsFileTime" => Some(fn_addr!(kernel32::GetSystemTimeAsFileTime)),
+        "GetTickCount" => Some(fn_addr!(kernel32::GetTickCount)),
+        "QueryPerformanceCounter" => Some(fn_addr!(kernel32::QueryPerformanceCounter)),
+        "RtlCaptureContext" => Some(fn_addr!(kernel32::RtlCaptureContext)),
+        "RtlLookupFunctionEntry" => Some(fn_addr!(kernel32::RtlLookupFunctionEntry)),
+        "RtlVirtualUnwind" => Some(fn_addr!(kernel32::RtlVirtualUnwind)),
+        "SetUnhandledExceptionFilter" => Some(fn_addr!(kernel32::SetUnhandledExceptionFilter)),
+        "TerminateProcess" => Some(fn_addr!(kernel32::TerminateProcess)),
+        "UnhandledExceptionFilter" => Some(fn_addr!(kernel32::UnhandledExceptionFilter)),
+        "GetStdHandle" => Some(fn_addr!(kernel32::GetStdHandle)),
+        "GetStartupInfoW" => Some(fn_addr!(synonyms::GetStartupInfoW)),
+        "GetModuleHandleW" => Some(fn_addr!(synonyms::GetModuleHandleW)),
+        "Sleep" => Some(fn_addr!(synonyms::Sleep)),
+
+        // diskpart kernel32 surface
+        "CloseHandle" => Some(fn_addr!(storage::CloseHandle)),
+        "CreateFileW" => Some(fn_addr!(storage::CreateFileW)),
+        "DeviceIoControl" => Some(fn_addr!(kernel32::DeviceIoControl)),
+        "ExitProcess" => Some(fn_addr!(kernel32::ExitProcess)),
+        "ExpandEnvironmentStringsW" => Some(fn_addr!(kernel32::ExpandEnvironmentStringsW)),
+        "FormatMessageW" => Some(fn_addr!(kernel32::FormatMessageW)),
+        "FreeLibrary" => Some(fn_addr!(kernel32::FreeLibrary)),
+        "GetComputerNameW" => Some(fn_addr!(kernel32::GetComputerNameW)),
+        "GetConsoleMode" => Some(fn_addr!(kernel32::GetConsoleMode)),
+        "GetConsoleOutputCP" => Some(fn_addr!(kernel32::GetConsoleOutputCP)),
+        "GetProcessHeap" => Some(fn_addr!(kernel32::GetProcessHeap)),
+        "GetProcAddress" => Some(fn_addr!(kernel32::GetProcAddress)),
+        "GetEnvironmentVariableW" => Some(fn_addr!(kernel32::GetEnvironmentVariableW)),
+        "GetTempPathW" => Some(fn_addr!(kernel32::GetTempPathW)),
+        "GetTempPath2W" => Some(fn_addr!(kernel32::GetTempPath2W)),
+        "SetThreadDescription" => Some(fn_addr!(kernel32::SetThreadDescription)),
+        "GetFullPathNameW" => Some(fn_addr!(kernel32::GetFullPathNameW)),
+        "CreateDirectoryW" => Some(fn_addr!(kernel32::CreateDirectoryW)),
+        "HeapAlloc" => Some(fn_addr!(kernel32::HeapAlloc)),
+        "HeapReAlloc" => Some(fn_addr!(kernel32::HeapReAlloc)),
+        "HeapFree" => Some(fn_addr!(kernel32::HeapFree)),
+        "HeapSize" => Some(fn_addr!(kernel32::HeapSize)),
+        "GetCurrentThread" => Some(fn_addr!(kernel32::GetCurrentThread)),
+        "GetModuleHandleA" => Some(fn_addr!(kernel32::GetModuleHandleA)),
+        "GetModuleHandleExW" => Some(fn_addr!(kernel32::GetModuleHandleExW)),
+        "FlsAlloc" => Some(fn_addr!(kernel32::FlsAlloc)),
+        "FlsFree" => Some(fn_addr!(kernel32::FlsFree)),
+        "FlsSetValue" => Some(fn_addr!(kernel32::FlsSetValue)),
+        "FlsGetValue" => Some(fn_addr!(kernel32::FlsGetValue)),
+        "TlsAlloc" => Some(fn_addr!(kernel32::TlsAlloc)),
+        "TlsFree" => Some(fn_addr!(kernel32::TlsFree)),
+        "TlsSetValue" => Some(fn_addr!(kernel32::TlsSetValue)),
+        "TlsGetValue" => Some(fn_addr!(kernel32::TlsGetValue)),
+        "InitializeCriticalSection" => Some(fn_addr!(kernel32::InitializeCriticalSection)),
+        "InitializeCriticalSectionAndSpinCount" => {
+            Some(fn_addr!(kernel32::InitializeCriticalSectionAndSpinCount))
+        }
+        "InitializeCriticalSectionEx" => Some(fn_addr!(kernel32::InitializeCriticalSectionEx)),
+        "EnterCriticalSection" => Some(fn_addr!(kernel32::EnterCriticalSection)),
+        "LeaveCriticalSection" => Some(fn_addr!(kernel32::LeaveCriticalSection)),
+        "DeleteCriticalSection" => Some(fn_addr!(kernel32::DeleteCriticalSection)),
+        "EncodePointer" => Some(fn_addr!(kernel32::EncodePointer)),
+        "DecodePointer" => Some(fn_addr!(kernel32::DecodePointer)),
+        "IsProcessorFeaturePresent" => Some(fn_addr!(kernel32::IsProcessorFeaturePresent)),
+        "IsDebuggerPresent" => Some(fn_addr!(kernel32::IsDebuggerPresent)),
+        "GetCommandLineW" => Some(fn_addr!(kernel32::GetCommandLineW)),
+        "GetCommandLineA" => Some(fn_addr!(kernel32::GetCommandLineA)),
+        "GetACP" => Some(fn_addr!(kernel32::GetACP)),
+        "GetOEMCP" => Some(fn_addr!(kernel32::GetOEMCP)),
+        "IsValidCodePage" => Some(fn_addr!(kernel32::IsValidCodePage)),
+        "GetCPInfo" => Some(fn_addr!(kernel32::GetCPInfo)),
+        "LCMapStringW" => Some(fn_addr!(kernel32::LCMapStringW)),
+        "GetStringTypeW" => Some(fn_addr!(kernel32::GetStringTypeW)),
+        "VirtualProtect" => Some(fn_addr!(kernel32::VirtualProtect)),
+        "RtlPcToFileHeader" => Some(fn_addr!(kernel32::RtlPcToFileHeader)),
+        "RtlUnwindEx" => Some(fn_addr!(kernel32::RtlUnwindEx)),
+        "RaiseException" => Some(fn_addr!(kernel32::RaiseException)),
+        "SetStdHandle" => Some(fn_addr!(kernel32::SetStdHandle)),
+        "AddVectoredExceptionHandler" => Some(fn_addr!(kernel32::AddVectoredExceptionHandler)),
+        "RemoveVectoredExceptionHandler" => {
+            Some(fn_addr!(kernel32::RemoveVectoredExceptionHandler))
+        }
+        "SetThreadStackGuarantee" => Some(fn_addr!(kernel32::SetThreadStackGuarantee)),
+        "InitializeSListHead" => Some(fn_addr!(kernel32::InitializeSListHead)),
+        "CreateEventW" => Some(fn_addr!(sync::CreateEventW)),
+        "CreateEventA" => Some(fn_addr!(sync::CreateEventA)),
+        "SetEvent" => Some(fn_addr!(sync::SetEvent)),
+        "ResetEvent" => Some(fn_addr!(sync::ResetEvent)),
+        "CreateMutexW" => Some(fn_addr!(sync::CreateMutexW)),
+        "CreateMutexA" => Some(fn_addr!(sync::CreateMutexA)),
+        "ReleaseMutex" => Some(fn_addr!(sync::ReleaseMutex)),
+        "CreateWaitableTimerExW" => Some(fn_addr!(sync::CreateWaitableTimerExW)),
+        "CreateWaitableTimerW" => Some(fn_addr!(sync::CreateWaitableTimerW)),
+        "SetWaitableTimer" => Some(fn_addr!(sync::SetWaitableTimer)),
+        "CancelWaitableTimer" => Some(fn_addr!(sync::CancelWaitableTimer)),
+        "WaitForSingleObject" => Some(fn_addr!(sync::WaitForSingleObject)),
+        "WaitForSingleObjectEx" => Some(fn_addr!(sync::WaitForSingleObjectEx)),
+        "WaitForMultipleObjects" => Some(fn_addr!(sync::WaitForMultipleObjects)),
+        "WaitOnAddress" => Some(fn_addr!(sync::WaitOnAddress)),
+        "WakeByAddressSingle" => Some(fn_addr!(sync::WakeByAddressSingle)),
+        "WakeByAddressAll" => Some(fn_addr!(sync::WakeByAddressAll)),
+        "LoadLibraryA" => Some(fn_addr!(kernel32::LoadLibraryA)),
+        "LoadLibraryW" => Some(fn_addr!(kernel32::LoadLibraryW)),
+        "LoadLibraryExW" => Some(fn_addr!(kernel32::LoadLibraryExW)),
+        "LoadLibraryExA" => Some(fn_addr!(kernel32::LoadLibraryExA)),
+        "GlobalAlloc" => Some(fn_addr!(kernel32::GlobalAlloc)),
+        "GlobalLock" => Some(fn_addr!(kernel32::GlobalLock)),
+        "GlobalUnlock" => Some(fn_addr!(kernel32::GlobalUnlock)),
+        "GlobalSize" => Some(fn_addr!(kernel32::GlobalSize)),
+        "GlobalFree" => Some(fn_addr!(kernel32::GlobalFree)),
+        "lstrlenW" => Some(fn_addr!(kernel32::lstrlenW)),
+        "lstrcpyW" => Some(fn_addr!(kernel32::lstrcpyW)),
+        "QueryPerformanceFrequency" => Some(fn_addr!(kernel32::QueryPerformanceFrequency)),
+        "GetFileType" => Some(fn_addr!(storage::GetFileType)),
+        "GetLastError" => Some(fn_addr!(kernel32::GetLastError)),
+        "SetLastError" => Some(fn_addr!(kernel32::SetLastError)),
+        "GetModuleFileNameW" => Some(fn_addr!(kernel32::GetModuleFileNameW)),
+        "GetVersionExW" => Some(fn_addr!(kernel32::GetVersionExW)),
+        "GetWindowsDirectoryW" => Some(fn_addr!(storage::GetWindowsDirectoryW)),
+        "HeapSetInformation" => Some(fn_addr!(kernel32::HeapSetInformation)),
+        "LoadStringW" => Some(fn_addr!(kernel32::LoadStringW)),
+        "LocalAlloc" => Some(fn_addr!(kernel32::LocalAlloc)),
+        "LocalFree" => Some(fn_addr!(kernel32::LocalFree)),
+        "RegisterApplicationRestart" => Some(fn_addr!(kernel32::RegisterApplicationRestart)),
+        "SetConsoleCtrlHandler" => Some(fn_addr!(kernel32::SetConsoleCtrlHandler)),
+        "SetThreadUILanguage" => Some(fn_addr!(kernel32::SetThreadUILanguage)),
+        "WideCharToMultiByte" => Some(fn_addr!(kernel32::WideCharToMultiByte)),
+        "MultiByteToWideChar" => Some(fn_addr!(kernel32::MultiByteToWideChar)),
+        "WriteConsoleW" => Some(fn_addr!(kernel32::WriteConsoleW)),
+        "WriteFile" => Some(fn_addr!(storage::WriteFile)),
+        "ReadFile" => Some(fn_addr!(storage::ReadFile)),
+        "GetFileAttributesW" => Some(fn_addr!(storage::GetFileAttributesW)),
+        "GetFileInformationByHandle" => Some(fn_addr!(storage::GetFileInformationByHandle)),
+        "GetFileInformationByHandleEx" => Some(fn_addr!(storage::GetFileInformationByHandleEx)),
+        "SetFileInformationByHandle" => Some(fn_addr!(storage::SetFileInformationByHandle)),
+        "SetFileTime" => Some(fn_addr!(storage::SetFileTime)),
+        "DeleteFileW" => Some(fn_addr!(storage::DeleteFileW)),
+        "MoveFileExW" => Some(fn_addr!(storage::MoveFileExW)),
+        "FindFirstFileExW" => Some(fn_addr!(storage::FindFirstFileExW)),
+        "FindNextFileW" => Some(fn_addr!(storage::FindNextFileW)),
+        "FindClose" => Some(fn_addr!(storage::FindClose)),
+        "FlushFileBuffers" => Some(fn_addr!(storage::FlushFileBuffers)),
+        "SetFilePointerEx" => Some(fn_addr!(storage::SetFilePointerEx)),
+        "GetCurrentDirectoryW" => Some(fn_addr!(storage::GetCurrentDirectoryW)),
+        "GetSystemDirectoryW" => Some(fn_addr!(storage::GetSystemDirectoryW)),
+        "GetEnvironmentStringsW" => Some(fn_addr!(storage::GetEnvironmentStringsW)),
+        "FreeEnvironmentStringsW" => Some(fn_addr!(storage::FreeEnvironmentStringsW)),
+
+        // --- msvcrt (old) --------------------------------------------------
+        "?terminate@@YAXXZ" => Some(fn_addr!(msvcrt::terminate_)),
+        "__C_specific_handler" => Some(fn_addr!(msvcrt::__C_specific_handler)),
+        "__set_app_type" => Some(fn_addr!(msvcrt::__set_app_type)),
+        "__setusermatherr" => Some(fn_addr!(msvcrt::__setusermatherr)),
+        "__wgetmainargs" => Some(fn_addr!(msvcrt::__wgetmainargs)),
+        "_amsg_exit" => Some(fn_addr!(msvcrt::_amsg_exit)),
+        "_cexit" => Some(fn_addr!(msvcrt::_cexit)),
+        "_exit" => Some(fn_addr!(msvcrt::_exit)),
+        "_initterm" => Some(fn_addr!(msvcrt::_initterm)),
+        "_XcptFilter" => Some(fn_addr!(msvcrt::_XcptFilter)),
+        "exit" => Some(fn_addr!(msvcrt::exit)),
+        "memset" => Some(fn_addr!(msvcrt::memset)),
+        "memcpy" => Some(fn_addr!(msvcrt::memcpy)),
+        "memmove" => Some(fn_addr!(msvcrt::memmove)),
+        "memcmp" => Some(fn_addr!(msvcrt::memcmp)),
+
+        // --- UCRT scalar math ---------------------------------------------
+        "acos" => Some(fn_addr!(math::acos)),
+        "acosf" => Some(fn_addr!(math::acosf)),
+        "acosh" => Some(fn_addr!(math::acosh)),
+        "acoshf" => Some(fn_addr!(math::acoshf)),
+        "asin" => Some(fn_addr!(math::asin)),
+        "asinf" => Some(fn_addr!(math::asinf)),
+        "asinh" => Some(fn_addr!(math::asinh)),
+        "asinhf" => Some(fn_addr!(math::asinhf)),
+        "atan" => Some(fn_addr!(math::atan)),
+        "atan2" => Some(fn_addr!(math::atan2)),
+        "atan2f" => Some(fn_addr!(math::atan2f)),
+        "atanf" => Some(fn_addr!(math::atanf)),
+        "cbrt" => Some(fn_addr!(math::cbrt)),
+        "cbrtf" => Some(fn_addr!(math::cbrtf)),
+        "ceil" => Some(fn_addr!(math::ceil)),
+        "ceilf" => Some(fn_addr!(math::ceilf)),
+        "cos" => Some(fn_addr!(math::cos)),
+        "cosf" => Some(fn_addr!(math::cosf)),
+        "cosh" => Some(fn_addr!(math::cosh)),
+        "coshf" => Some(fn_addr!(math::coshf)),
+        "exp" => Some(fn_addr!(math::exp)),
+        "exp2" => Some(fn_addr!(math::exp2)),
+        "exp2f" => Some(fn_addr!(math::exp2f)),
+        "expf" => Some(fn_addr!(math::expf)),
+        "floor" => Some(fn_addr!(math::floor)),
+        "floorf" => Some(fn_addr!(math::floorf)),
+        "fma" => Some(fn_addr!(math::fma)),
+        "fmaf" => Some(fn_addr!(math::fmaf)),
+        "fmod" => Some(fn_addr!(math::fmod)),
+        "fmodf" => Some(fn_addr!(math::fmodf)),
+        "_hypotf" => Some(fn_addr!(math::hypotf)),
+        "log" => Some(fn_addr!(math::log)),
+        "log10" => Some(fn_addr!(math::log10)),
+        "log1p" => Some(fn_addr!(math::log1p)),
+        "log1pf" => Some(fn_addr!(math::log1pf)),
+        "log2" => Some(fn_addr!(math::log2)),
+        "log2f" => Some(fn_addr!(math::log2f)),
+        "logf" => Some(fn_addr!(math::logf)),
+        "pow" => Some(fn_addr!(math::pow)),
+        "powf" => Some(fn_addr!(math::powf)),
+        "round" => Some(fn_addr!(math::round)),
+        "roundf" => Some(fn_addr!(math::roundf)),
+        "sin" => Some(fn_addr!(math::sin)),
+        "sinf" => Some(fn_addr!(math::sinf)),
+        "sinh" => Some(fn_addr!(math::sinh)),
+        "sinhf" => Some(fn_addr!(math::sinhf)),
+        "tan" => Some(fn_addr!(math::tan)),
+        "tanf" => Some(fn_addr!(math::tanf)),
+        "tanh" => Some(fn_addr!(math::tanh)),
+        "tanhf" => Some(fn_addr!(math::tanhf)),
+        "trunc" => Some(fn_addr!(math::trunc)),
+        "truncf" => Some(fn_addr!(math::truncf)),
+
+        // --- USER32: the synthesized window surface -------------------------
+        "RegisterClassExW" => Some(fn_addr!(user32::RegisterClassExW)),
+        "RegisterClassW" => Some(fn_addr!(user32::RegisterClassExW)),
+        "UnregisterClassW" => Some(fn_addr!(user32::UnregisterClassW)),
+        "CreateWindowExW" => Some(fn_addr!(user32::CreateWindowExW)),
+        "DestroyWindow" => Some(fn_addr!(user32::DestroyWindow)),
+        "IsWindow" => Some(fn_addr!(user32::IsWindow)),
+        "IsWindowVisible" => Some(fn_addr!(user32::IsWindowVisible)),
+        "ShowWindow" => Some(fn_addr!(user32::ShowWindow)),
+        "SetWindowPos" => Some(fn_addr!(user32::SetWindowPos)),
+        "GetWindowRect" => Some(fn_addr!(user32::GetWindowRect)),
+        "GetClientRect" => Some(fn_addr!(user32::GetClientRect)),
+        "GetWindowTextW" => Some(fn_addr!(user32::GetWindowTextW)),
+        "GetWindowTextLengthW" => Some(fn_addr!(user32::GetWindowTextLengthW)),
+        "SetWindowTextW" => Some(fn_addr!(user32::SetWindowTextW)),
+        "AdjustWindowRectEx" => Some(fn_addr!(user32::AdjustWindowRectEx)),
+        "GetWindowLongPtrW" => Some(fn_addr!(user32::GetWindowLongPtrW)),
+        "GetWindowLongW" => Some(fn_addr!(user32::GetWindowLongPtrW)),
+        "SetWindowLongPtrW" => Some(fn_addr!(user32::SetWindowLongPtrW)),
+        "SetWindowLongW" => Some(fn_addr!(user32::SetWindowLongPtrW)),
+        "GetSystemMetrics" => Some(fn_addr!(user32::GetSystemMetrics)),
+        "MonitorFromRect" => Some(fn_addr!(user32::MonitorFromRect)),
+        "MonitorFromPoint" => Some(fn_addr!(user32::MonitorFromPoint)),
+        "MonitorFromWindow" => Some(fn_addr!(user32::MonitorFromWindow)),
+        "GetMonitorInfoW" => Some(fn_addr!(user32::GetMonitorInfoW)),
+        "EnumDisplayMonitors" => Some(fn_addr!(user32::EnumDisplayMonitors)),
+        "GetDpiForWindow" => Some(fn_addr!(user32::GetDpiForWindow)),
+        "IsProcessDPIAware" => Some(fn_addr!(user32::IsProcessDPIAware)),
+        "SetProcessDPIAware" => Some(fn_addr!(user32::SetProcessDPIAware)),
+        "GetDC" => Some(fn_addr!(user32::GetDC)),
+        "ReleaseDC" => Some(fn_addr!(user32::ReleaseDC)),
+        "GetDeviceCaps" => Some(fn_addr!(user32::GetDeviceCaps)),
+        "DeleteObject" => Some(fn_addr!(user32::DeleteObject)),
+        "CreateRectRgn" => Some(fn_addr!(user32::CreateRectRgn)),
+        "BeginPaint" => Some(fn_addr!(user32::BeginPaint)),
+        "EndPaint" => Some(fn_addr!(user32::EndPaint)),
+        "FillRect" => Some(fn_addr!(user32::FillRect)),
+        "FrameRect" => Some(fn_addr!(user32::FrameRect)),
+        "DrawTextW" => Some(fn_addr!(user32::DrawTextW)),
+        "GetSysColorBrush" => Some(fn_addr!(user32::GetSysColorBrush)),
+        "SetRect" => Some(fn_addr!(user32::SetRect)),
+        "CreateSolidBrush" => Some(fn_addr!(user32::CreateSolidBrush)),
+        "GetStockObject" => Some(fn_addr!(user32::GetStockObject)),
+        "SelectObject" => Some(fn_addr!(user32::SelectObject)),
+        "SetBkMode" => Some(fn_addr!(user32::SetBkMode)),
+        "SetTextColor" => Some(fn_addr!(user32::SetTextColor)),
+        "SetBkColor" => Some(fn_addr!(user32::SetBkColor)),
+        "TextOutW" => Some(fn_addr!(user32::TextOutW)),
+        "ExtTextOutW" => Some(fn_addr!(user32::ExtTextOutW)),
+        "Rectangle" => Some(fn_addr!(user32::Rectangle)),
+        "CreateFontW" => Some(fn_addr!(user32::CreateFontW)),
+        "GetDlgItem" => Some(fn_addr!(user32::GetDlgItem)),
+        "SetDlgItemTextW" => Some(fn_addr!(user32::SetDlgItemTextW)),
+        "GetDlgItemTextW" => Some(fn_addr!(user32::GetDlgItemTextW)),
+        "SendDlgItemMessageW" => Some(fn_addr!(user32::SendDlgItemMessageW)),
+        "GetDlgCtrlID" => Some(fn_addr!(user32::GetDlgCtrlID)),
+        "EnableWindow" => Some(fn_addr!(user32::EnableWindow)),
+        "IsWindowEnabled" => Some(fn_addr!(user32::IsWindowEnabled)),
+        "SetFocus" => Some(fn_addr!(user32::SetFocus)),
+        "GetFocus" => Some(fn_addr!(user32::GetFocus)),
+        "CreateMenu" => Some(fn_addr!(user32::CreateMenu)),
+        "CreatePopupMenu" => Some(fn_addr!(user32::CreatePopupMenu)),
+        "DestroyMenu" => Some(fn_addr!(user32::DestroyMenu)),
+        "AppendMenuW" => Some(fn_addr!(user32::AppendMenuW)),
+        "InsertMenuW" => Some(fn_addr!(user32::InsertMenuW)),
+        "SetMenu" => Some(fn_addr!(user32::SetMenu)),
+        "GetMenu" => Some(fn_addr!(user32::GetMenu)),
+        "GetSubMenu" => Some(fn_addr!(user32::GetSubMenu)),
+        "GetSystemMenu" => Some(fn_addr!(user32::GetSystemMenu)),
+        "DrawMenuBar" => Some(fn_addr!(user32::DrawMenuBar)),
+        "CheckMenuItem" => Some(fn_addr!(user32::CheckMenuItem)),
+        "EnableMenuItem" => Some(fn_addr!(user32::EnableMenuItem)),
+        "TrackPopupMenu" => Some(fn_addr!(user32::TrackPopupMenu)),
+        "SetTimer" => Some(fn_addr!(user32::SetTimer)),
+        "KillTimer" => Some(fn_addr!(user32::KillTimer)),
+        "OpenClipboard" => Some(fn_addr!(user32::OpenClipboard)),
+        "CloseClipboard" => Some(fn_addr!(user32::CloseClipboard)),
+        "EmptyClipboard" => Some(fn_addr!(user32::EmptyClipboard)),
+        "IsClipboardFormatAvailable" => Some(fn_addr!(user32::IsClipboardFormatAvailable)),
+        "SetClipboardData" => Some(fn_addr!(user32::SetClipboardData)),
+        "GetClipboardData" => Some(fn_addr!(user32::GetClipboardData)),
+        "RegisterClipboardFormatW" => Some(fn_addr!(user32::RegisterClipboardFormatW)),
+        "DefWindowProcW" => Some(fn_addr!(user32::DefWindowProcW)),
+        "RegisterWindowMessageA" => Some(fn_addr!(user32::RegisterWindowMessageA)),
+        "RegisterWindowMessageW" => Some(fn_addr!(user32::RegisterWindowMessageW)),
+        "PeekMessageW" => Some(fn_addr!(user32::PeekMessageW)),
+        "GetMessageW" => Some(fn_addr!(user32::GetMessageW)),
+        "PostQuitMessage" => Some(fn_addr!(user32::PostQuitMessage)),
+        "UpdateWindow" => Some(fn_addr!(user32::UpdateWindow)),
+        "TranslateMessage" => Some(fn_addr!(user32::TranslateMessage)),
+        "DispatchMessageW" => Some(fn_addr!(user32::DispatchMessageW)),
+        "MsgWaitForMultipleObjectsEx" => Some(fn_addr!(sync::MsgWaitForMultipleObjectsEx)),
+        "GetForegroundWindow" => Some(fn_addr!(user32::GetForegroundWindow)),
+        "SetForegroundWindow" => Some(fn_addr!(user32::SetForegroundWindow)),
+        "GetActiveWindow" => Some(fn_addr!(user32::GetActiveWindow)),
+        "PostMessageW" => Some(fn_addr!(user32::PostMessageW)),
+        "MessageBoxW" => Some(fn_addr!(user32::MessageBoxW)),
+        "SendMessageW" => Some(fn_addr!(user32::SendMessageW)),
+        "CallWindowProcW" => Some(fn_addr!(user32::CallWindowProcW)),
+        "ClientToScreen" => Some(fn_addr!(user32::ClientToScreen)),
+        "ScreenToClient" => Some(fn_addr!(user32::ScreenToClient)),
+        "ValidateRect" => Some(fn_addr!(user32::ValidateRect)),
+        "InvalidateRect" => Some(fn_addr!(user32::InvalidateRect)),
+        "InvalidateRgn" => Some(fn_addr!(user32::InvalidateRgn)),
+        "RegisterRawInputDevices" => Some(fn_addr!(user32::RegisterRawInputDevices)),
+        "GetRawInputData" => Some(fn_addr!(user32::GetRawInputData)),
+        "RedrawWindow" => Some(fn_addr!(user32::RedrawWindow)),
+        "ProcessPrng" => Some(fn_addr!(prng::ProcessPrng)),
+        "GetPropW" => Some(fn_addr!(user32::GetPropW)),
+        "SetPropW" => Some(fn_addr!(user32::SetPropW)),
+        "RemovePropW" => Some(fn_addr!(user32::RemovePropW)),
+        "LoadCursorW" => Some(fn_addr!(user32::LoadCursorW)),
+        "LoadIconW" => Some(fn_addr!(user32::LoadIconW)),
+        "DestroyIcon" => Some(fn_addr!(user32::DestroyIcon)),
+        "SetCapture" => Some(fn_addr!(user32::SetCapture)),
+        "ReleaseCapture" => Some(fn_addr!(user32::ReleaseCapture)),
+        "TrackMouseEvent" => Some(fn_addr!(user32::TrackMouseEvent)),
+        "GetCursorPos" => Some(fn_addr!(user32::GetCursorPos)),
+        "SetCursorPos" => Some(fn_addr!(user32::SetCursorPos)),
+        "GetClipCursor" => Some(fn_addr!(user32::GetClipCursor)),
+        "ClipCursor" => Some(fn_addr!(user32::ClipCursor)),
+        "ShowCursor" => Some(fn_addr!(user32::ShowCursor)),
+        "SetCursor" => Some(fn_addr!(user32::SetCursor)),
+        "GetKeyState" => Some(fn_addr!(user32::GetKeyState)),
+        "GetAsyncKeyState" => Some(fn_addr!(user32::GetAsyncKeyState)),
+        "GetKeyboardState" => Some(fn_addr!(user32::GetKeyboardState)),
+        "GetKeyboardLayout" => Some(fn_addr!(user32::GetKeyboardLayout)),
+        "MapVirtualKeyW" => Some(fn_addr!(user32::MapVirtualKeyW)),
+        "MapVirtualKeyExW" => Some(fn_addr!(user32::MapVirtualKeyExW)),
+        "ToUnicodeEx" => Some(fn_addr!(user32::ToUnicodeEx)),
+
+        // --- ntdll file I/O -------------------------------------------------
+        "NtCreateNamedPipeFile" => Some(fn_addr!(ntdll::NtCreateNamedPipeFile)),
+        "NtOpenFile" => Some(fn_addr!(ntdll::NtOpenFile)),
+        "NtWriteFile" => Some(fn_addr!(ntdll::NtWriteFile)),
+        "NtReadFile" => Some(fn_addr!(ntdll::NtReadFile)),
+        "RtlNtStatusToDosError" => Some(fn_addr!(ntdll::RtlNtStatusToDosError)),
+
+        // --- UCRT startup surface -----------------------------------------
+        "_c_exit" => Some(fn_addr!(msvcrt::_cexit)),
+        "_initterm_e" => Some(fn_addr!(ucrt::initterm_e)),
+        "_initialize_onexit_table" => Some(fn_addr!(ucrt::initialize_onexit_table)),
+        "_register_onexit_function" => Some(fn_addr!(ucrt::register_onexit_function)),
+        "_register_thread_local_exe_atexit_callback" => {
+            Some(fn_addr!(ucrt::register_thread_local_exe_atexit_callback))
+        }
+        "_get_initial_narrow_environment" => Some(fn_addr!(ucrt::get_initial_narrow_environment)),
+        "_initialize_narrow_environment" => Some(fn_addr!(ucrt::initialize_narrow_environment)),
+        "_configure_narrow_argv" => Some(fn_addr!(ucrt::configure_narrow_argv)),
+        "_crt_atexit" => Some(fn_addr!(msvcrt::_onexit)),
+        "__p___argc" => Some(fn_addr!(ucrt::p_argc)),
+        "__p___argv" => Some(fn_addr!(ucrt::p_argv)),
+        "__p__commode" => Some(fn_addr!(ucrt::p_commode)),
+        "__p__fmode" => Some(fn_addr!(ucrt::p_fmode)),
+        "_set_new_mode" => Some(fn_addr!(ucrt::set_new_mode)),
+        "_set_app_type" => Some(fn_addr!(ucrt::set_app_type)),
+        "_set_fmode" => Some(fn_addr!(ucrt::set_fmode)),
+        "_configthreadlocale" => Some(fn_addr!(ucrt::config_thread_locale)),
+        "_seh_filter_exe" => Some(fn_addr!(ucrt::seh_filter_exe)),
+        "strerror" => Some(fn_addr!(ucrt::strerror)),
+        "terminate" => Some(fn_addr!(msvcrt::terminate_)),
+
+        // diskpart msvcrt surface — heap/errno/locale/lock bookkeeping
+        "malloc" => Some(fn_addr!(msvcrt::malloc)),
+        "free" => Some(fn_addr!(msvcrt::free)),
+        "??3@YAXPEAX@Z" => Some(fn_addr!(msvcrt::operator_delete)),
+        "_errno" => Some(fn_addr!(msvcrt::_errno)),
+        "setlocale" => Some(fn_addr!(msvcrt::setlocale)),
+        "setvbuf" => Some(fn_addr!(msvcrt::setvbuf)),
+        "_lock" => Some(fn_addr!(msvcrt::_lock)),
+        "_unlock" => Some(fn_addr!(msvcrt::_unlock)),
+        "_onexit" => Some(fn_addr!(msvcrt::_onexit)),
+        "__dllonexit" => Some(fn_addr!(msvcrt::__dllonexit)),
+        "_purecall" => Some(fn_addr!(msvcrt::_purecall)),
+        "_callnewh" => Some(fn_addr!(msvcrt::_callnewh)),
+
+        // scalar conversions
+        "_wtoi" => Some(fn_addr!(msvcrt::_wtoi)),
+        "_wtol" => Some(fn_addr!(msvcrt::_wtol)),
+        "_wtoi64" => Some(fn_addr!(msvcrt::_wtoi64)),
+        "_wcstoui64" => Some(fn_addr!(msvcrt::_wcstoui64)),
+        "wcstol" => Some(fn_addr!(msvcrt::wcstol)),
+        "wcstoul" => Some(fn_addr!(msvcrt::wcstoul)),
+        "_ltow" => Some(fn_addr!(msvcrt::_ltow)),
+        "_ultow" => Some(fn_addr!(msvcrt::_ultow)),
+        "_ui64tow" => Some(fn_addr!(msvcrt::_ui64tow)),
+
+        // wchar helpers
+        "_wcsicmp" => Some(fn_addr!(msvcrt::_wcsicmp)),
+        "_wcsnicmp" => Some(fn_addr!(msvcrt::_wcsnicmp)),
+        "_wcsupr" => Some(fn_addr!(msvcrt::_wcsupr)),
+        "wcschr" => Some(fn_addr!(msvcrt::wcschr)),
+        "wcsrchr" => Some(fn_addr!(msvcrt::wcsrchr)),
+        "wcsstr" => Some(fn_addr!(msvcrt::wcsstr)),
+        "wcspbrk" => Some(fn_addr!(msvcrt::wcspbrk)),
+        "wcsspn" => Some(fn_addr!(msvcrt::wcsspn)),
+
+        // ctype
+        "iswalpha" => Some(fn_addr!(msvcrt::iswalpha)),
+        "towupper" => Some(fn_addr!(msvcrt::towupper)),
+
+        // formatting / scanning
+        "swscanf" => Some(fn_addr!(msvcrt::swscanf)),
+        "_vsnwprintf" => Some(fn_addr!(msvcrt::_vsnwprintf)),
+
+        // FILE machinery
+        "__iob_func" => Some(fn_addr!(msvcrt::__iob_func)),
+        "_wfopen" => Some(fn_addr!(msvcrt::_wfopen)),
+        "fclose" => Some(fn_addr!(msvcrt::fclose)),
+        "fgetwc" => Some(fn_addr!(msvcrt::fgetwc)),
+
+        // C++ runtime symbols
+        "??0exception@@QEAA@AEBQEBD@Z" => Some(fn_addr!(msvcrt::exception_ctor_str)),
+        "??0exception@@QEAA@AEBQEBDH@Z" => Some(fn_addr!(msvcrt::exception_ctor_str_int)),
+        "??0exception@@QEAA@AEBV0@@Z" => Some(fn_addr!(msvcrt::exception_ctor_copy)),
+        "??1exception@@UEAA@XZ" => Some(fn_addr!(msvcrt::exception_dtor)),
+        "??1type_info@@UEAA@XZ" => Some(fn_addr!(msvcrt::type_info_dtor)),
+        "?what@exception@@UEBAPEBDXZ" => Some(fn_addr!(msvcrt::exception_what)),
+        "__CxxFrameHandler3" => Some(fn_addr!(msvcrt::__CxxFrameHandler3)),
+        "__CxxFrameHandler4" => Some(fn_addr!(msvcrt::__CxxFrameHandler4)),
+        "_CxxThrowException" => Some(fn_addr!(msvcrt::_CxxThrowException)),
+
+        // --- advapi32 ------------------------------------------------------
+        "EventRegister" => Some(fn_addr!(advapi32::EventRegister)),
+        "EventSetInformation" => Some(fn_addr!(advapi32::EventSetInformation)),
+        "EventWriteTransfer" => Some(fn_addr!(advapi32::EventWriteTransfer)),
+        "RegOpenKeyW" => Some(fn_addr!(advapi32::RegOpenKeyW)),
+        "RegCloseKey" => Some(fn_addr!(advapi32::RegCloseKey)),
+
+        // --- COM (ole) -----------------------------------------------------
+        "CoInitializeEx" => Some(fn_addr!(ole::CoInitializeEx)),
+        "CoUninitialize" => Some(fn_addr!(ole::CoUninitialize)),
+        "CoInitializeSecurity" => Some(fn_addr!(ole::CoInitializeSecurity)),
+        "CoCreateInstance" => Some(fn_addr!(ole::CoCreateInstance)),
+        "CoCreateGuid" => Some(fn_addr!(ole::CoCreateGuid)),
+        "CoTaskMemFree" => Some(fn_addr!(ole::CoTaskMemFree)),
+        "StringFromGUID2" => Some(fn_addr!(ole::StringFromGUID2)),
+
+        // --- RPCRT4 ---------------------------------------------------------
+        "UuidCreate" => Some(fn_addr!(rpcrt::UuidCreate)),
+        "UuidFromStringW" => Some(fn_addr!(rpcrt::UuidFromStringW)),
+        "UuidToStringW" => Some(fn_addr!(rpcrt::UuidToStringW)),
+        "RpcStringFreeW" => Some(fn_addr!(rpcrt::RpcStringFreeW)),
+
+        // --- version ---------------------------------------------------------
+        "GetFileVersionInfoExW" => Some(fn_addr!(version::GetFileVersionInfoExW)),
+        "GetFileVersionInfoSizeExW" => Some(fn_addr!(version::GetFileVersionInfoSizeExW)),
+        "VerQueryValueW" => Some(fn_addr!(version::VerQueryValueW)),
+
+        // --- shell32 -------------------------------------------------------
+        "ShellExecuteW" => Some(fn_addr!(shell32::ShellExecuteW)),
+        "DragAcceptFiles" => Some(fn_addr!(shell32::DragAcceptFiles)),
+
+        _ => None,
+    }
+}
+
+/// Resolve a *data* import (pointer export) to a host address holding the value.
+pub fn resolve_data(dll: &str, name: &str) -> Option<usize> {
+    match name {
+        // NOTE: these must CALL the accessors — the slot receives the
+        // data pointer they return, not the address of the accessor itself
+        // (a fn_addr! here would point the guest's store into our .text).
+        "_commode" => Some(msvcrt::_commode()),
+        "_fmode" => Some(msvcrt::_fmode()),
+        "_wcmdln" => Some(msvcrt::_wcmdln_ptr(dll)),
+        _ => None,
+    }
+}
+
+/// Bind every static import of `img`, writing each resolved host address into
+/// the mapping through `put(rva, value)`.
+///
+/// `iat_rva` from the PE crate identifies each library's slot array; slot *i*
+/// is `iat_rva + 8*i` for PE32+ (4 bytes on PE32, which phase 1 does not execute).
+pub fn bind_image(img: &Image<'_>, mut put: impl FnMut(u32, u64)) -> BindStatus {
+    let mut status = BindStatus::default();
+    for lib in img.imports() {
+        for (i, symbol) in lib.imports.iter().enumerate() {
+            let name = match symbol {
+                Symbol::Name { name, .. } => name.as_str(),
+                Symbol::Ordinal(_) => {
+                    status
+                        .missed
+                        .push((lib.dll_name.clone(), format!("ordinal in {lib:?}")));
+                    continue;
+                }
+            };
+            let addr = resolve_function(name).or_else(|| resolve_data(&lib.dll_name, name));
+            match addr {
+                Some(addr) => {
+                    status.bound += 1;
+                    let slot = lib.iat_rva + (i as u32) * 8; // PE32+ slot stride
+                    put(slot, addr as u64);
+                }
+                None => status.missed.push((lib.dll_name.clone(), name.to_string())),
+            }
+        }
+    }
+    status
+}

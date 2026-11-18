@@ -1,0 +1,2818 @@
+//! USER32 window surface for winit-style guests.
+//!
+//! Phase "make the guest survive": windows are mead-owned tokens with
+//! synthesized screen geometry. A host-backed rendering backend replaces the
+//! token model later; the guest-visible contracts (class atom, HWND, window
+//! proc messages) already match Win64 expectations.
+#![allow(clippy::needless_return)] // cfg-specific host paths return before synthetic fallbacks
+
+use std::sync::Mutex;
+
+use mead_rt as rt;
+
+#[cfg(windows)]
+#[link(name = "user32")]
+unsafe extern "system" {
+    #[link_name = "RegisterClassExW"]
+    fn host_register_class_ex_w(window_class: *const u8) -> u16;
+    #[link_name = "UnregisterClassW"]
+    fn host_unregister_class_w(class: *const u16, instance: usize) -> i32;
+    #[link_name = "CreateWindowExW"]
+    fn host_create_window_ex_w(
+        ex_style: u32,
+        class_name: *const u16,
+        window_name: *const u16,
+        style: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        parent: usize,
+        menu: usize,
+        instance: usize,
+        param: usize,
+    ) -> usize;
+    #[link_name = "DestroyWindow"]
+    fn host_destroy_window(window: usize) -> i32;
+    #[link_name = "IsWindow"]
+    fn host_is_window(window: usize) -> i32;
+    #[link_name = "IsWindowVisible"]
+    fn host_is_window_visible(window: usize) -> i32;
+    #[link_name = "ShowWindow"]
+    fn host_show_window(window: usize, command: i32) -> i32;
+    #[link_name = "SetWindowPos"]
+    fn host_set_window_pos(
+        window: usize,
+        after: usize,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        flags: u32,
+    ) -> i32;
+    #[link_name = "GetWindowRect"]
+    fn host_get_window_rect(window: usize, rect: *mut u8) -> i32;
+    #[link_name = "GetClientRect"]
+    fn host_get_client_rect(window: usize, rect: *mut u8) -> i32;
+    #[link_name = "ClientToScreen"]
+    fn host_client_to_screen(window: usize, point: *mut u8) -> i32;
+    #[link_name = "ScreenToClient"]
+    fn host_screen_to_client(window: usize, point: *mut u8) -> i32;
+    #[link_name = "GetWindowTextW"]
+    fn host_get_window_text_w(window: usize, text: *mut u16, max_count: i32) -> i32;
+    #[link_name = "GetWindowTextLengthW"]
+    fn host_get_window_text_length_w(window: usize) -> i32;
+    #[link_name = "SetWindowTextW"]
+    fn host_set_window_text_w(window: usize, text: *const u16) -> i32;
+    #[link_name = "ValidateRect"]
+    fn host_validate_rect(window: usize, rect: *const u8) -> i32;
+    #[link_name = "InvalidateRect"]
+    fn host_invalidate_rect(window: usize, rect: *const u8, erase: i32) -> i32;
+    #[link_name = "RedrawWindow"]
+    fn host_redraw_window(window: usize, rect: *const u8, region: usize, flags: u32) -> i32;
+    #[link_name = "GetPropW"]
+    fn host_get_prop_w(window: usize, key: *const u16) -> usize;
+    #[link_name = "SetPropW"]
+    fn host_set_prop_w(window: usize, key: *const u16, value: usize) -> i32;
+    #[link_name = "RemovePropW"]
+    fn host_remove_prop_w(window: usize, key: *const u16) -> usize;
+    #[link_name = "AdjustWindowRectEx"]
+    fn host_adjust_window_rect_ex(rect: *mut u8, style: u32, menu: i32, ex_style: u32) -> i32;
+    #[link_name = "GetWindowLongPtrW"]
+    fn host_get_window_long_ptr_w(window: usize, index: i32) -> isize;
+    #[link_name = "SetWindowLongPtrW"]
+    fn host_set_window_long_ptr_w(window: usize, index: i32, value: isize) -> isize;
+    #[link_name = "GetSystemMetrics"]
+    fn host_get_system_metrics(index: i32) -> i32;
+    #[link_name = "MonitorFromRect"]
+    fn host_monitor_from_rect(rect: *const u8, flags: u32) -> usize;
+    #[link_name = "MonitorFromPoint"]
+    fn host_monitor_from_point(point: u64, flags: u32) -> usize;
+    #[link_name = "MonitorFromWindow"]
+    fn host_monitor_from_window(window: usize, flags: u32) -> usize;
+    #[link_name = "GetMonitorInfoW"]
+    fn host_get_monitor_info_w(monitor: usize, info: *mut u8) -> i32;
+    #[link_name = "EnumDisplayMonitors"]
+    fn host_enum_display_monitors(
+        hdc: usize,
+        clip: *const u8,
+        callback: usize,
+        param: isize,
+    ) -> i32;
+    #[link_name = "GetDpiForWindow"]
+    fn host_get_dpi_for_window(window: usize) -> u32;
+    #[link_name = "IsProcessDPIAware"]
+    fn host_is_process_dpi_aware() -> i32;
+    #[link_name = "SetProcessDPIAware"]
+    fn host_set_process_dpi_aware() -> i32;
+    #[link_name = "GetDC"]
+    fn host_get_dc(window: usize) -> usize;
+    #[link_name = "ReleaseDC"]
+    fn host_release_dc(window: usize, hdc: usize) -> i32;
+    #[link_name = "DefWindowProcW"]
+    fn host_def_window_proc_w(window: usize, message: u32, wp: usize, lp: isize) -> isize;
+    #[link_name = "PeekMessageW"]
+    fn host_peek_message_w(msg: *mut u8, window: usize, min: u32, max: u32, remove: u32) -> i32;
+    #[link_name = "GetMessageW"]
+    fn host_get_message_w(msg: *mut u8, window: usize, min: u32, max: u32) -> i32;
+    #[link_name = "PostQuitMessage"]
+    fn host_post_quit_message(exit_code: i32);
+    #[link_name = "UpdateWindow"]
+    fn host_update_window(window: usize) -> i32;
+    #[link_name = "TranslateMessage"]
+    fn host_translate_message(msg: *const u8) -> i32;
+    #[link_name = "DispatchMessageW"]
+    fn host_dispatch_message_w(msg: *const u8) -> isize;
+    #[link_name = "GetForegroundWindow"]
+    fn host_get_foreground_window() -> usize;
+    #[link_name = "SetForegroundWindow"]
+    fn host_set_foreground_window(window: usize) -> i32;
+    #[link_name = "GetActiveWindow"]
+    fn host_get_active_window() -> usize;
+    #[link_name = "PostMessageW"]
+    fn host_post_message_w(window: usize, message: u32, wp: usize, lp: isize) -> i32;
+    #[link_name = "SendMessageW"]
+    fn host_send_message_w(window: usize, message: u32, wp: usize, lp: isize) -> isize;
+    #[link_name = "CallWindowProcW"]
+    fn host_call_window_proc_w(
+        prev: usize,
+        window: usize,
+        message: u32,
+        wp: usize,
+        lp: isize,
+    ) -> isize;
+    #[link_name = "MessageBoxW"]
+    fn host_message_box_w(parent: usize, text: *const u16, caption: *const u16, kind: u32) -> i32;
+    #[link_name = "SetCapture"]
+    fn host_set_capture(window: usize) -> usize;
+    #[link_name = "ReleaseCapture"]
+    fn host_release_capture() -> i32;
+    #[link_name = "TrackMouseEvent"]
+    fn host_track_mouse_event(event: *mut u8) -> i32;
+    #[link_name = "GetCursorPos"]
+    fn host_get_cursor_pos(point: *mut u8) -> i32;
+    #[link_name = "SetCursorPos"]
+    fn host_set_cursor_pos(x: i32, y: i32) -> i32;
+    #[link_name = "GetClipCursor"]
+    fn host_get_clip_cursor(rect: *mut u8) -> i32;
+    #[link_name = "ClipCursor"]
+    fn host_clip_cursor(rect: *const u8) -> i32;
+    #[link_name = "ShowCursor"]
+    fn host_show_cursor(show: i32) -> i32;
+    #[link_name = "SetCursor"]
+    fn host_set_cursor(cursor: usize) -> usize;
+    #[link_name = "GetKeyState"]
+    fn host_get_key_state(key: i32) -> i16;
+    #[link_name = "GetAsyncKeyState"]
+    fn host_get_async_key_state(key: i32) -> i16;
+    #[link_name = "GetKeyboardState"]
+    fn host_get_keyboard_state(state: *mut u8) -> i32;
+    #[link_name = "GetKeyboardLayout"]
+    fn host_get_keyboard_layout(thread_id: u32) -> usize;
+    #[link_name = "MapVirtualKeyW"]
+    fn host_map_virtual_key_w(code: u32, map_type: u32) -> u32;
+    #[link_name = "MapVirtualKeyExW"]
+    fn host_map_virtual_key_ex_w(code: u32, map_type: u32, layout: usize) -> u32;
+    #[link_name = "ToUnicodeEx"]
+    fn host_to_unicode_ex(
+        virtual_key: u32,
+        scan_code: u32,
+        key_state: *const u8,
+        buffer: *mut u16,
+        buffer_size: i32,
+        flags: u32,
+        layout: usize,
+    ) -> i32;
+    #[link_name = "LoadCursorW"]
+    fn host_load_cursor_w(instance: usize, name: *const u16) -> usize;
+    #[link_name = "LoadIconW"]
+    fn host_load_icon_w(instance: usize, name: *const u16) -> usize;
+    #[link_name = "DestroyIcon"]
+    fn host_destroy_icon(icon: usize) -> i32;
+    #[link_name = "BeginPaint"]
+    fn host_begin_paint(window: usize, paint: *mut u8) -> usize;
+    #[link_name = "EndPaint"]
+    fn host_end_paint(window: usize, paint: *const u8) -> i32;
+    #[link_name = "FillRect"]
+    fn host_fill_rect(hdc: usize, rect: *const u8, brush: usize) -> i32;
+    #[link_name = "FrameRect"]
+    fn host_frame_rect(hdc: usize, rect: *const u8, brush: usize) -> i32;
+    #[link_name = "DrawTextW"]
+    fn host_draw_text_w(
+        hdc: usize,
+        text: *const u16,
+        count: i32,
+        rect: *mut u8,
+        format: u32,
+    ) -> i32;
+    #[link_name = "GetSysColorBrush"]
+    fn host_get_sys_color_brush(index: i32) -> usize;
+    #[link_name = "GetDlgItem"]
+    fn host_get_dlg_item(dialog: usize, item_id: i32) -> usize;
+    #[link_name = "SetDlgItemTextW"]
+    fn host_set_dlg_item_text_w(dialog: usize, item_id: i32, text: *const u16) -> i32;
+    #[link_name = "GetDlgItemTextW"]
+    fn host_get_dlg_item_text_w(dialog: usize, item_id: i32, text: *mut u16, max_count: i32)
+        -> u32;
+    #[link_name = "SendDlgItemMessageW"]
+    fn host_send_dlg_item_message_w(
+        dialog: usize,
+        item_id: i32,
+        message: u32,
+        wp: usize,
+        lp: isize,
+    ) -> isize;
+    #[link_name = "GetDlgCtrlID"]
+    fn host_get_dlg_ctrl_id(window: usize) -> i32;
+    #[link_name = "EnableWindow"]
+    fn host_enable_window(window: usize, enable: i32) -> i32;
+    #[link_name = "IsWindowEnabled"]
+    fn host_is_window_enabled(window: usize) -> i32;
+    #[link_name = "SetFocus"]
+    fn host_set_focus(window: usize) -> usize;
+    #[link_name = "GetFocus"]
+    fn host_get_focus() -> usize;
+    #[link_name = "CreateMenu"]
+    fn host_create_menu() -> usize;
+    #[link_name = "CreatePopupMenu"]
+    fn host_create_popup_menu() -> usize;
+    #[link_name = "DestroyMenu"]
+    fn host_destroy_menu(menu: usize) -> i32;
+    #[link_name = "AppendMenuW"]
+    fn host_append_menu_w(menu: usize, flags: u32, new_item_id: usize, new_item: *const u16)
+        -> i32;
+    #[link_name = "InsertMenuW"]
+    fn host_insert_menu_w(
+        menu: usize,
+        position: u32,
+        flags: u32,
+        new_item_id: usize,
+        new_item: *const u16,
+    ) -> i32;
+    #[link_name = "SetMenu"]
+    fn host_set_menu(window: usize, menu: usize) -> i32;
+    #[link_name = "GetMenu"]
+    fn host_get_menu(window: usize) -> usize;
+    #[link_name = "GetSubMenu"]
+    fn host_get_sub_menu(menu: usize, pos: i32) -> usize;
+    #[link_name = "GetSystemMenu"]
+    fn host_get_system_menu(window: usize, revert: i32) -> usize;
+    #[link_name = "DrawMenuBar"]
+    fn host_draw_menu_bar(window: usize) -> i32;
+    #[link_name = "CheckMenuItem"]
+    fn host_check_menu_item(menu: usize, item_id: u32, check: u32) -> u32;
+    #[link_name = "EnableMenuItem"]
+    fn host_enable_menu_item(menu: usize, item_id: u32, enable: u32) -> i32;
+    #[link_name = "TrackPopupMenu"]
+    fn host_track_popup_menu(
+        menu: usize,
+        flags: u32,
+        x: i32,
+        y: i32,
+        reserved: i32,
+        window: usize,
+        rect: *const u8,
+    ) -> i32;
+    #[link_name = "SetTimer"]
+    fn host_set_timer(window: usize, event_id: usize, elapse: u32, timer_func: usize) -> usize;
+    #[link_name = "KillTimer"]
+    fn host_kill_timer(window: usize, event_id: usize) -> i32;
+    #[link_name = "OpenClipboard"]
+    fn host_open_clipboard(new_owner: usize) -> i32;
+    #[link_name = "CloseClipboard"]
+    fn host_close_clipboard() -> i32;
+    #[link_name = "EmptyClipboard"]
+    fn host_empty_clipboard() -> i32;
+    #[link_name = "IsClipboardFormatAvailable"]
+    fn host_is_clipboard_format_available(format: u32) -> i32;
+    #[link_name = "SetClipboardData"]
+    fn host_set_clipboard_data(format: u32, mem: usize) -> usize;
+    #[link_name = "GetClipboardData"]
+    fn host_get_clipboard_data(format: u32) -> usize;
+    #[link_name = "RegisterClipboardFormatW"]
+    fn host_register_clipboard_format_w(format: *const u16) -> u32;
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    #[link_name = "GlobalAlloc"]
+    fn host_global_alloc(flags: u32, bytes: usize) -> usize;
+    #[link_name = "GlobalLock"]
+    fn host_global_lock(mem: usize) -> *mut u8;
+    #[link_name = "GlobalUnlock"]
+    fn host_global_unlock(mem: usize) -> i32;
+    #[link_name = "GlobalSize"]
+    fn host_global_size(mem: usize) -> usize;
+}
+
+#[cfg(windows)]
+#[link(name = "gdi32")]
+unsafe extern "system" {
+    #[link_name = "GetDeviceCaps"]
+    fn host_get_device_caps(hdc: usize, index: i32) -> i32;
+    #[link_name = "DeleteObject"]
+    fn host_delete_object(object: usize) -> i32;
+    #[link_name = "CreateRectRgn"]
+    fn host_create_rect_rgn(left: i32, top: i32, right: i32, bottom: i32) -> usize;
+    #[link_name = "InvalidateRgn"]
+    fn host_invalidate_rgn(window: usize, region: usize, erase: i32) -> i32;
+    #[link_name = "CreateSolidBrush"]
+    fn host_create_solid_brush(color: u32) -> usize;
+    #[link_name = "GetStockObject"]
+    fn host_get_stock_object(index: i32) -> usize;
+    #[link_name = "SelectObject"]
+    fn host_select_object(hdc: usize, object: usize) -> usize;
+    #[link_name = "SetBkMode"]
+    fn host_set_bk_mode(hdc: usize, mode: i32) -> i32;
+    #[link_name = "SetTextColor"]
+    fn host_set_text_color(hdc: usize, color: u32) -> u32;
+    #[link_name = "SetBkColor"]
+    fn host_set_bk_color(hdc: usize, color: u32) -> u32;
+    #[link_name = "TextOutW"]
+    fn host_text_out_w(hdc: usize, x: i32, y: i32, text: *const u16, count: i32) -> i32;
+    #[link_name = "ExtTextOutW"]
+    fn host_ext_text_out_w(
+        hdc: usize,
+        x: i32,
+        y: i32,
+        options: u32,
+        rect: *const u8,
+        text: *const u16,
+        count: u32,
+        dx: *const i32,
+    ) -> i32;
+    #[link_name = "Rectangle"]
+    fn host_rectangle(hdc: usize, left: i32, top: i32, right: i32, bottom: i32) -> i32;
+    #[link_name = "CreateFontW"]
+    fn host_create_font_w(
+        height: i32,
+        width: i32,
+        escapement: i32,
+        orientation: i32,
+        weight: i32,
+        italic: u32,
+        underline: u32,
+        strikeout: u32,
+        charset: u32,
+        out_precision: u32,
+        clip_precision: u32,
+        quality: u32,
+        pitch_and_family: u32,
+        face_name: *const u16,
+    ) -> usize;
+}
+
+#[cfg(windows)]
+#[inline]
+fn refresh_guest_tls_after_host_call() {
+    crate::kernel32::refresh_guest_static_tls_after_host_call();
+}
+
+/// Guest class atom for the most recently registered class.
+static NEXT_CLASS_ATOM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0xC000);
+
+/// Guest window handle for the most recently created window (Linux token).
+#[cfg(not(windows))]
+static NEXT_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0x1002_0000);
+
+/// Guest device-context handle for `GetDC` (Linux token).
+#[cfg(not(windows))]
+static NEXT_HDC: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0x1003_0000);
+
+/// Host-independent synthesized monitor geometry.
+pub const SCREEN_WIDTH: i32 = 1920;
+pub const SCREEN_HEIGHT: i32 = 1080;
+
+/// `WM_NCCREATE`
+#[cfg(not(windows))]
+const WM_NCCREATE: u32 = 0x0081;
+/// `WM_NCCALCSIZE`
+#[cfg(not(windows))]
+const WM_NCCALCSIZE: u32 = 0x0083;
+/// `WM_CREATE`
+#[cfg(not(windows))]
+const WM_CREATE: u32 = 0x0001;
+
+/// A registered window class: enough state to dispatch creation messages.
+#[derive(Clone)]
+struct WindowClass {
+    atom: u32,
+    name: String,
+    #[allow(dead_code)]
+    style: u32,
+    #[cfg_attr(windows, allow(dead_code))]
+    window_proc: usize,
+}
+
+/// Registered classes, keyed by atom.
+static CLASSES: Mutex<Vec<WindowClass>> = Mutex::new(Vec::new());
+
+/// Guest WndProcs registered with native Windows classes. A host thunk lets
+/// mead refresh PE static TLS before Windows calls back into mapped guest code.
+#[cfg(windows)]
+static GUEST_WINDOW_PROCS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+#[cfg(windows)]
+thread_local! {
+    static PENDING_GUEST_WINDOW_PROC: std::cell::Cell<usize> = const {
+        std::cell::Cell::new(0)
+    };
+}
+
+#[cfg(windows)]
+unsafe extern "win64" fn guest_window_proc_proxy(
+    window: usize,
+    message: u32,
+    wp: usize,
+    lp: isize,
+) -> isize {
+    refresh_guest_tls_after_host_call();
+    let guest_proc = GUEST_WINDOW_PROCS
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|(hwnd, proc)| (*hwnd == window).then_some(*proc))
+        .or_else(|| {
+            PENDING_GUEST_WINDOW_PROC.with(|pending| {
+                let proc = pending.get();
+                (proc != 0).then_some(proc)
+            })
+        })
+        .unwrap_or(0);
+    if guest_proc == 0 {
+        let result = unsafe { host_def_window_proc_w(window, message, wp, lp) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    {
+        let mut procedures = GUEST_WINDOW_PROCS.lock().unwrap();
+        if !procedures.iter().any(|(hwnd, _)| *hwnd == window) {
+            procedures.push((window, guest_proc));
+        }
+    }
+    if std::env::var_os("MEAD_TRACE_INPUT").is_some()
+        && ((0x0200..=0x020E).contains(&message) || (0x0100..=0x0109).contains(&message))
+    {
+        rt::log(format_args!(
+            "GuestWndProc(hwnd=0x{window:X}, msg=0x{message:X}, wp=0x{wp:X}, lp=0x{lp:X})"
+        ));
+    }
+    let wnd_proc: unsafe extern "win64" fn(usize, u32, usize, isize) -> isize =
+        unsafe { std::mem::transmute(guest_proc) };
+    let result = unsafe { wnd_proc(window, message, wp, lp) };
+    if message == 0x0082
+    /* WM_NCDESTROY */
+    {
+        GUEST_WINDOW_PROCS
+            .lock()
+            .unwrap()
+            .retain(|(hwnd, _)| *hwnd != window);
+    }
+    refresh_guest_tls_after_host_call();
+    result
+}
+
+/// `UnregisterClassW` — always succeeds for a phase-1 runtime.
+pub extern "win64" fn UnregisterClassW(_class: usize, _instance: usize) -> i32 {
+    #[cfg(windows)]
+    return unsafe { host_unregister_class_w(_class as *const u16, _instance) };
+    #[allow(unreachable_code)]
+    1
+}
+
+/// A live window: handle plus the class that created it.
+#[cfg(not(windows))]
+struct Window {
+    hwnd: usize,
+    #[allow(dead_code)] // used when message routing lands
+    class: u32,
+}
+
+/// Live windows, keyed by handle.
+#[cfg(not(windows))]
+static WINDOWS: Mutex<Vec<Window>> = Mutex::new(Vec::new());
+
+/// Call a guest function with the Win64 ABI from host code.
+///
+/// Guest callees preserve `RBX`, `RBP`, `RSI`, `RDI`, `R12`-`R15` and
+/// `XMM6`-`XMM15`, so host values in those registers survive the call.
+/// Caller-saved `XMM0`-`XMM5` are declared clobbered.
+#[cfg(not(windows))]
+#[allow(clippy::too_many_arguments)]
+unsafe fn call_guest_win64(callback: usize, a0: usize, a1: usize, a2: usize, a3: usize) -> usize {
+    use std::arch::asm;
+    let result: usize;
+    unsafe {
+        asm!(
+            "call {callback}",
+            callback = in(reg) callback,
+            in("rcx") a0,
+            in("rdx") a1,
+            in("r8") a2,
+            in("r9") a3,
+            lateout("rax") result,
+            lateout("r10") _,
+            lateout("r11") _,
+            lateout("xmm0") _,
+            lateout("xmm1") _,
+            lateout("xmm2") _,
+            lateout("xmm3") _,
+            lateout("xmm4") _,
+            lateout("xmm5") _,
+        );
+    }
+    result
+}
+
+/// `RegisterClassExW` — record the class and assign a stable atom.
+///
+/// Return zero means failure and the guest would abort, so every
+/// registration yields a fresh atom in the registered region (0xC000+).
+///
+/// `WNDCLASSEXW` on x64 (MSVC alignment): `0x00` cbSize, `0x04` style,
+/// `0x08` wndproc, `0x10` class extra, `0x14` window extra, `0x18` instance,
+/// `0x20` icon, `0x28` cursor, `0x30` background, `0x38` menu name,
+/// `0x40` class name, `0x48` small icon.
+pub unsafe extern "win64" fn RegisterClassExW(wnd_class: *const u8) -> u16 {
+    #[cfg(not(windows))]
+    let synthetic_atom = NEXT_CLASS_ATOM.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    #[cfg(windows)]
+    let synthetic_atom = NEXT_CLASS_ATOM.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let (name, style, window_proc) = if wnd_class.is_null() {
+        (String::new(), 0u32, 0usize)
+    } else {
+        let class_bytes = wnd_class;
+        let style = unsafe { class_bytes.add(0x04).cast::<u32>().read() };
+        let window_proc = unsafe { class_bytes.add(0x08).cast::<usize>().read() };
+        let name_ptr = unsafe { class_bytes.add(0x40).cast::<usize>().read() };
+        let name = if name_ptr >= 0x1_0000 {
+            unsafe { rt::wide_to_string(name_ptr as *const u16) }.unwrap_or_default()
+        } else {
+            // MAKEINTATOM: the low word is the atom itself.
+            format!("#{}", name_ptr & 0xFFFF)
+        };
+        (name, style, window_proc)
+    };
+    #[cfg(windows)]
+    let atom = if wnd_class.is_null() {
+        synthetic_atom
+    } else {
+        let mut host_class = [0u8; 0x58];
+        unsafe {
+            std::ptr::copy_nonoverlapping(wnd_class, host_class.as_mut_ptr(), 0x50);
+            if window_proc != 0 {
+                host_class
+                    .as_mut_ptr()
+                    .add(0x08)
+                    .cast::<usize>()
+                    .write(guest_window_proc_proxy as *const () as usize);
+            }
+        }
+        let host_atom = unsafe { host_register_class_ex_w(host_class.as_ptr()) };
+        refresh_guest_tls_after_host_call();
+        if host_atom != 0 {
+            host_atom as u32
+        } else {
+            // The class may already be registered by a previous event loop;
+            // CreateWindowExW resolves it by the stored class name as usual.
+            rt::log(format_args!(
+                "host RegisterClassExW({name:?}) failed; retain mead atom"
+            ));
+            synthetic_atom
+        }
+    };
+    #[cfg(not(windows))]
+    let atom = synthetic_atom;
+    if let Ok(mut classes) = CLASSES.lock() {
+        classes.push(WindowClass {
+            atom,
+            name: name.clone(),
+            style,
+            window_proc,
+        });
+    }
+    rt::log(format_args!(
+        "RegisterClassExW(name={name:?}, style=0x{style:X}, wndproc=0x{window_proc:X}) -> atom 0x{atom:X}"
+    ));
+    atom as u16
+}
+
+/// Resolve a class by atom id or by (wide) name pointer.
+unsafe fn find_class(id_or_name: *const u16) -> Option<WindowClass> {
+    let raw = id_or_name as usize;
+    let classes = CLASSES.lock().ok()?;
+    if raw < 0x1_0000 {
+        let atom = (raw & 0xFFFF) as u32;
+        return classes.iter().find(|class| class.atom == atom).cloned();
+    }
+    let name = unsafe { rt::wide_to_string(id_or_name) }.unwrap_or_default();
+    if let Some(found) = classes
+        .iter()
+        .find(|class| class.name.eq_ignore_ascii_case(&name))
+        .cloned()
+    {
+        return Some(found);
+    }
+    drop(classes);
+
+    // Built-in Win32 system control classes (`BUTTON`, `STATIC`, `EDIT`, etc.)
+    // are pre-registered by USER32 and use native control WndProcs (`window_proc = 0`).
+    let builtin_atom = match name.to_ascii_uppercase().as_str() {
+        "BUTTON" => Some(0x8080),
+        "EDIT" => Some(0x8081),
+        "STATIC" => Some(0x8082),
+        "LISTBOX" => Some(0x8083),
+        "SCROLLBAR" => Some(0x8084),
+        "COMBOBOX" => Some(0x8085),
+        "MDICLIENT" => Some(0x8086),
+        _ => None,
+    };
+    builtin_atom.map(|atom| WindowClass {
+        atom,
+        name,
+        style: 0,
+        window_proc: 0,
+    })
+}
+
+/// `CreateWindowExW` — create a token window and run the creation sequence.
+///
+/// Real window creation dispatches `WM_NCCREATE`, `WM_NCCALCSIZE` and
+/// `WM_CREATE` to the class's window proc with a `CREATESTRUCTW` whose
+/// `lpCreateParams` is the caller's parameter. winit's `Window` state is
+/// filled in exactly there; skipping the dispatch leaves `initdata.window`
+/// `None` and the guest unwraps into a panic.
+///
+/// `CREATESTRUCTW` on x64: `0x00` lpCreateParams, `0x08` instance,
+/// `0x10` menu, `0x18` parent, `0x20` cy, `0x24` cx, `0x28` y, `0x2C` x,
+/// `0x30` style, `0x38` name, `0x40` class, `0x48` ex style.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "win64" fn CreateWindowExW(
+    ex_style: u32,
+    class_name: *const u16,
+    window_name: *const u16,
+    style: u32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    parent: usize,
+    menu: usize,
+    instance: usize,
+    param: usize,
+) -> usize {
+    let class = unsafe { find_class(class_name) };
+    let Some(class) = class else {
+        rt::log(format_args!(
+            "CreateWindowExW(class 0x{:X}) -> 0 (unregistered class)",
+            class_name as usize
+        ));
+        rt::set_guest_last_error(1407); // ERROR_CANNOT_FIND_WND_CLASS
+        return 0;
+    };
+    let title = unsafe { rt::wide_to_string(window_name) }.unwrap_or_default();
+    #[cfg(windows)]
+    let window = PENDING_GUEST_WINDOW_PROC.with(|pending| {
+        let previous = pending.replace(class.window_proc);
+        let window = unsafe {
+            host_create_window_ex_w(
+                ex_style,
+                class_name,
+                window_name,
+                style,
+                x,
+                y,
+                width,
+                height,
+                parent,
+                menu,
+                instance,
+                param,
+            )
+        };
+        pending.set(previous);
+        window
+    });
+    #[cfg(windows)]
+    if class.window_proc != 0 {
+        let mut procedures = GUEST_WINDOW_PROCS.lock().unwrap();
+        if let Some(entry) = procedures.iter_mut().find(|(hwnd, _)| *hwnd == window) {
+            entry.1 = class.window_proc;
+        } else {
+            procedures.push((window, class.window_proc));
+        }
+    }
+    #[cfg(windows)]
+    refresh_guest_tls_after_host_call();
+    #[cfg(not(windows))]
+    let window = NEXT_HWND.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if window == 0 {
+        rt::log(format_args!(
+            "host CreateWindowExW({:?}) failed",
+            class.name
+        ));
+        return 0;
+    }
+
+    #[cfg(windows)]
+    if std::env::var_os("MEAD_TRACE_WINDOW").is_some() && !title.is_empty() {
+        let mut rect = [0i32; 4];
+        let result = unsafe { host_get_client_rect(window, rect.as_mut_ptr().cast()) };
+        rt::log(format_args!(
+            "host client rect after CreateWindowExW({title:?}): result={result}, {}x{}",
+            rect[2] - rect[0],
+            rect[3] - rect[1]
+        ));
+    }
+
+    // CREATESTRUCTW in host memory (the guest only reads it).
+    #[cfg(not(windows))]
+    #[repr(C)]
+    struct CreateStruct {
+        create_params: usize,
+        instance: usize,
+        menu: usize,
+        parent: usize,
+        height: i32,
+        width: i32,
+        y: i32,
+        x: i32,
+        style: u32,
+        _padding: u32,
+        name_ptr: usize,
+        class_ptr: usize,
+        ex_style: u32,
+        _padding2: u32,
+    }
+    #[cfg(not(windows))]
+    let mut create_struct = CreateStruct {
+        create_params: param,
+        instance,
+        menu,
+        parent,
+        height,
+        width,
+        y,
+        x,
+        style,
+        _padding: 0,
+        name_ptr: window_name as usize,
+        class_ptr: class_name as usize,
+        ex_style,
+        _padding2: 0,
+    };
+    #[cfg(not(windows))]
+    let create_struct = &mut create_struct as *mut CreateStruct as usize;
+
+    #[cfg(not(windows))]
+    if class.window_proc != 0 {
+        let _ = unsafe {
+            call_guest_win64(
+                class.window_proc,
+                window,
+                WM_NCCREATE as usize,
+                0,
+                create_struct,
+            )
+        };
+        let _ = unsafe {
+            call_guest_win64(
+                class.window_proc,
+                window,
+                WM_NCCALCSIZE as usize,
+                0,
+                create_struct,
+            )
+        };
+        let _ = unsafe {
+            call_guest_win64(
+                class.window_proc,
+                window,
+                WM_CREATE as usize,
+                0,
+                create_struct,
+            )
+        };
+    }
+
+    #[cfg(not(windows))]
+    if let Ok(mut windows) = WINDOWS.lock() {
+        windows.push(Window {
+            hwnd: window,
+            class: class.atom,
+        });
+    }
+
+    // Top-level windows get a real host window so GPU backends can present.
+    // The winit event-target class creates a message-only window (0x0 size);
+    // those have no host representation.
+    #[cfg(target_os = "linux")]
+    if class.name != "Winit Thread Event Target" {
+        let title_for_host: &str = if title.is_empty() {
+            "mead guest"
+        } else {
+            &title
+        };
+        let host_w = if width == i32::MIN {
+            1024
+        } else {
+            width.max(1)
+        };
+        let host_h = if height == i32::MIN {
+            768
+        } else {
+            height.max(1)
+        };
+        if let Some(host_window) =
+            mead_host::linux_x11::create_window(title_for_host, host_w as u32, host_h as u32)
+        {
+            mead_host::linux_x11::register_guest_window(window, host_window);
+            rt::log(format_args!(
+                "  host window xid 0x{:X} ({}x{})",
+                host_window.xid, host_w, host_h
+            ));
+        }
+    }
+
+    rt::log(format_args!(
+        "CreateWindowExW(class={:?}, title={title:?}, style=0x{style:X}, ex=0x{ex_style:X}, {width}x{height} @ ({x},{y})) -> hwnd 0x{window:X}",
+        class.name
+    ));
+    window
+}
+
+/// `DestroyWindow` — the token simply goes away.
+pub extern "win64" fn DestroyWindow(window: usize) -> i32 {
+    #[cfg(not(windows))]
+    if let Ok(mut windows) = WINDOWS.lock() {
+        windows.retain(|entry| entry.hwnd != window);
+    }
+    #[cfg(target_os = "linux")]
+    mead_host::linux_x11::unregister_guest_window(window);
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_destroy_window(window) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[allow(unreachable_code)]
+    1
+}
+
+/// `IsWindow` — every token is a window.
+pub extern "win64" fn IsWindow(window: usize) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_is_window(window) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[allow(unreachable_code)]
+    if window >= 0x1002_0000 {
+        1
+    } else {
+        0
+    }
+}
+
+/// `IsWindowVisible` — query the real window state on Windows hosts.
+pub extern "win64" fn IsWindowVisible(window: usize) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_is_window_visible(window) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[cfg(not(windows))]
+    {
+        IsWindow(window)
+    }
+}
+
+/// `ShowWindow` — the guest observes success.
+pub extern "win64" fn ShowWindow(_window: usize, _command: i32) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_show_window(_window, _command) };
+        refresh_guest_tls_after_host_call();
+        if std::env::var_os("MEAD_TRACE_WINDOW").is_some() {
+            rt::log(format_args!(
+                "ShowWindow(hwnd=0x{_window:X}, command={_command}) -> {result}"
+            ));
+        }
+        return result;
+    }
+    #[allow(unreachable_code)]
+    1
+}
+
+/// `SetWindowPos` — rearranging a token succeeds.
+pub extern "win64" fn SetWindowPos(
+    _window: usize,
+    _after: usize,
+    _x: i32,
+    _y: i32,
+    _width: i32,
+    _height: i32,
+    _flags: u32,
+) -> i32 {
+    #[cfg(windows)]
+    {
+        let result =
+            unsafe { host_set_window_pos(_window, _after, _x, _y, _width, _height, _flags) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[allow(unreachable_code)]
+    1
+}
+
+/// `GetWindowRect` — keep the guest's requested geometry.
+pub unsafe extern "win64" fn GetWindowRect(_window: usize, rect: *mut u8) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_get_window_rect(_window, rect) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[allow(unreachable_code)]
+    fill_rect(rect, 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT);
+    1
+}
+
+/// `GetClientRect` — the client area equals the synthetic window.
+pub unsafe extern "win64" fn GetClientRect(_window: usize, rect: *mut u8) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_get_client_rect(_window, rect) };
+        refresh_guest_tls_after_host_call();
+        if result != 0 && !rect.is_null() && std::env::var_os("MEAD_TRACE_WINDOW").is_some() {
+            let fields = rect.cast::<i32>();
+            let left = unsafe { fields.read() };
+            let top = unsafe { fields.add(1).read() };
+            let right = unsafe { fields.add(2).read() };
+            let bottom = unsafe { fields.add(3).read() };
+            rt::log(format_args!(
+                "GetClientRect(hwnd=0x{_window:X}) -> {}x{}",
+                right - left,
+                bottom - top
+            ));
+        }
+        return result;
+    }
+    #[allow(unreachable_code)]
+    fill_rect(rect, 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT);
+    1
+}
+
+/// `GetWindowTextW` — return the actual native window title on Windows.
+pub unsafe extern "win64" fn GetWindowTextW(window: usize, text: *mut u16, max_count: i32) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_get_window_text_w(window, text, max_count) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        if !text.is_null() && max_count > 0 {
+            unsafe { text.write(0) };
+        }
+        0
+    }
+}
+
+/// `GetWindowTextLengthW` — return the native title length on Windows.
+pub extern "win64" fn GetWindowTextLengthW(window: usize) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_get_window_text_length_w(window) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        0
+    }
+}
+
+/// `SetWindowTextW` — set the native window title on Windows.
+pub unsafe extern "win64" fn SetWindowTextW(window: usize, text: *const u16) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_set_window_text_w(window, text) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, text);
+        1
+    }
+}
+
+/// Fill a Win32 `RECT`: left, top, right, bottom.
+///
+/// # Safety
+/// `rect` must point to 16 writable bytes.
+unsafe fn fill_rect(rect: *mut u8, left: i32, top: i32, right: i32, bottom: i32) {
+    if rect.is_null() {
+        return;
+    }
+    let fields = rect.cast::<i32>();
+    fields.write(left);
+    fields.add(1).write(top);
+    fields.add(2).write(right);
+    fields.add(3).write(bottom);
+}
+
+/// `AdjustWindowRectEx` — apply nominal frame sizes so the guest gets a sane
+/// client rectangle.
+pub unsafe extern "win64" fn AdjustWindowRectEx(
+    rect: *mut u8,
+    _style: u32,
+    _menu: i32,
+    _ex_style: u32,
+) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_adjust_window_rect_ex(rect, _style, _menu, _ex_style) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[allow(unreachable_code)]
+    if rect.is_null() {
+        return 0;
+    }
+    let fields = rect.cast::<i32>();
+    let left = fields.read();
+    let right = fields.add(2).read();
+    let top = fields.add(1).read();
+    let bottom = fields.add(3).read();
+    fields.write(left - 8);
+    fields.add(1).write(top - 32);
+    fields.add(2).write(right + 8);
+    fields.add(3).write(bottom + 8);
+    1
+}
+
+/// `GetWindowLongPtrW`/`SetWindowLongPtrW` — no per-window state yet.
+pub extern "win64" fn GetWindowLongPtrW(_window: usize, _index: i32) -> isize {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_get_window_long_ptr_w(_window, _index) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[allow(unreachable_code)]
+    0
+}
+
+pub extern "win64" fn SetWindowLongPtrW(_window: usize, _index: i32, _value: isize) -> isize {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_set_window_long_ptr_w(_window, _index, _value) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[allow(unreachable_code)]
+    0
+}
+
+/// `GetSystemMetrics` — the synthesized screen geometry.
+pub extern "win64" fn GetSystemMetrics(index: i32) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_get_system_metrics(index) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[allow(unreachable_code)]
+    match index {
+        0 => SCREEN_WIDTH,   // SM_CXSCREEN
+        1 => SCREEN_HEIGHT,  // SM_CYSCREEN
+        32 => SCREEN_WIDTH,  // SM_CXMAXIMIZED
+        33 => SCREEN_HEIGHT, // SM_CYMAXIMIZED
+        36 => SCREEN_WIDTH,  // SM_CXVIRTUALSCREEN
+        37 => SCREEN_HEIGHT, // SM_CYVIRTUALSCREEN
+        76 => 0,             // SM_XVIRTUALSCREEN
+        77 => 0,             // SM_YVIRTUALSCREEN
+        _ => 0,
+    }
+}
+
+/// `MonitorFromRect`/`MonitorFromPoint`/`MonitorFromWindow` — the one
+/// synthesized monitor.
+pub unsafe extern "win64" fn MonitorFromRect(_rect: *const u8, _flags: u32) -> usize {
+    #[cfg(windows)]
+    {
+        let monitor = unsafe { host_monitor_from_rect(_rect, _flags) };
+        refresh_guest_tls_after_host_call();
+        return monitor;
+    }
+    #[allow(unreachable_code)]
+    0x1004_0000
+}
+
+pub extern "win64" fn MonitorFromPoint(_point: u64, _flags: u32) -> usize {
+    #[cfg(windows)]
+    {
+        let monitor = unsafe { host_monitor_from_point(_point, _flags) };
+        refresh_guest_tls_after_host_call();
+        return monitor;
+    }
+    #[allow(unreachable_code)]
+    0x1004_0000
+}
+
+pub extern "win64" fn MonitorFromWindow(_window: usize, _flags: u32) -> usize {
+    #[cfg(windows)]
+    {
+        let monitor = unsafe { host_monitor_from_window(_window, _flags) };
+        refresh_guest_tls_after_host_call();
+        return monitor;
+    }
+    #[allow(unreachable_code)]
+    0x1004_0000
+}
+
+/// `GetMonitorInfoW` — describe the synthesized monitor.
+///
+/// `MONITORINFO` is 0x28 bytes (cbSize, rcMonitor, rcWork, dwFlags);
+/// `MONITORINFOEXW` extends it with `szDevice` (32 UTF-16 units at 0x28) and
+/// `dwFlags` — winit reads the device name right after the status check.
+pub unsafe extern "win64" fn GetMonitorInfoW(monitor: usize, info: *mut u8) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_get_monitor_info_w(monitor, info) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[allow(unreachable_code)]
+    if monitor != 0x1004_0000 || info.is_null() {
+        return 0;
+    }
+    let size = info.cast::<u32>().read();
+    if size < 40 {
+        return 0;
+    }
+    fill_rect(info.add(4), 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT);
+    fill_rect(info.add(20), 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT);
+    if size >= 0x6C {
+        const DEVICE_NAME: &str = "\\\\.\\DISPLAY1";
+        let units: Vec<u16> = DEVICE_NAME.encode_utf16().collect();
+        let device = info.add(0x28) as *mut u16;
+        for (index, unit) in units.iter().enumerate() {
+            device.add(index).write(*unit);
+        }
+        device.add(units.len()).write(0);
+    }
+    1
+}
+
+/// `EnumDisplayMonitors` — invoke the callback once for the one monitor.
+///
+/// The API's own return value is `TRUE` when enumeration ran; a `FALSE`
+/// from the callback only means "stop early" and is not an error. Returning
+/// the callback's value instead made winit unwrap an
+/// `Err(Os { code: 0 })` in `monitor.rs`.
+pub unsafe extern "win64" fn EnumDisplayMonitors(
+    _hdc: usize,
+    _clip: *const u8,
+    callback: usize,
+    param: usize,
+) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_enum_display_monitors(_hdc, _clip, callback, param as isize) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[cfg(not(windows))]
+    {
+        use std::arch::asm;
+        if callback == 0 {
+            return 0;
+        }
+        // Win64: callback(hmonitor, hdc, clip_rect_ptr, param) -> i32.
+        let monitor: usize = 0x1004_0000;
+        let _result: i32;
+        unsafe {
+            asm!(
+                "call {callback}",
+                callback = in(reg) callback,
+                in("rcx") monitor,
+                in("rdx") 0usize,
+                in("r8") std::ptr::null::<u8>(),
+                in("r9") param,
+                lateout("rax") _result,
+                // clobbered by Win64 ABI
+                lateout("r10") _,
+                lateout("r11") _,
+            );
+        }
+        1
+    }
+}
+
+/// `GetDpiForWindow` — the synthesized DPI.
+pub extern "win64" fn GetDpiForWindow(_window: usize) -> u32 {
+    #[cfg(windows)]
+    {
+        let dpi = unsafe { host_get_dpi_for_window(_window) };
+        refresh_guest_tls_after_host_call();
+        return dpi;
+    }
+    #[allow(unreachable_code)]
+    96
+}
+
+/// `IsProcessDPIAware` — yes, always.
+pub extern "win64" fn IsProcessDPIAware() -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_is_process_dpi_aware() };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[allow(unreachable_code)]
+    1
+}
+
+/// `SetProcessDPIAware` — accepted.
+pub extern "win64" fn SetProcessDPIAware() -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_set_process_dpi_aware() };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[allow(unreachable_code)]
+    1
+}
+
+/// `GetDC` — a synthetic device context.
+pub extern "win64" fn GetDC(_window: usize) -> usize {
+    #[cfg(windows)]
+    {
+        let dc = unsafe { host_get_dc(_window) };
+        refresh_guest_tls_after_host_call();
+        return dc;
+    }
+    #[cfg(not(windows))]
+    {
+        NEXT_HDC.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// `ReleaseDC` — always succeeds.
+pub extern "win64" fn ReleaseDC(_window: usize, _hdc: usize) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_release_dc(_window, _hdc) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[allow(unreachable_code)]
+    1
+}
+
+/// `GetDeviceCaps` — the caps the guest actually queries.
+pub extern "win64" fn GetDeviceCaps(_hdc: usize, index: i32) -> i32 {
+    #[cfg(windows)]
+    return unsafe { host_get_device_caps(_hdc, index) };
+    #[allow(unreachable_code)]
+    match index {
+        8 => SCREEN_WIDTH,   // HORZRES
+        10 => SCREEN_HEIGHT, // VERTRES
+        6 => 96,             // BITSPIXEL
+        12 => 32,            // PLANES -> effectively color depth
+        88 => 96,            // LOGPIXELSX
+        90 => 96,            // LOGPIXELSY
+        117 => 1,            // COLORRES
+        _ => 0,
+    }
+}
+
+/// `DeleteObject` — GDI objects are tokens; deleting succeeds.
+pub extern "win64" fn DeleteObject(_object: usize) -> i32 {
+    #[cfg(windows)]
+    return unsafe { host_delete_object(_object) };
+    #[allow(unreachable_code)]
+    1
+}
+
+/// `CreateRectRgn` — a token region.
+pub extern "win64" fn CreateRectRgn(_left: i32, _top: i32, _right: i32, _bottom: i32) -> usize {
+    #[cfg(windows)]
+    return unsafe { host_create_rect_rgn(_left, _top, _right, _bottom) };
+    #[allow(unreachable_code)]
+    0x1005_0000
+}
+
+/// `BeginPaint` — prepare a window for painting and fill `PAINTSTRUCT`.
+pub unsafe extern "win64" fn BeginPaint(_window: usize, paint: *mut u8) -> usize {
+    #[cfg(windows)]
+    {
+        let hdc = unsafe { host_begin_paint(_window, paint) };
+        refresh_guest_tls_after_host_call();
+        return hdc;
+    }
+    #[cfg(not(windows))]
+    {
+        if !paint.is_null() {
+            std::ptr::write_bytes(paint, 0, 72);
+            paint.cast::<usize>().write(0x1004_0000);
+        }
+        0x1004_0000
+    }
+}
+
+/// `EndPaint` — mark the end of painting in the specified window.
+pub unsafe extern "win64" fn EndPaint(_window: usize, _paint: *const u8) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_end_paint(_window, _paint) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[cfg(not(windows))]
+    1
+}
+
+/// `FillRect` — fill a rectangle using the specified brush.
+pub unsafe extern "win64" fn FillRect(_hdc: usize, _rect: *const u8, _brush: usize) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_fill_rect(_hdc, _rect, _brush) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[cfg(not(windows))]
+    1
+}
+
+/// `FrameRect` — draw a border around the specified rectangle.
+pub unsafe extern "win64" fn FrameRect(_hdc: usize, _rect: *const u8, _brush: usize) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_frame_rect(_hdc, _rect, _brush) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[cfg(not(windows))]
+    1
+}
+
+/// `DrawTextW` — render formatted text in the specified rectangle.
+pub unsafe extern "win64" fn DrawTextW(
+    _hdc: usize,
+    _text: *const u16,
+    _count: i32,
+    _rect: *mut u8,
+    _format: u32,
+) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_draw_text_w(_hdc, _text, _count, _rect, _format) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[cfg(not(windows))]
+    16
+}
+
+/// `GetSysColorBrush` — retrieve a brush handle for a system color index.
+pub extern "win64" fn GetSysColorBrush(_index: i32) -> usize {
+    #[cfg(windows)]
+    {
+        let brush = unsafe { host_get_sys_color_brush(_index) };
+        refresh_guest_tls_after_host_call();
+        return brush;
+    }
+    #[cfg(not(windows))]
+    0x1006_0000
+}
+
+/// `SetRect` — populate a `RECT` structure.
+pub unsafe extern "win64" fn SetRect(
+    rect: *mut i32,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+) -> i32 {
+    if rect.is_null() {
+        return 0;
+    }
+    rect.write(left);
+    rect.add(1).write(top);
+    rect.add(2).write(right);
+    rect.add(3).write(bottom);
+    1
+}
+
+/// `CreateSolidBrush` — create a logical brush that has the specified solid color.
+pub extern "win64" fn CreateSolidBrush(_color: u32) -> usize {
+    #[cfg(windows)]
+    {
+        let brush = unsafe { host_create_solid_brush(_color) };
+        refresh_guest_tls_after_host_call();
+        return brush;
+    }
+    #[cfg(not(windows))]
+    0x1006_0001
+}
+
+/// `GetStockObject` — retrieve a handle to one of the stock pens, brushes, or fonts.
+pub extern "win64" fn GetStockObject(_index: i32) -> usize {
+    #[cfg(windows)]
+    {
+        let obj = unsafe { host_get_stock_object(_index) };
+        refresh_guest_tls_after_host_call();
+        return obj;
+    }
+    #[cfg(not(windows))]
+    0x1006_0002
+}
+
+/// `SelectObject` — select an object into the specified device context.
+pub extern "win64" fn SelectObject(_hdc: usize, _object: usize) -> usize {
+    #[cfg(windows)]
+    {
+        let prev = unsafe { host_select_object(_hdc, _object) };
+        refresh_guest_tls_after_host_call();
+        return prev;
+    }
+    #[cfg(not(windows))]
+    _object
+}
+
+/// `SetBkMode` — set the background mix mode (`TRANSPARENT` or `OPAQUE`).
+pub extern "win64" fn SetBkMode(_hdc: usize, _mode: i32) -> i32 {
+    #[cfg(windows)]
+    {
+        let prev = unsafe { host_set_bk_mode(_hdc, _mode) };
+        refresh_guest_tls_after_host_call();
+        return prev;
+    }
+    #[cfg(not(windows))]
+    1
+}
+
+/// `SetTextColor` — set the text color for the specified device context.
+pub extern "win64" fn SetTextColor(_hdc: usize, _color: u32) -> u32 {
+    #[cfg(windows)]
+    {
+        let prev = unsafe { host_set_text_color(_hdc, _color) };
+        refresh_guest_tls_after_host_call();
+        return prev;
+    }
+    #[cfg(not(windows))]
+    0
+}
+
+/// `SetBkColor` — set the current background color to the specified color value.
+pub extern "win64" fn SetBkColor(_hdc: usize, _color: u32) -> u32 {
+    #[cfg(windows)]
+    {
+        let prev = unsafe { host_set_bk_color(_hdc, _color) };
+        refresh_guest_tls_after_host_call();
+        return prev;
+    }
+    #[cfg(not(windows))]
+    0x00FF_FFFF
+}
+
+/// `TextOutW` — write a character string at the specified location.
+pub unsafe extern "win64" fn TextOutW(
+    _hdc: usize,
+    _x: i32,
+    _y: i32,
+    _text: *const u16,
+    _count: i32,
+) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_text_out_w(_hdc, _x, _y, _text, _count) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[cfg(not(windows))]
+    1
+}
+
+/// `ExtTextOutW` — draw text using the currently selected font, background color, and text color.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "win64" fn ExtTextOutW(
+    _hdc: usize,
+    _x: i32,
+    _y: i32,
+    _options: u32,
+    _rect: *const u8,
+    _text: *const u16,
+    _count: u32,
+    _dx: *const i32,
+) -> i32 {
+    #[cfg(windows)]
+    {
+        let result =
+            unsafe { host_ext_text_out_w(_hdc, _x, _y, _options, _rect, _text, _count, _dx) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[cfg(not(windows))]
+    1
+}
+
+/// `Rectangle` — draw a rectangle using the current pen and filled by the current brush.
+pub extern "win64" fn Rectangle(
+    _hdc: usize,
+    _left: i32,
+    _top: i32,
+    _right: i32,
+    _bottom: i32,
+) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_rectangle(_hdc, _left, _top, _right, _bottom) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[cfg(not(windows))]
+    1
+}
+
+/// `CreateFontW` — create a logical font with the specified characteristics.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "win64" fn CreateFontW(
+    _height: i32,
+    _width: i32,
+    _escapement: i32,
+    _orientation: i32,
+    _weight: i32,
+    _italic: u32,
+    _underline: u32,
+    _strikeout: u32,
+    _charset: u32,
+    _out_precision: u32,
+    _clip_precision: u32,
+    _quality: u32,
+    _pitch_and_family: u32,
+    _face_name: *const u16,
+) -> usize {
+    #[cfg(windows)]
+    {
+        let font = unsafe {
+            host_create_font_w(
+                _height,
+                _width,
+                _escapement,
+                _orientation,
+                _weight,
+                _italic,
+                _underline,
+                _strikeout,
+                _charset,
+                _out_precision,
+                _clip_precision,
+                _quality,
+                _pitch_and_family,
+                _face_name,
+            )
+        };
+        refresh_guest_tls_after_host_call();
+        return font;
+    }
+    #[cfg(not(windows))]
+    0x1006_0003
+}
+
+/// `GetDlgItem` — retrieve a handle to a child control in the specified parent window.
+pub extern "win64" fn GetDlgItem(_dialog: usize, _item_id: i32) -> usize {
+    #[cfg(windows)]
+    {
+        let child = unsafe { host_get_dlg_item(_dialog, _item_id) };
+        refresh_guest_tls_after_host_call();
+        return child;
+    }
+    #[cfg(not(windows))]
+    0
+}
+
+/// `SetDlgItemTextW` — set the title or text of a child control.
+pub unsafe extern "win64" fn SetDlgItemTextW(
+    _dialog: usize,
+    _item_id: i32,
+    _text: *const u16,
+) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_set_dlg_item_text_w(_dialog, _item_id, _text) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[cfg(not(windows))]
+    1
+}
+
+/// `GetDlgItemTextW` — retrieve the title or text associated with a child control.
+pub unsafe extern "win64" fn GetDlgItemTextW(
+    _dialog: usize,
+    _item_id: i32,
+    _text: *mut u16,
+    _max_count: i32,
+) -> u32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_get_dlg_item_text_w(_dialog, _item_id, _text, _max_count) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[cfg(not(windows))]
+    0
+}
+
+/// `SendDlgItemMessageW` — send a message to the specified child control.
+pub extern "win64" fn SendDlgItemMessageW(
+    _dialog: usize,
+    _item_id: i32,
+    _message: u32,
+    _wp: usize,
+    _lp: isize,
+) -> isize {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_send_dlg_item_message_w(_dialog, _item_id, _message, _wp, _lp) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[cfg(not(windows))]
+    0
+}
+
+/// `GetDlgCtrlID` — retrieve the identifier of the specified child control.
+pub extern "win64" fn GetDlgCtrlID(_window: usize) -> i32 {
+    #[cfg(windows)]
+    {
+        let id = unsafe { host_get_dlg_ctrl_id(_window) };
+        refresh_guest_tls_after_host_call();
+        return id;
+    }
+    #[cfg(not(windows))]
+    0
+}
+
+/// `EnableWindow` — enable or disable mouse and keyboard input to the specified window/control.
+pub extern "win64" fn EnableWindow(_window: usize, _enable: i32) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_enable_window(_window, _enable) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[cfg(not(windows))]
+    0
+}
+
+/// `IsWindowEnabled` — determine whether the specified window is enabled for input.
+pub extern "win64" fn IsWindowEnabled(_window: usize) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_is_window_enabled(_window) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[cfg(not(windows))]
+    1
+}
+
+/// `SetFocus` — set the keyboard focus to the specified window.
+pub extern "win64" fn SetFocus(_window: usize) -> usize {
+    #[cfg(windows)]
+    {
+        let prev = unsafe { host_set_focus(_window) };
+        refresh_guest_tls_after_host_call();
+        return prev;
+    }
+    #[cfg(not(windows))]
+    _window
+}
+
+/// `GetFocus` — retrieve the handle to the window that has the keyboard focus.
+pub extern "win64" fn GetFocus() -> usize {
+    #[cfg(windows)]
+    {
+        let hwnd = unsafe { host_get_focus() };
+        refresh_guest_tls_after_host_call();
+        return hwnd;
+    }
+    #[cfg(not(windows))]
+    0
+}
+
+/// `DefWindowProcW` — no message routing yet; a benign failure.
+pub extern "win64" fn DefWindowProcW(_window: usize, message: u32, wp: usize, _lp: isize) -> isize {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_def_window_proc_w(_window, message, wp, _lp) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[allow(unreachable_code)]
+    rt::log(format_args!(
+        "DefWindowProcW(msg=0x{message:X}, wp=0x{wp:X})"
+    ));
+    0
+}
+
+/// `PeekMessageW` — no messages yet.
+pub unsafe extern "win64" fn PeekMessageW(
+    _message: *mut u8,
+    _window: usize,
+    _min: u32,
+    _max: u32,
+    _remove: u32,
+) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_peek_message_w(_message, _window, _min, _max, _remove) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[allow(unreachable_code)]
+    0
+}
+
+/// `GetMessageW` — dequeue the next message (or `0` on `WM_QUIT`).
+pub unsafe extern "win64" fn GetMessageW(
+    _message: *mut u8,
+    _window: usize,
+    _min: u32,
+    _max: u32,
+) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_get_message_w(_message, _window, _min, _max) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[allow(unreachable_code)]
+    0
+}
+
+/// `PostQuitMessage` — post `WM_QUIT` to the current thread's message queue.
+pub extern "win64" fn PostQuitMessage(_exit_code: i32) {
+    #[cfg(windows)]
+    {
+        unsafe { host_post_quit_message(_exit_code) };
+        refresh_guest_tls_after_host_call();
+    }
+}
+
+/// `UpdateWindow` — send `WM_PAINT` if the window's update region is not empty.
+pub extern "win64" fn UpdateWindow(_window: usize) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_update_window(_window) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[allow(unreachable_code)]
+    1
+}
+
+/// `TranslateMessage` — nothing to do.
+pub unsafe extern "win64" fn TranslateMessage(_message: *const u8) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_translate_message(_message) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[allow(unreachable_code)]
+    1
+}
+
+/// `DispatchMessageW` — messages are dropped.
+pub unsafe extern "win64" fn DispatchMessageW(_message: *const u8) -> isize {
+    #[cfg(windows)]
+    {
+        if !_message.is_null() && std::env::var_os("MEAD_TRACE_INPUT").is_some() {
+            let message = unsafe { _message.add(8).cast::<u32>().read_unaligned() };
+            if (0x0200..=0x020E).contains(&message) || (0x0100..=0x0109).contains(&message) {
+                let window = unsafe { _message.cast::<usize>().read_unaligned() };
+                let wp = unsafe { _message.add(0x10).cast::<usize>().read_unaligned() };
+                let lp = unsafe { _message.add(0x18).cast::<isize>().read_unaligned() };
+                rt::log(format_args!(
+                    "DispatchMessageW(hwnd=0x{window:X}, msg=0x{message:X}, wp=0x{wp:X}, lp=0x{lp:X})"
+                ));
+            }
+        }
+        let result = unsafe { host_dispatch_message_w(_message) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[allow(unreachable_code)]
+    0
+}
+
+/// Registered window messages: same id for the same name, like Windows.
+///
+/// Winit registers "Winit::WakeupMsg" and friends lazily and asserts the id is
+/// nonzero, so a trap stub returning 0 aborts the guest mid-event-loop setup.
+/// Real registered messages live in 0xC000-0xFFFF.
+static REGISTERED_MESSAGES: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
+static NEXT_MESSAGE_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0xC000);
+
+fn registered_message(name: &str) -> u32 {
+    let mut table = REGISTERED_MESSAGES.lock().unwrap();
+    if let Some((_, id)) = table.iter().find(|(known, _)| known == name) {
+        return *id;
+    }
+    let id = NEXT_MESSAGE_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    table.push((name.to_string(), id));
+    id
+}
+
+/// `RegisterWindowMessageA` — stable nonzero id per name.
+pub unsafe extern "win64" fn RegisterWindowMessageA(name: *const u8) -> u32 {
+    let text = unsafe { crate::kernel32::ms_string(name) };
+    let id = registered_message(&text);
+    rt::log(format_args!("RegisterWindowMessageA({text:?}) -> 0x{id:X}"));
+    id
+}
+
+/// `RegisterWindowMessageW` — stable nonzero id per name.
+pub unsafe extern "win64" fn RegisterWindowMessageW(name: *const u16) -> u32 {
+    let text = unsafe { rt::wide_to_string(name) }.unwrap_or_default();
+    let id = registered_message(&text);
+    rt::log(format_args!("RegisterWindowMessageW({text:?}) -> 0x{id:X}"));
+    id
+}
+
+/// `MessageBoxW` — a console-backed modal dialog.
+///
+/// Phase 1 renders the dialog in the host terminal and blocks until the user
+/// presses Enter. That matters for the visible-window milestone: the guest's
+/// error path opens this dialog, and while it waits the guest's real host
+/// windows (X11) stay on screen — exactly the behavior of a modal Win32
+/// message box.
+pub unsafe extern "win64" fn MessageBoxW(
+    _parent: usize,
+    text: *const u16,
+    caption: *const u16,
+    _kind: u32,
+) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_message_box_w(_parent, text, caption, _kind) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[allow(unreachable_code)]
+    let body = unsafe { rt::wide_to_string(text) }.unwrap_or_default();
+    let caption = unsafe { rt::wide_to_string(caption) }.unwrap_or_default();
+    rt::log(format_args!(
+        "MessageBoxW({caption:?}) — blocking until dismissed"
+    ));
+    mead_console::write_text_stdout(&format!(
+        "\n[{caption}]\n{body}\n(Press Enter to dismiss)\n"
+    ));
+    let mut line = String::new();
+    let _ = std::io::stdin().read_line(&mut line);
+    1 // IDOK
+}
+
+/// `GetForegroundWindow`/`SetForegroundWindow`/`GetActiveWindow` — tokens.
+pub extern "win64" fn GetForegroundWindow() -> usize {
+    #[cfg(windows)]
+    return unsafe { host_get_foreground_window() };
+    #[allow(unreachable_code)]
+    0
+}
+
+pub extern "win64" fn SetForegroundWindow(_window: usize) -> i32 {
+    #[cfg(windows)]
+    return unsafe { host_set_foreground_window(_window) };
+    #[allow(unreachable_code)]
+    1
+}
+
+pub extern "win64" fn GetActiveWindow() -> usize {
+    #[cfg(windows)]
+    return unsafe { host_get_active_window() };
+    #[allow(unreachable_code)]
+    0
+}
+
+/// `PostMessageW`/`SendMessageW` — messages are dropped.
+pub extern "win64" fn PostMessageW(_window: usize, message: u32, wp: usize, _lp: isize) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_post_message_w(_window, message, wp, _lp) };
+        refresh_guest_tls_after_host_call();
+        if std::env::var_os("MEAD_TRACE_INPUT").is_some() {
+            rt::log(format_args!(
+                "PostMessageW(hwnd=0x{_window:X}, msg=0x{message:X}, wp=0x{wp:X}, lp=0x{_lp:X}) -> {result}"
+            ));
+        }
+        return result;
+    }
+    #[allow(unreachable_code)]
+    rt::log(format_args!("PostMessageW(msg=0x{message:X}, wp=0x{wp:X})"));
+    1
+}
+
+pub extern "win64" fn SendMessageW(_window: usize, message: u32, wp: usize, _lp: isize) -> isize {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_send_message_w(_window, message, wp, _lp) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[allow(unreachable_code)]
+    rt::log(format_args!("SendMessageW(msg=0x{message:X}, wp=0x{wp:X})"));
+    0
+}
+
+/// `CallWindowProcW` — the previous window proc is unknown.
+pub extern "win64" fn CallWindowProcW(
+    _prev: usize,
+    _window: usize,
+    _message: u32,
+    _wp: usize,
+    _lp: isize,
+) -> isize {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_call_window_proc_w(_prev, _window, _message, _wp, _lp) };
+        refresh_guest_tls_after_host_call();
+        if std::env::var_os("MEAD_TRACE_INPUT").is_some()
+            && ((0x0200..=0x020E).contains(&_message) || (0x0100..=0x0109).contains(&_message))
+        {
+            rt::log(format_args!(
+                "CallWindowProcW(hwnd=0x{_window:X}, msg=0x{_message:X}, prev=0x{_prev:X}) -> 0x{result:X}"
+            ));
+        }
+        return result;
+    }
+    #[allow(unreachable_code)]
+    0
+}
+
+/// `ClientToScreen`/`ScreenToClient` — no offset between them.
+pub unsafe extern "win64" fn ClientToScreen(_window: usize, point: *mut u8) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_client_to_screen(_window, point) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[cfg(not(windows))]
+    {
+        if point.is_null() {
+            return 0;
+        }
+        // POINT.y -= client_offset (0) — nothing to change.
+        1
+    }
+}
+
+pub unsafe extern "win64" fn ScreenToClient(_window: usize, point: *mut u8) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_screen_to_client(_window, point) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[cfg(not(windows))]
+    {
+        if point.is_null() {
+            return 0;
+        }
+        1
+    }
+}
+
+/// `ValidateRect`/`InvalidateRgn`/`RedrawWindow` — accepted.
+pub unsafe extern "win64" fn ValidateRect(_window: usize, _rect: *const u8) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_validate_rect(_window, _rect) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[cfg(not(windows))]
+    1
+}
+
+pub extern "win64" fn InvalidateRgn(_window: usize, _region: usize, _erase: i32) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_invalidate_rgn(_window, _region, _erase) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[cfg(not(windows))]
+    1
+}
+
+pub unsafe extern "win64" fn RedrawWindow(
+    _window: usize,
+    _rect: *const u8,
+    _region: usize,
+    _flags: u32,
+) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_redraw_window(_window, _rect, _region, _flags) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[cfg(not(windows))]
+    1
+}
+
+pub unsafe extern "win64" fn InvalidateRect(window: usize, rect: *const u8, erase: i32) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_invalidate_rect(window, rect, erase) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, rect, erase);
+        1
+    }
+}
+
+/// `GetPropW` — use native per-window property storage for host HWNDs.
+pub unsafe extern "win64" fn GetPropW(window: usize, key: *const u16) -> usize {
+    #[cfg(windows)]
+    {
+        let value = unsafe { host_get_prop_w(window, key) };
+        refresh_guest_tls_after_host_call();
+        if std::env::var_os("MEAD_TRACE_WINDOW").is_some() {
+            let name = if (key as usize) <= 0xFFFF {
+                format!("#{}", key as usize)
+            } else {
+                format!("{:?}", unsafe { rt::wide_to_string(key) })
+            };
+            rt::log(format_args!(
+                "GetPropW(hwnd=0x{window:X}, key={name}) -> 0x{value:X}"
+            ));
+        }
+        return value;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, key);
+        0
+    }
+}
+
+/// `SetPropW` — store guest callback state on the native host window.
+pub unsafe extern "win64" fn SetPropW(window: usize, key: *const u16, value: usize) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_set_prop_w(window, key, value) };
+        refresh_guest_tls_after_host_call();
+        if std::env::var_os("MEAD_TRACE_WINDOW").is_some() {
+            let name = if (key as usize) <= 0xFFFF {
+                format!("#{}", key as usize)
+            } else {
+                format!("{:?}", unsafe { rt::wide_to_string(key) })
+            };
+            rt::log(format_args!(
+                "SetPropW(hwnd=0x{window:X}, key={name}, value=0x{value:X}) -> {result}"
+            ));
+        }
+        return result;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, key, value);
+        1
+    }
+}
+
+/// `RemovePropW` — remove the native host-window property.
+pub unsafe extern "win64" fn RemovePropW(window: usize, key: *const u16) -> usize {
+    #[cfg(windows)]
+    {
+        let value = unsafe { host_remove_prop_w(window, key) };
+        refresh_guest_tls_after_host_call();
+        if std::env::var_os("MEAD_TRACE_WINDOW").is_some() {
+            rt::log(format_args!(
+                "RemovePropW(hwnd=0x{window:X}, key=0x{:X}) -> 0x{value:X}",
+                key as usize
+            ));
+        }
+        return value;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, key);
+        0
+    }
+}
+
+/// `LoadCursorW` — preserve MAKEINTRESOURCEW IDs (e.g. IDC_ARROW) when
+/// forwarding to the native Windows display backend.
+pub unsafe extern "win64" fn LoadCursorW(_instance: usize, name: *const u16) -> usize {
+    #[cfg(windows)]
+    {
+        let cursor = unsafe { host_load_cursor_w(_instance, name) };
+        refresh_guest_tls_after_host_call();
+        if (name as usize) <= 0xFFFF {
+            rt::log(format_args!(
+                "LoadCursorW(instance=0x{_instance:X}, resource_id={}) -> 0x{cursor:X}",
+                name as usize
+            ));
+        }
+        return cursor;
+    }
+    #[cfg(not(windows))]
+    {
+        if (name as usize) > 0xFFFF {
+            let _ = unsafe { rt::wide_to_string(name) };
+        }
+        0x1006_0000 // a synthetic cursor token
+    }
+}
+
+/// `LoadIconW` — forward host resource IDs for native windows on Windows.
+pub unsafe extern "win64" fn LoadIconW(instance: usize, name: *const u16) -> usize {
+    #[cfg(windows)]
+    {
+        let icon = unsafe { host_load_icon_w(instance, name) };
+        refresh_guest_tls_after_host_call();
+        return icon;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (instance, name);
+        0x1006_0001
+    }
+}
+
+pub extern "win64" fn DestroyIcon(_icon: usize) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_destroy_icon(_icon) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[cfg(not(windows))]
+    1
+}
+
+/// `SetCapture` / `ReleaseCapture` — use native capture for the host HWND.
+pub extern "win64" fn SetCapture(window: usize) -> usize {
+    #[cfg(windows)]
+    {
+        let previous = unsafe { host_set_capture(window) };
+        refresh_guest_tls_after_host_call();
+        if std::env::var_os("MEAD_TRACE_INPUT").is_some() {
+            rt::log(format_args!(
+                "SetCapture(hwnd=0x{window:X}) -> 0x{previous:X}"
+            ));
+        }
+        return previous;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        0
+    }
+}
+
+pub extern "win64" fn ReleaseCapture() -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_release_capture() };
+        refresh_guest_tls_after_host_call();
+        if std::env::var_os("MEAD_TRACE_INPUT").is_some() {
+            rt::log(format_args!("ReleaseCapture() -> {result}"));
+        }
+        return result;
+    }
+    #[cfg(not(windows))]
+    1
+}
+
+/// `TrackMouseEvent` — request native mouse enter/leave tracking.
+pub unsafe extern "win64" fn TrackMouseEvent(event: *mut u8) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_track_mouse_event(event) };
+        refresh_guest_tls_after_host_call();
+        if std::env::var_os("MEAD_TRACE_INPUT").is_some() && !event.is_null() {
+            let flags = unsafe { event.add(4).cast::<u32>().read_unaligned() };
+            let window = unsafe { event.add(8).cast::<usize>().read_unaligned() };
+            rt::log(format_args!(
+                "TrackMouseEvent(hwnd=0x{window:X}, flags=0x{flags:X}) -> {result}"
+            ));
+        }
+        return result;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = event;
+        1
+    }
+}
+
+/// Cursor position and clipping APIs used by winit's mouse event path.
+pub unsafe extern "win64" fn GetCursorPos(point: *mut u8) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_get_cursor_pos(point) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[cfg(not(windows))]
+    {
+        if !point.is_null() {
+            unsafe { point.cast::<i32>().write(0) };
+            unsafe { point.cast::<i32>().add(1).write(0) };
+        }
+        1
+    }
+}
+
+pub extern "win64" fn SetCursorPos(x: i32, y: i32) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_set_cursor_pos(x, y) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (x, y);
+        1
+    }
+}
+
+pub unsafe extern "win64" fn GetClipCursor(rect: *mut u8) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_get_clip_cursor(rect) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[cfg(not(windows))]
+    {
+        unsafe { fill_rect(rect, 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT) };
+        1
+    }
+}
+
+pub unsafe extern "win64" fn ClipCursor(rect: *const u8) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_clip_cursor(rect) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = rect;
+        1
+    }
+}
+
+pub extern "win64" fn ShowCursor(show: i32) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_show_cursor(show) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = show;
+        0
+    }
+}
+
+pub extern "win64" fn SetCursor(cursor: usize) -> usize {
+    #[cfg(windows)]
+    {
+        let previous = unsafe { host_set_cursor(cursor) };
+        refresh_guest_tls_after_host_call();
+        return previous;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cursor;
+        0
+    }
+}
+
+/// Keyboard state helpers used to attach modifier state to mouse events.
+pub extern "win64" fn GetKeyState(key: i32) -> i16 {
+    #[cfg(windows)]
+    {
+        let state = unsafe { host_get_key_state(key) };
+        refresh_guest_tls_after_host_call();
+        if std::env::var_os("MEAD_TRACE_INPUT").is_some() {
+            rt::log(format_args!(
+                "GetKeyState(vk=0x{key:X}) -> 0x{:04X}",
+                state as u16
+            ));
+        }
+        return state;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = key;
+        0
+    }
+}
+
+pub extern "win64" fn GetAsyncKeyState(key: i32) -> i16 {
+    #[cfg(windows)]
+    {
+        let state = unsafe { host_get_async_key_state(key) };
+        refresh_guest_tls_after_host_call();
+        if std::env::var_os("MEAD_TRACE_INPUT").is_some() {
+            rt::log(format_args!(
+                "GetAsyncKeyState(vk=0x{key:X}) -> 0x{:04X}",
+                state as u16
+            ));
+        }
+        return state;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = key;
+        0
+    }
+}
+
+pub unsafe extern "win64" fn GetKeyboardState(state: *mut u8) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_get_keyboard_state(state) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[cfg(not(windows))]
+    {
+        if !state.is_null() {
+            unsafe { std::ptr::write_bytes(state, 0, 256) };
+        }
+        1
+    }
+}
+
+pub extern "win64" fn GetKeyboardLayout(thread_id: u32) -> usize {
+    #[cfg(windows)]
+    {
+        let layout = unsafe { host_get_keyboard_layout(thread_id) };
+        refresh_guest_tls_after_host_call();
+        return layout;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = thread_id;
+        0
+    }
+}
+
+pub extern "win64" fn MapVirtualKeyW(code: u32, map_type: u32) -> u32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_map_virtual_key_w(code, map_type) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (code, map_type);
+        0
+    }
+}
+
+pub extern "win64" fn MapVirtualKeyExW(code: u32, map_type: u32, layout: usize) -> u32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_map_virtual_key_ex_w(code, map_type, layout) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (code, map_type, layout);
+        0
+    }
+}
+
+pub unsafe extern "win64" fn ToUnicodeEx(
+    virtual_key: u32,
+    scan_code: u32,
+    key_state: *const u8,
+    buffer: *mut u16,
+    buffer_size: i32,
+    flags: u32,
+    layout: usize,
+) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe {
+            host_to_unicode_ex(
+                virtual_key,
+                scan_code,
+                key_state,
+                buffer,
+                buffer_size,
+                flags,
+                layout,
+            )
+        };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (virtual_key, scan_code, key_state, flags, layout);
+        if !buffer.is_null() && buffer_size > 0 {
+            unsafe { buffer.write(0) };
+        }
+        0
+    }
+}
+
+/// `RegisterRawInputDevices` — accept the registration.
+///
+/// winit queries raw input (keyboard/mouse deltas); the guest treats a FALSE
+/// return as a fatal event-loop setup problem, so mead acknowledges it.
+pub unsafe extern "win64" fn RegisterRawInputDevices(
+    devices: *const u8,
+    count: u32,
+    size: u32,
+) -> i32 {
+    rt::log(format_args!(
+        "RegisterRawInputDevices(n={count}, size={size}) -> accepted"
+    ));
+    let _ = devices;
+    1
+}
+
+/// `GetRawInputData` — no raw input is synthesized yet.
+pub unsafe extern "win64" fn GetRawInputData(
+    _raw_input: usize,
+    _command: u32,
+    _data: *mut u8,
+    size: *mut u32,
+    _header_size: u32,
+) -> u32 {
+    if !size.is_null() {
+        size.write(0);
+    }
+    // -1 as u32: OnRawInputData failure.
+    0xFFFF_FFFF
+}
+
+// --- Rung 4: Menus, Timers, and Clipboard -----------------------------------
+
+pub extern "win64" fn CreateMenu() -> usize {
+    #[cfg(windows)]
+    {
+        let menu = unsafe { host_create_menu() };
+        refresh_guest_tls_after_host_call();
+        return menu;
+    }
+    #[cfg(not(windows))]
+    0x1007_0001
+}
+
+pub extern "win64" fn CreatePopupMenu() -> usize {
+    #[cfg(windows)]
+    {
+        let menu = unsafe { host_create_popup_menu() };
+        refresh_guest_tls_after_host_call();
+        return menu;
+    }
+    #[cfg(not(windows))]
+    0x1007_0002
+}
+
+pub extern "win64" fn DestroyMenu(_menu: usize) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_destroy_menu(_menu) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[cfg(not(windows))]
+    1
+}
+
+pub unsafe extern "win64" fn AppendMenuW(
+    _menu: usize,
+    _flags: u32,
+    _new_item_id: usize,
+    _new_item: *const u16,
+) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_append_menu_w(_menu, _flags, _new_item_id, _new_item) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[cfg(not(windows))]
+    1
+}
+
+pub unsafe extern "win64" fn InsertMenuW(
+    _menu: usize,
+    _position: u32,
+    _flags: u32,
+    _new_item_id: usize,
+    _new_item: *const u16,
+) -> i32 {
+    #[cfg(windows)]
+    {
+        let result =
+            unsafe { host_insert_menu_w(_menu, _position, _flags, _new_item_id, _new_item) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[cfg(not(windows))]
+    1
+}
+
+pub extern "win64" fn SetMenu(_window: usize, _menu: usize) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_set_menu(_window, _menu) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[cfg(not(windows))]
+    1
+}
+
+pub extern "win64" fn GetMenu(_window: usize) -> usize {
+    #[cfg(windows)]
+    {
+        let menu = unsafe { host_get_menu(_window) };
+        refresh_guest_tls_after_host_call();
+        return menu;
+    }
+    #[cfg(not(windows))]
+    0
+}
+
+pub extern "win64" fn GetSubMenu(_menu: usize, _pos: i32) -> usize {
+    #[cfg(windows)]
+    {
+        let submenu = unsafe { host_get_sub_menu(_menu, _pos) };
+        refresh_guest_tls_after_host_call();
+        return submenu;
+    }
+    #[cfg(not(windows))]
+    0x1007_0003
+}
+
+pub extern "win64" fn GetSystemMenu(_window: usize, _revert: i32) -> usize {
+    #[cfg(windows)]
+    {
+        let menu = unsafe { host_get_system_menu(_window, _revert) };
+        refresh_guest_tls_after_host_call();
+        return menu;
+    }
+    #[cfg(not(windows))]
+    0x1007_0004
+}
+
+pub extern "win64" fn DrawMenuBar(_window: usize) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_draw_menu_bar(_window) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[cfg(not(windows))]
+    1
+}
+
+pub extern "win64" fn CheckMenuItem(_menu: usize, _item_id: u32, _check: u32) -> u32 {
+    #[cfg(windows)]
+    {
+        let prev = unsafe { host_check_menu_item(_menu, _item_id, _check) };
+        refresh_guest_tls_after_host_call();
+        return prev;
+    }
+    #[cfg(not(windows))]
+    0
+}
+
+pub extern "win64" fn EnableMenuItem(_menu: usize, _item_id: u32, _enable: u32) -> i32 {
+    #[cfg(windows)]
+    {
+        let prev = unsafe { host_enable_menu_item(_menu, _item_id, _enable) };
+        refresh_guest_tls_after_host_call();
+        return prev;
+    }
+    #[cfg(not(windows))]
+    0
+}
+
+pub unsafe extern "win64" fn TrackPopupMenu(
+    _menu: usize,
+    _flags: u32,
+    _x: i32,
+    _y: i32,
+    _reserved: i32,
+    _window: usize,
+    _rect: *const u8,
+) -> i32 {
+    #[cfg(windows)]
+    {
+        let result =
+            unsafe { host_track_popup_menu(_menu, _flags, _x, _y, _reserved, _window, _rect) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[cfg(not(windows))]
+    1
+}
+
+pub extern "win64" fn SetTimer(
+    _window: usize,
+    _event_id: usize,
+    _elapse: u32,
+    _timer_func: usize,
+) -> usize {
+    #[cfg(windows)]
+    {
+        // Route timer delivery through WM_TIMER on the window proc (`timer_func = 0` when
+        // window != 0) unless a custom callback was requested.
+        let result = unsafe { host_set_timer(_window, _event_id, _elapse, _timer_func) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[cfg(not(windows))]
+    _event_id.max(1)
+}
+
+pub extern "win64" fn KillTimer(_window: usize, _event_id: usize) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_kill_timer(_window, _event_id) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[cfg(not(windows))]
+    1
+}
+
+/// Internal mead clipboard buffer keyed by clipboard format ID (`CF_UNICODETEXT = 13`, etc.).
+///
+/// Guests allocate clipboard memory via `mead`'s `kernel32::GlobalAlloc` (which hands out
+/// `mead_rt::arena()` pointers rather than kernel `HGLOBAL` handles). Storing the payload in
+/// `CLIPBOARD_STORE` lets `SetClipboardData` and `GetClipboardData` work with `mead`'s
+/// `GlobalAlloc`/`GlobalLock`/`GlobalSize` on every OS while also mirroring to the host
+/// Windows clipboard when available.
+static CLIPBOARD_STORE: std::sync::LazyLock<Mutex<std::collections::HashMap<u32, Vec<u8>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+pub extern "win64" fn OpenClipboard(_new_owner: usize) -> i32 {
+    #[cfg(windows)]
+    {
+        let _ = unsafe { host_open_clipboard(_new_owner) };
+        refresh_guest_tls_after_host_call();
+    }
+    1
+}
+
+pub extern "win64" fn CloseClipboard() -> i32 {
+    #[cfg(windows)]
+    {
+        let _ = unsafe { host_close_clipboard() };
+        refresh_guest_tls_after_host_call();
+    }
+    1
+}
+
+pub extern "win64" fn EmptyClipboard() -> i32 {
+    CLIPBOARD_STORE.lock().unwrap().clear();
+    #[cfg(windows)]
+    {
+        let _ = unsafe { host_empty_clipboard() };
+        refresh_guest_tls_after_host_call();
+    }
+    1
+}
+
+pub extern "win64" fn IsClipboardFormatAvailable(format: u32) -> i32 {
+    if CLIPBOARD_STORE.lock().unwrap().contains_key(&format) {
+        return 1;
+    }
+    #[cfg(windows)]
+    {
+        let available = unsafe { host_is_clipboard_format_available(format) };
+        refresh_guest_tls_after_host_call();
+        return available;
+    }
+    #[cfg(not(windows))]
+    0
+}
+
+pub unsafe extern "win64" fn SetClipboardData(format: u32, mem: usize) -> usize {
+    if mem == 0 {
+        return 0;
+    }
+    let tracked = mead_rt::arena().tracked_size(mem);
+    let bytes = if let Some(size) = tracked {
+        unsafe { std::slice::from_raw_parts(mem as *const u8, size).to_vec() }
+    } else if format == 13 {
+        // CF_UNICODETEXT: NUL-terminated UTF-16
+        let ptr = mem as *const u16;
+        let mut units = 0usize;
+        while unsafe { ptr.add(units).read_unaligned() } != 0 {
+            units += 1;
+        }
+        let byte_len = (units + 1) * 2;
+        unsafe { std::slice::from_raw_parts(mem as *const u8, byte_len).to_vec() }
+    } else {
+        let ptr = mem as *const u8;
+        let mut len = 0usize;
+        while unsafe { ptr.add(len).read() } != 0 {
+            len += 1;
+        }
+        unsafe { std::slice::from_raw_parts(ptr, len + 1).to_vec() }
+    };
+
+    CLIPBOARD_STORE
+        .lock()
+        .unwrap()
+        .insert(format, bytes.clone());
+
+    #[cfg(windows)]
+    unsafe {
+        const GMEM_MOVEABLE: u32 = 0x0002;
+        let hglobal = host_global_alloc(GMEM_MOVEABLE, bytes.len());
+        if hglobal != 0 {
+            let dst = host_global_lock(hglobal);
+            if !dst.is_null() {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+                let _ = host_global_unlock(hglobal);
+                let _ = host_set_clipboard_data(format, hglobal);
+            }
+        }
+        refresh_guest_tls_after_host_call();
+    }
+
+    mem
+}
+
+pub unsafe extern "win64" fn GetClipboardData(format: u32) -> usize {
+    if let Some(bytes) = CLIPBOARD_STORE.lock().unwrap().get(&format).cloned() {
+        let block = mead_rt::arena().alloc_tracked(bytes.len().max(2), 16);
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), block, bytes.len());
+        }
+        return block as usize;
+    }
+
+    #[cfg(windows)]
+    unsafe {
+        let hglobal = host_get_clipboard_data(format);
+        refresh_guest_tls_after_host_call();
+        if hglobal != 0 {
+            let size = host_global_size(hglobal);
+            let src = host_global_lock(hglobal);
+            if !src.is_null() && size > 0 {
+                let block = mead_rt::arena().alloc_tracked(size, 16);
+                std::ptr::copy_nonoverlapping(src, block, size);
+                let _ = host_global_unlock(hglobal);
+                return block as usize;
+            }
+        }
+    }
+
+    0
+}
+
+pub unsafe extern "win64" fn RegisterClipboardFormatW(format: *const u16) -> u32 {
+    #[cfg(windows)]
+    {
+        let id = unsafe { host_register_clipboard_format_w(format) };
+        refresh_guest_tls_after_host_call();
+        if id != 0 {
+            return id;
+        }
+    }
+    let name = unsafe { rt::wide_to_string(format) }.unwrap_or_default();
+    registered_message(&format!("clipboard:{name}"))
+}

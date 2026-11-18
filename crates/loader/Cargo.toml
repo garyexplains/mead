@@ -1,0 +1,10 @@
+[package]
+name = "mead-loader"
+description = "PE image loader: mapping, relocations, IAT resolution, apiset mapping, TLS callbacks"
+publish = false
+
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+mead-pe = { path = "../pe" }

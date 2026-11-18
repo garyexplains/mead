@@ -1,0 +1,198 @@
+//! Runtime core, milestone 2.
+//!
+//! For now this holds the process-wide state a guest of *this* mead process
+//! needs: an arena with permanently stable addresses (guest pointers must not
+//! move after export), the recorded guest exit code, the guest image base,
+//! and the call log. Deliberately tiny — threading, handles, and the TEB/PEB
+//! emulation grow into their own modules later.
+
+use core::fmt;
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use std::sync::Mutex;
+
+/// Exit code recorded by guest `exit`-family traps when the guest does not
+/// return from its entry point. Defaults to 0.
+static GUEST_EXIT_CODE: AtomicI32 = AtomicI32::new(0);
+
+/// The guest image base in host memory, stored as an atomic pair
+/// (the runner sets it before entry; `GetModuleHandleW(NULL)` returns it).
+static IMAGE_BASE_LOW: AtomicI32 = AtomicI32::new(0);
+static IMAGE_BASE_HIGH: AtomicI32 = AtomicI32::new(0);
+
+/// Record the guest exit code (clamped to i32).
+pub fn set_guest_exit_code(code: i64) {
+    GUEST_EXIT_CODE.store(code as i32, Ordering::SeqCst);
+}
+
+/// The exit code recorded so far (0 unless the guest called `exit`).
+pub fn guest_exit_code() -> i32 {
+    GUEST_EXIT_CODE.load(Ordering::SeqCst)
+}
+
+/// Record the guest image base.
+pub fn set_guest_image_base(base: u64) {
+    IMAGE_BASE_LOW.store((base & 0xFFFF_FFFF) as i32, Ordering::SeqCst);
+    IMAGE_BASE_HIGH.store(((base >> 32) & 0xFFFF_FFFF) as i32, Ordering::SeqCst);
+}
+
+/// The guest image base.
+pub fn guest_image_base() -> u64 {
+    ((IMAGE_BASE_HIGH.load(Ordering::SeqCst) as u64) << 32)
+        | (IMAGE_BASE_LOW.load(Ordering::SeqCst) as u32 as u64)
+}
+
+/// The guest image size in bytes (`SizeOfImage`), for range checks.
+static GUEST_IMAGE_SIZE: AtomicU32 = AtomicU32::new(0);
+
+/// Record the guest image size.
+pub fn set_guest_image_size(size: u64) {
+    GUEST_IMAGE_SIZE.store(size.min(0xFFFF_FFFF) as u32, Ordering::SeqCst);
+}
+
+/// The guest image size in bytes (0 = unset).
+pub fn guest_image_size() -> u64 {
+    GUEST_IMAGE_SIZE.load(Ordering::SeqCst) as u64
+}
+
+/// Guest-visible per-thread-ish error code (Win32 `GetLastError` bookkeeping;
+/// phase 1 keeps one process-wide slot).
+static GUEST_LAST_ERROR: AtomicU32 = AtomicU32::new(0);
+
+/// Record a guest Win32 error code (e.g. from a failing stub).
+pub fn set_guest_last_error(code: u32) {
+    GUEST_LAST_ERROR.store(code, Ordering::SeqCst);
+}
+
+/// The stored Win32 error code (0 = success).
+pub fn guest_last_error() -> u32 {
+    GUEST_LAST_ERROR.load(Ordering::SeqCst)
+}
+
+/// Log a line from the guest-side API layer (`[guest]` prefix, stderr).
+pub fn log(args: fmt::Arguments<'_>) {
+    eprintln!("[guest] {args}");
+}
+
+/// Guest command line (`argv`) as provided by the runner, in program order.
+static GUEST_ARGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Set the guest command line before entering the entry point.
+pub fn set_guest_args(args: Vec<String>) {
+    *GUEST_ARGS.lock().unwrap() = args;
+}
+
+/// Clone of the guest command line.
+pub fn guest_args() -> Vec<String> {
+    GUEST_ARGS.lock().unwrap().clone()
+}
+
+/// Decode a NUL-terminated native UTF-16 string from guest memory.
+///
+/// # Safety
+/// `ptr` must either be null or point to valid UTF-16 memory that
+/// terminates with a NUL; reads are capped to keep a wild pointer from
+/// crashing the host.
+pub unsafe fn wide_to_string(ptr: *const u16) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for i in 0..4096 {
+        let unit = core::ptr::read(ptr.add(i));
+        if unit == 0 {
+            return Some(String::from_utf16_lossy(&out));
+        }
+        out.push(unit);
+    }
+    Some(String::from_utf16_lossy(&out))
+}
+
+/// Arena for guest-visible allocations that must be stable for the life of
+/// the process (CRT globals, `argv` arrays, string storage). Everything leaks
+/// by design: the host process *is* the guest lifetime for now.
+pub struct Arena {
+    /// Sizes of tracked allocations, keyed by address.
+    sizes: std::sync::LazyLock<Mutex<std::collections::HashMap<usize, usize>>>,
+}
+
+impl Default for Arena {
+    fn default() -> Self {
+        Arena {
+            sizes: std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new())),
+        }
+    }
+}
+
+static ARENA: Arena = Arena {
+    sizes: std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new())),
+};
+
+/// The process-wide arena.
+pub fn arena() -> &'static Arena {
+    &ARENA
+}
+
+impl Arena {
+    /// Allocate `sync` elements of `u16` and copy `data` in, NUL-terminated.
+    /// The returned base is 2-byte aligned and never moves.
+    pub fn alloc_utf16(&self, data: &[u16]) -> *mut u16 {
+        let mut wide = Vec::with_capacity(data.len() + 1);
+        wide.extend_from_slice(data);
+        wide.push(0);
+        Box::leak(wide.into_boxed_slice()).as_mut_ptr()
+    }
+
+    /// Allocate one zeroed `i32` with a stable address (for CRT globals like
+    /// `_commode` / `_fmode`).
+    pub fn alloc_i32(&self, value: i32) -> *mut i32 {
+        Box::leak(Box::new(value))
+    }
+
+    /// Allocate a stable, zeroed pointer-size slot (for `_wcmdln`-style
+    /// pointer globals and arrays).
+    pub fn alloc_usize(&self, value: usize) -> *mut usize {
+        Box::leak(Box::new(value))
+    }
+
+    /// Allocate `n` zeroed pointer slots with stable addresses.
+    pub fn alloc_usize_array(&self, n: usize) -> *mut usize {
+        if n == 0 {
+            // A dangling-but-aligned allocation for the degenerate case.
+            return Box::leak(Box::new(0usize)) as *mut usize;
+        }
+        Box::leak(vec![0usize; n].into_boxed_slice()).as_mut_ptr()
+    }
+
+    /// Allocate `n` bytes with `align` alignment (16-byte alignment for guest
+    /// `malloc`). Freed memory is not reclaimed — phase 1 uses a leak pool,
+    /// which is fine while guest lifetimes equal process lifetimes.
+    pub fn alloc_bytes_aligned(&self, n: usize, align: usize) -> *mut u8 {
+        let align = align.max(1);
+        let total = n.saturating_add(align.saturating_sub(1));
+        let block: *mut u8 = Box::leak(vec![0u8; total].into_boxed_slice()).as_mut_ptr();
+        let base = block as usize;
+        let aligned = (base + align - 1) & !(align - 1);
+        aligned as *mut u8
+    }
+
+    /// Allocate `n` bytes with `align` alignment and remember the size, so
+    /// reallocation-style APIs can copy exactly the right number of bytes.
+    pub fn alloc_tracked(&self, n: usize, align: usize) -> *mut u8 {
+        let pointer = self.alloc_bytes_aligned(n, align);
+        self.sizes.lock().unwrap().insert(pointer as usize, n);
+        pointer
+    }
+
+    /// Size previously recorded for a tracked allocation.
+    pub fn tracked_size(&self, pointer: usize) -> Option<usize> {
+        self.sizes.lock().unwrap().get(&pointer).copied()
+    }
+
+    /// Forget a tracked allocation's size record.
+    pub fn forget_tracked(&self, pointer: usize) {
+        self.sizes.lock().unwrap().remove(&pointer);
+    }
+}
+
+/// Pseudo-handle constant used by stubs that must return "no handle yet".
+pub const NULL_HANDLE: usize = 0;

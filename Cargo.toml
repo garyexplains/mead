@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/pe",
+    "crates/loader",
+    "crates/rt",
+    "crates/console",
+    "crates/winapi",
+    "crates/host",
+    "crates/mead-run",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
