@@ -9,19 +9,22 @@ pub extern "win64" fn Sleep(ms: u32) {
     unsafe { host::Sleep(ms) }
 }
 
-/// `sizeof(STARTUPINFOW)` on x64 is 88: `cb` (4, padded 8), three pointers,
-/// nine `DWORD`s, then three `HANDLE`s at offsets 64/72/80. CRT startup reads
-/// `cb`; the handle fields are only honored when flags request them (they
-/// will not here, but real std handles are more honest than zeros anyway).
+/// `sizeof(STARTUPINFOW)` on x64 is 104 (`0x68`):
+/// - `0x00`: `cb` (`u32`, 104)
+/// - `0x3C`: `dwFlags` (`u32`, `STARTF_USESHOWWINDOW = 1`)
+/// - `0x40`: `wShowWindow` (`u16`, `SW_SHOWNORMAL = 1`)
+/// - `0x50`: `hStdInput`, `0x58`: `hStdOutput`, `0x60`: `hStdError`
 pub unsafe extern "win64" fn GetStartupInfoW(info: *mut u8) {
-    const STARTUPINFO_SIZE: usize = 88;
+    const STARTUPINFO_SIZE: usize = 104;
     rt::log(format_args!("GetStartupInfoW(info=0x{:X?})", info as usize));
     unsafe {
         std::ptr::write_bytes(info, 0, STARTUPINFO_SIZE);
         (info as *mut u32).write(STARTUPINFO_SIZE as u32);
-        *info.add(64).cast::<*mut core::ffi::c_void>() = host::GetStdHandle(host::STD_INPUT);
-        *info.add(72).cast::<*mut core::ffi::c_void>() = host::GetStdHandle(host::STD_OUTPUT);
-        *info.add(80).cast::<*mut core::ffi::c_void>() = host::GetStdHandle(host::STD_ERROR);
+        info.add(0x3C).cast::<u32>().write(1); // STARTF_USESHOWWINDOW
+        info.add(0x40).cast::<u16>().write(1); // SW_SHOWNORMAL
+        *info.add(0x50).cast::<*mut core::ffi::c_void>() = host::GetStdHandle(host::STD_INPUT);
+        *info.add(0x58).cast::<*mut core::ffi::c_void>() = host::GetStdHandle(host::STD_OUTPUT);
+        *info.add(0x60).cast::<*mut core::ffi::c_void>() = host::GetStdHandle(host::STD_ERROR);
     }
 }
 

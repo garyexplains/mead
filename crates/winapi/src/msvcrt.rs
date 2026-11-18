@@ -219,7 +219,7 @@ pub unsafe extern "win64" fn memset(dst: *mut u8, value: i32, count: usize) -> *
 
 pub unsafe extern "win64" fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
     if !dst.is_null() && !src.is_null() && n > 0 {
-        std::ptr::copy_nonoverlapping(src, dst, n);
+        std::ptr::copy(src, dst, n);
     }
     dst
 }
@@ -573,6 +573,36 @@ pub unsafe extern "win64" fn wcsspn(text: *const u16, chars: *const u16) -> usiz
 
 pub extern "win64" fn iswalpha(c: i32) -> i32 {
     (c >= 0 && char::is_alphabetic(char::from_u32(c as u32).unwrap_or('\u{FFFD}'))) as i32
+}
+
+pub extern "win64" fn iswdigit(c: i32) -> i32 {
+    (c >= 0 && char::from_u32(c as u32).is_some_and(|ch| ch.is_ascii_digit())) as i32
+}
+
+pub unsafe extern "win64" fn wcscmp(mut a: *const u16, mut b: *const u16) -> i32 {
+    if a.is_null() || b.is_null() {
+        return 0;
+    }
+    loop {
+        let ca = a.read();
+        let cb = b.read();
+        if ca != cb || ca == 0 {
+            return (ca as i32) - (cb as i32);
+        }
+        a = a.add(1);
+        b = b.add(1);
+    }
+}
+
+pub unsafe extern "win64" fn wcsnlen(s: *const u16, max_len: usize) -> usize {
+    if s.is_null() {
+        return 0;
+    }
+    let mut len = 0usize;
+    while len < max_len && s.add(len).read() != 0 {
+        len += 1;
+    }
+    len
 }
 
 pub extern "win64" fn towupper(c: i32) -> i32 {
@@ -929,14 +959,14 @@ pub unsafe extern "win64" fn _vsnwprintf(
         text.encode_utf16().count()
     ));
     let units: Vec<u16> = text.encode_utf16().collect();
-    let take = units.len().min(if count == 0 { 0 } else { count - 1 });
+    let take = units.len().min(count);
     for (i, w) in units.iter().take(take).enumerate() {
         dst.add(i).write(*w);
     }
     if count > 0 && take < count {
         dst.add(take).write(0);
     }
-    if units.len() >= count && count > 0 {
+    if units.len() > count && count > 0 {
         -1
     } else {
         take as i32
@@ -967,7 +997,7 @@ fn printf_argument_count(fmt: &str) -> usize {
     count
 }
 
-/// `%s` (wide, in wide-printf), `%S`/`%hs` (narrow), `%d/%i/%u/%x/%p`, `%%`.
+/// `%s` (wide, in wide-printf), `%S`/`%hs` (narrow), `%d/%i/%u/%x/%p`, `%%`, with width/zero-padding.
 unsafe fn render_wprintf(fmt: &str, slot_values: &[usize]) -> String {
     let mut out = String::new();
     let mut arg_index = 0usize;
@@ -982,6 +1012,20 @@ unsafe fn render_wprintf(fmt: &str, slot_values: &[usize]) -> String {
             out.push('%');
             continue;
         }
+        let mut zero_pad = false;
+        let mut width = 0usize;
+        if chars.peek() == Some(&'0') {
+            zero_pad = true;
+            chars.next();
+        }
+        while let Some(&d) = chars.peek() {
+            if d.is_ascii_digit() {
+                width = width * 10 + (d as usize - '0' as usize);
+                chars.next();
+            } else {
+                break;
+            }
+        }
         let spec = chars.find(|spec| {
             matches!(
                 spec,
@@ -989,13 +1033,13 @@ unsafe fn render_wprintf(fmt: &str, slot_values: &[usize]) -> String {
             )
         });
         let Some(spec) = spec else { break };
-        match spec {
+        let formatted = match spec {
             's' => {
                 let Some(&slot) = slot_values.get(arg_index) else {
                     break;
                 };
                 arg_index += 1;
-                out.push_str(&wide_text(slot as *const u16));
+                wide_text(slot as *const u16)
             }
             'S' | 'h' => {
                 let Some(&slot) = slot_values.get(arg_index) else {
@@ -1010,38 +1054,52 @@ unsafe fn render_wprintf(fmt: &str, slot_values: &[usize]) -> String {
                     }
                     bytes.push(byte);
                 }
-                out.push_str(&String::from_utf8_lossy(&bytes));
+                String::from_utf8_lossy(&bytes).into_owned()
             }
             'd' | 'i' => {
                 let Some(&slot) = slot_values.get(arg_index) else {
                     break;
                 };
                 arg_index += 1;
-                out.push_str(&format!("{}", slot as i32 as i64));
+                format!("{}", slot as i32 as i64)
             }
             'u' => {
                 let Some(&slot) = slot_values.get(arg_index) else {
                     break;
                 };
                 arg_index += 1;
-                out.push_str(&format!("{}", slot as u32 as u64));
+                format!("{}", slot as u32 as u64)
             }
-            'x' | 'X' => {
+            'x' => {
                 let Some(&slot) = slot_values.get(arg_index) else {
                     break;
                 };
                 arg_index += 1;
-                out.push_str(&format!("{:X}", slot as u32 as u64));
+                format!("{:x}", slot as u32 as u64)
+            }
+            'X' => {
+                let Some(&slot) = slot_values.get(arg_index) else {
+                    break;
+                };
+                arg_index += 1;
+                format!("{:X}", slot as u32 as u64)
             }
             'p' => {
                 let Some(&slot) = slot_values.get(arg_index) else {
                     break;
                 };
                 arg_index += 1;
-                out.push_str(&format!("{slot:X}"));
+                format!("{slot:X}")
             }
-            _ => {}
+            _ => String::new(),
+        };
+        if width > formatted.len() {
+            let pad_char = if zero_pad { '0' } else { ' ' };
+            for _ in 0..(width - formatted.len()) {
+                out.push(pad_char);
+            }
         }
+        out.push_str(&formatted);
     }
     out
 }

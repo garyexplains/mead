@@ -2,16 +2,14 @@
 
 Short-term, actionable. Long-term direction lives in [PLAN.md](PLAN.md).
 
-Current verified state: **36 tests green (Windows) / 42 (Linux, adds the
-Linux-only shim + trace tests), clippy-clean, format-clean** — both hosts.
-`calc.exe` runs to completion. DiskPart binds 119/119 and prints its banner on
-Windows. **softoxide-calculator (egui/winit, 313 imports) renders and accepts a
-basic mouse click on Windows**: mead creates a real host window, initializes
-native D3D12/DXGI, and a host-injected native mouse click on `7` changes the
-guest display from `0` to `7`. The trace confirms guest `WM_LBUTTONDOWN`/`WM_LBUTTONUP` plus
-capture/release. Linux still completes startup to a visible X11 window but
-cannot render this DX12-only binary; the remaining renderer decision is
-specific to Linux.
+Current verified state: **44 tests green (Windows), clippy-clean,
+format-clean**. `calc.exe` runs to completion. DiskPart binds 119/119 and
+prints its banner on Windows. **softoxide-calculator (egui/winit, 313 imports)
+renders and accepts a basic mouse click on Windows**. **notepad.exe (50 DLLs,
+315 static + 25 delay-load imports) runs and opens files on Windows** (`mead
+run testapps\notepad.exe WIN32-SAMPLE.md`). Linux still completes startup to a
+visible X11 window for softoxide-calculator; the remaining renderer decision
+is specific to Linux.
 
 ---
 

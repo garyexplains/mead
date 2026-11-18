@@ -478,8 +478,9 @@ pub unsafe extern "win64" fn FindFirstFileExW(
     let pattern = rt::wide_to_string(pattern).unwrap_or_default();
     let directory = std::path::Path::new(&pattern)
         .parent()
+        .filter(|p| !p.as_os_str().is_empty())
         .map(|p| p.to_path_buf())
-        .unwrap_or_default();
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
     let wanted = std::path::Path::new(&pattern)
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -490,15 +491,23 @@ pub unsafe extern "win64" fn FindFirstFileExW(
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if wanted == "*" || wanted == name {
-            // WIN32_FIND_DATAW: attributes at 0x00, name (UTF-16) at 0x14.
+        if wanted == "*" || wanted.eq_ignore_ascii_case(&name) {
+            // WIN32_FIND_DATAW (592 bytes):
+            // 0x00 dwFileAttributes, 0x04 ftCreationTime, 0x0C ftLastAccessTime,
+            // 0x14 ftLastWriteTime, 0x1C nFileSizeHigh, 0x20 nFileSizeLow,
+            // 0x24 dwReserved0, 0x28 dwReserved1, 0x2C cFileName[260].
+            std::ptr::write_bytes(data, 0, 592);
+            let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
             data.cast::<u32>().write(0x80); // FILE_ATTRIBUTE_NORMAL
+            data.add(0x1C).cast::<u32>().write((len >> 32) as u32);
+            data.add(0x20).cast::<u32>().write(len as u32);
             let name_wide: Vec<u16> = name.encode_utf16().collect();
-            let name_ptr = data.add(0x14) as *mut u16;
-            for (index, unit) in name_wide.iter().enumerate() {
+            let name_ptr = data.add(0x2C) as *mut u16;
+            let take = name_wide.len().min(259);
+            for (index, unit) in name_wide.iter().take(take).enumerate() {
                 name_ptr.add(index).write(*unit);
             }
-            name_ptr.add(name_wide.len()).write(0);
+            name_ptr.add(take).write(0);
             return 0x1000; // a stable synthetic search handle
         }
     }
@@ -573,6 +582,175 @@ pub unsafe extern "win64" fn SetFilePointerEx(
             0
         }
     }
+}
+
+pub extern "win64" fn SetEndOfFile(_handle: usize) -> i32 {
+    1
+}
+
+pub unsafe extern "win64" fn GetFileAttributesExW(
+    name: *const u16,
+    _info_level: u32,
+    file_info: *mut u8,
+) -> i32 {
+    if file_info.is_null() {
+        return 0;
+    }
+    let path = rt::wide_to_string(name).unwrap_or_default();
+    let Ok(metadata) = std::fs::metadata(&path) else {
+        rt::set_guest_last_error(2);
+        return 0;
+    };
+    // WIN32_FILE_ATTRIBUTE_DATA (36 bytes): dwFileAttributes, ftCreationTime, ftLastAccessTime, ftLastWriteTime, nFileSizeHigh, nFileSizeLow
+    std::ptr::write_bytes(file_info, 0, 36);
+    let attrs = if metadata.is_dir() { 0x10u32 } else { 0x80u32 };
+    let ft = filetime(&metadata);
+    let out = file_info.cast::<u32>();
+    out.write(attrs);
+    out.add(1).write(ft.0);
+    out.add(2).write(ft.1);
+    out.add(3).write(ft.0);
+    out.add(4).write(ft.1);
+    out.add(5).write(ft.0);
+    out.add(6).write(ft.1);
+    out.add(7).write((metadata.len() >> 32) as u32);
+    out.add(8).write(metadata.len() as u32);
+    1
+}
+
+pub unsafe extern "win64" fn FindFirstFileW(pattern: *const u16, data: *mut u8) -> usize {
+    FindFirstFileExW(pattern, 0, 0, 0, 0, data)
+}
+
+pub unsafe extern "win64" fn GetDiskFreeSpaceExW(
+    _dir: *const u16,
+    free_caller: *mut u64,
+    total_bytes: *mut u64,
+    total_free: *mut u64,
+) -> i32 {
+    const TEN_GIB: u64 = 10 * 1024 * 1024 * 1024;
+    if !free_caller.is_null() {
+        free_caller.write(TEN_GIB);
+    }
+    if !total_bytes.is_null() {
+        total_bytes.write(TEN_GIB * 10);
+    }
+    if !total_free.is_null() {
+        total_free.write(TEN_GIB);
+    }
+    1
+}
+
+pub unsafe extern "win64" fn SetCurrentDirectoryW(path: *const u16) -> i32 {
+    let dir = rt::wide_to_string(path).unwrap_or_default();
+    std::env::set_current_dir(&dir).is_ok() as i32
+}
+
+/// Memory-mapped file backing: maps `file_handle` into an arena buffer so
+/// `MapViewOfFile` returns a direct pointer to the file's contents.
+static FILE_MAPPINGS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<usize, usize>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+static NEXT_MAP_HANDLE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0x5000);
+
+pub unsafe extern "win64" fn CreateFileMappingW(
+    file_handle: usize,
+    _attributes: *const u8,
+    _protect: u32,
+    max_size_high: u32,
+    max_size_low: u32,
+    _name: *const u16,
+) -> usize {
+    let requested = ((max_size_high as usize) << 32) | (max_size_low as usize);
+    let mut contents = Vec::new();
+    let _ = with_file(file_handle, |host| {
+        if let HostFile::Disk { file, .. } = host {
+            use std::io::Seek;
+            let _ = file.seek(std::io::SeekFrom::Start(0));
+            let _ = file.read_to_end(&mut contents);
+        }
+    });
+    let alloc_len = contents.len().max(requested).max(4096);
+    let ptr = rt::arena().alloc_tracked(alloc_len, 16);
+    if !contents.is_empty() {
+        std::ptr::copy_nonoverlapping(contents.as_ptr(), ptr, contents.len());
+    }
+    let map_handle = NEXT_MAP_HANDLE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    FILE_MAPPINGS
+        .lock()
+        .unwrap()
+        .insert(map_handle, ptr as usize);
+    map_handle
+}
+
+pub extern "win64" fn MapViewOfFile(
+    mapping_handle: usize,
+    _desired_access: u32,
+    _offset_high: u32,
+    offset_low: u32,
+    _bytes_to_map: usize,
+) -> usize {
+    FILE_MAPPINGS
+        .lock()
+        .unwrap()
+        .get(&mapping_handle)
+        .copied()
+        .map(|base| base + offset_low as usize)
+        .unwrap_or(0)
+}
+
+pub extern "win64" fn UnmapViewOfFile(_base_address: usize) -> i32 {
+    1
+}
+
+pub unsafe extern "win64" fn PathFileExistsW(path: *const u16) -> i32 {
+    let p = rt::wide_to_string(path).unwrap_or_default();
+    std::path::Path::new(&p).exists() as i32
+}
+
+pub unsafe extern "win64" fn PathIsFileSpecW(path: *const u16) -> i32 {
+    let p = rt::wide_to_string(path).unwrap_or_default();
+    (!p.contains('\\') && !p.contains('/') && !p.contains(':')) as i32
+}
+
+pub unsafe extern "win64" fn PathFindExtensionW(path: *const u16) -> *const u16 {
+    if path.is_null() {
+        return std::ptr::null();
+    }
+    let mut len = 0usize;
+    let mut last_dot: Option<usize> = None;
+    loop {
+        let ch = path.add(len).read_unaligned();
+        if ch == 0 {
+            break;
+        }
+        if ch == b'.' as u16 {
+            last_dot = Some(len);
+        } else if ch == b'\\' as u16 || ch == b'/' as u16 {
+            last_dot = None;
+        }
+        len += 1;
+    }
+    path.add(last_dot.unwrap_or(len))
+}
+
+pub unsafe extern "win64" fn SHStrDupW(src: *const u16, ppwsz: *mut *mut u16) -> i32 {
+    if ppwsz.is_null() {
+        return 0x8007_0057u32 as i32; // E_INVALIDARG
+    }
+    let text = rt::wide_to_string(src).unwrap_or_default();
+    let mut units: Vec<u16> = text.encode_utf16().collect();
+    units.push(0);
+    let dst = rt::arena().alloc_tracked(units.len() * 2, 8) as *mut u16;
+    std::ptr::copy_nonoverlapping(units.as_ptr(), dst, units.len());
+    ppwsz.write(dst);
+    0 // S_OK
+}
+
+pub extern "win64" fn ShcoreOrdinal170(_a: usize, _b: usize) -> i32 {
+    0
 }
 
 /// `GetCurrentDirectoryW` — the host process's working directory.

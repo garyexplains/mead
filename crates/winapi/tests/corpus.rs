@@ -162,3 +162,61 @@ fn win32_comctl_sample_binds_completely() {
     );
     assert!(status.complete(), "unbound: {:?}", status.missed);
 }
+
+#[test]
+fn win32_registry_sample_binds_completely() {
+    let path = corpus_path("win32-registry-sample.exe");
+    if !path.exists() {
+        eprintln!("skipping: win32-registry-sample.exe absent");
+        return;
+    }
+    let bytes = std::fs::read(&path).unwrap();
+    let img = Image::parse(&bytes).unwrap();
+
+    let status = bind_image(&img, |_rva, _value| {});
+    assert_eq!(
+        status.bound, 120,
+        "all 120 win32-registry-sample static imports must bind"
+    );
+    assert!(status.complete(), "unbound: {:?}", status.missed);
+
+    let delay_status = mead_winapi::bind_delay_imports(&img, |_rva, _value| {});
+    assert_eq!(
+        delay_status.bound, 1,
+        "all delay-load imports of win32-registry-sample must bind"
+    );
+    assert!(
+        delay_status.complete(),
+        "unbound delay: {:?}",
+        delay_status.missed
+    );
+}
+
+#[test]
+fn notepad_binds_completely() {
+    let path = corpus_path("notepad.exe");
+    if !path.exists() {
+        eprintln!("skipping: notepad.exe absent");
+        return;
+    }
+    let bytes = std::fs::read(&path).unwrap();
+    let img = Image::parse(&bytes).unwrap();
+
+    let status = bind_image(&img, |_rva, _value| {});
+    assert_eq!(
+        status.bound, 315,
+        "all 315 notepad.exe static imports must bind"
+    );
+    assert!(status.complete(), "unbound: {:?}", status.missed);
+
+    let delay_status = mead_winapi::bind_delay_imports(&img, |_rva, _value| {});
+    assert_eq!(
+        delay_status.bound, 25,
+        "all 25 notepad.exe delay-load imports must bind"
+    );
+    assert!(
+        delay_status.complete(),
+        "unbound delay: {:?}",
+        delay_status.missed
+    );
+}

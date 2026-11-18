@@ -25,6 +25,8 @@ pub struct DelayImportLibrary {
     pub dll_name: String,
     /// Symbols that must resolve at first use.
     pub imports: Vec<Symbol>,
+    /// RVA of this delay-imported library's Import Address Table (`pIAT`).
+    pub iat_rva: u32,
 }
 
 /// Parse the delay-import directory of `img`, if present.
@@ -65,10 +67,12 @@ pub fn parse(img: &Image<'_>, dir: Entry) -> Result<Vec<DelayImportLibrary>> {
         let name_off = img.rva_to_offset(to_rva(name_field)?)?;
         let dll_name = cstr_at(img.data, name_off, "delay-import DLL name")?;
 
-        // Enumerate names from the INT; fall back to the IAT (some linkers
-        // leave pINT null). Note pIAT is loader-mutated at runtime — at rest
-        // in the file it mirrors pINT, but pINT is authoritative when present.
-        let table_rva = if int_rva != 0 { int_rva } else { iat_rva };
+        let iat_rva = to_rva(iat_rva)?;
+        let table_rva = if int_rva != 0 {
+            to_rva(int_rva)?
+        } else {
+            iat_rva
+        };
         let mut thunk_off = img.rva_to_offset(table_rva)?;
 
         let mut imports = Vec::new();
@@ -84,7 +88,8 @@ pub fn parse(img: &Image<'_>, dir: Entry) -> Result<Vec<DelayImportLibrary>> {
             if thunk & ordinal_flag != 0 {
                 imports.push(Symbol::Ordinal((thunk & 0xFFFF) as u16));
             } else {
-                let hint_name_off = img.rva_to_offset((thunk & 0xFFFF_FFFF) as u32)?;
+                let hint_rva = to_rva((thunk & 0xFFFF_FFFF) as u32)?;
+                let hint_name_off = img.rva_to_offset(hint_rva)?;
                 let hint = u16_at(img.data, hint_name_off, "delay-import hint")?;
                 let name = cstr_at(img.data, hint_name_off + 2, "delay-import symbol name")?;
                 imports.push(Symbol::Name { hint, name });
@@ -92,7 +97,11 @@ pub fn parse(img: &Image<'_>, dir: Entry) -> Result<Vec<DelayImportLibrary>> {
             thunk_off += thunk_width;
         }
 
-        out.push(DelayImportLibrary { dll_name, imports });
+        out.push(DelayImportLibrary {
+            dll_name,
+            imports,
+            iat_rva,
+        });
         desc_off += 32;
     }
 

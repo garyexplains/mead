@@ -322,6 +322,52 @@ unsafe extern "system" {
     fn host_end_dialog(dialog: usize, result: isize) -> i32;
     #[link_name = "IsDialogMessageW"]
     fn host_is_dialog_message_w(dialog: usize, msg: *mut u8) -> i32;
+    #[link_name = "SetThreadDpiAwarenessContext"]
+    fn host_set_thread_dpi_awareness_context(context: isize) -> isize;
+    #[link_name = "SystemParametersInfoForDpi"]
+    fn host_system_parameters_info_for_dpi(
+        action: u32,
+        param: u32,
+        vparam: *mut u8,
+        win_ini: u32,
+        dpi: u32,
+    ) -> i32;
+    #[link_name = "LoadImageW"]
+    fn host_load_image_w(
+        instance: usize,
+        name: *const u16,
+        kind: u32,
+        cx: i32,
+        cy: i32,
+        load: u32,
+    ) -> usize;
+    #[link_name = "GetWindowPlacement"]
+    fn host_get_window_placement(window: usize, placement: *mut u8) -> i32;
+    #[link_name = "SetWindowPlacement"]
+    fn host_set_window_placement(window: usize, placement: *const u8) -> i32;
+    #[link_name = "SetScrollPos"]
+    fn host_set_scroll_pos(window: usize, bar: i32, pos: i32, redraw: i32) -> i32;
+    #[link_name = "DrawTextExW"]
+    fn host_draw_text_ex_w(
+        hdc: usize,
+        text: *mut u16,
+        count: i32,
+        rect: *mut u8,
+        format: u32,
+        params: *mut u8,
+    ) -> i32;
+    #[link_name = "DrawFocusRect"]
+    fn host_draw_focus_rect(hdc: usize, rect: *const u8) -> i32;
+    #[link_name = "SetActiveWindow"]
+    fn host_set_active_window(window: usize) -> usize;
+    #[link_name = "IsIconic"]
+    fn host_is_iconic(window: usize) -> i32;
+    #[link_name = "CheckDlgButton"]
+    fn host_check_dlg_button(dlg: usize, id: i32, check: u32) -> i32;
+    #[link_name = "CheckRadioButton"]
+    fn host_check_radio_button(dlg: usize, first: i32, last: i32, check: i32) -> i32;
+    #[link_name = "IsDlgButtonChecked"]
+    fn host_is_dlg_button_checked(dlg: usize, id: i32) -> u32;
 }
 
 #[cfg(windows)]
@@ -416,6 +462,51 @@ unsafe extern "system" {
         pitch_and_family: u32,
         face_name: *const u16,
     ) -> usize;
+    #[link_name = "CreateFontIndirectW"]
+    fn host_create_font_indirect_w(logfont: *const u8) -> usize;
+    #[link_name = "CreateCompatibleDC"]
+    fn host_create_compatible_dc(hdc: usize) -> usize;
+    #[link_name = "DeleteDC"]
+    fn host_delete_dc(hdc: usize) -> i32;
+    #[link_name = "CreateCompatibleBitmap"]
+    fn host_create_compatible_bitmap(hdc: usize, width: i32, height: i32) -> usize;
+    #[link_name = "BitBlt"]
+    fn host_bit_blt(
+        hdc_dest: usize,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        hdc_src: usize,
+        x_src: i32,
+        y_src: i32,
+        rop: u32,
+    ) -> i32;
+    #[link_name = "GetTextMetricsW"]
+    fn host_get_text_metrics_w(hdc: usize, tm: *mut u8) -> i32;
+    #[link_name = "GetTextExtentPoint32W"]
+    fn host_get_text_extent_point32_w(
+        hdc: usize,
+        text: *const u16,
+        count: i32,
+        size: *mut i32,
+    ) -> i32;
+    #[link_name = "CreatePen"]
+    fn host_create_pen(style: i32, width: i32, color: u32) -> usize;
+    #[link_name = "MoveToEx"]
+    fn host_move_to_ex(hdc: usize, x: i32, y: i32, point: *mut i32) -> i32;
+    #[link_name = "LineTo"]
+    fn host_line_to(hdc: usize, x: i32, y: i32) -> i32;
+    #[link_name = "SetMapMode"]
+    fn host_set_map_mode(hdc: usize, mode: i32) -> i32;
+    #[link_name = "SetViewportExtEx"]
+    fn host_set_viewport_ext_ex(hdc: usize, x: i32, y: i32, size: *mut i32) -> i32;
+    #[link_name = "SetWindowExtEx"]
+    fn host_set_window_ext_ex(hdc: usize, x: i32, y: i32, size: *mut i32) -> i32;
+    #[link_name = "LPtoDP"]
+    fn host_lp_to_dp(hdc: usize, points: *mut i32, count: i32) -> i32;
+    #[link_name = "GetTextFaceW"]
+    fn host_get_text_face_w(hdc: usize, count: i32, name: *mut u16) -> i32;
 }
 
 #[cfg(windows)]
@@ -458,6 +549,7 @@ struct WindowClass {
     style: u32,
     #[cfg_attr(windows, allow(dead_code))]
     window_proc: usize,
+    menu_name: usize,
 }
 
 /// Registered classes, keyed by atom.
@@ -594,12 +686,13 @@ pub unsafe extern "win64" fn RegisterClassExW(wnd_class: *const u8) -> u16 {
     let synthetic_atom = NEXT_CLASS_ATOM.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     #[cfg(windows)]
     let synthetic_atom = NEXT_CLASS_ATOM.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let (name, style, window_proc) = if wnd_class.is_null() {
-        (String::new(), 0u32, 0usize)
+    let (name, style, window_proc, menu_name) = if wnd_class.is_null() {
+        (String::new(), 0u32, 0usize, 0usize)
     } else {
         let class_bytes = wnd_class;
         let style = unsafe { class_bytes.add(0x04).cast::<u32>().read() };
         let window_proc = unsafe { class_bytes.add(0x08).cast::<usize>().read() };
+        let menu_name = unsafe { class_bytes.add(0x38).cast::<usize>().read() };
         let name_ptr = unsafe { class_bytes.add(0x40).cast::<usize>().read() };
         let name = if name_ptr >= 0x1_0000 {
             unsafe { rt::wide_to_string(name_ptr as *const u16) }.unwrap_or_default()
@@ -607,7 +700,7 @@ pub unsafe extern "win64" fn RegisterClassExW(wnd_class: *const u8) -> u16 {
             // MAKEINTATOM: the low word is the atom itself.
             format!("#{}", name_ptr & 0xFFFF)
         };
-        (name, style, window_proc)
+        (name, style, window_proc, menu_name)
     };
     #[cfg(windows)]
     let atom = if wnd_class.is_null() {
@@ -616,6 +709,11 @@ pub unsafe extern "win64" fn RegisterClassExW(wnd_class: *const u8) -> u16 {
         let mut host_class = [0u8; 0x58];
         unsafe {
             std::ptr::copy_nonoverlapping(wnd_class, host_class.as_mut_ptr(), 0x50);
+            // Clear `lpszMenuName` on the host class: the guest's `hInstance` is manually mapped
+            // (`0x140000000`), so host `CreateWindowExW` would fail if it tried to load the class
+            // menu through the Windows kernel loader. `CreateWindowExW` loads `menu_name` from
+            // `mead`'s parsed `.rsrc`/`.mui` tree instead.
+            host_class.as_mut_ptr().add(0x38).cast::<usize>().write(0);
             if window_proc != 0 {
                 host_class
                     .as_mut_ptr()
@@ -645,6 +743,7 @@ pub unsafe extern "win64" fn RegisterClassExW(wnd_class: *const u8) -> u16 {
             name: name.clone(),
             style,
             window_proc,
+            menu_name,
         });
     }
     rt::log(format_args!(
@@ -698,6 +797,7 @@ unsafe fn find_class(id_or_name: *const u16) -> Option<WindowClass> {
         name,
         style: 0,
         window_proc: 0,
+        menu_name: 0,
     })
 }
 
@@ -737,6 +837,12 @@ pub unsafe extern "win64" fn CreateWindowExW(
         return 0;
     };
     let title = unsafe { rt::wide_to_string(window_name) }.unwrap_or_default();
+    let effective_menu =
+        if menu == 0 && (style & 0x4000_0000/* WS_CHILD */) == 0 && class.menu_name != 0 {
+            unsafe { LoadMenuW(instance, class.menu_name as *const u16) }
+        } else {
+            menu
+        };
     #[cfg(windows)]
     let window = PENDING_GUEST_WINDOW_PROC.with(|pending| {
         let previous = pending.replace(class.window_proc);
@@ -751,7 +857,7 @@ pub unsafe extern "win64" fn CreateWindowExW(
                 width,
                 height,
                 parent,
-                menu,
+                effective_menu,
                 instance,
                 param,
             )
@@ -959,7 +1065,8 @@ pub extern "win64" fn IsWindowVisible(window: usize) -> i32 {
 pub extern "win64" fn ShowWindow(_window: usize, _command: i32) -> i32 {
     #[cfg(windows)]
     {
-        let result = unsafe { host_show_window(_window, _command) };
+        let cmd = if _command == 10 { 1 } else { _command };
+        let result = unsafe { host_show_window(_window, cmd) };
         refresh_guest_tls_after_host_call();
         if std::env::var_os("MEAD_TRACE_WINDOW").is_some() {
             rt::log(format_args!(
@@ -2014,7 +2121,53 @@ pub extern "win64" fn PostMessageW(_window: usize, message: u32, wp: usize, _lp:
 pub extern "win64" fn SendMessageW(_window: usize, message: u32, wp: usize, _lp: isize) -> isize {
     #[cfg(windows)]
     {
-        let result = unsafe { host_send_message_w(_window, message, wp, _lp) };
+        let mut effective_wp = wp;
+        // EM_SETHANDLE (0x00BC): Windows 11 Notepad keeps Unix `LF` line endings in its
+        // `HLOCAL` buffer assuming a ComCtl32 v6 Edit control (`ES_EX_ALLOWEOL_LF`), whereas
+        // an unmanifested host process creates a v5 Edit control that requires `CRLF`. Expand
+        // bare `\n` to `\r\n` in the `HLOCAL` buffer so Unix-EOL files render multi-line.
+        if message == 0x00BC && wp != 0 {
+            let locked = crate::kernel32::LocalLock(wp) as *const u16;
+            if !locked.is_null() {
+                let mut units = Vec::new();
+                let mut i = 0usize;
+                let mut has_bare_lf = false;
+                loop {
+                    let u = unsafe { locked.add(i).read_unaligned() };
+                    if u == 0 {
+                        break;
+                    }
+                    if u == b'\n' as u16
+                        && (i == 0 || unsafe { locked.add(i - 1).read_unaligned() } != b'\r' as u16)
+                    {
+                        has_bare_lf = true;
+                        units.push(b'\r' as u16);
+                    }
+                    units.push(u);
+                    i += 1;
+                }
+                let _ = crate::kernel32::LocalUnlock(wp);
+                if has_bare_lf {
+                    units.push(0);
+                    let reallocated = crate::kernel32::LocalReAlloc(
+                        wp,
+                        units.len() * 2,
+                        0x0042, /* LMEM_MOVEABLE | LMEM_ZEROINIT */
+                    );
+                    if reallocated != 0 {
+                        let dst = crate::kernel32::LocalLock(reallocated) as *mut u16;
+                        if !dst.is_null() {
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(units.as_ptr(), dst, units.len());
+                            }
+                            let _ = crate::kernel32::LocalUnlock(reallocated);
+                            effective_wp = reallocated;
+                        }
+                    }
+                }
+            }
+        }
+        let result = unsafe { host_send_message_w(_window, message, effective_wp, _lp) };
         refresh_guest_tls_after_host_call();
         return result;
     }
@@ -2236,7 +2389,12 @@ pub unsafe extern "win64" fn LoadIconW(instance: usize, name: *const u16) -> usi
     {
         let icon = unsafe { host_load_icon_w(instance, name) };
         refresh_guest_tls_after_host_call();
-        return icon;
+        if icon != 0 {
+            return icon;
+        }
+        let fallback = unsafe { host_load_icon_w(0, 32512 as *const u16) };
+        refresh_guest_tls_after_host_call();
+        return fallback;
     }
     #[cfg(not(windows))]
     {
@@ -2918,17 +3076,15 @@ pub unsafe extern "win64" fn LoadMenuIndirectW(template: *const u8) -> usize {
 }
 
 pub unsafe extern "win64" fn LoadMenuW(_instance: usize, menu_name: *const u16) -> usize {
-    let raw = menu_name as usize;
-    if raw <= 0xFFFF {
-        if let Some((ptr, _size)) =
-            crate::resources::find_resource_in_memory(mead_pe::RT_MENU, raw as u32)
-        {
-            let menu = unsafe { LoadMenuIndirectW(ptr) };
-            rt::log(format_args!(
-                "LoadMenuW(id={raw}) -> 0x{menu:X} (from guest RT_MENU)"
-            ));
-            return menu;
-        }
+    if let Some((ptr, _size)) =
+        unsafe { crate::resources::find_resource_by_name_or_id(mead_pe::RT_MENU, menu_name) }
+    {
+        let menu = unsafe { LoadMenuIndirectW(ptr) };
+        rt::log(format_args!(
+            "LoadMenuW(0x{:X}) -> 0x{menu:X} (from guest RT_MENU)",
+            menu_name as usize
+        ));
+        return menu;
     }
     rt::set_guest_last_error(1814); // ERROR_RESOURCE_NAME_NOT_FOUND
     0
@@ -2970,37 +3126,35 @@ pub extern "win64" fn DestroyAcceleratorTable(haccel: usize) -> i32 {
 }
 
 pub unsafe extern "win64" fn LoadAcceleratorsW(_instance: usize, table_name: *const u16) -> usize {
-    let raw = table_name as usize;
-    if raw <= 0xFFFF {
-        if let Some((ptr, size)) =
-            crate::resources::find_resource_in_memory(mead_pe::RT_ACCELERATOR, raw as u32)
-        {
-            // PE `RT_ACCELERATOR` entries are 8 bytes: `u16 fFlags, u16 wAnsi, u16 wId, u16 pad`.
-            // Bit 0x80 on `fFlags` marks the final entry in the table.
-            let mut list = Vec::new();
-            let mut offset = 0usize;
-            while offset + 8 <= size {
-                let flags = unsafe { ptr.add(offset).cast::<u16>().read_unaligned() };
-                let key = unsafe { ptr.add(offset + 2).cast::<u16>().read_unaligned() };
-                let cmd = unsafe { ptr.add(offset + 4).cast::<u16>().read_unaligned() };
-                list.push(AccelEntry {
-                    fvirt: (flags & 0x7F) as u8,
-                    key,
-                    cmd,
-                });
-                offset += 8;
-                if flags & 0x80 != 0 {
-                    break;
-                }
+    if let Some((ptr, size)) = unsafe {
+        crate::resources::find_resource_by_name_or_id(mead_pe::RT_ACCELERATOR, table_name)
+    } {
+        // PE `RT_ACCELERATOR` entries are 8 bytes: `u16 fFlags, u16 wAnsi, u16 wId, u16 pad`.
+        // Bit 0x80 on `fFlags` marks the final entry in the table.
+        let mut list = Vec::new();
+        let mut offset = 0usize;
+        while offset + 8 <= size {
+            let flags = unsafe { ptr.add(offset).cast::<u16>().read_unaligned() };
+            let key = unsafe { ptr.add(offset + 2).cast::<u16>().read_unaligned() };
+            let cmd = unsafe { ptr.add(offset + 4).cast::<u16>().read_unaligned() };
+            list.push(AccelEntry {
+                fvirt: (flags & 0x7F) as u8,
+                key,
+                cmd,
+            });
+            offset += 8;
+            if flags & 0x80 != 0 {
+                break;
             }
-            let handle = NEXT_HACCEL.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let count = list.len();
-            ACCEL_TABLES.lock().unwrap().insert(handle, list);
-            rt::log(format_args!(
-                "LoadAcceleratorsW(id={raw}) -> 0x{handle:X} ({count} entries)"
-            ));
-            return handle;
         }
+        let handle = NEXT_HACCEL.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let count = list.len();
+        ACCEL_TABLES.lock().unwrap().insert(handle, list);
+        rt::log(format_args!(
+            "LoadAcceleratorsW(0x{:X}) -> 0x{handle:X} ({count} entries)",
+            table_name as usize
+        ));
+        return handle;
     }
     rt::set_guest_last_error(1814); // ERROR_RESOURCE_NAME_NOT_FOUND
     0
@@ -3165,18 +3319,14 @@ pub unsafe extern "win64" fn DialogBoxParamW(
     dialog_proc: usize,
     init_param: isize,
 ) -> isize {
-    let raw = template_name as usize;
-    if raw <= 0xFFFF {
-        if let Some((ptr, _size)) =
-            crate::resources::find_resource_in_memory(mead_pe::RT_DIALOG, raw as u32)
-        {
-            rt::log(format_args!(
-                "DialogBoxParamW(id={raw}) -> launching from guest RT_DIALOG"
-            ));
-            return unsafe {
-                DialogBoxIndirectParamW(instance, ptr, parent, dialog_proc, init_param)
-            };
-        }
+    if let Some((ptr, _size)) =
+        unsafe { crate::resources::find_resource_by_name_or_id(mead_pe::RT_DIALOG, template_name) }
+    {
+        rt::log(format_args!(
+            "DialogBoxParamW(0x{:X}) -> launching from guest RT_DIALOG",
+            template_name as usize
+        ));
+        return unsafe { DialogBoxIndirectParamW(instance, ptr, parent, dialog_proc, init_param) };
     }
     rt::set_guest_last_error(1814); // ERROR_RESOURCE_NAME_NOT_FOUND
     -1
@@ -3232,18 +3382,16 @@ pub unsafe extern "win64" fn CreateDialogParamW(
     dialog_proc: usize,
     init_param: isize,
 ) -> usize {
-    let raw = template_name as usize;
-    if raw <= 0xFFFF {
-        if let Some((ptr, _size)) =
-            crate::resources::find_resource_in_memory(mead_pe::RT_DIALOG, raw as u32)
-        {
-            rt::log(format_args!(
-                "CreateDialogParamW(id={raw}) -> creating from guest RT_DIALOG"
-            ));
-            return unsafe {
-                CreateDialogIndirectParamW(instance, ptr, parent, dialog_proc, init_param)
-            };
-        }
+    if let Some((ptr, _size)) =
+        unsafe { crate::resources::find_resource_by_name_or_id(mead_pe::RT_DIALOG, template_name) }
+    {
+        rt::log(format_args!(
+            "CreateDialogParamW(0x{:X}) -> creating from guest RT_DIALOG",
+            template_name as usize
+        ));
+        return unsafe {
+            CreateDialogIndirectParamW(instance, ptr, parent, dialog_proc, init_param)
+        };
     }
     rt::set_guest_last_error(1814); // ERROR_RESOURCE_NAME_NOT_FOUND
     0
@@ -3391,4 +3539,677 @@ pub unsafe extern "win64" fn ChooseFontW(_cf: *mut u8) -> i32 {
     }
     #[cfg(not(windows))]
     0
+}
+
+pub extern "win64" fn PageSetupDlgW(_psd: *mut u8) -> i32 {
+    0
+}
+
+pub extern "win64" fn PrintDlgExW(_pd: *mut u8) -> i32 {
+    0x8000_4005u32 as i32
+}
+
+pub extern "win64" fn FindTextW(_fr: *mut u8) -> usize {
+    0
+}
+
+pub extern "win64" fn ReplaceTextW(_fr: *mut u8) -> usize {
+    0
+}
+
+pub unsafe extern "win64" fn GetFileTitleW(
+    file: *const u16,
+    title: *mut u16,
+    cch_size: u16,
+) -> i16 {
+    let full = unsafe { rt::wide_to_string(file) }.unwrap_or_default();
+    let name = full.rsplit(['\\', '/']).next().unwrap_or(&full);
+    let mut units: Vec<u16> = name.encode_utf16().collect();
+    units.push(0);
+    if title.is_null() || (cch_size as usize) < units.len() {
+        return units.len() as i16;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(units.as_ptr(), title, units.len()) };
+    0
+}
+
+// --- Rung 7: Offscreen GDI Double-Buffering, LOGFONTW & Font Metrics --------
+
+pub unsafe extern "win64" fn CreateFontIndirectW(_logfont: *const u8) -> usize {
+    #[cfg(windows)]
+    {
+        let font = unsafe { host_create_font_indirect_w(_logfont) };
+        refresh_guest_tls_after_host_call();
+        return font;
+    }
+    #[cfg(not(windows))]
+    0x1006_0004
+}
+
+pub extern "win64" fn CreateCompatibleDC(_hdc: usize) -> usize {
+    #[cfg(windows)]
+    {
+        let mem_dc = unsafe { host_create_compatible_dc(_hdc) };
+        refresh_guest_tls_after_host_call();
+        return mem_dc;
+    }
+    #[cfg(not(windows))]
+    NEXT_HDC.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+}
+
+pub extern "win64" fn DeleteDC(_hdc: usize) -> i32 {
+    #[cfg(windows)]
+    {
+        let res = unsafe { host_delete_dc(_hdc) };
+        refresh_guest_tls_after_host_call();
+        return res;
+    }
+    #[cfg(not(windows))]
+    1
+}
+
+pub extern "win64" fn CreateCompatibleBitmap(_hdc: usize, _width: i32, _height: i32) -> usize {
+    #[cfg(windows)]
+    {
+        let bmp = unsafe { host_create_compatible_bitmap(_hdc, _width, _height) };
+        refresh_guest_tls_after_host_call();
+        return bmp;
+    }
+    #[cfg(not(windows))]
+    0x1006_0005
+}
+
+#[allow(clippy::too_many_arguments)]
+pub extern "win64" fn BitBlt(
+    _hdc_dest: usize,
+    _x: i32,
+    _y: i32,
+    _width: i32,
+    _height: i32,
+    _hdc_src: usize,
+    _x_src: i32,
+    _y_src: i32,
+    _rop: u32,
+) -> i32 {
+    #[cfg(windows)]
+    {
+        let res = unsafe {
+            host_bit_blt(
+                _hdc_dest, _x, _y, _width, _height, _hdc_src, _x_src, _y_src, _rop,
+            )
+        };
+        refresh_guest_tls_after_host_call();
+        return res;
+    }
+    #[cfg(not(windows))]
+    1
+}
+
+pub unsafe extern "win64" fn GetTextMetricsW(_hdc: usize, _tm: *mut u8) -> i32 {
+    #[cfg(windows)]
+    {
+        let res = unsafe { host_get_text_metrics_w(_hdc, _tm) };
+        refresh_guest_tls_after_host_call();
+        return res;
+    }
+    #[cfg(not(windows))]
+    {
+        if !_tm.is_null() {
+            unsafe {
+                std::ptr::write_bytes(_tm, 0, 60);
+                _tm.cast::<i32>().write(16); // tmHeight
+                _tm.cast::<i32>().add(1).write(12); // tmAscent
+                _tm.cast::<i32>().add(5).write(8); // tmAveCharWidth
+            }
+        }
+        1
+    }
+}
+
+pub unsafe extern "win64" fn GetTextExtentPoint32W(
+    _hdc: usize,
+    _text: *const u16,
+    _count: i32,
+    _size: *mut i32,
+) -> i32 {
+    #[cfg(windows)]
+    {
+        let res = unsafe { host_get_text_extent_point32_w(_hdc, _text, _count, _size) };
+        refresh_guest_tls_after_host_call();
+        return res;
+    }
+    #[cfg(not(windows))]
+    {
+        if !_size.is_null() {
+            unsafe {
+                _size.write((_count.max(0)) * 8);
+                _size.add(1).write(16);
+            }
+        }
+        1
+    }
+}
+
+pub extern "win64" fn CreatePen(_style: i32, _width: i32, _color: u32) -> usize {
+    #[cfg(windows)]
+    {
+        let pen = unsafe { host_create_pen(_style, _width, _color) };
+        refresh_guest_tls_after_host_call();
+        return pen;
+    }
+    #[cfg(not(windows))]
+    0x1006_0006
+}
+
+pub unsafe extern "win64" fn MoveToEx(_hdc: usize, _x: i32, _y: i32, _point: *mut i32) -> i32 {
+    #[cfg(windows)]
+    {
+        let res = unsafe { host_move_to_ex(_hdc, _x, _y, _point) };
+        refresh_guest_tls_after_host_call();
+        return res;
+    }
+    #[cfg(not(windows))]
+    1
+}
+
+pub extern "win64" fn LineTo(_hdc: usize, _x: i32, _y: i32) -> i32 {
+    #[cfg(windows)]
+    {
+        let res = unsafe { host_line_to(_hdc, _x, _y) };
+        refresh_guest_tls_after_host_call();
+        return res;
+    }
+    #[cfg(not(windows))]
+    1
+}
+
+// --- Notepad USER32 / GDI32 / COMCTL32 surface ------------------------------
+
+pub unsafe extern "win64" fn CharNextW(lpsz: *const u16) -> *mut u16 {
+    if lpsz.is_null() {
+        return std::ptr::null_mut();
+    }
+    if lpsz.read_unaligned() == 0 {
+        lpsz as *mut u16
+    } else {
+        lpsz.add(1) as *mut u16
+    }
+}
+
+pub unsafe extern "win64" fn CharUpperW(lpsz: *mut u16) -> *mut u16 {
+    let raw = lpsz as usize;
+    if raw <= 0xFFFF {
+        let ch = char::from_u32(raw as u32)
+            .map(|c| c.to_uppercase().next().unwrap_or(c) as usize)
+            .unwrap_or(raw);
+        return ch as *mut u16;
+    }
+    let mut cursor = lpsz;
+    loop {
+        let u = cursor.read_unaligned();
+        if u == 0 {
+            break;
+        }
+        if let Some(ch) = char::from_u32(u as u32) {
+            cursor.write_unaligned(ch.to_uppercase().next().unwrap_or(ch) as u16);
+        }
+        cursor = cursor.add(1);
+    }
+    lpsz
+}
+
+pub extern "win64" fn SetThreadDpiAwarenessContext(_context: isize) -> isize {
+    #[cfg(windows)]
+    {
+        let prev = unsafe { host_set_thread_dpi_awareness_context(_context) };
+        refresh_guest_tls_after_host_call();
+        return prev;
+    }
+    #[cfg(not(windows))]
+    _context
+}
+
+pub unsafe extern "win64" fn SystemParametersInfoForDpi(
+    _action: u32,
+    _param: u32,
+    _vparam: *mut u8,
+    _win_ini: u32,
+    _dpi: u32,
+) -> i32 {
+    #[cfg(windows)]
+    {
+        let res = unsafe {
+            host_system_parameters_info_for_dpi(_action, _param, _vparam, _win_ini, _dpi)
+        };
+        refresh_guest_tls_after_host_call();
+        return res;
+    }
+    #[cfg(not(windows))]
+    1
+}
+
+pub unsafe extern "win64" fn LoadImageW(
+    _instance: usize,
+    name: *const u16,
+    kind: u32,
+    cx: i32,
+    cy: i32,
+    load: u32,
+) -> usize {
+    #[cfg(windows)]
+    {
+        let img = unsafe { host_load_image_w(_instance, name, kind, cx, cy, load) };
+        refresh_guest_tls_after_host_call();
+        if img != 0 {
+            return img;
+        }
+        // Fallback when `instance` is the manually-mapped guest image base:
+        // return a valid system icon/cursor handle so callers don't fail startup.
+        if kind == 2 {
+            return LoadCursorW(0, 32512 as *const u16);
+        }
+        return LoadIconW(0, 32512 as *const u16);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (name, kind, cx, cy, load);
+        0x1006_0010
+    }
+}
+
+pub unsafe extern "win64" fn GetWindowPlacement(_window: usize, _placement: *mut u8) -> i32 {
+    #[cfg(windows)]
+    {
+        let res = unsafe { host_get_window_placement(_window, _placement) };
+        refresh_guest_tls_after_host_call();
+        return res;
+    }
+    #[cfg(not(windows))]
+    1
+}
+
+pub unsafe extern "win64" fn SetWindowPlacement(_window: usize, _placement: *const u8) -> i32 {
+    #[cfg(windows)]
+    {
+        let res = unsafe { host_set_window_placement(_window, _placement) };
+        refresh_guest_tls_after_host_call();
+        return res;
+    }
+    #[cfg(not(windows))]
+    1
+}
+
+pub extern "win64" fn SetScrollPos(_window: usize, _bar: i32, _pos: i32, _redraw: i32) -> i32 {
+    #[cfg(windows)]
+    {
+        let res = unsafe { host_set_scroll_pos(_window, _bar, _pos, _redraw) };
+        refresh_guest_tls_after_host_call();
+        return res;
+    }
+    #[cfg(not(windows))]
+    0
+}
+
+pub unsafe extern "win64" fn DrawTextExW(
+    _hdc: usize,
+    _text: *mut u16,
+    _count: i32,
+    _rect: *mut u8,
+    _format: u32,
+    _params: *mut u8,
+) -> i32 {
+    #[cfg(windows)]
+    {
+        let res = unsafe { host_draw_text_ex_w(_hdc, _text, _count, _rect, _format, _params) };
+        refresh_guest_tls_after_host_call();
+        return res;
+    }
+    #[cfg(not(windows))]
+    16
+}
+
+pub unsafe extern "win64" fn DrawFocusRect(_hdc: usize, _rect: *const u8) -> i32 {
+    #[cfg(windows)]
+    {
+        let res = unsafe { host_draw_focus_rect(_hdc, _rect) };
+        refresh_guest_tls_after_host_call();
+        return res;
+    }
+    #[cfg(not(windows))]
+    1
+}
+
+pub extern "win64" fn SetActiveWindow(_window: usize) -> usize {
+    #[cfg(windows)]
+    {
+        let prev = unsafe { host_set_active_window(_window) };
+        refresh_guest_tls_after_host_call();
+        return prev;
+    }
+    #[cfg(not(windows))]
+    _window
+}
+
+pub extern "win64" fn IsIconic(_window: usize) -> i32 {
+    #[cfg(windows)]
+    {
+        let res = unsafe { host_is_iconic(_window) };
+        refresh_guest_tls_after_host_call();
+        return res;
+    }
+    #[cfg(not(windows))]
+    0
+}
+
+pub extern "win64" fn MessageBeep(_kind: u32) -> i32 {
+    1
+}
+
+pub extern "win64" fn CheckDlgButton(_dlg: usize, _id: i32, _check: u32) -> i32 {
+    #[cfg(windows)]
+    {
+        let res = unsafe { host_check_dlg_button(_dlg, _id, _check) };
+        refresh_guest_tls_after_host_call();
+        return res;
+    }
+    #[cfg(not(windows))]
+    1
+}
+
+pub extern "win64" fn CheckRadioButton(_dlg: usize, _first: i32, _last: i32, _check: i32) -> i32 {
+    #[cfg(windows)]
+    {
+        let res = unsafe { host_check_radio_button(_dlg, _first, _last, _check) };
+        refresh_guest_tls_after_host_call();
+        return res;
+    }
+    #[cfg(not(windows))]
+    1
+}
+
+pub extern "win64" fn IsDlgButtonChecked(_dlg: usize, _id: i32) -> u32 {
+    #[cfg(windows)]
+    {
+        let res = unsafe { host_is_dlg_button_checked(_dlg, _id) };
+        refresh_guest_tls_after_host_call();
+        return res;
+    }
+    #[cfg(not(windows))]
+    0
+}
+
+#[allow(clippy::too_many_arguments)]
+pub extern "win64" fn SetWinEventHook(
+    _event_min: u32,
+    _event_max: u32,
+    _mod_winevent_proc: usize,
+    _winevent_proc: usize,
+    _id_process: u32,
+    _id_thread: u32,
+    _flags: u32,
+) -> usize {
+    0x1009_0001
+}
+
+pub extern "win64" fn UnhookWinEvent(_hook: usize) -> i32 {
+    1
+}
+
+pub extern "win64" fn NotifyWinEvent(_event: u32, _hwnd: usize, _id_object: i32, _id_child: i32) {}
+
+pub extern "win64" fn SetMapMode(_hdc: usize, _mode: i32) -> i32 {
+    #[cfg(windows)]
+    {
+        let res = unsafe { host_set_map_mode(_hdc, _mode) };
+        refresh_guest_tls_after_host_call();
+        return res;
+    }
+    #[cfg(not(windows))]
+    1
+}
+
+pub unsafe extern "win64" fn SetViewportExtEx(
+    _hdc: usize,
+    _x: i32,
+    _y: i32,
+    _size: *mut i32,
+) -> i32 {
+    #[cfg(windows)]
+    {
+        let res = unsafe { host_set_viewport_ext_ex(_hdc, _x, _y, _size) };
+        refresh_guest_tls_after_host_call();
+        return res;
+    }
+    #[cfg(not(windows))]
+    1
+}
+
+pub unsafe extern "win64" fn SetWindowExtEx(_hdc: usize, _x: i32, _y: i32, _size: *mut i32) -> i32 {
+    #[cfg(windows)]
+    {
+        let res = unsafe { host_set_window_ext_ex(_hdc, _x, _y, _size) };
+        refresh_guest_tls_after_host_call();
+        return res;
+    }
+    #[cfg(not(windows))]
+    1
+}
+
+pub unsafe extern "win64" fn LPtoDP(_hdc: usize, _points: *mut i32, _count: i32) -> i32 {
+    #[cfg(windows)]
+    {
+        let res = unsafe { host_lp_to_dp(_hdc, _points, _count) };
+        refresh_guest_tls_after_host_call();
+        return res;
+    }
+    #[cfg(not(windows))]
+    1
+}
+
+pub unsafe extern "win64" fn GetTextFaceW(_hdc: usize, count: i32, name: *mut u16) -> i32 {
+    #[cfg(windows)]
+    {
+        let res = unsafe { host_get_text_face_w(_hdc, count, name) };
+        refresh_guest_tls_after_host_call();
+        if res > 0 {
+            return res;
+        }
+    }
+    let face: Vec<u16> = "Consolas".encode_utf16().chain([0]).collect();
+    if !name.is_null() && count > 0 {
+        let take = face.len().min(count as usize);
+        unsafe { std::ptr::copy_nonoverlapping(face.as_ptr(), name, take) };
+        unsafe { name.add(take.saturating_sub(1)).write(0) };
+    }
+    face.len() as i32
+}
+
+pub extern "win64" fn EnumFontsW(
+    _hdc: usize,
+    _face_name: *const u16,
+    _proc: usize,
+    _lparam: isize,
+) -> i32 {
+    1
+}
+
+pub extern "win64" fn CreateDCW(
+    _driver: *const u16,
+    _device: *const u16,
+    _port: *const u16,
+    _devmode: *const u8,
+) -> usize {
+    0
+}
+
+pub extern "win64" fn StartDocW(_hdc: usize, _docinfo: *const u8) -> i32 {
+    1
+}
+pub extern "win64" fn EndDoc(_hdc: usize) -> i32 {
+    1
+}
+pub extern "win64" fn StartPage(_hdc: usize) -> i32 {
+    1
+}
+pub extern "win64" fn EndPage(_hdc: usize) -> i32 {
+    1
+}
+pub extern "win64" fn AbortDoc(_hdc: usize) -> i32 {
+    1
+}
+pub extern "win64" fn SetAbortProc(_hdc: usize, _proc: usize) -> i32 {
+    1
+}
+
+pub unsafe extern "win64" fn CreateStatusWindowW(
+    style: i32,
+    text: *const u16,
+    parent: usize,
+    id: u32,
+) -> usize {
+    let class_wide: [u16; 19] = [
+        b'm' as u16,
+        b's' as u16,
+        b'c' as u16,
+        b't' as u16,
+        b'l' as u16,
+        b's' as u16,
+        b'_' as u16,
+        b's' as u16,
+        b't' as u16,
+        b'a' as u16,
+        b't' as u16,
+        b'u' as u16,
+        b's' as u16,
+        b'b' as u16,
+        b'a' as u16,
+        b'r' as u16,
+        b'3' as u16,
+        b'2' as u16,
+        0,
+    ];
+    CreateWindowExW(
+        0,
+        class_wide.as_ptr(),
+        text,
+        style as u32,
+        0,
+        0,
+        0,
+        0,
+        parent,
+        id as usize,
+        0,
+        0,
+    )
+}
+
+pub extern "win64" fn ImageList_Create(
+    _cx: i32,
+    _cy: i32,
+    _flags: u32,
+    _initial: i32,
+    _grow: i32,
+) -> usize {
+    0x100A_0001
+}
+
+pub extern "win64" fn ImageList_Destroy(_himl: usize) -> i32 {
+    1
+}
+
+pub extern "win64" fn ImageList_SetBkColor(_himl: usize, _clr: u32) -> u32 {
+    0
+}
+
+pub extern "win64" fn ImageList_ReplaceIcon(_himl: usize, _i: i32, _hicon: usize) -> i32 {
+    0
+}
+
+pub extern "win64" fn ImageList_Draw(
+    _himl: usize,
+    _i: i32,
+    _hdc: usize,
+    _x: i32,
+    _y: i32,
+    _style: u32,
+) -> i32 {
+    1
+}
+
+pub unsafe extern "win64" fn ImageList_GetIconSize(
+    _himl: usize,
+    cx: *mut i32,
+    cy: *mut i32,
+) -> i32 {
+    if !cx.is_null() {
+        cx.write(16);
+    }
+    if !cy.is_null() {
+        cy.write(16);
+    }
+    1
+}
+
+/// `COMCTL32` ordinal 380/381 (`LoadIconMetric`).
+pub unsafe extern "win64" fn ComctlLoadIconMetric(
+    _hinst: usize,
+    _name: *const u16,
+    _lims: i32,
+    phico: *mut usize,
+) -> i32 {
+    if !phico.is_null() {
+        let icon = LoadIconW(0, 32512 as *const u16);
+        phico.write(icon);
+    }
+    0 // S_OK
+}
+
+/// `COMCTL32` ordinal 345 (`TaskDialogIndirect`).
+pub unsafe extern "win64" fn ComctlTaskDialogIndirect(
+    _config: *const u8,
+    button: *mut i32,
+    radio: *mut i32,
+    verified: *mut i32,
+) -> i32 {
+    if !button.is_null() {
+        button.write(1); // IDOK
+    }
+    if !radio.is_null() {
+        radio.write(0);
+    }
+    if !verified.is_null() {
+        verified.write(0);
+    }
+    0 // S_OK
+}
+
+/// `COMCTL32` ordinal 410 (`SetWindowSubclass`).
+pub extern "win64" fn ComctlSetWindowSubclass(
+    _hwnd: usize,
+    _subclass_proc: usize,
+    _id: usize,
+    _ref_data: usize,
+) -> i32 {
+    1
+}
+
+/// `COMCTL32` ordinal 413 (`DefSubclassProc`).
+pub extern "win64" fn ComctlDefSubclassProc(hwnd: usize, msg: u32, wp: usize, lp: isize) -> isize {
+    DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+pub unsafe extern "win64" fn GetDpiForMonitor(
+    _hmonitor: usize,
+    _dpi_type: u32,
+    dpi_x: *mut u32,
+    dpi_y: *mut u32,
+) -> i32 {
+    if !dpi_x.is_null() {
+        dpi_x.write(96);
+    }
+    if !dpi_y.is_null() {
+        dpi_y.write(96);
+    }
+    0 // S_OK
 }

@@ -77,6 +77,75 @@ pub extern "win64" fn configure_narrow_argv(_mode: i32) -> i32 {
     0
 }
 
+pub extern "win64" fn configure_wide_argv(_mode: i32) -> i32 {
+    0
+}
+
+pub extern "win64" fn initialize_wide_environment() -> i32 {
+    0
+}
+
+pub extern "win64" fn get_wide_winmain_command_line() -> *const u16 {
+    static TAIL: OnceLock<usize> = OnceLock::new();
+    let addr = *TAIL.get_or_init(|| {
+        let args = rt::guest_args();
+        let tail = if args.len() <= 1 {
+            String::new()
+        } else {
+            args[1..].join(" ")
+        };
+        let mut units: Vec<u16> = tail.encode_utf16().collect();
+        units.push(0);
+        let ptr = rt::arena().alloc_bytes_aligned(units.len() * 2, 2) as *mut u16;
+        unsafe {
+            std::ptr::copy_nonoverlapping(units.as_ptr(), ptr, units.len());
+        }
+        ptr as usize
+    });
+    addr as *const u16
+}
+
+pub extern "win64" fn invalid_parameter_noinfo() {}
+
+pub extern "win64" fn current_exception() -> usize {
+    static SLOT: OnceLock<usize> = OnceLock::new();
+    *SLOT.get_or_init(|| rt::arena().alloc_usize(0) as usize)
+}
+
+pub extern "win64" fn current_exception_context() -> usize {
+    static SLOT: OnceLock<usize> = OnceLock::new();
+    *SLOT.get_or_init(|| rt::arena().alloc_usize(0) as usize)
+}
+
+pub extern "win64" fn std_exception_copy(_src: *const u8, _dst: *mut u8) {}
+
+pub extern "win64" fn std_exception_destroy(_ptr: *mut u8) {}
+
+pub unsafe extern "win64" fn stdio_common_vswprintf(
+    _options: u64,
+    dst: *mut u16,
+    count: usize,
+    fmt: *const u16,
+    _locale: usize,
+    va: usize,
+) -> i32 {
+    crate::msvcrt::_vsnwprintf(dst, count, fmt, va)
+}
+
+pub unsafe extern "win64" fn beginthreadex(
+    _security: usize,
+    _stack_size: usize,
+    _start_address: usize,
+    _arglist: usize,
+    _initflag: u32,
+    thrdaddr: *mut u32,
+) -> usize {
+    if !thrdaddr.is_null() {
+        thrdaddr.write(100);
+    }
+    0x2_0099
+}
+
 /// Walk a CRT initializer table, stopping on the first nonzero initializer
 /// result. Entries use the guest's Win64 ABI.
 pub unsafe extern "win64" fn initterm_e(first: *mut usize, last: *mut usize) -> i32 {

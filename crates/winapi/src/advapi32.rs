@@ -1,9 +1,69 @@
-//! advapi32 stubs — ETW no-ops (moved out of lib.rs) plus the two registry
-//! functions diskpart needs: open returns a synthetic key handle; close is a
-//! no-op. Registry reads land with the registry milestone.
+//! advapi32 — ETW stubs plus mead's self-contained Win32 Registry store.
+//!
+//! The registry store maps `(hive_and_subkey_path, value_name)` to typed
+//! `(dwType, Vec<u8>)` payloads in memory, so guests that persist settings in
+//! `HKCU\Software\...` or query system keys run without touching the host
+//! Windows registry.
 
-/// Synthetic registry key base: upper bits mimic real HKEY handle space.
-const REG_KEY_HANDLE: usize = 0x8000_0000_0000_0001;
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+
+use mead_rt as rt;
+
+/// Base handle for open registry keys allocated by mead.
+const REG_KEY_BASE: usize = 0x8001_0000;
+
+#[derive(Clone, Debug)]
+struct RegValue {
+    kind: u32,
+    bytes: Vec<u8>,
+}
+
+/// Open `HKEY` handle → normalized key path (e.g. `"HKCU\\software\\mead"`).
+static OPEN_KEYS: LazyLock<Mutex<HashMap<usize, String>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Normalized key path → `(lowercase_value_name → RegValue)`.
+static REGISTRY_STORE: LazyLock<Mutex<HashMap<String, HashMap<String, RegValue>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+static NEXT_HKEY: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(REG_KEY_BASE);
+
+fn resolve_key_path(parent: usize, subkey: *const u16) -> String {
+    let base = match parent {
+        0x8000_0000 | 0xFFFF_FFFF_8000_0000 => String::from("HKCR"),
+        0x8000_0001 | 0xFFFF_FFFF_8000_0001 => String::from("HKCU"),
+        0x8000_0002 | 0xFFFF_FFFF_8000_0002 => String::from("HKLM"),
+        0x8000_0003 | 0xFFFF_FFFF_8000_0003 => String::from("HKU"),
+        other => OPEN_KEYS
+            .lock()
+            .unwrap()
+            .get(&other)
+            .cloned()
+            .unwrap_or_else(|| format!("HKEY_{other:X}")),
+    };
+    let sub = unsafe { rt::wide_to_string(subkey) }
+        .unwrap_or_default()
+        .trim_matches('\\')
+        .to_ascii_lowercase();
+    if sub.is_empty() {
+        base
+    } else {
+        format!("{base}\\{sub}")
+    }
+}
+
+fn allocate_key_handle(path: String) -> usize {
+    REGISTRY_STORE
+        .lock()
+        .unwrap()
+        .entry(path.clone())
+        .or_default();
+    let handle = NEXT_HKEY.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    OPEN_KEYS.lock().unwrap().insert(handle, path);
+    handle
+}
 
 pub unsafe extern "win64" fn EventRegister(
     _guid: *const u8,
@@ -40,17 +100,247 @@ pub extern "win64" fn EventWriteTransfer(
 }
 
 pub unsafe extern "win64" fn RegOpenKeyW(
-    _parent: usize,
-    _subkey: *const u16,
+    parent: usize,
+    subkey: *const u16,
     result: *mut usize,
 ) -> i32 {
+    let path = resolve_key_path(parent, subkey);
+    let handle = allocate_key_handle(path);
     if !result.is_null() {
-        *result = REG_KEY_HANDLE;
+        unsafe { *result = handle };
     }
-    mead_rt::set_guest_last_error(0);
-    0 // ERROR_SUCCESS — synthetic handle; queries will fail gracefully later
+    rt::set_guest_last_error(0);
+    0 // ERROR_SUCCESS
 }
 
-pub extern "win64" fn RegCloseKey(_handle: usize) -> i32 {
+pub unsafe extern "win64" fn RegOpenKeyExW(
+    parent: usize,
+    subkey: *const u16,
+    _options: u32,
+    _desired: u32,
+    result: *mut usize,
+) -> i32 {
+    RegOpenKeyW(parent, subkey, result)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "win64" fn RegCreateKeyExW(
+    parent: usize,
+    subkey: *const u16,
+    _reserved: u32,
+    _class: *const u16,
+    _options: u32,
+    _desired: u32,
+    _security: *const u8,
+    result: *mut usize,
+    disposition: *mut u32,
+) -> i32 {
+    let path = resolve_key_path(parent, subkey);
+    let existed = REGISTRY_STORE.lock().unwrap().contains_key(&path);
+    let handle = allocate_key_handle(path);
+    if !result.is_null() {
+        unsafe { *result = handle };
+    }
+    if !disposition.is_null() {
+        // REG_CREATED_NEW_KEY = 1, REG_OPENED_EXISTING_KEY = 2
+        unsafe { *disposition = if existed { 2 } else { 1 } };
+    }
+    rt::set_guest_last_error(0);
     0 // ERROR_SUCCESS
+}
+
+pub unsafe extern "win64" fn RegCreateKeyW(
+    parent: usize,
+    subkey: *const u16,
+    result: *mut usize,
+) -> i32 {
+    RegCreateKeyExW(
+        parent,
+        subkey,
+        0,
+        std::ptr::null(),
+        0,
+        0,
+        std::ptr::null(),
+        result,
+        std::ptr::null_mut(),
+    )
+}
+
+pub unsafe extern "win64" fn RegSetValueExW(
+    key: usize,
+    value_name: *const u16,
+    _reserved: u32,
+    kind: u32,
+    data: *const u8,
+    size: u32,
+) -> i32 {
+    let path = resolve_key_path(key, std::ptr::null());
+    let name = unsafe { rt::wide_to_string(value_name) }
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let bytes = if data.is_null() || size == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(data, size as usize).to_vec() }
+    };
+    REGISTRY_STORE
+        .lock()
+        .unwrap()
+        .entry(path)
+        .or_default()
+        .insert(name, RegValue { kind, bytes });
+    rt::set_guest_last_error(0);
+    0 // ERROR_SUCCESS
+}
+
+pub unsafe extern "win64" fn RegQueryValueExW(
+    key: usize,
+    value_name: *const u16,
+    _reserved: *mut u32,
+    kind_out: *mut u32,
+    data_out: *mut u8,
+    size_inout: *mut u32,
+) -> i32 {
+    let path = resolve_key_path(key, std::ptr::null());
+    let name = unsafe { rt::wide_to_string(value_name) }
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let store = REGISTRY_STORE.lock().unwrap();
+    let Some(val) = store.get(&path).and_then(|values| values.get(&name)) else {
+        return 2; // ERROR_FILE_NOT_FOUND
+    };
+    if !kind_out.is_null() {
+        unsafe { *kind_out = val.kind };
+    }
+    let needed = val.bytes.len() as u32;
+    if size_inout.is_null() {
+        return 0;
+    }
+    let capacity = unsafe { *size_inout };
+    unsafe { *size_inout = needed };
+    if data_out.is_null() {
+        return 0;
+    }
+    if capacity < needed {
+        return 234; // ERROR_MORE_DATA
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(val.bytes.as_ptr(), data_out, val.bytes.len());
+    }
+    0 // ERROR_SUCCESS
+}
+
+pub unsafe extern "win64" fn RegGetValueW(
+    key: usize,
+    subkey: *const u16,
+    value_name: *const u16,
+    _flags: u32,
+    kind_out: *mut u32,
+    data_out: *mut u8,
+    size_inout: *mut u32,
+) -> i32 {
+    let path = resolve_key_path(key, subkey);
+    let temp_key = allocate_key_handle(path);
+    let status = RegQueryValueExW(
+        temp_key,
+        value_name,
+        std::ptr::null_mut(),
+        kind_out,
+        data_out,
+        size_inout,
+    );
+    let _ = RegCloseKey(temp_key);
+    status
+}
+
+pub unsafe extern "win64" fn RegDeleteValueW(key: usize, value_name: *const u16) -> i32 {
+    let path = resolve_key_path(key, std::ptr::null());
+    let name = unsafe { rt::wide_to_string(value_name) }
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let mut store = REGISTRY_STORE.lock().unwrap();
+    if let Some(values) = store.get_mut(&path) {
+        if values.remove(&name).is_some() {
+            return 0;
+        }
+    }
+    2 // ERROR_FILE_NOT_FOUND
+}
+
+pub extern "win64" fn RegCloseKey(handle: usize) -> i32 {
+    OPEN_KEYS.lock().unwrap().remove(&handle);
+    0 // ERROR_SUCCESS
+}
+
+pub extern "win64" fn EventUnregister(_reg_handle: usize) -> i32 {
+    0
+}
+
+pub unsafe extern "win64" fn RegSetKeyValueW(
+    key: usize,
+    subkey: *const u16,
+    value_name: *const u16,
+    kind: u32,
+    data: *const u8,
+    size: u32,
+) -> i32 {
+    let path = resolve_key_path(key, subkey);
+    let temp = allocate_key_handle(path);
+    let rc = RegSetValueExW(temp, value_name, 0, kind, data, size);
+    let _ = RegCloseKey(temp);
+    rc
+}
+
+pub extern "win64" fn RegQueryInfoKeyW(
+    _key: usize,
+    _class: *mut u16,
+    _cch_class: *mut u32,
+    _reserved: *mut u32,
+    _subkeys: *mut u32,
+    _max_subkey_len: *mut u32,
+    _max_class_len: *mut u32,
+    _values: *mut u32,
+    _max_value_name_len: *mut u32,
+    _max_value_len: *mut u32,
+    _sec_desc: *mut u32,
+    _last_write: *mut u8,
+) -> i32 {
+    0
+}
+
+pub extern "win64" fn RegDeleteKeyExW(
+    _key: usize,
+    _subkey: *const u16,
+    _sam_desired: u32,
+    _reserved: u32,
+) -> i32 {
+    0
+}
+
+pub extern "win64" fn RegEnumValueW(
+    _key: usize,
+    _index: u32,
+    _value_name: *mut u16,
+    _cch_value_name: *mut u32,
+    _reserved: *mut u32,
+    _kind: *mut u32,
+    _data: *mut u8,
+    _cb_data: *mut u32,
+) -> i32 {
+    259 // ERROR_NO_MORE_ITEMS
+}
+
+pub extern "win64" fn DecryptFileW(_file_name: *const u16, _reserved: u32) -> i32 {
+    1
+}
+
+pub extern "win64" fn DuplicateEncryptionInfoFile(
+    _src_file: *const u16,
+    _dst_file: *const u16,
+    _creation_distribution: u32,
+    _attributes: u32,
+    _security_attributes: *const u8,
+) -> u32 {
+    0
 }

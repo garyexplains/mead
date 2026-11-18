@@ -140,6 +140,16 @@ pub fn run(image_path: &Path, guest_args: &[String]) -> i32 {
     let status = mead_winapi::bind_image(&img, |rva, value| unsafe {
         (((region_ptr as usize) + rva as usize) as *mut u64).write(value);
     });
+    let delay_status = mead_winapi::bind_delay_imports(&img, |rva, value| unsafe {
+        (((region_ptr as usize) + rva as usize) as *mut u64).write(value);
+    });
+    if delay_status.bound > 0 {
+        rt::log(format_args!(
+            "pre-bound {} delay-load imports ({} missed)",
+            delay_status.bound,
+            delay_status.missed.len()
+        ));
+    }
     let bound = status.bound;
 
     // Unimplemented imports get diagnostic trap stubs in an RWX pool (same
@@ -172,6 +182,11 @@ pub fn run(image_path: &Path, guest_args: &[String]) -> i32 {
                 .and_then(mead_winapi::resolve_function)
                 .or_else(|| {
                     import_name.and_then(|name| mead_winapi::resolve_data(&library.dll_name, name))
+                })
+                .or_else(|| {
+                    symbol
+                        .ordinal()
+                        .and_then(|ord| mead_winapi::resolve_ordinal(&library.dll_name, ord))
                 })
                 .is_some();
             if implemented {

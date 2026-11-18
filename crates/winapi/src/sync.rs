@@ -902,3 +902,59 @@ pub unsafe extern "win64" fn MsgWaitForMultipleObjectsEx(
         WAIT_TIMEOUT
     }
 }
+
+pub extern "win64" fn AcquireSRWLockExclusive(_lock: *mut usize) {}
+pub extern "win64" fn ReleaseSRWLockExclusive(_lock: *mut usize) {}
+pub extern "win64" fn AcquireSRWLockShared(_lock: *mut usize) {}
+pub extern "win64" fn ReleaseSRWLockShared(_lock: *mut usize) {}
+
+pub unsafe extern "win64" fn CreateEventExW(
+    security: *const u8,
+    name: *const u16,
+    flags: u32,
+    _desired_access: u32,
+) -> usize {
+    let manual_reset = (flags & 0x0000_0001) as i32;
+    let initial_state = ((flags & 0x0000_0002) != 0) as i32;
+    CreateEventW(security, manual_reset, initial_state, name)
+}
+
+pub unsafe extern "win64" fn CreateMutexExW(
+    security: *const u8,
+    name: *const u16,
+    flags: u32,
+    _desired_access: u32,
+) -> usize {
+    let initial_owner = (flags & 0x0000_0001) as i32;
+    CreateMutexW(security, initial_owner, name)
+}
+
+pub unsafe extern "win64" fn CreateSemaphoreExW(
+    security: *const u8,
+    initial_count: i32,
+    _maximum_count: i32,
+    name: *const u16,
+    _flags: u32,
+    _desired_access: u32,
+) -> usize {
+    CreateEventW(security, 1, (initial_count > 0) as i32, name)
+}
+
+pub unsafe extern "win64" fn OpenSemaphoreW(
+    _desired_access: u32,
+    _inherit_handle: i32,
+    name: *const u16,
+) -> usize {
+    CreateEventW(std::ptr::null(), 1, 1, name)
+}
+
+pub unsafe extern "win64" fn ReleaseSemaphore(
+    handle: usize,
+    _release_count: i32,
+    previous_count: *mut i32,
+) -> i32 {
+    if !previous_count.is_null() {
+        previous_count.write(0);
+    }
+    SetEvent(handle)
+}

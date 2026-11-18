@@ -171,6 +171,18 @@ unsafe extern "system" {
     fn host_get_module_handle_a(name: *const u8) -> usize;
     #[link_name = "GetModuleHandleW"]
     fn host_get_module_handle_w(name: *const u16) -> usize;
+    #[link_name = "LocalAlloc"]
+    fn host_local_alloc(flags: u32, bytes: usize) -> usize;
+    #[link_name = "LocalReAlloc"]
+    fn host_local_realloc(mem: usize, bytes: usize, flags: u32) -> usize;
+    #[link_name = "LocalLock"]
+    fn host_local_lock(mem: usize) -> usize;
+    #[link_name = "LocalUnlock"]
+    fn host_local_unlock(mem: usize) -> i32;
+    #[link_name = "LocalSize"]
+    fn host_local_size(mem: usize) -> usize;
+    #[link_name = "LocalFree"]
+    fn host_local_free(mem: usize) -> usize;
 }
 
 #[cfg(windows)]
@@ -372,23 +384,55 @@ fn expand_env_vars(text: &str) -> String {
 
 pub unsafe extern "win64" fn FormatMessageW(
     flags: u32,
-    _source: *const u8,
+    source: *const u8,
     message_id: u32,
     _lang: u32,
     buffer: *mut u16,
     _count: u32,
-    _args: usize,
+    args: usize,
 ) -> u32 {
-    // Generic system-message shape; enough for guests that surface errors.
-    const FORMAT_MESSAGE_ALLOCATE_BUFFER: u32 = 0x100;
-    if flags & 0x100 == 0 {
-        let text = format!("Mead runtime: error {message_id}");
-        write_wide_zero_terminated(buffer, &text.encode_utf16().collect::<Vec<_>>()).unwrap_or(0)
+    const FORMAT_MESSAGE_ALLOCATE_BUFFER: u32 = 0x0000_0100;
+    const FORMAT_MESSAGE_FROM_STRING: u32 = 0x0000_0400;
+
+    let text = if (flags & FORMAT_MESSAGE_FROM_STRING != 0) && !source.is_null() {
+        let pattern = rt::wide_to_string(source as *const u16).unwrap_or_default();
+        let mut rendered = String::new();
+        let mut chars = pattern.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '%' {
+                if let Some(&digit @ '1'..='9') = chars.peek() {
+                    chars.next();
+                    let idx = (digit as usize) - ('1' as usize);
+                    if args != 0 {
+                        let ptr = (args as *const usize).add(idx).read_unaligned();
+                        if ptr > 0x1_0000 {
+                            if let Some(arg_str) = rt::wide_to_string(ptr as *const u16) {
+                                rendered.push_str(&arg_str);
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+            rendered.push(c);
+        }
+        rendered
     } else {
-        rt::log(format_args!("FormatMessageW(alloc) unimplemented"));
-        let _ = FORMAT_MESSAGE_ALLOCATE_BUFFER;
-        0
+        format!("Mead runtime: error {message_id}")
+    };
+
+    let units: Vec<u16> = text.encode_utf16().collect();
+    if flags & FORMAT_MESSAGE_ALLOCATE_BUFFER != 0 {
+        if buffer.is_null() {
+            return 0;
+        }
+        let alloc = LocalAlloc(0x40, (units.len() + 1) * 2) as *mut u16;
+        let _ = write_wide_zero_terminated(alloc, &units);
+        (buffer as *mut usize).write_unaligned(alloc as usize);
+        return units.len() as u32;
     }
+
+    write_wide_zero_terminated(buffer, &units).unwrap_or(0)
 }
 
 /// Write a wide zero-terminated copy into `buffer`, returning chars written.
@@ -485,6 +529,12 @@ fn mead_module(name: &str) -> bool {
             | "imm32"
             | "shell32"
             | "advapi32"
+            | "comctl32"
+            | "comdlg32"
+            | "version"
+            | "rpcrt4"
+            | "msvcrt"
+            | "ucrtbase"
     ) || stem.starts_with("api-ms-win-core-")
         || stem.starts_with("api-ms-win-crt-")
 }
@@ -1223,10 +1273,17 @@ pub unsafe extern "win64" fn GetFullPathNameW(
     path: *const u16,
     size: u32,
     buffer: *mut u16,
-    _part: *mut u16,
+    part: *mut *mut u16,
 ) -> u32 {
-    let path = rt::wide_to_string(path).unwrap_or_default();
-    let units: Vec<u16> = path.encode_utf16().collect();
+    let raw = rt::wide_to_string(path).unwrap_or_default();
+    let full = std::fs::canonicalize(&raw)
+        .ok()
+        .map(|p| {
+            let s = p.to_string_lossy().into_owned();
+            s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+        })
+        .unwrap_or(raw);
+    let units: Vec<u16> = full.encode_utf16().collect();
     let needed = units.len() as u32 + 1;
     if buffer.is_null() || size < needed {
         rt::set_guest_last_error(122);
@@ -1236,8 +1293,15 @@ pub unsafe extern "win64" fn GetFullPathNameW(
         buffer.add(index).write(*unit);
     }
     buffer.add(units.len()).write(0);
+    if !part.is_null() {
+        let file_start = full
+            .rfind(['\\', '/'])
+            .map(|idx| full[..=idx].encode_utf16().count())
+            .unwrap_or(0);
+        part.write(buffer.add(file_start));
+    }
     rt::set_guest_last_error(0);
-    needed
+    units.len() as u32
 }
 
 /// `CreateDirectoryW` — the guest only needs the call to succeed.
@@ -1470,10 +1534,28 @@ pub extern "win64" fn HeapSetInformation(
 }
 
 pub extern "win64" fn LocalAlloc(_flags: u32, bytes: usize) -> usize {
-    mead_rt::arena().alloc_bytes_aligned(bytes, 16) as usize
+    #[cfg(windows)]
+    {
+        unsafe { host_local_alloc(_flags, bytes) }
+    }
+    #[cfg(not(windows))]
+    {
+        if bytes == 0 {
+            return 0;
+        }
+        mead_rt::arena().alloc_tracked(bytes, 16) as usize
+    }
 }
 
 pub extern "win64" fn LocalFree(_mem: usize) -> usize {
+    #[cfg(windows)]
+    {
+        if mead_rt::arena().tracked_size(_mem).is_some() {
+            return 0;
+        }
+        unsafe { host_local_free(_mem) }
+    }
+    #[cfg(not(windows))]
     0 // leak-pool phases never reclaim
 }
 
@@ -1632,17 +1714,16 @@ pub unsafe extern "win64" fn LoadStringW(
     crate::resources::load_string(id, buffer, max)
 }
 
-/// `FindResourceW` — look up a resource leaf in the guest's `.rsrc` directory by `(type, id)`.
+/// `FindResourceW` — look up a resource leaf in the guest's `.rsrc` directory by `(type, id_or_name)`.
 pub unsafe extern "win64" fn FindResourceW(
     _module: usize,
     name: *const u16,
     kind: *const u16,
 ) -> usize {
-    let name_id = name as usize;
     let kind_id = kind as usize;
-    if name_id <= 0xFFFF && kind_id <= 0xFFFF {
+    if kind_id <= 0xFFFF {
         if let Some((ptr, _size)) =
-            crate::resources::find_resource_in_memory(kind_id as u32, name_id as u32)
+            crate::resources::find_resource_by_name_or_id(kind_id as u32, name)
         {
             rt::set_guest_last_error(0);
             return ptr as usize;
@@ -1665,6 +1746,313 @@ pub extern "win64" fn LockResource(res_data: usize) -> usize {
 /// `SizeofResource` — return the byte length of a resource block returned by `FindResourceW`.
 pub extern "win64" fn SizeofResource(_module: usize, res_info: usize) -> u32 {
     mead_rt::arena().tracked_size(res_info).unwrap_or(0) as u32
+}
+
+/// `FindResourceExW(hModule, lpType, lpName, wLanguage)` — note `(lpType, lpName)` order.
+pub unsafe extern "win64" fn FindResourceExW(
+    module: usize,
+    kind: *const u16,
+    name: *const u16,
+    _language: u16,
+) -> usize {
+    FindResourceW(module, name, kind)
+}
+
+pub unsafe extern "win64" fn GetModuleFileNameA(_module: usize, buffer: *mut u8, size: u32) -> u32 {
+    let path = rt::guest_args().first().cloned().unwrap_or_default();
+    let bytes = path.as_bytes();
+    let result = bytes.len().min((size as usize).max(1) - 1);
+    if !buffer.is_null() && size > 0 {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer, result);
+        buffer.add(result).write(0);
+    }
+    result as u32
+}
+
+pub unsafe extern "win64" fn K32GetModuleFileNameExW(
+    _process: usize,
+    module: usize,
+    buffer: *mut u16,
+    size: u32,
+) -> u32 {
+    GetModuleFileNameW(module, buffer, size)
+}
+
+pub extern "win64" fn LocalLock(mem: usize) -> usize {
+    #[cfg(windows)]
+    {
+        if mead_rt::arena().tracked_size(mem).is_some() {
+            return mem;
+        }
+        unsafe { host_local_lock(mem) }
+    }
+    #[cfg(not(windows))]
+    mem
+}
+
+pub extern "win64" fn LocalUnlock(_mem: usize) -> i32 {
+    #[cfg(windows)]
+    {
+        if mead_rt::arena().tracked_size(_mem).is_some() {
+            return 0;
+        }
+        unsafe { host_local_unlock(_mem) }
+    }
+    #[cfg(not(windows))]
+    0
+}
+
+pub extern "win64" fn LocalSize(mem: usize) -> usize {
+    if let Some(size) = mead_rt::arena().tracked_size(mem) {
+        return size;
+    }
+    #[cfg(windows)]
+    {
+        unsafe { host_local_size(mem) }
+    }
+    #[cfg(not(windows))]
+    0
+}
+
+pub extern "win64" fn LocalReAlloc(mem: usize, bytes: usize, _flags: u32) -> usize {
+    #[cfg(windows)]
+    {
+        if mead_rt::arena().tracked_size(mem).is_none() {
+            return unsafe { host_local_realloc(mem, bytes, _flags) };
+        }
+    }
+    HeapReAlloc(PROCESS_HEAP, 0, mem, bytes)
+}
+
+pub extern "win64" fn MulDiv(number: i32, numerator: i32, denominator: i32) -> i32 {
+    if denominator == 0 {
+        -1
+    } else {
+        ((number as i64 * numerator as i64) / denominator as i64) as i32
+    }
+}
+
+pub unsafe extern "win64" fn CompareStringOrdinal(
+    str1: *const u16,
+    len1: i32,
+    str2: *const u16,
+    len2: i32,
+    ignore_case: i32,
+) -> i32 {
+    let read_slice = |p: *const u16, len: i32| -> Vec<u16> {
+        if p.is_null() {
+            return Vec::new();
+        }
+        if len < 0 {
+            let mut n = 0usize;
+            while unsafe { p.add(n).read_unaligned() } != 0 {
+                n += 1;
+            }
+            unsafe { std::slice::from_raw_parts(p, n).to_vec() }
+        } else {
+            unsafe { std::slice::from_raw_parts(p, len as usize).to_vec() }
+        }
+    };
+    let mut a = read_slice(str1, len1);
+    let mut b = read_slice(str2, len2);
+    if ignore_case != 0 {
+        for u in &mut a {
+            if let Some(c) = char::from_u32(*u as u32) {
+                *u = c.to_ascii_lowercase() as u16;
+            }
+        }
+        for u in &mut b {
+            if let Some(c) = char::from_u32(*u as u32) {
+                *u = c.to_ascii_lowercase() as u16;
+            }
+        }
+    }
+    match a.cmp(&b) {
+        std::cmp::Ordering::Less => 1,    // CSTR_LESS_THAN
+        std::cmp::Ordering::Equal => 2,   // CSTR_EQUAL
+        std::cmp::Ordering::Greater => 3, // CSTR_GREATER_THAN
+    }
+}
+
+pub unsafe extern "win64" fn lstrcmpiW(a: *const u16, b: *const u16) -> i32 {
+    CompareStringOrdinal(a, -1, b, -1, 1) - 2
+}
+
+pub unsafe extern "win64" fn FoldStringW(
+    _map_flags: u32,
+    src: *const u16,
+    src_len: i32,
+    dest: *mut u16,
+    dest_len: i32,
+) -> i32 {
+    LCMapStringW(std::ptr::null(), 0, src, src_len, dest, dest_len)
+}
+
+pub unsafe extern "win64" fn OutputDebugStringW(msg: *const u16) {
+    let text = rt::wide_to_string(msg).unwrap_or_default();
+    rt::log(format_args!("OutputDebugStringW({text:?})"));
+}
+
+pub extern "win64" fn DebugBreak() {}
+
+pub extern "win64" fn GetUserDefaultUILanguage() -> u16 {
+    0x0409 // en-US
+}
+
+pub unsafe extern "win64" fn GetLocaleInfoW(
+    _locale: u32,
+    _lctype: u32,
+    buffer: *mut u16,
+    cch: i32,
+) -> i32 {
+    let val: [u16; 2] = [b'.' as u16, 0];
+    if cch == 0 {
+        return 2;
+    }
+    if !buffer.is_null() && cch >= 2 {
+        buffer.write(val[0]);
+        buffer.add(1).write(0);
+        return 2;
+    }
+    0
+}
+
+pub extern "win64" fn FindNLSString(
+    _locale: u32,
+    _flags: u32,
+    _source: *const u16,
+    _source_len: i32,
+    _value: *const u16,
+    _value_len: i32,
+    _found: *mut i32,
+) -> i32 {
+    -1
+}
+
+pub unsafe extern "win64" fn GetLocalTime(st: *mut u16) {
+    if st.is_null() {
+        return;
+    }
+    std::ptr::write_bytes(st, 0, 8);
+    st.write(2026); // wYear
+    st.add(1).write(11); // wMonth
+    st.add(3).write(18); // wDay
+    st.add(4).write(12); // wHour
+}
+
+pub unsafe extern "win64" fn GetDateFormatW(
+    _locale: u32,
+    _flags: u32,
+    _date: *const u16,
+    _format: *const u16,
+    buffer: *mut u16,
+    cch: i32,
+) -> i32 {
+    let s: Vec<u16> = "2026-11-18".encode_utf16().chain([0]).collect();
+    if cch == 0 {
+        return s.len() as i32;
+    }
+    if !buffer.is_null() && (cch as usize) >= s.len() {
+        std::ptr::copy_nonoverlapping(s.as_ptr(), buffer, s.len());
+        return s.len() as i32;
+    }
+    0
+}
+
+pub unsafe extern "win64" fn GetTimeFormatW(
+    _locale: u32,
+    _flags: u32,
+    _time: *const u16,
+    _format: *const u16,
+    buffer: *mut u16,
+    cch: i32,
+) -> i32 {
+    let s: Vec<u16> = "12:00".encode_utf16().chain([0]).collect();
+    if cch == 0 {
+        return s.len() as i32;
+    }
+    if !buffer.is_null() && (cch as usize) >= s.len() {
+        std::ptr::copy_nonoverlapping(s.as_ptr(), buffer, s.len());
+        return s.len() as i32;
+    }
+    0
+}
+
+pub unsafe extern "win64" fn GetProcessMitigationPolicy(
+    _process: usize,
+    _policy: u32,
+    buffer: *mut u8,
+    length: usize,
+) -> i32 {
+    if !buffer.is_null() && length > 0 {
+        std::ptr::write_bytes(buffer, 0, length);
+    }
+    1
+}
+
+pub unsafe extern "win64" fn OpenProcessToken(
+    _process: usize,
+    _desired_access: u32,
+    token_handle: *mut usize,
+) -> i32 {
+    if !token_handle.is_null() {
+        token_handle.write(0x2_0088);
+    }
+    1
+}
+
+pub unsafe extern "win64" fn GetTokenInformation(
+    _token: usize,
+    _class: u32,
+    info: *mut u8,
+    len: u32,
+    return_len: *mut u32,
+) -> i32 {
+    if !return_len.is_null() {
+        return_len.write(4);
+    }
+    if info.is_null() || len < 4 {
+        rt::set_guest_last_error(122); // ERROR_INSUFFICIENT_BUFFER
+        return 0;
+    }
+    std::ptr::write_bytes(info, 0, len as usize);
+    1
+}
+
+pub extern "win64" fn CreateThreadpoolTimer(_pfnti: usize, _pv: usize, _pcbe: usize) -> usize {
+    0x2_0070
+}
+
+pub extern "win64" fn SetThreadpoolTimer(
+    _pti: usize,
+    _pft_due_time: *const u8,
+    _ms_period: u32,
+    _ms_window_length: u32,
+) {
+}
+
+pub extern "win64" fn WaitForThreadpoolTimerCallbacks(_pti: usize, _cancel_pending: i32) {}
+
+pub extern "win64" fn CloseThreadpoolTimer(_pti: usize) {}
+
+pub extern "win64" fn CreateProcessW(
+    _app_name: *const u16,
+    _cmd_line: *mut u16,
+    _proc_attrs: *const u8,
+    _thread_attrs: *const u8,
+    _inherit_handles: i32,
+    _creation_flags: u32,
+    _environment: *const u8,
+    _current_dir: *const u16,
+    _startup_info: *const u8,
+    _proc_info: *mut u8,
+) -> i32 {
+    rt::set_guest_last_error(2);
+    0
+}
+
+pub extern "win64" fn IsTextUnicode(_buffer: *const u8, _size: i32, _result: *mut i32) -> i32 {
+    0
 }
 
 /// `SetStdHandle` — accept standard handle reassignment.
@@ -1949,6 +2337,43 @@ pub unsafe extern "win64" fn VirtualProtect(
     1
 }
 
+/// `VirtualQuery` — fill a 48-byte x64 `MEMORY_BASIC_INFORMATION` structure.
+pub unsafe extern "win64" fn VirtualQuery(address: usize, buffer: *mut u8, length: usize) -> usize {
+    const MBI_SIZE: usize = 48;
+    if buffer.is_null() || length < MBI_SIZE {
+        return 0;
+    }
+    std::ptr::write_bytes(buffer, 0, MBI_SIZE);
+    let page_base = address & !0xFFFusize;
+    let alloc_base = (mead_rt::guest_image_base() as usize).max(page_base);
+    buffer.cast::<usize>().write_unaligned(page_base); // BaseAddress
+    buffer.add(0x08).cast::<usize>().write_unaligned(alloc_base); // AllocationBase
+    buffer.add(0x10).cast::<u32>().write_unaligned(0x04); // AllocationProtect = PAGE_READWRITE
+    buffer.add(0x18).cast::<usize>().write_unaligned(0x1000); // RegionSize
+    buffer.add(0x20).cast::<u32>().write_unaligned(0x1000); // State = MEM_COMMIT
+    buffer.add(0x24).cast::<u32>().write_unaligned(0x04); // Protect = PAGE_READWRITE
+    buffer.add(0x28).cast::<u32>().write_unaligned(0x100_0000); // Type = MEM_IMAGE
+    MBI_SIZE
+}
+
+/// `GetSystemInfo` — fill a 48-byte x64 `SYSTEM_INFO` structure.
+pub unsafe extern "win64" fn GetSystemInfo(info: *mut u8) {
+    if info.is_null() {
+        return;
+    }
+    std::ptr::write_bytes(info, 0, 48);
+    info.cast::<u16>().write_unaligned(9); // PROCESSOR_ARCHITECTURE_AMD64
+    info.add(0x04).cast::<u32>().write_unaligned(4096); // dwPageSize
+    info.add(0x08).cast::<usize>().write_unaligned(0x1_0000); // lpMinimumApplicationAddress
+    info.add(0x10)
+        .cast::<usize>()
+        .write_unaligned(0x0000_7FFF_FFFE_FFFF); // lpMaximumApplicationAddress
+    info.add(0x18).cast::<usize>().write_unaligned(0xF); // dwActiveProcessorMask
+    info.add(0x20).cast::<u32>().write_unaligned(4); // dwNumberOfProcessors
+    info.add(0x24).cast::<u32>().write_unaligned(8664); // dwProcessorType
+    info.add(0x28).cast::<u32>().write_unaligned(65536); // dwAllocationGranularity
+}
+
 /// `RtlPcToFileHeader` — return the mapped image base when `pc` falls inside the guest image.
 pub unsafe extern "win64" fn RtlPcToFileHeader(pc: usize, base_of_image: *mut usize) -> usize {
     let base = mead_rt::guest_image_base() as usize;
@@ -1981,4 +2406,41 @@ pub extern "win64" fn RaiseException(code: u32, flags: u32, _num_args: u32, _arg
     rt::log(format_args!(
         "RaiseException(code=0x{code:08X}, flags=0x{flags:X})"
     ));
+}
+
+/// `ResolveDelayLoadedAPI` — resolve a delay-loaded import descriptor entry on first call.
+pub unsafe extern "win64" fn ResolveDelayLoadedAPI(
+    parent_module_base: usize,
+    delay_descriptor: *const u8,
+    _failure_dll_hook: usize,
+    _failure_system_hook: usize,
+    thunk_address: *mut usize,
+    _flags: u32,
+) -> usize {
+    if parent_module_base == 0 || delay_descriptor.is_null() || thunk_address.is_null() {
+        return 0;
+    }
+    let iat_rva = unsafe { delay_descriptor.add(12).cast::<u32>().read_unaligned() } as usize;
+    let int_rva = unsafe { delay_descriptor.add(16).cast::<u32>().read_unaligned() } as usize;
+    let iat_base = parent_module_base + iat_rva;
+    let thunk_addr = thunk_address as usize;
+    if thunk_addr < iat_base {
+        return 0;
+    }
+    let index = (thunk_addr - iat_base) / 8;
+    let int_entry =
+        unsafe { ((parent_module_base + int_rva + index * 8) as *const u64).read_unaligned() };
+    if int_entry == 0 || (int_entry & (1u64 << 63)) != 0 {
+        return 0;
+    }
+    let name_ptr = (parent_module_base + (int_entry as u32 as usize) + 2) as *const u8;
+    let symbol = unsafe { ms_string(name_ptr) };
+    let resolved = crate::resolve_function(&symbol).unwrap_or(0);
+    if resolved != 0 {
+        unsafe { thunk_address.write(resolved) };
+    }
+    rt::log(format_args!(
+        "ResolveDelayLoadedAPI({symbol:?}) -> 0x{resolved:X}"
+    ));
+    resolved
 }

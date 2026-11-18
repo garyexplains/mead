@@ -9,6 +9,7 @@ use mead_rt as rt;
 
 static STRING_TABLE: OnceLock<Mutex<HashMap<u32, Vec<u16>>>> = OnceLock::new();
 static RAW_RESOURCES: OnceLock<Mutex<HashMap<(u32, u32), usize>>> = OnceLock::new();
+static NAMED_RESOURCES: OnceLock<Mutex<HashMap<(u32, String), usize>>> = OnceLock::new();
 
 fn string_table() -> &'static Mutex<HashMap<u32, Vec<u16>>> {
     STRING_TABLE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -16,6 +17,10 @@ fn string_table() -> &'static Mutex<HashMap<u32, Vec<u16>>> {
 
 fn raw_resources() -> &'static Mutex<HashMap<(u32, u32), usize>> {
     RAW_RESOURCES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn named_resources() -> &'static Mutex<HashMap<(u32, String), usize>> {
+    NAMED_RESOURCES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Install string-table entries and raw resource leaves (`RT_MENU`, `RT_DIALOG`,
@@ -26,14 +31,16 @@ pub fn install_string_resources(root: Option<&ResourceDirectory<'_>>) -> usize {
     let strings = collect_string_resources(root);
     let count = strings.len();
     *string_table().lock().unwrap() = strings;
-    install_raw_resources(root);
+    raw_resources().lock().unwrap().clear();
+    named_resources().lock().unwrap().clear();
+    merge_raw_resources(root);
     rt::log(format_args!("installed {count} guest RT_STRING entries"));
     count
 }
 
-fn install_raw_resources(root: Option<&ResourceDirectory<'_>>) {
-    let mut table = raw_resources().lock().unwrap();
-    table.clear();
+fn merge_raw_resources(root: Option<&ResourceDirectory<'_>>) {
+    let mut id_table = raw_resources().lock().unwrap();
+    let mut name_table = named_resources().lock().unwrap();
     let Some(root) = root else {
         return;
     };
@@ -45,9 +52,6 @@ fn install_raw_resources(root: Option<&ResourceDirectory<'_>>) {
             continue;
         };
         for item_entry in &id_dir.entries {
-            let Some(item_id) = item_entry.name.id() else {
-                continue;
-            };
             let data = match &item_entry.target {
                 ResourceTarget::Data(data) => Some(data),
                 ResourceTarget::Directory(directory) => directory.first_data(),
@@ -59,7 +63,14 @@ fn install_raw_resources(root: Option<&ResourceDirectory<'_>>) {
             unsafe {
                 std::ptr::copy_nonoverlapping(data.bytes.as_ptr(), ptr, data.bytes.len());
             }
-            table.insert((type_id, item_id), ptr as usize);
+            match &item_entry.name {
+                mead_pe::ResourceName::Id(item_id) => {
+                    id_table.insert((type_id, *item_id), ptr as usize);
+                }
+                mead_pe::ResourceName::Name(name) => {
+                    name_table.insert((type_id, name.to_ascii_lowercase()), ptr as usize);
+                }
+            }
         }
     }
 }
@@ -72,6 +83,29 @@ pub fn find_resource_in_memory(type_id: u32, item_id: u32) -> Option<(*const u8,
     Some((ptr as *const u8, size))
 }
 
+/// Look up an arena-backed resource payload by integer `MAKEINTRESOURCEW` or wide string name.
+pub unsafe fn find_resource_by_name_or_id(
+    type_id: u32,
+    name_or_id: *const u16,
+) -> Option<(*const u8, usize)> {
+    let raw = name_or_id as usize;
+    if raw == 0 {
+        return None;
+    }
+    if raw <= 0xFFFF {
+        return find_resource_in_memory(type_id, raw as u32);
+    }
+    let name = rt::wide_to_string(name_or_id)?.to_ascii_lowercase();
+    if let Some(stripped) = name.strip_prefix('#') {
+        if let Ok(id) = stripped.parse::<u32>() {
+            return find_resource_in_memory(type_id, id);
+        }
+    }
+    let ptr = *named_resources().lock().unwrap().get(&(type_id, name))?;
+    let size = rt::arena().tracked_size(ptr)?;
+    Some((ptr as *const u8, size))
+}
+
 /// Merge a satellite resource tree into the current guest string table.
 /// Satellite values replace same-ID neutral values, matching language
 /// preference behavior.
@@ -79,6 +113,7 @@ pub fn merge_string_resources(root: Option<&ResourceDirectory<'_>>) -> usize {
     let strings = collect_string_resources(root);
     let count = strings.len();
     string_table().lock().unwrap().extend(strings);
+    merge_raw_resources(root);
     count
 }
 

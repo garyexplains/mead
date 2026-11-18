@@ -165,3 +165,182 @@ pub fn parse_guid_from_wide(wide16: &[u16]) -> Option<[u8; 16]> {
     guid.copy_from_slice(&hex);
     Some(guid)
 }
+
+pub extern "win64" fn CoTaskMemAlloc(bytes: usize) -> usize {
+    if bytes == 0 {
+        return 0;
+    }
+    mead_rt::arena().alloc_tracked(bytes, 16) as usize
+}
+
+pub unsafe extern "win64" fn CoCreateFreeThreadedMarshaler(
+    _unk_outer: usize,
+    ppunk_marshal: *mut usize,
+) -> i32 {
+    if !ppunk_marshal.is_null() {
+        ppunk_marshal.write(0);
+    }
+    0 // S_OK
+}
+
+pub extern "win64" fn CoWaitForMultipleHandles(
+    _flags: u32,
+    _timeout: u32,
+    _c_handles: u32,
+    _handles: *const usize,
+    _lpdw_index: *mut u32,
+) -> i32 {
+    0
+}
+
+pub extern "win64" fn PropVariantClear(_pvar: *mut u8) -> i32 {
+    0
+}
+
+pub unsafe extern "win64" fn WindowsCreateString(
+    source_string: *const u16,
+    length: u32,
+    string: *mut usize,
+) -> i32 {
+    if string.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    if source_string.is_null() || length == 0 {
+        string.write(0);
+        return 0;
+    }
+    let slice = std::slice::from_raw_parts(source_string, length as usize);
+    let buf = mead_rt::arena().alloc_tracked((length as usize + 1) * 2, 8) as *mut u16;
+    std::ptr::copy_nonoverlapping(slice.as_ptr(), buf, length as usize);
+    buf.add(length as usize).write(0);
+    string.write(buf as usize);
+    0
+}
+
+pub unsafe extern "win64" fn WindowsCreateStringReference(
+    source_string: *const u16,
+    length: u32,
+    _hstring_header: *mut u8,
+    string: *mut usize,
+) -> i32 {
+    WindowsCreateString(source_string, length, string)
+}
+
+pub extern "win64" fn WindowsDeleteString(_string: usize) -> i32 {
+    0
+}
+
+pub unsafe extern "win64" fn WindowsGetStringRawBuffer(
+    string: usize,
+    length: *mut u32,
+) -> *const u16 {
+    if string == 0 {
+        if !length.is_null() {
+            length.write(0);
+        }
+        static EMPTY: [u16; 1] = [0];
+        return EMPTY.as_ptr();
+    }
+    let ptr = string as *const u16;
+    let mut len = 0u32;
+    while ptr.add(len as usize).read_unaligned() != 0 {
+        len += 1;
+    }
+    if !length.is_null() {
+        length.write(len);
+    }
+    ptr
+}
+
+pub unsafe extern "win64" fn RoGetActivationFactory(
+    _activatable_class_id: usize,
+    _iid: *const u8,
+    factory: *mut usize,
+) -> i32 {
+    if !factory.is_null() {
+        factory.write(0);
+    }
+    0x8004_0154u32 as i32 // REGDB_E_CLASSNOTREG (triggers classic Win32 fallback in Notepad)
+}
+
+pub extern "win64" fn SetRestrictedErrorInfo(_err: usize) -> i32 {
+    0
+}
+
+pub unsafe extern "win64" fn RoGetMatchingRestrictedErrorInfo(
+    _hr: i32,
+    pp_restricted: *mut usize,
+) -> i32 {
+    if !pp_restricted.is_null() {
+        pp_restricted.write(0);
+    }
+    0x8000_4005u32 as i32
+}
+
+pub extern "win64" fn DelayLoadFailureHook(_dll_name: *const u8, _proc_name: *const u8) -> usize {
+    0
+}
+
+pub unsafe extern "win64" fn PSGetPropertyDescriptionListFromString(
+    _prop_list: *const u16,
+    _riid: *const u8,
+    ppv: *mut usize,
+) -> i32 {
+    if !ppv.is_null() {
+        ppv.write(0);
+    }
+    0x8000_4002u32 as i32
+}
+
+pub unsafe extern "win64" fn PropVariantToStringVectorAlloc(
+    _propvar: *const u8,
+    pprgsz: *mut usize,
+    pc_elem: *mut u32,
+) -> i32 {
+    if !pprgsz.is_null() {
+        pprgsz.write(0);
+    }
+    if !pc_elem.is_null() {
+        pc_elem.write(0);
+    }
+    0x8000_4005u32 as i32
+}
+
+pub extern "win64" fn OpenPrinterW(
+    _printer_name: *mut u16,
+    _ph_printer: *mut usize,
+    _default: *const u8,
+) -> i32 {
+    0
+}
+
+pub extern "win64" fn GetPrinterDriverW(
+    _hprinter: usize,
+    _env: *mut u16,
+    _level: u32,
+    _driver_info: *mut u8,
+    _cb_buf: u32,
+    _pcb_needed: *mut u32,
+) -> i32 {
+    0
+}
+
+pub extern "win64" fn ClosePrinter(_hprinter: usize) -> i32 {
+    1
+}
+
+pub unsafe extern "win64" fn FindMimeFromData(
+    _pbc: usize,
+    _url: *const u16,
+    _buffer: *const u8,
+    _size: u32,
+    _mime_proposed: *const u16,
+    _mime_flags: u32,
+    ppwz_mime_out: *mut *mut u16,
+    _reserved: u32,
+) -> i32 {
+    if !ppwz_mime_out.is_null() {
+        ppwz_mime_out.write(std::ptr::null_mut());
+    }
+    0x8000_4005u32 as i32
+}
