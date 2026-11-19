@@ -555,9 +555,10 @@ struct WindowClass {
 /// Registered classes, keyed by atom.
 static CLASSES: Mutex<Vec<WindowClass>> = Mutex::new(Vec::new());
 
-/// Guest WndProcs registered with native Windows classes. A host thunk lets
-/// mead refresh PE static TLS before Windows calls back into mapped guest code.
-#[cfg(windows)]
+/// Guest WndProcs registered with native Windows classes. On Windows a host
+/// thunk lets mead refresh PE static TLS before Windows calls back into
+/// mapped guest code; on Linux `DispatchMessageW`/`DestroyWindow` use the
+/// table to call the guest wndproc directly.
 static GUEST_WINDOW_PROCS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
 #[cfg(windows)]
@@ -639,6 +640,175 @@ struct Window {
 /// Live windows, keyed by handle.
 #[cfg(not(windows))]
 static WINDOWS: Mutex<Vec<Window>> = Mutex::new(Vec::new());
+
+/// Win32 message constants used by the Linux message pump.
+#[cfg(not(windows))]
+const WM_DESTROY: u32 = 0x0002;
+#[cfg(not(windows))]
+const WM_QUIT: u32 = 0x0012;
+#[cfg(not(windows))]
+const WM_CLOSE: u32 = 0x0010;
+#[cfg(not(windows))]
+const WM_NCDESTROY: u32 = 0x0082;
+#[cfg(not(windows))]
+const WM_MOUSEMOVE: u32 = 0x0200;
+#[cfg(not(windows))]
+const WM_KEYDOWN: u32 = 0x0100;
+#[cfg(not(windows))]
+const WM_KEYUP: u32 = 0x0101;
+#[cfg(not(windows))]
+const WM_LBUTTONDOWN: u32 = 0x0201;
+#[cfg(not(windows))]
+const WM_LBUTTONUP: u32 = 0x0202;
+#[cfg(not(windows))]
+const WM_MBUTTONDOWN: u32 = 0x0207;
+#[cfg(not(windows))]
+const WM_MBUTTONUP: u32 = 0x0208;
+#[cfg(not(windows))]
+const WM_RBUTTONDOWN: u32 = 0x0204;
+#[cfg(not(windows))]
+const WM_RBUTTONUP: u32 = 0x0205;
+
+/// One queued message, in `MSG` field order.
+#[cfg(not(windows))]
+#[derive(Debug, Clone, Copy)]
+struct QueuedMessage {
+    hwnd: usize,
+    message: u32,
+    wp: usize,
+    lp: isize,
+}
+
+/// The current guest thread's message queue (`GetMessageW` /
+/// `PostMessageW` / `PostQuitMessage` on Linux hosts).
+#[cfg(not(windows))]
+static MESSAGE_QUEUE: Mutex<std::collections::VecDeque<QueuedMessage>> =
+    Mutex::new(std::collections::VecDeque::new());
+
+/// Enqueue a message for `GetMessageW` to deliver.
+#[cfg(not(windows))]
+fn post_queued(hwnd: usize, message: u32, wp: usize, lp: isize) {
+    MESSAGE_QUEUE
+        .lock()
+        .unwrap()
+        .push_back(QueuedMessage {
+            hwnd,
+            message,
+            wp,
+            lp,
+        });
+}
+
+/// Translate raw host X11 events into queued guest messages.
+#[cfg(target_os = "linux")]
+fn drain_host_events() {
+    use mead_host::linux_x11::{HostEvent, HostEventKind};
+    for event in mead_host::linux_x11::poll_events() {
+        let Some(hwnd) = mead_host::linux_x11::hwnd_for_xid(event.xid) else {
+            continue;
+        };
+        let HostEvent {
+            kind,
+            param: button_or_vk,
+            x,
+            y,
+            ..
+        } = event;
+        match kind {
+            HostEventKind::CloseRequested => post_queued(hwnd, WM_CLOSE, 0, 0),
+            HostEventKind::KeyDown => post_queued(hwnd, WM_KEYDOWN, button_or_vk as usize, 0),
+            HostEventKind::KeyUp => post_queued(hwnd, WM_KEYUP, button_or_vk as usize, 0),
+            HostEventKind::MouseMove => post_queued(
+                hwnd,
+                WM_MOUSEMOVE,
+                0,
+                (((y as i64) & 0xFFFF) << 16) | ((x as i64) & 0xFFFF),
+            ),
+            HostEventKind::MouseDown => {
+                let message = match button_or_vk {
+                    1 => WM_LBUTTONDOWN,
+                    2 => WM_MBUTTONDOWN,
+                    _ => WM_RBUTTONDOWN,
+                };
+                post_queued(
+                    hwnd,
+                    message,
+                    0,
+                    (((y as i64) & 0xFFFF) << 16) | ((x as i64) & 0xFFFF),
+                );
+            }
+            HostEventKind::MouseUp => {
+                let message = match button_or_vk {
+                    1 => WM_LBUTTONUP,
+                    2 => WM_MBUTTONUP,
+                    _ => WM_RBUTTONUP,
+                };
+                post_queued(
+                    hwnd,
+                    message,
+                    0,
+                    (((y as i64) & 0xFFFF) << 16) | ((x as i64) & 0xFFFF),
+                );
+            }
+        }
+    }
+}
+
+/// Fill a guest `MSG` buffer (x64 layout: hwnd@0x00, message@0x08,
+/// wParam@0x10, lParam@0x18, time@0x20, pt@0x28).
+#[cfg(not(windows))]
+unsafe fn fill_message_buffer(
+    message: *mut u8,
+    hwnd: usize,
+    message_id: u32,
+    wp: usize,
+    lp: isize,
+) {
+    unsafe {
+        if message.is_null() {
+            return;
+        }
+        message.cast::<usize>().write_unaligned(hwnd);
+        message.add(8).cast::<u32>().write_unaligned(message_id);
+        message.add(0x10).cast::<usize>().write_unaligned(wp);
+        message.add(0x18).cast::<isize>().write_unaligned(lp);
+        message
+            .add(0x20)
+            .cast::<u32>()
+            .write_unaligned(crate::kernel32::GetTickCount());
+        message.add(0x28).cast::<i32>().write_unaligned(0);
+        message.add(0x2C).cast::<i32>().write_unaligned(0);
+    }
+}
+
+/// The guest wndproc registered for `hwnd`, if any.
+#[cfg(not(windows))]
+fn wndproc_for(hwnd: usize) -> Option<usize> {
+    GUEST_WINDOW_PROCS
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|(registered, wnd_proc)| (*registered == hwnd).then_some(*wnd_proc))
+}
+
+/// Call a guest wndproc and drop the registration on `WM_NCDESTROY`.
+#[cfg(not(windows))]
+fn dispatch_to_wndproc(hwnd: usize, message: u32, wp: usize, lp: isize) -> isize {
+    let Some(wnd_proc) = wndproc_for(hwnd) else {
+        rt::log(format_args!(
+            "DispatchMessageW(hwnd=0x{hwnd:X}, msg=0x{message:X}) -> 0 (no wndproc)"
+        ));
+        return 0;
+    };
+    let result = unsafe { call_guest_win64(wnd_proc, hwnd, message as usize, wp, lp) };
+    if message == WM_NCDESTROY {
+        GUEST_WINDOW_PROCS
+            .lock()
+            .unwrap()
+            .retain(|(registered, _)| *registered != hwnd);
+    }
+    result
+}
 
 /// Call a guest function with the Win64 ABI from host code.
 ///
@@ -886,6 +1056,14 @@ pub unsafe extern "win64" fn CreateWindowExW(
         return 0;
     }
 
+    #[cfg(not(windows))]
+    if class.window_proc != 0 {
+        GUEST_WINDOW_PROCS
+            .lock()
+            .unwrap()
+            .push((window, class.window_proc));
+    }
+
     #[cfg(windows)]
     if std::env::var_os("MEAD_TRACE_WINDOW").is_some() && !title.is_empty() {
         let mut rect = [0i32; 4];
@@ -1013,11 +1191,27 @@ pub unsafe extern "win64" fn CreateWindowExW(
     window
 }
 
-/// `DestroyWindow` — the token simply goes away.
+/// `DestroyWindow` — deliver `WM_DESTROY`/`WM_NCDESTROY` on Linux, then drop
+/// the token; the host window handles the sequence on Windows.
 pub extern "win64" fn DestroyWindow(window: usize) -> i32 {
     #[cfg(not(windows))]
-    if let Ok(mut windows) = WINDOWS.lock() {
-        windows.retain(|entry| entry.hwnd != window);
+    {
+        if let Some(wnd_proc) = wndproc_for(window) {
+            let _ = unsafe { call_guest_win64(wnd_proc, window, WM_DESTROY as usize, 0, 0) };
+            let _ = unsafe { call_guest_win64(wnd_proc, window, WM_NCDESTROY as usize, 0, 0) };
+            GUEST_WINDOW_PROCS
+                .lock()
+                .unwrap()
+                .retain(|(registered, _)| *registered != window);
+        }
+        if let Ok(mut windows) = WINDOWS.lock() {
+            windows.retain(|entry| entry.hwnd != window);
+        }
+        // Windows drops pending messages for destroyed windows.
+        MESSAGE_QUEUE
+            .lock()
+            .unwrap()
+            .retain(|queued| queued.hwnd != window);
     }
     #[cfg(target_os = "linux")]
     mead_host::linux_x11::unregister_guest_window(window);
@@ -1027,6 +1221,7 @@ pub extern "win64" fn DestroyWindow(window: usize) -> i32 {
         refresh_guest_tls_after_host_call();
         return result;
     }
+    #[cfg(windows)]
     #[allow(unreachable_code)]
     1
 }
@@ -1920,9 +2115,9 @@ pub extern "win64" fn DefWindowProcW(_window: usize, message: u32, wp: usize, _l
     0
 }
 
-/// `PeekMessageW` — no messages yet.
+/// `PeekMessageW` — drain host events and pop one queued message without blocking.
 pub unsafe extern "win64" fn PeekMessageW(
-    _message: *mut u8,
+    message: *mut u8,
     _window: usize,
     _min: u32,
     _max: u32,
@@ -1930,29 +2125,76 @@ pub unsafe extern "win64" fn PeekMessageW(
 ) -> i32 {
     #[cfg(windows)]
     {
-        let result = unsafe { host_peek_message_w(_message, _window, _min, _max, _remove) };
+        let result = unsafe { host_peek_message_w(message, _window, _min, _max, _remove) };
         refresh_guest_tls_after_host_call();
         return result;
     }
-    #[allow(unreachable_code)]
-    0
+    #[cfg(target_os = "linux")]
+    {
+        drain_host_events();
+        let popped = MESSAGE_QUEUE.lock().unwrap().pop_front();
+        if let Some(queued) = popped {
+            unsafe {
+                fill_message_buffer(message, queued.hwnd, queued.message, queued.wp, queued.lp);
+            }
+            return 1;
+        }
+        0
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        #[allow(unreachable_code)]
+        0
+    }
 }
 
-/// `GetMessageW` — dequeue the next message (or `0` on `WM_QUIT`).
+/// `GetMessageW` — dequeue the next message; `0` on `WM_QUIT`, `1` otherwise.
+///
+/// On Linux the queue is mead-owned: raw X11 events are translated into
+/// guest messages first, and the call blocks (with a small sleep) while a
+/// host window exists, exactly like a real GUI message loop.
 pub unsafe extern "win64" fn GetMessageW(
-    _message: *mut u8,
+    message: *mut u8,
     _window: usize,
     _min: u32,
     _max: u32,
 ) -> i32 {
     #[cfg(windows)]
     {
-        let result = unsafe { host_get_message_w(_message, _window, _min, _max) };
+        let result = unsafe { host_get_message_w(message, _window, _min, _max) };
         refresh_guest_tls_after_host_call();
         return result;
     }
-    #[allow(unreachable_code)]
-    0
+    #[cfg(target_os = "linux")]
+    {
+        if message.is_null() {
+            rt::set_guest_last_error(87); // ERROR_INVALID_PARAMETER
+            return -1;
+        }
+        loop {
+            drain_host_events();
+            let popped = MESSAGE_QUEUE.lock().unwrap().pop_front();
+            if let Some(queued) = popped {
+                unsafe {
+                    fill_message_buffer(message, queued.hwnd, queued.message, queued.wp, queued.lp);
+                }
+                return if queued.message == WM_QUIT { 0 } else { 1 };
+            }
+            if !mead_host::linux_x11::has_guest_windows() {
+                // No input source is attached: report an exhausted queue the
+                // way an empty queue behaves for message-only guests.
+                rt::log(format_args!("GetMessageW -> 0 (no host window, queue empty)"));
+                return 0;
+            }
+            mead_host::linux_x11::pump();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        #[allow(unreachable_code)]
+        0
+    }
 }
 
 /// `PostQuitMessage` — post `WM_QUIT` to the current thread's message queue.
@@ -1962,6 +2204,8 @@ pub extern "win64" fn PostQuitMessage(_exit_code: i32) {
         unsafe { host_post_quit_message(_exit_code) };
         refresh_guest_tls_after_host_call();
     }
+    #[cfg(not(windows))]
+    post_queued(0, WM_QUIT, _exit_code as usize, 0);
 }
 
 /// `UpdateWindow` — send `WM_PAINT` if the window's update region is not empty.
@@ -1988,27 +2232,49 @@ pub unsafe extern "win64" fn TranslateMessage(_message: *const u8) -> i32 {
     1
 }
 
-/// `DispatchMessageW` — messages are dropped.
-pub unsafe extern "win64" fn DispatchMessageW(_message: *const u8) -> isize {
+/// `DispatchMessageW` — call the window's guest wndproc on Linux.
+pub unsafe extern "win64" fn DispatchMessageW(message: *const u8) -> isize {
     #[cfg(windows)]
     {
-        if !_message.is_null() && std::env::var_os("MEAD_TRACE_INPUT").is_some() {
-            let message = unsafe { _message.add(8).cast::<u32>().read_unaligned() };
+        if !message.is_null() && std::env::var_os("MEAD_TRACE_INPUT").is_some() {
+            let message = unsafe { message.add(8).cast::<u32>().read_unaligned() };
             if (0x0200..=0x020E).contains(&message) || (0x0100..=0x0109).contains(&message) {
-                let window = unsafe { _message.cast::<usize>().read_unaligned() };
-                let wp = unsafe { _message.add(0x10).cast::<usize>().read_unaligned() };
-                let lp = unsafe { _message.add(0x18).cast::<isize>().read_unaligned() };
+                let window = unsafe { message.cast::<usize>().read_unaligned() };
+                let wp = unsafe { message.add(0x10).cast::<usize>().read_unaligned() };
+                let lp = unsafe { message.add(0x18).cast::<isize>().read_unaligned() };
                 rt::log(format_args!(
                     "DispatchMessageW(hwnd=0x{window:X}, msg=0x{message:X}, wp=0x{wp:X}, lp=0x{lp:X})"
                 ));
             }
         }
-        let result = unsafe { host_dispatch_message_w(_message) };
+        let result = unsafe { host_dispatch_message_w(message) };
         refresh_guest_tls_after_host_call();
         return result;
     }
-    #[allow(unreachable_code)]
-    0
+    #[cfg(target_os = "linux")]
+    {
+        if message.is_null() {
+            return 0;
+        }
+        let hwnd = unsafe { message.cast::<usize>().read_unaligned() };
+        let message_id = unsafe { message.add(8).cast::<u32>().read_unaligned() };
+        if message_id == WM_QUIT {
+            return 0;
+        }
+        let wp = unsafe { message.add(0x10).cast::<usize>().read_unaligned() };
+        let lp = unsafe { message.add(0x18).cast::<isize>().read_unaligned() };
+        if std::env::var_os("MEAD_TRACE_INPUT").is_some() {
+            rt::log(format_args!(
+                "DispatchMessageW(hwnd=0x{hwnd:X}, msg=0x{message_id:X}, wp=0x{wp:X}, lp=0x{lp:X})"
+            ));
+        }
+        dispatch_to_wndproc(hwnd, message_id, wp, lp)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        #[allow(unreachable_code)]
+        0
+    }
 }
 
 /// Registered window messages: same id for the same name, like Windows.
@@ -2100,7 +2366,7 @@ pub extern "win64" fn GetActiveWindow() -> usize {
     0
 }
 
-/// `PostMessageW`/`SendMessageW` — messages are dropped.
+/// `PostMessageW` — enqueue into the Linux message queue.
 pub extern "win64" fn PostMessageW(_window: usize, message: u32, wp: usize, _lp: isize) -> i32 {
     #[cfg(windows)]
     {
@@ -2113,9 +2379,16 @@ pub extern "win64" fn PostMessageW(_window: usize, message: u32, wp: usize, _lp:
         }
         return result;
     }
-    #[allow(unreachable_code)]
-    rt::log(format_args!("PostMessageW(msg=0x{message:X}, wp=0x{wp:X})"));
-    1
+    #[cfg(not(windows))]
+    {
+        post_queued(_window, message, wp, _lp);
+        if std::env::var_os("MEAD_TRACE_INPUT").is_some() {
+            rt::log(format_args!(
+                "PostMessageW(hwnd=0x{_window:X}, msg=0x{message:X}, wp=0x{wp:X}, lp=0x{_lp:X}) -> 1"
+            ));
+        }
+        1
+    }
 }
 
 pub extern "win64" fn SendMessageW(_window: usize, message: u32, wp: usize, _lp: isize) -> isize {
@@ -2171,9 +2444,17 @@ pub extern "win64" fn SendMessageW(_window: usize, message: u32, wp: usize, _lp:
         refresh_guest_tls_after_host_call();
         return result;
     }
-    #[allow(unreachable_code)]
-    rt::log(format_args!("SendMessageW(msg=0x{message:X}, wp=0x{wp:X})"));
-    0
+    #[cfg(not(windows))]
+    {
+        // Synchronous send: call the window's guest wndproc directly.
+        let result = dispatch_to_wndproc(_window, message, wp, _lp);
+        if std::env::var_os("MEAD_TRACE_INPUT").is_some() {
+            rt::log(format_args!(
+                "SendMessageW(hwnd=0x{_window:X}, msg=0x{message:X}, wp=0x{wp:X}) -> 0x{result:X}"
+            ));
+        }
+        result
+    }
 }
 
 /// `CallWindowProcW` — the previous window proc is unknown.

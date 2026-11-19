@@ -70,6 +70,14 @@ struct Xlib {
     XFlush: unsafe extern "C" fn(display: usize) -> i32,
     XSync: unsafe extern "C" fn(display: usize, discard: i32) -> i32,
     XDestroyWindow: unsafe extern "C" fn(display: usize, window: usize) -> i32,
+    XSelectInput: unsafe extern "C" fn(display: usize, window: usize, mask: i64) -> i32,
+    XPending: unsafe extern "C" fn(display: usize) -> i32,
+    XNextEvent: unsafe extern "C" fn(display: usize, event: *mut u8),
+    XInternAtom:
+        unsafe extern "C" fn(display: usize, name: *const u8, only_if_exists: i32) -> usize,
+    XSetWMProtocols:
+        unsafe extern "C" fn(display: usize, window: usize, atoms: *const usize, count: i32) -> i32,
+    XLookupKeysym: unsafe extern "C" fn(key_event: *const u8, index: i32) -> u64,
 }
 
 fn transmute_symbol<T>(library: &HostLibrary, name: &str) -> Option<T> {
@@ -94,6 +102,12 @@ fn resolve() -> Option<Xlib> {
         XFlush: transmute_symbol(&library, "XFlush")?,
         XSync: transmute_symbol(&library, "XSync")?,
         XDestroyWindow: transmute_symbol(&library, "XDestroyWindow")?,
+        XSelectInput: transmute_symbol(&library, "XSelectInput")?,
+        XPending: transmute_symbol(&library, "XPending")?,
+        XNextEvent: transmute_symbol(&library, "XNextEvent")?,
+        XInternAtom: transmute_symbol(&library, "XInternAtom")?,
+        XSetWMProtocols: transmute_symbol(&library, "XSetWMProtocols")?,
+        XLookupKeysym: transmute_symbol(&library, "XLookupKeysym")?,
     })
 }
 
@@ -102,6 +116,9 @@ struct X11State {
     lib: Xlib,
     display: usize,
     root: usize,
+    /// The `WM_DELETE_WINDOW` atom: the close button posts a ClientMessage
+    /// carrying it, which mead translates into `WM_CLOSE`.
+    wm_delete_window: usize,
 }
 
 static STATE: OnceLock<Option<X11State>> = OnceLock::new();
@@ -116,7 +133,14 @@ fn state() -> Option<&'static X11State> {
             }
             let screen = unsafe { (lib.XDefaultScreen)(display) };
             let root = unsafe { (lib.XRootWindow)(display, screen) };
-            Some(X11State { lib, display, root })
+            let protocol = b"WM_DELETE_WINDOW\0";
+            let wm_delete_window = unsafe { (lib.XInternAtom)(display, protocol.as_ptr(), 0) };
+            Some(X11State {
+                lib,
+                display,
+                root,
+                wm_delete_window,
+            })
         })
         .as_ref()
 }
@@ -153,6 +177,33 @@ pub fn create_window(title: &str, width: u32, height: u32) -> Option<HostWindow>
     }
     unsafe { (state.lib.XStoreName)(state.display, xid, title_bytes.as_ptr()) };
     unsafe { (state.lib.XMapWindow)(state.display, xid) };
+    // Keyboard, mouse, and close-button events are routed into the guest's
+    // message queue by `poll_events`.
+    const KEY_PRESS_MASK: i64 = 0x0000_0001;
+    const KEY_RELEASE_MASK: i64 = 0x0000_0002;
+    const BUTTON_PRESS_MASK: i64 = 0x0000_0004;
+    const BUTTON_RELEASE_MASK: i64 = 0x0000_0008;
+    const POINTER_MOTION_MASK: i64 = 0x0000_0040;
+    const EXPOSURE_MASK: i64 = 0x0000_8000;
+    const STRUCTURE_NOTIFY_MASK: i64 = 0x0002_0000;
+    unsafe {
+        (state.lib.XSelectInput)(
+            state.display,
+            xid,
+            KEY_PRESS_MASK
+                | KEY_RELEASE_MASK
+                | BUTTON_PRESS_MASK
+                | BUTTON_RELEASE_MASK
+                | POINTER_MOTION_MASK
+                | EXPOSURE_MASK
+                | STRUCTURE_NOTIFY_MASK,
+        );
+    }
+    if state.wm_delete_window != 0 {
+        unsafe {
+            (state.lib.XSetWMProtocols)(state.display, xid, &state.wm_delete_window, 1);
+        }
+    }
     unsafe { (state.lib.XFlush)(state.display) };
     Some(HostWindow { xid })
 }
@@ -217,4 +268,171 @@ pub fn unregister_guest_window(hwnd: usize) {
     if let Some(host_window) = GUEST_WINDOWS.lock().unwrap().remove(&hwnd) {
         destroy_window(host_window);
     }
+}
+
+/// The kind of raw host input event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostEventKind {
+    /// The user clicked the close button (WM_DELETE_WINDOW).
+    CloseRequested,
+    MouseDown,
+    MouseUp,
+    MouseMove,
+    KeyDown,
+    KeyUp,
+}
+
+/// One translated host input event, ready for the guest message queue.
+#[derive(Debug, Clone, Copy)]
+pub struct HostEvent {
+    /// The kind of event.
+    pub kind: HostEventKind,
+    /// The X11 window id the event targeted.
+    pub xid: usize,
+    /// Virtual-key code for `KeyDown`/`KeyUp`, X11 button number otherwise.
+    pub param: u32,
+    /// Client-relative pointer position (mouse events only).
+    pub x: i32,
+    /// Client-relative pointer position (mouse events only).
+    pub y: i32,
+}
+
+/// X11 event types mead translates.
+const X_KEY_PRESS: i32 = 2;
+const X_KEY_RELEASE: i32 = 3;
+const X_BUTTON_PRESS: i32 = 4;
+const X_BUTTON_RELEASE: i32 = 5;
+const X_MOTION_NOTIFY: i32 = 6;
+const X_CLIENT_MESSAGE: i32 = 33;
+
+/// `XKeyEvent`/`XButtonEvent` field offsets inside a 192-byte `XEvent` (x86-64).
+const OFFSET_X: usize = 64;
+const OFFSET_Y: usize = 68;
+const OFFSET_STATE_BUTTON: usize = 84;
+
+fn little_i32(bytes: &[u8], offset: usize) -> i32 {
+    i32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap_or([0; 4]))
+}
+
+fn little_u32(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap_or([0; 4]))
+}
+
+fn little_usize(bytes: &[u8], offset: usize) -> usize {
+    usize::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap_or([0; 8]))
+}
+
+/// Map a keyboard keysym to a Windows virtual-key code. Unmapped keysyms
+/// become `0` (the guest's default handling applies).
+fn keysym_to_virtual_key(keysym: u64) -> u32 {
+    match keysym {
+        0xFF1B => 0x1B,  // Escape
+        0xFF0D => 0x0D,  // Return
+        0xFF08 => 0x08,  // BackSpace
+        0xFF09 => 0x09,  // Tab
+        0xFFE1 | 0xFFE2 => 0x10, // Shift
+        0xFFE3 | 0xFFE4 => 0x11, // Control
+        0xFFE9 | 0xFFEA => 0x12, // Alt
+        0xFF50 => 0x24,  // Home
+        0xFF51 => 0x25,  // Left
+        0xFF52 => 0x26,  // Up
+        0xFF53 => 0x27,  // Right
+        0xFF54 => 0x28,  // Down
+        0xFF55 => 0x21,  // Prior
+        0xFF56 => 0x22,  // Next
+        0xFF57 => 0x23,  // End
+        0xFF63 => 0x2D,  // Insert
+        0xFFFF => 0x2E,  // Delete
+        0xFFBE..=0xFFC7 => (keysym - 0xFFBE) as u32 + 0x70, // F1..F10
+        0x0020..=0x007E => keysym as u32, // printable ASCII shares VK codes
+        _ => 0,
+    }
+}
+
+/// Drain every pending X11 event, translating them into [`HostEvent`]s.
+///
+/// Non-blocking: returns an empty vector when the server queue is empty.
+pub fn poll_events() -> Vec<HostEvent> {
+    let Some(state) = state() else {
+        return Vec::new();
+    };
+    let mut events = Vec::new();
+    let mut event = [0u8; 192];
+    unsafe {
+        while (state.lib.XPending)(state.display) > 0 {
+            (state.lib.XNextEvent)(state.display, event.as_mut_ptr());
+            let event_type = little_i32(&event, 0);
+            let xid = little_usize(&event, 32);
+            match event_type {
+                X_KEY_PRESS | X_KEY_RELEASE => {
+                    let keysym = (state.lib.XLookupKeysym)(event.as_ptr(), 0);
+                    let kind = if event_type == X_KEY_PRESS {
+                        HostEventKind::KeyDown
+                    } else {
+                        HostEventKind::KeyUp
+                    };
+                    events.push(HostEvent {
+                        kind,
+                        xid,
+                        param: keysym_to_virtual_key(keysym),
+                        x: 0,
+                        y: 0,
+                    });
+                }
+                X_BUTTON_PRESS | X_BUTTON_RELEASE => {
+                    let kind = if event_type == X_BUTTON_PRESS {
+                        HostEventKind::MouseDown
+                    } else {
+                        HostEventKind::MouseUp
+                    };
+                    events.push(HostEvent {
+                        kind,
+                        xid,
+                        param: little_u32(&event, OFFSET_STATE_BUTTON),
+                        x: little_i32(&event, OFFSET_X),
+                        y: little_i32(&event, OFFSET_Y),
+                    });
+                }
+                X_MOTION_NOTIFY => events.push(HostEvent {
+                    kind: HostEventKind::MouseMove,
+                    xid,
+                    param: 0,
+                    x: little_i32(&event, OFFSET_X),
+                    y: little_i32(&event, OFFSET_Y),
+                }),
+                X_CLIENT_MESSAGE => {
+                    let message_type = little_usize(&event, 40);
+                    if message_type == state.wm_delete_window && xid != 0 {
+                        events.push(HostEvent {
+                            kind: HostEventKind::CloseRequested,
+                            xid,
+                            param: 0,
+                            x: 0,
+                            y: 0,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    events
+}
+
+/// The guest HWND token whose host X11 window is `xid`, if any.
+pub fn hwnd_for_xid(xid: usize) -> Option<usize> {
+    GUEST_WINDOWS
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|(hwnd, window)| (window.xid == xid).then_some(*hwnd))
+}
+
+/// Whether any guest window has a host X11 representation.
+///
+/// `GetMessageW` blocks for input only while this is true; message-only
+/// windows (like winit's event target) have no host window and keep the
+/// non-blocking fallback behavior.
+pub fn has_guest_windows() -> bool {
+    !GUEST_WINDOWS.lock().unwrap().is_empty()
 }

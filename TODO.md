@@ -12,8 +12,14 @@ files on Windows** (`mead run testapps\notepad.exe WIN32-SAMPLE.md`). **cmd.exe
 (43 DLLs, 286 static + 19 delay-load imports) runs `/c dir`, `/c echo`, and
 spawns child processes via recursive `CreateProcessW` on Windows**. **Win32
 Sample Rungs 1–10 (`win32-sample` through `win32-dll-sample` + `mead-plugin.dll`)**
-are implemented. Linux still completes startup to a visible X11 window for
-softoxide-calculator; the remaining renderer decision is specific to Linux.
+are implemented. **Linux x86-64 host now has a pure-Rust guest message queue
+(`GetMessageW`/`PeekMessageW`/`PostMessageW`/`PostQuitMessage`/`DispatchMessageW`
+/`SendMessageW`/`DestroyWindow`-delivers-`WM_DESTROY`) fed by an X11 event pump
+in `mead-host::linux_x11` (`poll_events`: close button → `WM_CLOSE`, keys →
+`WM_KEYDOWN/UP`, mouse → `WM_LBUTTONDOWN/UP`/`WM_MOUSEMOVE`)**, which fixes the
+`win32-sample.exe` crash on Linux (the old `GetMessageW` returned `0`
+instantly, leaving the guest's `MSG msg` uninitialized). The Linux renderer
+decision for softoxide-calculator remains open.
 
 ---
 

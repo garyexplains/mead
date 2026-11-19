@@ -3,6 +3,7 @@
 /testapps/*.dll
 /testapps/*.lib
 /testapps/*.exp
+/testapps/dosbox/
 *.obj
 *.pdb
 /0

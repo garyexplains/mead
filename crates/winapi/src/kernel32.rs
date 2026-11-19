@@ -582,11 +582,38 @@ pub extern "win64" fn GetProcessHeap() -> usize {
 /// wgpu and DiskPart's COM loader all do). Handing out tokens for
 /// unimplemented DLLs steers guests into code paths that expect exports that
 /// do not exist, so only translated modules get tokens.
+/// Linux accepts the same translated module set as Windows: the CRT's
+/// delay-load machinery (`LoadLibraryExW("kernel32")` and
+/// `api-ms-win-core-*`) must behave identically on both hosts. The Vulkan
+/// translation layer keeps its own loader path.
 #[cfg(target_os = "linux")]
 fn mead_module(name: &str) -> bool {
     let lowered = name.to_ascii_lowercase();
     let file = lowered.rsplit(['\\', '/']).next().unwrap_or(&lowered);
-    file == "vulkan-1.dll"
+    let stem = file.strip_suffix(".dll").unwrap_or(file);
+    matches!(
+        stem,
+        "kernel32"
+            | "user32"
+            | "ntdll"
+            | "shcore"
+            | "ole32"
+            | "oleaut32"
+            | "uxtheme"
+            | "dwmapi"
+            | "gdi32"
+            | "imm32"
+            | "shell32"
+            | "advapi32"
+            | "comctl32"
+            | "comdlg32"
+            | "version"
+            | "rpcrt4"
+            | "msvcrt"
+            | "ucrtbase"
+    ) || stem.starts_with("api-ms-win-core-")
+        || stem.starts_with("api-ms-win-crt-")
+        || file == "vulkan-1.dll"
 }
 
 #[cfg(windows)]

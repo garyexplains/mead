@@ -19,9 +19,10 @@
 | `IsWindow` | `USER32.dll` | Delegates to host `user32.dll!IsWindow` | Checks `mead` `WINDOWS` table |
 | `SetWindowTextW` | `USER32.dll` | Delegates to host `user32.dll!SetWindowTextW` | Updates X11 window title |
 | `SetCapture` / `ReleaseCapture` | `USER32.dll` | Delegates to host `user32.dll` | Stub (returns `0` / `1`) |
-| `PeekMessageW` / `TranslateMessage` / `DispatchMessageW` | `USER32.dll` | Delegates to host `user32.dll` message queue | Stub (`PeekMessageW` currently returns `0` on Linux; X11 event translation pending) |
+| `PeekMessageW` / `TranslateMessage` / `DispatchMessageW` | `USER32.dll` | Delegates to host `user32.dll` message queue | Pure Rust message queue: `GetMessageW` blocks while a host X11 window exists (drains `mead_host::linux_x11::poll_events()` into queued messages), `DispatchMessageW` calls the guest `lpfnWndProc` via the Win64 trampoline, `TranslateMessage` returns `1` |
+| `GetMessageW` / `PostQuitMessage` / `PostMessageW` | `USER32.dll` | Delegates to host `user32.dll` | Pure Rust `MESSAGE_QUEUE` (`VecDeque<QueuedMessage>`); `PostQuitMessage` posts `WM_QUIT` with `wParam` = exit code; `GetMessageW` fills the guest `MSG` buffer (`hwnd@0x00, message@0x08, wParam@0x10, lParam@0x18, time@0x20, pt@0x28`) and returns `0` only for `WM_QUIT` |
 | `DefWindowProcW` | `USER32.dll` | Delegates to host `user32.dll!DefWindowProcW` | Pure Rust default return (`0`) |
-| `DestroyWindow` / `UnregisterClassW` | `USER32.dll` | Delegates to host `user32.dll` | Pure Rust table removal / X11 destroy |
+| `DestroyWindow` / `UnregisterClassW` | `USER32.dll` | Delegates to host `user32.dll` | Pure Rust: delivers `WM_DESTROY` + `WM_NCDESTROY` to the guest `lpfnWndProc` before removing the token, drops pending messages for the hwnd, destroys the X11 window |
 
 ---
 
@@ -87,3 +88,7 @@ Notice the split in Section 1:
    - Spawns real host OS worker threads that inherit the guest's static TLS layout, execute guest Win64 `LPTHREAD_START_ROUTINE` / `_beginthreadex` procedures concurrently, synchronize via `CRITICAL_SECTION` and `CreateEventW`/`SetEvent`, post `WM_APP` progress notifications to the main GUI window, signal their waitable thread handles on exit for `WaitForSingleObject` / `WaitForMultipleObjects`, and report their exit codes via `GetExitCodeThread`.
 10. **Rung 10 — Guest User `.dll` Loader (`IMAGE_DIRECTORY_ENTRY_EXPORT` in `mead-pe` + Recursive `LoadLibraryW` / `GetProcAddress` / `FreeLibrary` / `DllMain`) (`testapps\win32-dll-sample.exe` + `testapps\mead-plugin.dll`):**
     - Parses PE Export Directories (`IMAGE_EXPORT_DIRECTORY`: named exports, ordinal-only exports, and forwarder strings) in `mead-pe`, maps and relocates companion guest `.dll` files into executable memory on `LoadLibraryW` (or static import resolution), binds the guest `.dll`'s own IAT, registers its `.pdata`, invokes `DllMain(DLL_PROCESS_ATTACH)` and `DllMain(DLL_PROCESS_DETACH)`, and resolves both named and ordinal (`MAKEINTRESOURCEA(7)`) guest exports in `GetProcAddress`.
+11. **Rung 11 — Pure-Rust Message Queue & X11 Event Pump on the Linux Host (WIN32-SAMPLE.md §2 Steps 1–2):**
+    - `mead-host::linux_x11` selects `KeyPress|KeyRelease|ButtonPress|ButtonRelease|PointerMotion|Exposure|StructureNotify` input on every guest window, registers `WM_DELETE_WINDOW`, and exposes `poll_events()` returning `HostEvent`s (`CloseRequested`, `MouseDown/Up/Move`, `KeyDown/Up` with keysym→VK translation).
+    - `mead-winapi`'s `user32.rs` owns a pure-Rust `MESSAGE_QUEUE` on Linux: `GetMessageW` drains X11 events, blocks (15 ms sleep loop) while a host window exists, fills the guest `MSG` buffer, and returns `0` only for `WM_QUIT`; `DispatchMessageW`/`SendMessageW` call the guest `lpfnWndProc` through the Win64 trampoline; `DestroyWindow` delivers `WM_DESTROY` + `WM_NCDESTROY`; `PostMessageW`/`PostQuitMessage` enqueue.
+    - This is what makes `win32-sample.exe`'s full `WM_CLOSE` → `DestroyWindow` → `WM_DESTROY` → `PostQuitMessage` → `WM_QUIT` → clean `exit(0)` flow work on Linux (previously `GetMessageW` returned `0` instantly, leaving the guest's `MSG msg` uninitialized and sending garbage into the CRT exit path).
