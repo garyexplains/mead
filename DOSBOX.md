@@ -42,7 +42,7 @@ Linux now supplies `_time64`, `_ftime64`, `_localtime64`, and `_localtime64_s` u
 
 Mead now provides writable 32-bit DIB storage for SDL, along with memory device contexts, bitmap selection, and `BitBlt` copies into the X11-backed window surface. The bitmap regression test verifies row order, clipping, and object lifetime. A normal DOSBox run stayed active without creating a visible X11 window in the smoke test. That run reported unresolved CRT `strtol` calls and repeated numeric configuration errors. [Linux GDI implementation](crates/winapi/src/user32/linux_gdi.rs)
 
-Mead now implements `strtol` with Windows’ 32-bit `long` range, end-pointer reporting, and guest `errno`. The X11 rerun cleared the numeric configuration errors and reached S3 video initialization. It then exited with status 3 when a guest C++ exception reached Mead’s fatal `_CxxThrowException` stub. The exception’s cause remains unverified. [CRT implementation](crates/winapi/src/msvcrt.rs)
+Mead now implements `strtol` with Windows’ 32-bit `long` range, end-pointer reporting, and guest `errno`. The X11 rerun cleared the numeric configuration errors and reached S3 video initialization. It then exited with status 3 when a guest C++ exception reached Mead’s fatal `_CxxThrowException` stub. The throw is `std::invalid_argument` from parsing the default `voodoo_threads=auto` as an integer. DOSBox expects to catch that exception and handle `auto`, but Mead’s guest C++ exception dispatch is still a stub. [CRT implementation](crates/winapi/src/msvcrt.rs)
 
 To reproduce from the repository root:
 
@@ -52,6 +52,16 @@ cargo build -p mead-run --offline --locked
 ./target/debug/mead dump ./testapps/dosbox/SDL2.dll
 ./target/debug/mead run ./testapps/dosbox/dosbox.exe --version
 ```
+
+To exercise the Linux window path, give DOSBox a numeric Voodoo thread count and select SDL texture output:
+
+```bash
+./target/debug/mead run ./testapps/dosbox/dosbox.exe \
+    --set 'voodoo voodoo_threads=4' \
+    --set 'sdl output=texture'
+```
+
+The numeric setting bypasses the `std::invalid_argument` throw. With that setting alone, the default renderer stopped at an `OPENGL32.DLL` load failure. With both overrides, DOSBox selected SDL’s software renderer, opened an X11 window, and stayed running for the five-second smoke test. The captured client area remained a solid color, so the DOS prompt is still unverified. The run also reached a `GDI32!GetDIBits` trap while setting up the SDL framebuffer.
 
 Package fingerprint for `dosbox.exe` (SHA-256):
 
