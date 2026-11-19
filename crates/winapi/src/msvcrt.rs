@@ -1146,6 +1146,21 @@ fn printf_argument_count(fmt: &str) -> usize {
 }
 
 /// `%s` (wide, in wide-printf), `%S`/`%hs` (narrow), `%d/%i/%u/%x/%p`, `%%`, with width/zero-padding.
+unsafe fn narrow_text(ptr: *const u8) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut bytes = Vec::new();
+    for i in 0..1024 {
+        let byte = unsafe { ptr.add(i).read() };
+        if byte == 0 {
+            break;
+        }
+        bytes.push(byte);
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 unsafe fn render_wprintf(fmt: &str, slot_values: &[usize]) -> String {
     let mut out = String::new();
     let mut arg_index = 0usize;
@@ -1174,6 +1189,18 @@ unsafe fn render_wprintf(fmt: &str, slot_values: &[usize]) -> String {
                 break;
             }
         }
+        // MSVC wide printf: `%s`/`%ls` is wide; `%S`/`%hs` is narrow.
+        let mut narrow_string = false;
+        match chars.peek().copied() {
+            Some('h') => {
+                chars.next();
+                narrow_string = true;
+            }
+            Some('l' | 'w') => {
+                chars.next();
+            }
+            _ => {}
+        }
         let spec = chars.find(|spec| {
             matches!(
                 spec,
@@ -1182,6 +1209,13 @@ unsafe fn render_wprintf(fmt: &str, slot_values: &[usize]) -> String {
         });
         let Some(spec) = spec else { break };
         let formatted = match spec {
+            's' if narrow_string => {
+                let Some(&slot) = slot_values.get(arg_index) else {
+                    break;
+                };
+                arg_index += 1;
+                narrow_text(slot as *const u8)
+            }
             's' => {
                 let Some(&slot) = slot_values.get(arg_index) else {
                     break;
@@ -1189,20 +1223,12 @@ unsafe fn render_wprintf(fmt: &str, slot_values: &[usize]) -> String {
                 arg_index += 1;
                 wide_text(slot as *const u16)
             }
-            'S' | 'h' => {
+            'S' => {
                 let Some(&slot) = slot_values.get(arg_index) else {
                     break;
                 };
                 arg_index += 1;
-                let mut bytes = Vec::new();
-                for i in 0..1024 {
-                    let byte = (slot as *const u8).add(i).read();
-                    if byte == 0 {
-                        break;
-                    }
-                    bytes.push(byte);
-                }
-                String::from_utf8_lossy(&bytes).into_owned()
+                narrow_text(slot as *const u8)
             }
             'd' | 'i' => {
                 let Some(&slot) = slot_values.get(arg_index) else {
@@ -1319,6 +1345,26 @@ mod formatting_tests {
         assert_eq!(
             String::from_utf16_lossy(&output[..written as usize]),
             "On computer: MEAD\r\n"
+        );
+    }
+
+    #[test]
+    fn vsnwprintf_formats_hs_as_a_narrow_string() {
+        let format: Vec<u16> = "%hs".encode_utf16().chain([0]).collect();
+        let value = b"WilError\0";
+        let args = [value.as_ptr() as usize];
+        let mut output = [0u16; 32];
+        let written = unsafe {
+            _vsnwprintf(
+                output.as_mut_ptr(),
+                output.len(),
+                format.as_ptr(),
+                args.as_ptr() as usize,
+            )
+        };
+        assert_eq!(
+            String::from_utf16_lossy(&output[..written as usize]),
+            "WilError"
         );
     }
 }
