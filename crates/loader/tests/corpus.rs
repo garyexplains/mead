@@ -41,8 +41,8 @@ fn calc_maps_and_relocates() {
     assert_eq!(preferred.base(), 0x1_4000_0000);
     assert_eq!(preferred.patches_applied(), 0);
     let (highlow, dir64) = count_relocatable(&img);
-    assert_eq!(highlow, 20);
-    assert_eq!(dir64, 0);
+    assert_eq!(highlow, 0);
+    assert_eq!(dir64, 20);
     assert_eq!(preferred.would_apply(), highlow + dir64);
     assert_eq!(preferred.padding_entries(), 2);
     // Headers come through verbatim.
@@ -104,13 +104,13 @@ fn softoxide_the_11mb_image_maps() {
     const NEW_BASE: u64 = 0x0000_7FF0_0000_0000;
     let rebased = MappedImage::rebased(&img, NEW_BASE).unwrap();
     let (highlow, dir64) = count_relocatable(&img);
-    assert_eq!(highlow, 12625);
-    assert_eq!(dir64, 0);
+    assert_eq!(highlow, 0);
+    assert_eq!(dir64, 12625);
     assert_eq!(rebased.patches_applied(), highlow + dir64);
     // Sample patches satisfy the delta arithmetic.
     let delta = NEW_BASE.wrapping_sub(img.optional.image_base);
     for patch in rebased.samples() {
-        let expected = (patch.before as u32).wrapping_add(delta as u32) as u64;
-        assert_eq!(patch.after, expected);
+        assert_eq!(patch.typ, RelocationType::Dir64);
+        assert_eq!(patch.after, patch.before.wrapping_add(delta));
     }
 }

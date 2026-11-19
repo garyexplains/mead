@@ -441,3 +441,71 @@ pub extern "win64" fn strerror(error: i32) -> *mut c_char {
     };
     alloc_c_string(message.as_bytes()) as *mut c_char
 }
+
+const CTYPE_BIAS: usize = 128;
+
+// The C locale classifies ASCII only. Leave room for EOF and signed-char
+// indices before the pointer that the Win32 CRT uses as byte zero.
+static CTYPE_C_LOCALE: [u16; CTYPE_BIAS + 256] = {
+    let mut table = [0; CTYPE_BIAS + 256];
+    let mut byte = 0u8;
+    while byte < 128 {
+        let bits = match byte {
+            b'A'..=b'F' => 0x0181, // _UPPER | alpha bit | _HEX
+            b'G'..=b'Z' => 0x0101,
+            b'a'..=b'f' => 0x0182,
+            b'g'..=b'z' => 0x0102,
+            b'0'..=b'9' => 0x0084, // _DIGIT | _HEX
+            b'\t'..=b'\r' => 0x0028, // _SPACE | _CONTROL
+            b' ' => 0x0048, // _SPACE | _BLANK
+            0..=31 | 127 => 0x0020, // _CONTROL
+            _ => 0x0010, // _PUNCT
+        };
+        table[CTYPE_BIAS + byte as usize] = bits;
+        byte += 1;
+    }
+    table
+};
+
+/// Return the biased 16-bit character classification table for the C locale.
+pub extern "win64" fn pctype_func() -> *const u16 {
+    CTYPE_C_LOCALE[CTYPE_BIAS..].as_ptr()
+}
+
+/// The C locale uses null names for LC_ALL through LC_TIME and CP_ACP.
+pub extern "win64" fn lc_locale_name_func() -> *const *const u16 {
+    static C_LOCALE_NAMES: [usize; 6] = [0; 6];
+    C_LOCALE_NAMES.as_ptr().cast()
+}
+
+pub extern "win64" fn lc_codepage_func() -> u32 {
+    0 // CP_ACP
+}
+
+/// Locale data in Mead is immutable, so no lock is needed to read it.
+pub extern "win64" fn lock_locales() {}
+pub extern "win64" fn unlock_locales() {}
+
+#[cfg(test)]
+mod locale_tests {
+    use super::*;
+
+    #[test]
+    fn c_locale_exports_return_guest_readable_tables() {
+        unsafe {
+            let table = pctype_func();
+            assert_eq!(table.offset(-1).read(), 0); // EOF
+            assert_eq!(table.add(b'A' as usize).read(), 0x0181);
+            assert_eq!(table.add(b'z' as usize).read(), 0x0102);
+            assert_eq!(table.add(b'9' as usize).read(), 0x0084);
+            assert_eq!(table.add(b' ' as usize).read(), 0x0048);
+            assert_eq!(table.add(b'\t' as usize).read(), 0x0028);
+            assert_eq!(table.add(b'!' as usize).read(), 0x0010);
+            assert_eq!(table.add(255).read(), 0);
+            assert!(std::slice::from_raw_parts(lc_locale_name_func(), 6)
+                .iter()
+                .all(|name| name.is_null()));
+        }
+        assert_eq!(lc_codepage_func(), 0);
+    }
+}

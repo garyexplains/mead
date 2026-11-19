@@ -17,9 +17,9 @@ const MAX_RELOCATION_BLOCKS: usize = 1 << 20;
 pub enum RelocationType {
     /// 0: padding, skip.
     Absolute,
-    /// 10: `IMAGE_REL_BASED_HIGHLOW` — patch a 32-bit absolute address (PE32).
+    /// 3: `IMAGE_REL_BASED_HIGHLOW` — patch a 32-bit absolute address (PE32).
     HighLow,
-    /// 11: `IMAGE_REL_BASED_DIR64` — patch a 64-bit absolute address (PE32+).
+    /// 10: `IMAGE_REL_BASED_DIR64` — patch a 64-bit absolute address (PE32+).
     Dir64,
     /// Anything else (HIGH, LOW, HIGHADJUST, ARM/ARM64/RISC-V types…).
     Other(u8),
@@ -30,8 +30,8 @@ impl RelocationType {
     pub fn from_raw(raw: u8) -> Self {
         match raw {
             0 => Self::Absolute,
-            10 => Self::HighLow,
-            11 => Self::Dir64,
+            3 => Self::HighLow,
+            10 => Self::Dir64,
             other => Self::Other(other),
         }
     }
@@ -92,4 +92,17 @@ pub fn parse(img: &Image<'_>, dir: Entry) -> Result<Vec<RelocationBlock>> {
     }
 
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RelocationType;
+
+    #[test]
+    fn decodes_windows_base_relocation_numbers() {
+        assert_eq!(RelocationType::from_raw(0), RelocationType::Absolute);
+        assert_eq!(RelocationType::from_raw(3), RelocationType::HighLow);
+        assert_eq!(RelocationType::from_raw(10), RelocationType::Dir64);
+        assert_eq!(RelocationType::from_raw(11), RelocationType::Other(11));
+    }
 }
