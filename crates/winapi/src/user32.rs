@@ -79,6 +79,8 @@ unsafe extern "system" {
     fn host_set_window_text_w(window: usize, text: *const u16) -> i32;
     #[link_name = "ValidateRect"]
     fn host_validate_rect(window: usize, rect: *const u8) -> i32;
+    #[link_name = "GetUpdateRect"]
+    fn host_get_update_rect(window: usize, rect: *mut u8, erase: i32) -> i32;
     #[link_name = "InvalidateRect"]
     fn host_invalidate_rect(window: usize, rect: *const u8, erase: i32) -> i32;
     #[link_name = "RedrawWindow"]
@@ -3002,7 +3004,26 @@ pub unsafe extern "win64" fn ScreenToClient(_window: usize, point: *mut u8) -> i
     }
 }
 
-/// `ValidateRect`/`InvalidateRgn`/`RedrawWindow` — accepted.
+/// `GetUpdateRect` — query pending client damage without validating it.
+pub unsafe extern "win64" fn GetUpdateRect(window: usize, rect: *mut u8, erase: i32) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_get_update_rect(window, rect, erase) };
+        refresh_guest_tls_after_host_call();
+        result
+    }
+    #[cfg(target_os = "linux")]
+    unsafe {
+        i32::from(linux_gdi::get_update_rect(window, rect, erase != 0))
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (window, rect, erase);
+        0
+    }
+}
+
+/// `ValidateRect` — remove pending client damage.
 pub unsafe extern "win64" fn ValidateRect(_window: usize, _rect: *const u8) -> i32 {
     #[cfg(windows)]
     {

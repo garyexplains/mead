@@ -1183,37 +1183,12 @@ pub unsafe extern "win64" fn _vsnwprintf(
     }
 }
 
-fn printf_argument_count(fmt: &str) -> usize {
-    let mut chars = fmt.chars().peekable();
-    let mut count = 0;
-    while let Some(ch) = chars.next() {
-        if ch != '%' {
-            continue;
-        }
-        if chars.peek() == Some(&'%') {
-            chars.next();
-            continue;
-        }
-        for spec in chars.by_ref() {
-            if matches!(
-                spec,
-                's' | 'S' | 'd' | 'i' | 'u' | 'x' | 'X' | 'p' | 'c' | 'C'
-            ) {
-                count += 1;
-                break;
-            }
-        }
-    }
-    count
-}
-
-/// `%s` (wide, in wide-printf), `%S`/`%hs` (narrow), `%d/%i/%u/%x/%p`, `%%`, with width/zero-padding.
-unsafe fn narrow_text(ptr: *const u8) -> String {
+unsafe fn narrow_text(ptr: *const u8, max: usize) -> String {
     if ptr.is_null() {
         return String::new();
     }
     let mut bytes = Vec::new();
-    for i in 0..1024 {
+    for i in 0..max.min(1024) {
         let byte = unsafe { ptr.add(i).read() };
         if byte == 0 {
             break;
@@ -1224,23 +1199,16 @@ unsafe fn narrow_text(ptr: *const u8) -> String {
 }
 
 pub(crate) unsafe fn format_printf(fmt: &str, va: usize, wide: bool) -> Option<String> {
-    let count = printf_argument_count(fmt);
-    if count != 0 && va == 0 {
-        return None;
-    }
-    let args: Vec<_> = (0..count.min(64))
-        .map(|index| unsafe { (va as *const usize).add(index).read_unaligned() })
-        .collect();
-    Some(unsafe { render_printf(fmt, &args, wide) })
-}
+    const MAX_FIELD: usize = 4096;
 
-unsafe fn render_printf(fmt: &str, slot_values: &[usize], wide: bool) -> String {
     let mut out = String::new();
-    let mut arg_index = 0usize;
+    let mut args = (0..64).map(|index| {
+        (va != 0).then(|| unsafe { (va as *const usize).add(index).read_unaligned() })
+    });
     let mut chars = fmt.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '%' {
-            out.push(c);
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
+            out.push(ch);
             continue;
         }
         if chars.peek() == Some(&'%') {
@@ -1248,107 +1216,178 @@ unsafe fn render_printf(fmt: &str, slot_values: &[usize], wide: bool) -> String 
             out.push('%');
             continue;
         }
+
+        let mut left_align = false;
         let mut zero_pad = false;
-        let mut width = 0usize;
-        if chars.peek() == Some(&'0') {
-            zero_pad = true;
+        while let Some(&flag @ ('-' | '0')) = chars.peek() {
             chars.next();
+            left_align |= flag == '-';
+            zero_pad |= flag == '0';
         }
-        while let Some(&d) = chars.peek() {
-            if d.is_ascii_digit() {
-                width = width * 10 + (d as usize - '0' as usize);
+        let width = if chars.peek() == Some(&'*') {
+            chars.next();
+            let width = args.next()?? as i32;
+            left_align |= width < 0;
+            width.unsigned_abs() as usize
+        } else {
+            printf_field(&mut chars)?
+        };
+        let precision = if chars.peek() == Some(&'.') {
+            chars.next();
+            if chars.peek() == Some(&'*') {
                 chars.next();
+                usize::try_from(args.next()?? as i32).ok()
             } else {
-                break;
+                Some(printf_field(&mut chars)?)
             }
+        } else {
+            None
+        };
+        if width > MAX_FIELD || precision.is_some_and(|value| value > MAX_FIELD) {
+            return None;
         }
-        // The unqualified string width follows the format; h/l override it.
-        let mut string_wide = None;
-        match chars.peek().copied() {
+
+        let modifier =
+            chars.next_if(|ch| matches!(ch, 'h' | 'l' | 'w' | 'j' | 'z' | 't' | 'L' | 'I'));
+        let long_long = match modifier {
+            Some('l') => chars.next_if_eq(&'l').is_some(),
             Some('h') => {
-                chars.next();
-                string_wide = Some(false);
+                chars.next_if_eq(&'h');
+                false
             }
-            Some('l' | 'w') => {
-                chars.next();
-                string_wide = Some(true);
+            Some('I') if chars.next_if_eq(&'3').is_some() => {
+                chars.next_if_eq(&'2')?;
+                false
             }
-            _ => {}
-        }
-        let spec = chars.find(|spec| {
-            matches!(
-                spec,
-                's' | 'S' | 'd' | 'i' | 'u' | 'x' | 'X' | 'p' | 'c' | 'C'
-            )
-        });
-        let Some(spec) = spec else { break };
+            Some('I') => {
+                if chars.next_if_eq(&'6').is_some() {
+                    chars.next_if_eq(&'4')?;
+                }
+                true
+            }
+            Some('j' | 'z' | 't') => true,
+            _ => false,
+        };
+        let spec = chars.next()?;
+        let slot = args.next()??;
         let formatted = match spec {
             's' | 'S' => {
-                let Some(&slot) = slot_values.get(arg_index) else {
-                    break;
+                let string_wide = match modifier {
+                    Some('h') => false,
+                    Some('l' | 'w') => true,
+                    _ => wide == (spec == 's'),
                 };
-                arg_index += 1;
-                if string_wide.unwrap_or(wide == (spec == 's')) {
-                    wide_text(slot as *const u16)
+                if string_wide {
+                    let ptr = slot as *const u16;
+                    match precision {
+                        Some(limit) if !ptr.is_null() => {
+                            String::from_utf16_lossy(&wide_units(ptr, limit))
+                        }
+                        _ => wide_text(ptr),
+                    }
                 } else {
-                    narrow_text(slot as *const u8)
+                    narrow_text(slot as *const u8, precision.unwrap_or(1024))
                 }
             }
             'd' | 'i' => {
-                let Some(&slot) = slot_values.get(arg_index) else {
-                    break;
+                let value = if long_long {
+                    slot as i64
+                } else {
+                    i64::from(slot as i32)
                 };
-                arg_index += 1;
-                format!("{}", slot as i32 as i64)
+                value.to_string()
             }
-            'u' => {
-                let Some(&slot) = slot_values.get(arg_index) else {
-                    break;
+            'u' | 'x' | 'X' | 'o' => {
+                let value = if long_long {
+                    slot as u64
+                } else {
+                    u64::from(slot as u32)
                 };
-                arg_index += 1;
-                format!("{}", slot as u32 as u64)
+                match spec {
+                    'x' => format!("{value:x}"),
+                    'X' => format!("{value:X}"),
+                    'o' => format!("{value:o}"),
+                    _ => value.to_string(),
+                }
             }
-            'x' => {
-                let Some(&slot) = slot_values.get(arg_index) else {
-                    break;
-                };
-                arg_index += 1;
-                format!("{:x}", slot as u32 as u64)
+            'p' => format!("{slot:X}"),
+            'c' | 'C' => char::from_u32((slot & 0xffff) as u32)
+                .map(|ch| ch.to_string())
+                .unwrap_or_default(),
+            'f' | 'F' | 'e' | 'E' | 'g' | 'G' => {
+                printf_float(f64::from_bits(slot as u64), spec, precision.unwrap_or(6))
             }
-            'X' => {
-                let Some(&slot) = slot_values.get(arg_index) else {
-                    break;
-                };
-                arg_index += 1;
-                format!("{:X}", slot as u32 as u64)
-            }
-            'p' => {
-                let Some(&slot) = slot_values.get(arg_index) else {
-                    break;
-                };
-                arg_index += 1;
-                format!("{slot:X}")
-            }
-            'c' | 'C' => {
-                let Some(&slot) = slot_values.get(arg_index) else {
-                    break;
-                };
-                arg_index += 1;
-                char::from_u32((slot & 0xFFFF) as u32)
-                    .map(|ch| ch.to_string())
-                    .unwrap_or_default()
-            }
-            _ => String::new(),
+            _ => return None,
         };
-        if width > formatted.len() {
-            let pad_char = if zero_pad { '0' } else { ' ' };
-            for _ in 0..(width - formatted.len()) {
-                out.push(pad_char);
-            }
+        let padding = width.saturating_sub(formatted.len());
+        if left_align {
+            out.push_str(&formatted);
+            out.extend(std::iter::repeat_n(' ', padding));
+        } else if zero_pad && formatted.starts_with('-') {
+            out.push('-');
+            out.extend(std::iter::repeat_n('0', padding));
+            out.push_str(&formatted[1..]);
+        } else {
+            out.extend(std::iter::repeat_n(
+                if zero_pad { '0' } else { ' ' },
+                padding,
+            ));
+            out.push_str(&formatted);
         }
-        out.push_str(&formatted);
     }
-    out
+    Some(out)
+}
+
+fn printf_field(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<usize> {
+    let mut field = 0usize;
+    while let Some(digit) = chars.next_if(|ch| ch.is_ascii_digit()) {
+        field = field
+            .checked_mul(10)?
+            .checked_add(digit as usize - '0' as usize)?;
+    }
+    Some(field)
+}
+
+fn printf_float(value: f64, spec: char, precision: usize) -> String {
+    let mut text = if !value.is_finite() {
+        value.to_string().to_ascii_lowercase()
+    } else if spec.eq_ignore_ascii_case(&'f') {
+        format!("{value:.precision$}")
+    } else {
+        let general = spec.eq_ignore_ascii_case(&'g');
+        let decimals = if general {
+            precision.saturating_sub(1)
+        } else {
+            precision
+        };
+        let scientific = format!("{value:.decimals$e}");
+        let (mantissa, exponent) = scientific.split_once('e').unwrap();
+        let exponent: i32 = exponent.parse().unwrap();
+        if general && exponent >= -4 && exponent <= decimals as i32 {
+            let decimals = (decimals as i32 - exponent) as usize;
+            let fixed = format!("{value:.decimals$}");
+            trim_float_zeros(&fixed).to_owned()
+        } else {
+            let mantissa = if general {
+                trim_float_zeros(mantissa)
+            } else {
+                mantissa
+            };
+            format!("{mantissa}e{exponent:+03}")
+        }
+    };
+    if spec.is_ascii_uppercase() {
+        text.make_ascii_uppercase();
+    }
+    text
+}
+
+fn trim_float_zeros(text: &str) -> &str {
+    if text.contains('.') {
+        text.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        text
+    }
 }
 
 /// The common `exception_set_what` build for the C++ constructors.
@@ -1506,6 +1545,26 @@ mod startup_string_tests {
             unsafe { format_printf("%s, version %s", args.as_ptr() as usize, false) }.as_deref(),
             Some("dosbox-staging, version 0.83.1")
         );
+    }
+
+    #[test]
+    fn display_format_keeps_win64_slots_aligned_across_floats() {
+        let slots = [
+            c"VGA".as_ptr() as usize,
+            70.087_123_f64.to_bits() as usize,
+            1083,
+            812,
+            1.35_f64.to_bits() as usize,
+            20,
+            27,
+        ];
+        let format = "DISPLAY: %s at %2.5g Hz, scaled to %dx%d pixels with 1:%1.6g (%d:%d)";
+        assert_eq!(
+            unsafe { format_printf(format, slots.as_ptr() as usize, false) }.as_deref(),
+            Some("DISPLAY: VGA at 70.087 Hz, scaled to 1083x812 pixels with 1:1.35 (20:27)")
+        );
+        assert_eq!(printf_float(0.000012345, 'G', 3), "1.23E-05");
+        assert_eq!(printf_float(9.999, 'g', 3), "10");
     }
 
     #[test]

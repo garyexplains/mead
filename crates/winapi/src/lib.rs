@@ -635,6 +635,7 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "ClientToScreen" => Some(fn_addr!(user32::ClientToScreen)),
         "ScreenToClient" => Some(fn_addr!(user32::ScreenToClient)),
         "ValidateRect" => Some(fn_addr!(user32::ValidateRect)),
+        "GetUpdateRect" => Some(fn_addr!(user32::GetUpdateRect)),
         "InvalidateRect" => Some(fn_addr!(user32::InvalidateRect)),
         "InvalidateRgn" => Some(fn_addr!(user32::InvalidateRgn)),
         "RegisterRawInputDevices" => Some(fn_addr!(user32::RegisterRawInputDevices)),

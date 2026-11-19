@@ -102,6 +102,44 @@ pub(super) fn pending_paint(hwnd: usize) -> Option<usize> {
         .map(|window| window.hwnd)
 }
 
+pub(super) unsafe fn get_update_rect(hwnd: usize, rect: *mut u8, erase: bool) -> bool {
+    let (damage, hdc) = {
+        let mut windows = WINDOWS.lock().unwrap();
+        let Some(window) = windows.iter_mut().find(|w| w.hwnd == hwnd && !w.destroying) else {
+            super::rt::set_guest_last_error(1400); // ERROR_INVALID_WINDOW_HANDLE
+            return false;
+        };
+        let damage = window.paint.update;
+        let hdc = match damage {
+            Some(clip) if erase && window.paint.erase => allocate_dc(window, clip, false),
+            _ => 0,
+        };
+        if hdc != 0 {
+            window.paint.erase = false;
+        }
+        (damage, hdc)
+    };
+
+    if !rect.is_null() {
+        unsafe {
+            rect.cast::<Rect>()
+                .write_unaligned(damage.unwrap_or_default())
+        };
+    }
+    if hdc != 0 {
+        // The guest procedure may invalidate the window again or destroy it.
+        let erased = super::dispatch_to_wndproc(hwnd, 0x0014, hdc, 0) != 0; // WM_ERASEBKGND
+        release_dc(hwnd, hdc, false);
+        if !erased {
+            let mut windows = WINDOWS.lock().unwrap();
+            if let Some(window) = windows.iter_mut().find(|w| w.hwnd == hwnd && !w.destroying) {
+                window.paint.erase |= window.paint.update.is_some();
+            }
+        }
+    }
+    damage.is_some()
+}
+
 struct Font {
     family: String,
     height: i32,
@@ -842,9 +880,7 @@ mod bitmap_tests {
         assert_eq!(DeleteDC(dc), 1);
     }
 
-    #[test]
-    fn dib_pixels_blit_with_row_order_clipping_and_bitmap_lifetime() {
-        let hwnd = usize::MAX;
+    fn add_test_window(hwnd: usize) {
         WINDOWS.lock().unwrap().push(Window {
             hwnd,
             class: 0,
@@ -860,6 +896,35 @@ mod bitmap_tests {
             progress: None,
             listbox: None,
         });
+    }
+
+    #[test]
+    fn update_rect_reports_clipped_damage_until_validated() {
+        use crate::user32::{GetUpdateRect, InvalidateRect, ValidateRect};
+
+        let hwnd = usize::MAX - 1;
+        add_test_window(hwnd);
+        let mut rect = [-1_i32; 4];
+        let output = rect.as_mut_ptr().cast();
+        unsafe {
+            assert_eq!(GetUpdateRect(hwnd, output, 0), 0);
+            assert_eq!(rect, [0, 0, 0, 0]);
+            let damage = [-4_i32, 1, 7, 4];
+            assert_eq!(InvalidateRect(hwnd, damage.as_ptr().cast(), 0), 1);
+            assert_eq!(GetUpdateRect(hwnd, std::ptr::null_mut(), 0), 1);
+            assert_eq!(GetUpdateRect(hwnd, output, 0), 1);
+            assert_eq!(rect, [0, 1, 2, 2]);
+            assert_eq!(ValidateRect(hwnd, std::ptr::null()), 1);
+            assert_eq!(GetUpdateRect(hwnd, output, 0), 0);
+            assert_eq!(rect, [0, 0, 0, 0]);
+        }
+        WINDOWS.lock().unwrap().retain(|window| window.hwnd != hwnd);
+    }
+
+    #[test]
+    fn dib_pixels_blit_with_row_order_clipping_and_bitmap_lifetime() {
+        let hwnd = usize::MAX;
+        add_test_window(hwnd);
         let dest = GetDC(hwnd);
         let src = CreateCompatibleDC(dest);
         let other = CreateCompatibleDC(0);
