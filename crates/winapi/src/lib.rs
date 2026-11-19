@@ -713,6 +713,14 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "__stdio_common_vsprintf" => Some(fn_addr!(ucrt::stdio_common_vsprintf)),
         "__stdio_common_vfprintf" => Some(fn_addr!(ucrt::stdio_common_vfprintf)),
         "__stdio_common_vswscanf" => Some(fn_addr!(ucrt::stdio_common_vswscanf)),
+        #[cfg(target_os = "linux")]
+        "_time64" => Some(fn_addr!(ucrt::linux_time::time64)),
+        #[cfg(target_os = "linux")]
+        "_ftime64" => Some(fn_addr!(ucrt::linux_time::ftime64)),
+        #[cfg(target_os = "linux")]
+        "_localtime64" => Some(fn_addr!(ucrt::linux_time::localtime64)),
+        #[cfg(target_os = "linux")]
+        "_localtime64_s" => Some(fn_addr!(ucrt::linux_time::localtime64_s)),
         "__acrt_iob_func" => Some(fn_addr!(ucrt::acrt_iob_func)),
         "__pctype_func" => Some(fn_addr!(ucrt::pctype_func)),
         "___lc_locale_name_func" => Some(fn_addr!(ucrt::lc_locale_name_func)),

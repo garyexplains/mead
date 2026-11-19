@@ -26,7 +26,7 @@ On Linux x86-64 with Mead at `67a0e79`, normal launch and `--version` both exite
 
 At that baseline, the Linux guest DLL loader used ordinary heap memory for DLL images and called their entry points on the host thread during import binding. The loader now retains an executable mapping for each DLL and binds the dependency graph on the active guest thread. It assigns module TLS slots, runs TLS callbacks before each DLL entry point, and installs named diagnostic traps for unresolved DLL imports. [Guest DLL loader](crates/winapi/src/kernel32/linux_dll.rs) · [Linux runner](crates/mead-run/src/run_linux.rs)
 
-The executable now binds **535 of its 696 imports** and installs 161 diagnostic traps. The first version of the Linux DLL loader faulted during `vcruntime140.dll` process attachment when it passed a rebased UTF-16 pointer to `LoadLibraryExW`. Mead was decoding relocation type 10 as `HIGHLOW` and patching only the low 32 bits. The corrected PE decoder uses type 10 for `DIR64` and type 3 for `HIGHLOW`. [PE relocation decoder](crates/pe/src/reloc.rs)
+The executable now binds **539 of its 696 imports** and installs 157 diagnostic traps. The first version of the Linux DLL loader faulted during `vcruntime140.dll` process attachment when it passed a rebased UTF-16 pointer to `LoadLibraryExW`. Mead was decoding relocation type 10 as `HIGHLOW` and patching only the low 32 bits. The corrected PE decoder uses type 10 for `DIR64` and type 3 for `HIGHLOW`. [PE relocation decoder](crates/pe/src/reloc.rs)
 
 With that correction, both `vcruntime140.dll` and `SDL2.dll` return success from `DLL_PROCESS_ATTACH`. The next fault was at `msvcp140.dll+0x300F`, where the C++ runtime copied the character classification table returned by the unresolved UCRT `__pctype_func`. After supplying that table, the initializer reached `___lc_locale_name_func` and likewise needed a readable array. Mead now supplies stable C-locale classification and name tables, the default code-page query, and the locale lock calls for immutable data. [UCRT locale exports](crates/winapi/src/ucrt.rs)
 
@@ -38,7 +38,7 @@ Normal startup now logs `SDL: windows video initialised`. Mead reports the prima
 
 After SDL2 video initializes, DOSBox now starts its Voodoo workers and continues through mixer and OPL setup. Mead implements SRW reader/writer locks and condition-variable waits and wakes, including releasing the lock while waiting and reacquiring it before returning. [SRW implementation](crates/winapi/src/sync/srw.rs)
 
-The next normal-launch fault is at executable RVA `0x2469E9`. DOSBox calls `_time64`, `_ftime64`, and `_localtime64` during startup. The unimplemented `_localtime64` returns null, and the following instruction dereferences that result. The process exits with status 139 before displaying a DOS prompt.
+Linux now supplies `_time64`, `_ftime64`, `_localtime64`, and `_localtime64_s` using the host clock and time zone. A normal X11 launch ran for the full 10-second smoke test after passing the former null dereference at RVA `0x2469E9`. The log shows SDL calling the still-unimplemented `GDI32!CreateDIBSection`. A visible DOS prompt has yet to be verified. [CRT time bindings](crates/winapi/src/ucrt/linux_time.rs)
 
 To reproduce from the repository root:
 
@@ -58,6 +58,6 @@ c519d2bea066a11fae2c3c5baab4ec7c08db5b92200aa7dd7bc348682262e59e
 ## Implementation milestones
 
 1. **Linux guest DLL mapping and attachment.** Executable mappings, dependency-first initialization, module TLS on the attaching thread, and diagnostic traps are in place. Keep checking the DLL sample for named and ordinal exports, and use DLLs with TLS callbacks to exercise initialization order. [DLL sample](testapps/win32-dll-sample)
-2. **Get DOSBox through startup.** The `--version`, SDL2 video, and Voodoo worker milestones pass. Implement the reached CRT time functions and verify that DOSBox gets past the null `_localtime64` result. [Import binder](crates/winapi/src/lib.rs)
+2. **Get DOSBox through startup.** The `--version`, SDL2 video, Voodoo worker, and CRT time milestones pass. [Import binder](crates/winapi/src/lib.rs)
 3. **Reach a usable DOS prompt.** Exercise SDL2's software renderer first, then verify keyboard input, resize, and clean shutdown. The bundled SDL2 imports `CreateDIBSection`, `CreateCompatibleDC`, and `BitBlt`. Mead has X11 presentation and basic GDI painting, but the current Linux `BitBlt` is a success stub and no `CreateDIBSection` binding exists. The acceptance test is a visible `Z:\>` prompt and keyboard-driven `MOUNT C .` followed by `DIR` on the mounted drive. [Linux backend plan](LINUXBACKEND.md) · [GDI exports](crates/winapi/src/user32.rs)
 4. **Verify optional hardware and rendering paths separately.** Add tests for audio playback, MIDI, networking, and OpenGL after the base renderer and input loop work. These features have separate runtime paths, though their DLL imports may still need to resolve during startup. [Import binder](crates/winapi/src/lib.rs)

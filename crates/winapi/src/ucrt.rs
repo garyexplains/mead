@@ -237,6 +237,9 @@ pub unsafe extern "win64" fn stdio_common_vswscanf(
     )
 }
 
+#[cfg(target_os = "linux")]
+pub mod linux_time;
+
 pub extern "win64" fn acrt_iob_func(index: u32) -> usize {
     crate::msvcrt::std_files()[index.min(2) as usize]
 }
