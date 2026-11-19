@@ -629,12 +629,22 @@ pub extern "win64" fn UnregisterClassW(_class: usize, _instance: usize) -> i32 {
     1
 }
 
-/// A live window: handle plus the class that created it.
+const WS_CHILD: u32 = 0x4000_0000;
+#[cfg(target_os = "linux")]
+const HWND_MESSAGE: usize = (-3isize) as usize;
+
+/// A live guest window and its creation state.
 #[cfg(not(windows))]
 struct Window {
     hwnd: usize,
-    #[allow(dead_code)] // used when message routing lands
+    #[allow(dead_code)] // Used by the control renderer.
     class: u32,
+    parent: Option<usize>,
+    control_id: i32,
+    style: u32,
+    bounds: [i32; 4],
+    text: Vec<u16>,
+    destroying: bool,
 }
 
 /// Live windows, keyed by handle.
@@ -1014,7 +1024,7 @@ pub unsafe extern "win64" fn CreateWindowExW(
     let title = unsafe { rt::wide_to_string(window_name) }.unwrap_or_default();
     #[cfg_attr(not(windows), allow(unused_variables))]
     let effective_menu =
-        if menu == 0 && (style & 0x4000_0000/* WS_CHILD */) == 0 && class.menu_name != 0 {
+        if menu == 0 && (style & WS_CHILD) == 0 && class.menu_name != 0 {
             unsafe { LoadMenuW(instance, class.menu_name as *const u16) }
         } else {
             menu
@@ -1080,6 +1090,19 @@ pub unsafe extern "win64" fn CreateWindowExW(
             rect[3] - rect[1]
         ));
     }
+
+    // WM_CREATE can create controls and look up their parent synchronously.
+    #[cfg(not(windows))]
+    WINDOWS.lock().unwrap().push(Window {
+        hwnd: window,
+        class: class.atom,
+        parent: (style & WS_CHILD != 0).then_some(parent),
+        control_id: if style & WS_CHILD != 0 { menu as i32 } else { 0 },
+        style,
+        bounds: [x, y, x.saturating_add(width), y.saturating_add(height)],
+        text: title.encode_utf16().collect(),
+        destroying: false,
+    });
 
     // CREATESTRUCTW in host memory (the guest only reads it).
     #[cfg(not(windows))]
@@ -1151,19 +1174,15 @@ pub unsafe extern "win64" fn CreateWindowExW(
         };
     }
 
-    #[cfg(not(windows))]
-    if let Ok(mut windows) = WINDOWS.lock() {
-        windows.push(Window {
-            hwnd: window,
-            class: class.atom,
-        });
-    }
-
     // Top-level windows get a real host window so GPU backends can present.
     // The winit event-target class creates a message-only window (0x0 size);
     // those have no host representation.
     #[cfg(target_os = "linux")]
-    if class.name != "Winit Thread Event Target" {
+    if style & WS_CHILD == 0 && parent != HWND_MESSAGE && class.name != "Winit Thread Event Target" {
+        let windows = WINDOWS.lock().unwrap();
+        if !windows.iter().any(|entry| entry.hwnd == window && !entry.destroying) {
+            return 0;
+        }
         let title_for_host: &str = if title.is_empty() {
             "mead guest"
         } else {
@@ -1202,17 +1221,37 @@ pub unsafe extern "win64" fn CreateWindowExW(
 pub extern "win64" fn DestroyWindow(window: usize) -> i32 {
     #[cfg(not(windows))]
     {
-        if let Some(wnd_proc) = wndproc_for(window) {
+        {
+            let mut windows = WINDOWS.lock().unwrap();
+            let Some(entry) = windows.iter_mut().find(|entry| entry.hwnd == window) else {
+                return 0;
+            };
+            if entry.destroying {
+                return 1;
+            }
+            entry.destroying = true;
+        }
+
+        // WM_DESTROY sees live children. WM_NCDESTROY runs after their teardown.
+        let wnd_proc = wndproc_for(window);
+        if let Some(wnd_proc) = wnd_proc {
             let _ = unsafe { call_guest_win64(wnd_proc, window, WM_DESTROY as usize, 0, 0) };
+        }
+        let children: Vec<_> = WINDOWS.lock().unwrap().iter()
+            .filter(|entry| entry.parent == Some(window))
+            .map(|entry| entry.hwnd)
+            .collect();
+        for child in children {
+            DestroyWindow(child);
+        }
+        if let Some(wnd_proc) = wnd_proc {
             let _ = unsafe { call_guest_win64(wnd_proc, window, WM_NCDESTROY as usize, 0, 0) };
             GUEST_WINDOW_PROCS
                 .lock()
                 .unwrap()
                 .retain(|(registered, _)| *registered != window);
         }
-        if let Ok(mut windows) = WINDOWS.lock() {
-            windows.retain(|entry| entry.hwnd != window);
-        }
+        WINDOWS.lock().unwrap().retain(|entry| entry.hwnd != window);
         // Windows drops pending messages for destroyed windows.
         MESSAGE_QUEUE
             .lock()
@@ -1233,7 +1272,7 @@ pub extern "win64" fn DestroyWindow(window: usize) -> i32 {
     }
 }
 
-/// `IsWindow` — every token is a window.
+/// `IsWindow` — check whether the window is live.
 pub extern "win64" fn IsWindow(window: usize) -> i32 {
     #[cfg(windows)]
     {
@@ -1241,12 +1280,8 @@ pub extern "win64" fn IsWindow(window: usize) -> i32 {
         refresh_guest_tls_after_host_call();
         return result;
     }
-    #[allow(unreachable_code)]
-    if window >= 0x1002_0000 {
-        1
-    } else {
-        0
-    }
+    #[cfg(not(windows))]
+    i32::from(WINDOWS.lock().unwrap().iter().any(|entry| entry.hwnd == window))
 }
 
 /// `IsWindowVisible` — query the real window state on Windows hosts.
@@ -1354,6 +1389,14 @@ pub unsafe extern "win64" fn GetClientRect(_window: usize, rect: *mut u8) -> i32
         }
         return result;
     }
+    #[cfg(not(windows))]
+    if let Some(entry) = WINDOWS.lock().unwrap().iter()
+        .find(|entry| entry.hwnd == _window && entry.style & WS_CHILD != 0)
+    {
+        let [left, top, right, bottom] = entry.bounds;
+        fill_rect(rect, 0, 0, right.saturating_sub(left), bottom.saturating_sub(top));
+        return 1;
+    }
     #[allow(unreachable_code)]
     fill_rect(rect, 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT);
     1
@@ -1369,11 +1412,18 @@ pub unsafe extern "win64" fn GetWindowTextW(window: usize, text: *mut u16, max_c
     }
     #[cfg(not(windows))]
     {
-        let _ = window;
-        if !text.is_null() && max_count > 0 {
-            unsafe { text.write(0) };
+        if text.is_null() || max_count <= 0 {
+            return 0;
         }
-        0
+        let windows = WINDOWS.lock().unwrap();
+        let caption = windows.iter().find(|entry| entry.hwnd == window)
+            .map_or(&[][..], |entry| entry.text.as_slice());
+        let count = caption.len().min(max_count as usize - 1);
+        unsafe {
+            std::ptr::copy_nonoverlapping(caption.as_ptr(), text, count);
+            text.add(count).write(0);
+        }
+        count as i32
     }
 }
 
@@ -1387,8 +1437,8 @@ pub extern "win64" fn GetWindowTextLengthW(window: usize) -> i32 {
     }
     #[cfg(not(windows))]
     {
-        let _ = window;
-        0
+        WINDOWS.lock().unwrap().iter().find(|entry| entry.hwnd == window)
+            .map_or(0, |entry| entry.text.len() as i32)
     }
 }
 
@@ -1402,7 +1452,12 @@ pub unsafe extern "win64" fn SetWindowTextW(window: usize, text: *const u16) -> 
     }
     #[cfg(not(windows))]
     {
-        let _ = (window, text);
+        let caption = unsafe { rt::wide_to_string(text) }.unwrap_or_default();
+        let mut windows = WINDOWS.lock().unwrap();
+        let Some(entry) = windows.iter_mut().find(|entry| entry.hwnd == window) else {
+            return 0;
+        };
+        entry.text = caption.encode_utf16().collect();
         1
     }
 }
@@ -1993,7 +2048,9 @@ pub extern "win64" fn GetDlgItem(_dialog: usize, _item_id: i32) -> usize {
         return child;
     }
     #[cfg(not(windows))]
-    0
+    WINDOWS.lock().unwrap().iter()
+        .find(|entry| entry.parent == Some(_dialog) && entry.control_id == _item_id)
+        .map_or(0, |entry| entry.hwnd)
 }
 
 /// `SetDlgItemTextW` — set the title or text of a child control.
@@ -2009,7 +2066,7 @@ pub unsafe extern "win64" fn SetDlgItemTextW(
         return result;
     }
     #[cfg(not(windows))]
-    1
+    unsafe { SetWindowTextW(GetDlgItem(_dialog, _item_id), _text) }
 }
 
 /// `GetDlgItemTextW` — retrieve the title or text associated with a child control.
@@ -2026,7 +2083,7 @@ pub unsafe extern "win64" fn GetDlgItemTextW(
         return result;
     }
     #[cfg(not(windows))]
-    0
+    unsafe { GetWindowTextW(GetDlgItem(_dialog, _item_id), _text, _max_count) as u32 }
 }
 
 /// `SendDlgItemMessageW` — send a message to the specified child control.
@@ -2056,7 +2113,8 @@ pub extern "win64" fn GetDlgCtrlID(_window: usize) -> i32 {
         return id;
     }
     #[cfg(not(windows))]
-    0
+    WINDOWS.lock().unwrap().iter().find(|entry| entry.hwnd == _window)
+        .map_or(0, |entry| entry.control_id)
 }
 
 /// `EnableWindow` — enable or disable mouse and keyboard input to the specified window/control.
