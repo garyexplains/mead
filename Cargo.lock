@@ -45,6 +45,7 @@ version = "0.1.0"
 dependencies = [
  "mead-console",
  "mead-host",
+ "mead-loader",
  "mead-pe",
  "mead-rt",
 ]

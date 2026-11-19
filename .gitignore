@@ -3,7 +3,10 @@
 /testapps/*.dll
 /testapps/*.lib
 /testapps/*.exp
+/testapps/*.mui
 /testapps/dosbox/
+/testapps/en-US/
+/testapps/npp/
 *.obj
 *.pdb
 /0
@@ -12,3 +15,5 @@
 /win-run-*.txt
 /SoftOxideCalculator
 /testapps/SoftOxideCalculator
+debug.txt
+objdump.txt
