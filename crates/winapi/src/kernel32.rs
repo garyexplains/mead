@@ -663,6 +663,11 @@ fn host_backend_module(name: &str) -> bool {
     )
 }
 
+#[cfg(target_os = "linux")]
+mod linux_dll;
+#[cfg(target_os = "linux")]
+pub use linux_dll::{StaticTls, install_import_traps, with_dll_initialization};
+
 struct GuestDllModule {
     name: String,
     path: std::path::PathBuf,
@@ -671,6 +676,8 @@ struct GuestDllModule {
     entry_rva: u32,
     exports: Option<mead_pe::ExportDirectory>,
     ref_count: usize,
+    #[cfg(target_os = "linux")]
+    linux: linux_dll::LinuxDll,
 }
 
 static GUEST_DLL_MODULES: std::sync::LazyLock<
@@ -709,6 +716,9 @@ pub fn get_guest_dll_path(module: usize) -> Option<String> {
 }
 
 fn resolve_guest_dll_path(name: &str) -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "linux")]
+    let clean = name.trim().replace('\\', "/");
+    #[cfg(not(target_os = "linux"))]
     let clean = name.trim().replace('/', "\\");
     if clean.is_empty() {
         return None;
@@ -735,9 +745,47 @@ fn resolve_guest_dll_path(name: &str) -> Option<std::path::PathBuf> {
     }
     candidates.push(std::path::PathBuf::from("testapps").join(&file_only));
 
+    #[cfg(target_os = "linux")]
+    {
+        for candidate in candidates {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+            let Some(name) = candidate.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let directory = candidate.parent().filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            if let Ok(entries) = directory.read_dir() {
+                if let Some(entry) = entries.flatten().find(|entry| {
+                    entry.file_name().to_str().is_some_and(|file| file.eq_ignore_ascii_case(name))
+                        && entry.path().is_file()
+                }) {
+                    return Some(entry.path());
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
     candidates.into_iter().find(|p| p.is_file())
 }
 
+pub(crate) fn load_guest_dll_for_import(name: &str) -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        linux_dll::load(name, true)
+    }
+    #[cfg(not(target_os = "linux"))]
+    load_or_find_guest_dll(name)
+}
+
+#[cfg(target_os = "linux")]
+pub fn load_or_find_guest_dll(name: &str) -> Option<usize> {
+    linux_dll::load(name, false)
+}
+
+#[cfg(not(target_os = "linux"))]
 pub fn load_or_find_guest_dll(name: &str) -> Option<usize> {
     if let Some(existing_base) = find_loaded_guest_dll(name) {
         if let Some(m) = GUEST_DLL_MODULES.lock().unwrap().get_mut(&existing_base) {
@@ -842,7 +890,7 @@ fn resolve_export_target(base: usize, target: &mead_pe::ExportTarget) -> Option<
             if let Some(addr) = crate::resolve_function(sym_part) {
                 return Some(addr);
             }
-            let target_mod = load_or_find_guest_dll(dll_part)?;
+            let target_mod = load_guest_dll_for_import(dll_part)?;
             if let Some(ord_str) = sym_part.strip_prefix('#') {
                 let ord = ord_str.parse::<u32>().ok()?;
                 resolve_guest_dll_export_by_ordinal(target_mod, ord)
@@ -1024,29 +1072,37 @@ pub extern "win64" fn FreeLibrary(_module: usize) -> i32 {
         refresh_guest_static_tls();
         return result;
     }
-    let detach_entry = {
-        let mut modules = GUEST_DLL_MODULES.lock().unwrap();
-        if let Some(m) = modules.get_mut(&_module) {
-            if m.ref_count > 1 {
-                m.ref_count -= 1;
-                None
-            } else {
-                let entry_rva = m.entry_rva;
-                modules.remove(&_module);
-                (entry_rva != 0).then_some(_module + entry_rva as usize)
-            }
-        } else {
-            None
-        }
-    };
-    if let Some(entry_va) = detach_entry {
-        let dll_main: unsafe extern "win64" fn(usize, u32, usize) -> i32 =
-            unsafe { std::mem::transmute(entry_va) };
-        unsafe {
-            let _ = dll_main(_module, 0 /* DLL_PROCESS_DETACH */, 0);
-        }
+    #[cfg(target_os = "linux")]
+    {
+        linux_dll::free(_module);
+        1
     }
-    1
+    #[cfg(not(target_os = "linux"))]
+    {
+        let detach_entry = {
+            let mut modules = GUEST_DLL_MODULES.lock().unwrap();
+            if let Some(m) = modules.get_mut(&_module) {
+                if m.ref_count > 1 {
+                    m.ref_count -= 1;
+                    None
+                } else {
+                    let entry_rva = m.entry_rva;
+                    modules.remove(&_module);
+                    (entry_rva != 0).then_some(_module + entry_rva as usize)
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(entry_va) = detach_entry {
+            let dll_main: unsafe extern "win64" fn(usize, u32, usize) -> i32 =
+                unsafe { std::mem::transmute(entry_va) };
+            unsafe {
+                let _ = dll_main(_module, 0 /* DLL_PROCESS_DETACH */, 0);
+            }
+        }
+        1
+    }
 }
 
 /// Sequential module token source.
@@ -2658,14 +2714,11 @@ static THREAD_EXIT_CODES: std::sync::LazyLock<
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 #[cfg(target_os = "linux")]
-type LinuxTlsTemplate = (usize, Vec<u8>, usize);
+static LINUX_TLS_TEMPLATE: std::sync::OnceLock<StaticTls> = std::sync::OnceLock::new();
 
 #[cfg(target_os = "linux")]
-static LINUX_TLS_TEMPLATE: std::sync::OnceLock<LinuxTlsTemplate> = std::sync::OnceLock::new();
-
-#[cfg(target_os = "linux")]
-pub fn register_linux_tls_template(index: usize, template: Vec<u8>, zero_fill: usize) {
-    let _ = LINUX_TLS_TEMPLATE.set((index, template, zero_fill));
+pub fn register_linux_tls_template(tls: StaticTls) {
+    let _ = LINUX_TLS_TEMPLATE.set(tls);
 }
 
 #[cfg(not(windows))]
@@ -2706,15 +2759,15 @@ pub unsafe extern "win64" fn CreateThread(
         install_guest_static_tls_on_worker_thread();
 
         #[cfg(target_os = "linux")]
-        let mut teb = mead_host::linux::GuestThreadEnvironment::new(rt::guest_image_base());
+        let teb = mead_host::linux::GuestThreadEnvironment::new(rt::guest_image_base());
         #[cfg(target_os = "linux")]
         let _gs = {
-            if let Some((index, template, zero_fill)) = LINUX_TLS_TEMPLATE.get() {
-                if let Err(err) = teb.install_tls_block(*index, template, *zero_fill) {
-                    rt::log(format_args!("Worker TLS setup failed: {err}"));
-                    let _ = tid_tx.send(Err(8));
-                    return;
-                }
+            let setup = LINUX_TLS_TEMPLATE.get().map_or(Ok(()), |tls| tls.install(&teb))
+                .and_then(|()| linux_dll::install_worker_tls(&teb));
+            if let Err(err) = setup {
+                rt::log(format_args!("Worker TLS setup failed: {err}"));
+                let _ = tid_tx.send(Err(8));
+                return;
             }
             match teb.activate() {
                 Ok(guard) => guard,

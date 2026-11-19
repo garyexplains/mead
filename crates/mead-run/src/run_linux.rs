@@ -2,13 +2,16 @@
 //!
 //! The guest still uses the Windows x64 ABI. Imports are Rust `extern
 //! "win64"` stubs, while this module supplies executable memory and a minimal
-//! GS-based TEB/PEB. No Windows DLLs or shell services are loaded.
+//! GS-based TEB/PEB for the executable and its app-local DLLs.
 
 use std::path::Path;
 
 use mead_loader::MappedImage;
-use mead_pe::{Image, TlsDirectory};
+use mead_pe::Image;
 use mead_rt as rt;
+use mead_winapi::kernel32::{
+    install_import_traps, register_linux_tls_template, with_dll_initialization, StaticTls,
+};
 
 use mead_host::linux::{ExecutableMapping, GuestThreadEnvironment};
 
@@ -97,125 +100,73 @@ pub fn run(image_path: &Path, guest_args: &[String]) -> i32 {
             .collect(),
     );
 
-    let status = mead_winapi::bind_image(&image, |rva, value| unsafe {
-        ((mapping.as_mut_ptr().add(rva as usize)) as *mut u64).write(value);
-    });
-    let trap_count = status.missed.len();
-    let mut trap_pool = if trap_count == 0 {
-        None
-    } else {
-        let size = trap_count
-            .checked_mul(32)
-            .ok_or_else(|| "import-trap pool size overflow".to_string());
-        match size
-            .and_then(|size| ExecutableMapping::allocate(size, 0).map_err(|err| err.to_string()))
-        {
-            Ok(pool) => Some(pool),
-            Err(err) => {
-                eprintln!("error: cannot allocate import traps: {err}");
-                return 3;
-            }
-        }
-    };
-
-    let mut trap_index = 0usize;
-    for library in image.imports() {
-        for (index, symbol) in library.imports.iter().enumerate() {
-            if mead_winapi::is_import_resolved(&library.dll_name, symbol) {
-                continue;
-            }
-
-            let import_name = match symbol {
-                mead_pe::Symbol::Name { name, .. } => Some(name.as_str()),
-                mead_pe::Symbol::Ordinal(_) => None,
-            };
-            let display_name = import_name
-                .map(str::to_string)
-                .or_else(|| {
-                    symbol
-                        .ordinal()
-                        .map(|ordinal| format!("ordinal #{ordinal}"))
-                })
-                .unwrap_or_else(|| "<unknown>".to_string());
-            let id = mead_winapi::trap::register(&library.dll_name, &display_name);
-            let stub_offset = trap_index * 32;
-            let pool = trap_pool.as_mut().expect("nonempty trap set has a pool");
-            unsafe {
-                mead_winapi::trap::write_stub(
-                    pool.as_mut_ptr().add(stub_offset),
-                    id,
-                    mead_winapi::trap::handler_address(),
-                );
-                let iat_rva = library.iat_rva + index as u32 * 8;
-                ((mapping.as_mut_ptr().add(iat_rva as usize)) as *mut u64)
-                    .write(pool.base() as usize as u64 + stub_offset as u64);
-            }
-            trap_index += 1;
-        }
-    }
-    rt::log(format_args!(
-        "bound {} implemented imports; installed {trap_count} diagnostic traps ({} total) at image 0x{actual_base:X}",
-        status.bound,
-        image.imported_symbol_count()
-    ));
-
-    let tls = match prepare_tls(&image, &mapped, actual_base) {
+    let tls = match unsafe { StaticTls::prepare(&image, &mapped, actual_base as usize, 0) } {
         Ok(tls) => tls,
         Err(err) => {
             eprintln!("error: TLS setup failed: {err}");
             return 3;
         }
     };
-
-    if let Some((index, template, zero_fill)) = &tls {
-        mead_winapi::kernel32::register_linux_tls_template(*index, template.clone(), *zero_fill);
+    if let Some(tls) = &tls {
+        register_linux_tls_template(tls.clone());
     }
 
     let entry_va = actual_base + image.optional.entry_rva as u64;
-    let tls_callbacks = tls_callbacks(&image);
-    rt::log(format_args!(
-        "entering guest entry at 0x{entry_va:X} with Win64 ABI and mead TEB"
-    ));
-
-    let exit_code = {
-        let (send, receive) = std::sync::mpsc::channel();
-        let base = actual_base;
-        let entry = entry_va as usize;
+    let size = mapped.size();
+    let exit_code = std::thread::scope(|scope| {
         std::thread::Builder::new()
             .name("mead-linux-guest".to_string())
             .stack_size(64 * 1024 * 1024)
-            .spawn(move || {
-                let mut teb = GuestThreadEnvironment::new(base);
-                if let Some((index, template, zero_fill)) = tls {
-                    if let Err(err) = teb.install_tls_block(index, &template, zero_fill) {
+            .spawn_scoped(scope, || {
+                let teb = GuestThreadEnvironment::new(actual_base);
+                if let Some(tls) = &tls {
+                    if let Err(err) = tls.install(&teb) {
                         rt::log(format_args!("TLS block allocation failed: {err}"));
-                        let _ = send.send(3u32);
-                        return;
+                        return 3;
                     }
                 }
                 let _gs = match teb.activate() {
                     Ok(guard) => guard,
                     Err(err) => {
                         rt::log(format_args!("arch_prctl(ARCH_SET_GS) failed: {err}"));
-                        let _ = send.send(3u32);
-                        return;
+                        return 3;
                     }
                 };
 
-                // x64 PE TLS callbacks run before the executable entry point.
-                for callback_rva in &tls_callbacks {
-                    let callback: extern "win64" fn(u64, u32, usize) =
-                        unsafe { std::mem::transmute((base + *callback_rva as u64) as usize) };
-                    callback(base, 1, 0); // DLL_PROCESS_ATTACH
-                }
+                let _trap_pool = match with_dll_initialization(|| {
+                    let write = |rva: u32, value: u64| {
+                        if (rva as usize).checked_add(8).is_some_and(|end| end <= size) {
+                            unsafe { ((actual_base as usize + rva as usize) as *mut u64).write_unaligned(value) };
+                        }
+                    };
+                    let status = mead_winapi::bind_image(&image, write);
+                    let pool = install_import_traps(size, &[&status], write)?;
+                    rt::log(format_args!(
+                        "bound {} implemented imports; installed {} diagnostic traps ({} total) at image 0x{actual_base:X}",
+                        status.bound, status.missed.len(), image.imported_symbol_count()
+                    ));
+                    Ok(pool)
+                }) {
+                    Ok(pool) => pool,
+                    Err(err) => {
+                        rt::log(format_args!("Guest import initialization failed: {err}"));
+                        return 3;
+                    }
+                };
 
-                let entry_fn: extern "win64" fn() -> u32 = unsafe { std::mem::transmute(entry) };
-                let code = entry_fn();
-                let _ = send.send(code);
+                rt::log(format_args!(
+                    "entering guest entry at 0x{entry_va:X} with Win64 ABI and mead TEB"
+                ));
+                if let Some(tls) = &tls {
+                    unsafe { tls.run_callbacks(actual_base as usize, 1, 0) };
+                }
+                let entry: extern "win64" fn() -> u32 = unsafe { std::mem::transmute(entry_va as usize) };
+                entry()
             })
-            .expect("spawn Linux guest thread");
-        receive.recv().unwrap_or(3)
-    };
+            .expect("spawn Linux guest thread")
+            .join()
+            .unwrap_or(3)
+    });
 
     if rt::guest_exit_code() == 0 {
         rt::set_guest_exit_code(exit_code as i64);
@@ -225,51 +176,6 @@ pub fn run(image_path: &Path, guest_args: &[String]) -> i32 {
         rt::guest_exit_code()
     ));
     rt::guest_exit_code()
-}
-
-/// Prepare the static TLS template for the guest thread. The returned tuple
-/// owns the template bytes until the TLS block is allocated in that thread.
-fn prepare_tls(
-    image: &Image<'_>,
-    mapped: &MappedImage,
-    actual_base: u64,
-) -> Result<Option<(usize, Vec<u8>, usize)>, String> {
-    let Some(tls) = image.tls() else {
-        return Ok(None);
-    };
-
-    let template = if tls.raw_data_start_va == 0 || tls.raw_data_end_va == 0 {
-        Vec::new()
-    } else {
-        let start = image
-            .va_to_rva(tls.raw_data_start_va)
-            .map_err(|err| err.to_string())? as usize;
-        let end = image
-            .va_to_rva(tls.raw_data_end_va)
-            .map_err(|err| err.to_string())? as usize;
-        if end < start || end > mapped.size() {
-            return Err("invalid TLS template RVA range".into());
-        }
-        mapped.bytes()[start..end].to_vec()
-    };
-
-    let index_rva = image
-        .va_to_rva(tls.index_va)
-        .map_err(|err| err.to_string())? as usize;
-    if index_rva + 4 > mapped.size() {
-        return Err("TLS index lies outside SizeOfImage".into());
-    }
-    unsafe {
-        ((actual_base as usize + index_rva) as *mut u32).write(0);
-    }
-    Ok(Some((0, template, tls.size_of_zero_fill as usize)))
-}
-
-fn tls_callbacks(image: &Image<'_>) -> Vec<u32> {
-    image
-        .tls()
-        .map(|tls: &TlsDirectory| tls.callback_rvas.clone())
-        .unwrap_or_default()
 }
 
 fn install_guest_string_resources(image_path: &Path, image: &Image<'_>) {

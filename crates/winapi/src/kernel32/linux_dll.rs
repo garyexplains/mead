@@ -1,0 +1,444 @@
+//! Mapping and initialization of app-local PE DLLs on Linux.
+
+use super::{find_loaded_guest_dll, resolve_guest_dll_path, GuestDllModule, GUEST_DLL_MODULES};
+use crate::{bind_delay_imports, bind_image, trap, BindStatus};
+use mead_host::linux::{ExecutableMapping, GuestThreadEnvironment};
+use mead_loader::MappedImage;
+use mead_pe::{Directory, Image, Machine};
+use mead_rt as rt;
+use std::cell::{Cell, RefCell};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Mutex,
+};
+
+const DLL_PROCESS_ATTACH: u32 = 1;
+const DLL_PROCESS_DETACH: u32 = 0;
+static LOADER: Mutex<()> = Mutex::new(());
+static NEXT_TLS_INDEX: AtomicUsize = AtomicUsize::new(1); // Slot zero belongs to the executable.
+
+thread_local! {
+    static HAS_LOADER: Cell<bool> = const { Cell::new(false) };
+    static PENDING: RefCell<Option<PendingModules>> = const { RefCell::new(None) };
+}
+
+#[derive(Default)]
+struct PendingModules {
+    modules: Vec<usize>,
+    error: Option<String>,
+}
+
+pub(super) struct LinuxDll {
+    _image: ExecutableMapping,
+    trap_pool: Option<ExecutableMapping>,
+    tls: Option<StaticTls>,
+    attached: bool,
+    pinned: bool,
+}
+
+#[derive(Clone)]
+pub struct StaticTls {
+    index: usize,
+    template: Vec<u8>,
+    zero_fill: usize,
+    callbacks: Vec<u32>,
+}
+
+impl StaticTls {
+    /// Prepare the TLS template and write its assigned slot index into the mapped image.
+    ///
+    /// The caller owns a writable mapping of `mapped.size()` bytes at `base`.
+    pub unsafe fn prepare(
+        image: &Image<'_>,
+        mapped: &MappedImage,
+        base: usize,
+        index: usize,
+    ) -> Result<Option<Self>, String> {
+        let Some(directory) = image.data_directories.get(Directory::Tls) else {
+            return Ok(None);
+        };
+        let tls = mead_pe::TlsDirectory::parse(image, directory).map_err(|err| err.to_string())?;
+        let rva = |va| {
+            image
+                .va_to_rva(va)
+                .map(|offset| offset as usize)
+                .map_err(|err| err.to_string())
+        };
+        let template = match (tls.raw_data_start_va, tls.raw_data_end_va) {
+            (0, 0) => Vec::new(),
+            (start, end) => {
+                let start = rva(start)?;
+                // The end VA is exclusive and can sit at the image boundary.
+                let end = end
+                    .checked_sub(image.optional.image_base)
+                    .and_then(|offset| usize::try_from(offset).ok())
+                    .ok_or("invalid TLS template end VA")?;
+                mapped
+                    .bytes()
+                    .get(start..end)
+                    .ok_or("invalid TLS template RVA range")?
+                    .to_vec()
+            }
+        };
+        let index_rva = rva(tls.index_va)?;
+        if index_rva
+            .checked_add(4)
+            .is_none_or(|end| end > mapped.size())
+        {
+            return Err("TLS index lies outside SizeOfImage".into());
+        }
+        if index >= GuestThreadEnvironment::STATIC_TLS_SLOTS {
+            return Err("no available static TLS slot".into());
+        }
+        if tls
+            .callback_rvas
+            .iter()
+            .any(|&rva| rva as usize >= mapped.size())
+        {
+            return Err("TLS callback lies outside SizeOfImage".into());
+        }
+        unsafe { ((base + index_rva) as *mut u32).write_unaligned(index as u32) };
+        Ok(Some(Self {
+            index,
+            template,
+            zero_fill: tls.size_of_zero_fill as usize,
+            callbacks: tls.callback_rvas,
+        }))
+    }
+
+    pub fn install(&self, environment: &GuestThreadEnvironment) -> std::io::Result<()> {
+        environment.install_tls_block(self.index, &self.template, self.zero_fill)?;
+        Ok(())
+    }
+
+    pub unsafe fn run_callbacks(&self, module: usize, reason: u32, reserved: usize) {
+        for &rva in &self.callbacks {
+            let callback: unsafe extern "win64" fn(usize, u32, usize) =
+                unsafe { std::mem::transmute(module + rva as usize) };
+            unsafe { callback(module, reason, reserved) };
+        }
+    }
+}
+
+fn with_loader<T>(run: impl FnOnce() -> T) -> T {
+    if HAS_LOADER.get() {
+        return run();
+    }
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            HAS_LOADER.set(false);
+        }
+    }
+    let _guard = LOADER.lock().unwrap();
+    HAS_LOADER.set(true);
+    let _reset = Reset;
+    run()
+}
+
+/// Bind the complete dependency graph before running any DLL initializers.
+/// Reentrant loads from DllMain get their own batch under the same loader lock.
+pub fn with_dll_initialization<T>(bind: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    with_loader(|| {
+        if PENDING.with(|pending| pending.borrow().is_some()) {
+            return bind();
+        }
+        PENDING.with(|pending| *pending.borrow_mut() = Some(PendingModules::default()));
+        let result = bind();
+        let PendingModules { modules, error } =
+            PENDING.with(|pending| pending.borrow_mut().take().unwrap());
+        let result = result.and_then(|value| {
+            if let Some(error) = error {
+                return Err(error);
+            }
+            // All TLS slots must be available before any initializer can call
+            // into another image in the batch, including circular dependencies.
+            for &module in &modules {
+                install_active_tls(module)?;
+            }
+            // A DLL enters the queue after its imports have been bound.
+            for &module in &modules {
+                attach(module)?;
+            }
+            Ok(value)
+        });
+        if result.is_err() {
+            for module in modules.into_iter().rev() {
+                unload(module, true);
+            }
+        }
+        result
+    })
+}
+
+pub(super) fn load(name: &str, imported: bool) -> Option<usize> {
+    if !GuestThreadEnvironment::is_active() {
+        // Import inspection in host tools must not execute guest code.
+        return None;
+    }
+    match with_dll_initialization(|| Ok(map(name, imported))) {
+        Ok(module) => module,
+        Err(err) => {
+            rt::log(format_args!("Cannot initialize guest DLL {name}: {err}"));
+            None
+        }
+    }
+}
+
+fn map(name: &str, imported: bool) -> Option<usize> {
+    if let Some(base) = find_loaded_guest_dll(name) {
+        let mut modules = GUEST_DLL_MODULES.lock().unwrap();
+        let module = modules.get_mut(&base)?;
+        if imported {
+            module.linux.pinned = true;
+        } else {
+            module.ref_count += 1;
+        }
+        return Some(base);
+    }
+
+    let path = resolve_guest_dll_path(name)?;
+    let bytes = std::fs::read(&path).ok()?;
+    let image = Image::parse(&bytes).ok()?;
+    if image.coff.machine != Machine::X64 || !image.optional.is_pe32plus {
+        return None;
+    }
+    let size = image.optional.size_of_image as usize;
+    let mut mapping = ExecutableMapping::allocate(size, image.optional.image_base).ok()?;
+    let base = mapping.base() as usize;
+    let mapped = if mapping.base() == image.optional.image_base {
+        MappedImage::at_preferred(&image)
+    } else {
+        MappedImage::rebased(&image, mapping.base())
+    }
+    .ok()?;
+    unsafe {
+        std::ptr::copy_nonoverlapping(mapped.bytes().as_ptr(), mapping.as_mut_ptr(), mapped.size())
+    };
+    let entry_rva = image.optional.entry_rva;
+    if entry_rva as usize >= size {
+        return None;
+    }
+    let tls = if image.data_directories.get(Directory::Tls).is_some() {
+        let index = NEXT_TLS_INDEX.fetch_add(1, Ordering::Relaxed);
+        match unsafe { StaticTls::prepare(&image, &mapped, base, index) } {
+            Ok(tls) => tls,
+            Err(err) => {
+                rt::log(format_args!(
+                    "Cannot prepare TLS for {}: {err}",
+                    path.display()
+                ));
+                return None;
+            }
+        }
+    } else {
+        None
+    };
+
+    // Publish exports while binding so circular imports can refer to this image.
+    let label = path.file_name()?.to_string_lossy().into_owned();
+    GUEST_DLL_MODULES.lock().unwrap().insert(
+        base,
+        GuestDllModule {
+            name: label,
+            path: path.clone(),
+            base,
+            size,
+            entry_rva,
+            exports: image.exports().cloned(),
+            ref_count: usize::from(!imported),
+            linux: LinuxDll {
+                _image: mapping,
+                trap_pool: None,
+                tls,
+                attached: false,
+                pinned: imported,
+            },
+        },
+    );
+
+    let write = |rva: u32, value: u64| {
+        if (rva as usize).checked_add(8).is_some_and(|end| end <= size) {
+            unsafe { ((base + rva as usize) as *mut u64).write_unaligned(value) };
+        }
+    };
+    let status = bind_image(&image, write);
+    let delay = bind_delay_imports(&image, write);
+    // Record the image before allocating its traps so a failure rolls back the
+    // whole batch, including any circular imports already bound to this image.
+    PENDING.with(|pending| pending.borrow_mut().as_mut().unwrap().modules.push(base));
+    let trap_pool = match install_import_traps(size, &[&status, &delay], write) {
+        Ok(pool) => pool,
+        Err(err) => {
+            PENDING.with(|pending| {
+                pending
+                    .borrow_mut()
+                    .as_mut()
+                    .unwrap()
+                    .error
+                    .get_or_insert_with(|| {
+                        format!("Cannot prepare imports for {}: {err}", path.display())
+                    });
+            });
+            return None;
+        }
+    };
+    GUEST_DLL_MODULES
+        .lock()
+        .unwrap()
+        .get_mut(&base)?
+        .linux
+        .trap_pool = trap_pool;
+    rt::log(format_args!(
+        "mapped guest DLL {} at 0x{base:X} (size 0x{size:X}, bound {} static + {} delay imports, {} missed)",
+        path.display(), status.bound, delay.bound, status.missed.len() + delay.missed.len()
+    ));
+    Some(base)
+}
+
+pub fn install_import_traps(
+    size: usize,
+    statuses: &[&BindStatus],
+    mut write: impl FnMut(u32, u64),
+) -> Result<Option<ExecutableMapping>, String> {
+    const STUB_SIZE: usize = 32;
+    let count: usize = statuses.iter().map(|status| status.missed.len()).sum();
+    if count == 0 {
+        return Ok(None);
+    }
+    let length = count
+        .checked_mul(STUB_SIZE)
+        .ok_or("import-trap pool size overflow")?;
+    let mut pool = ExecutableMapping::allocate(length, 0).map_err(|err| err.to_string())?;
+    let sites = statuses
+        .iter()
+        .flat_map(|status| status.missed.iter().zip(&status.missed_slots));
+    for (index, ((dll, symbol), &rva)) in sites.enumerate() {
+        if (rva as usize).checked_add(8).is_none_or(|end| end > size) {
+            return Err(format!("import slot outside image for {dll}!{symbol}"));
+        }
+        let id = trap::register(dll, symbol);
+        let offset = index * STUB_SIZE;
+        unsafe { trap::write_stub(pool.as_mut_ptr().add(offset), id, trap::handler_address()) };
+        write(rva, pool.base() + offset as u64);
+    }
+    Ok(Some(pool))
+}
+
+fn install_active_tls(base: usize) -> Result<(), String> {
+    let modules = GUEST_DLL_MODULES.lock().unwrap();
+    let module = modules
+        .get(&base)
+        .ok_or("DLL disappeared during initialization")?;
+    if let Some(tls) = &module.linux.tls {
+        GuestThreadEnvironment::install_active_tls(tls.index, &tls.template, tls.zero_fill)
+            .map_err(|err| format!("{} TLS setup failed: {err}", module.name))?;
+    }
+    Ok(())
+}
+
+fn attach(base: usize) -> Result<(), String> {
+    let (name, entry, tls, pinned) = {
+        let modules = GUEST_DLL_MODULES.lock().unwrap();
+        let module = modules
+            .get(&base)
+            .ok_or("DLL disappeared during initialization")?;
+        (
+            module.name.clone(),
+            module.entry_rva,
+            module.linux.tls.clone(),
+            module.linux.pinned,
+        )
+    };
+    rt::log(format_args!("attaching guest DLL {name} at 0x{base:X}"));
+    if let Some(tls) = &tls {
+        unsafe { tls.run_callbacks(base, DLL_PROCESS_ATTACH, usize::from(pinned)) };
+    }
+    let ok = call_entry(base, entry, DLL_PROCESS_ATTACH, usize::from(pinned));
+    rt::log(format_args!(
+        "guest DLL {name} DllMain(DLL_PROCESS_ATTACH) -> {ok}"
+    ));
+    if ok == 0 {
+        call_entry(base, entry, DLL_PROCESS_DETACH, 0);
+        if let Some(tls) = tls {
+            unsafe { tls.run_callbacks(base, DLL_PROCESS_DETACH, 0) };
+        }
+        return Err(format!("{name} rejected DLL_PROCESS_ATTACH"));
+    }
+    GUEST_DLL_MODULES
+        .lock()
+        .unwrap()
+        .get_mut(&base)
+        .ok_or("DLL disappeared during initialization")?
+        .linux
+        .attached = true;
+    Ok(())
+}
+
+fn call_entry(base: usize, entry: u32, reason: u32, reserved: usize) -> i32 {
+    if entry == 0 {
+        return 1;
+    }
+    let entry: unsafe extern "win64" fn(usize, u32, usize) -> i32 =
+        unsafe { std::mem::transmute(base + entry as usize) };
+    unsafe { entry(base, reason, reserved) }
+}
+
+fn unload(base: usize, rollback: bool) {
+    let (entry, tls, attached) = {
+        let mut modules = GUEST_DLL_MODULES.lock().unwrap();
+        let Some(module) = modules.get_mut(&base) else {
+            return;
+        };
+        if !rollback {
+            if module.ref_count == 0 {
+                return;
+            }
+            module.ref_count -= 1;
+            if module.ref_count != 0 || module.linux.pinned || !module.linux.attached {
+                return;
+            }
+        }
+        (
+            module.entry_rva,
+            module.linux.tls.clone(),
+            std::mem::take(&mut module.linux.attached),
+        )
+    };
+    if attached && GuestThreadEnvironment::is_active() {
+        if let Some(tls) = &tls {
+            if let Err(err) =
+                GuestThreadEnvironment::install_active_tls(tls.index, &tls.template, tls.zero_fill)
+            {
+                rt::log(format_args!(
+                    "Cannot set up TLS for guest DLL detach at 0x{base:X}: {err}"
+                ));
+                return;
+            }
+        }
+        call_entry(base, entry, DLL_PROCESS_DETACH, 0);
+        if let Some(tls) = &tls {
+            unsafe { tls.run_callbacks(base, DLL_PROCESS_DETACH, 0) };
+        }
+    }
+    if let Some(tls) = tls {
+        GuestThreadEnvironment::clear_active_tls(tls.index);
+    }
+    GUEST_DLL_MODULES.lock().unwrap().remove(&base);
+}
+
+pub(super) fn free(base: usize) {
+    with_loader(|| unload(base, false));
+}
+
+pub(super) fn install_worker_tls(environment: &GuestThreadEnvironment) -> std::io::Result<()> {
+    let modules = GUEST_DLL_MODULES.lock().unwrap();
+    for tls in modules
+        .values()
+        .filter(|module| module.linux.attached)
+        .filter_map(|module| module.linux.tls.as_ref())
+    {
+        tls.install(environment)?;
+    }
+    Ok(())
+}

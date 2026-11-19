@@ -67,6 +67,8 @@ pub struct BindStatus {
     pub bound: usize,
     /// `(dll, symbol)` pairs that had no handler.
     pub missed: Vec<(String, String)>,
+    #[cfg(target_os = "linux")]
+    missed_slots: Vec<u32>,
 }
 
 impl BindStatus {
@@ -966,11 +968,11 @@ pub fn bind_image(img: &Image<'_>, mut put: impl FnMut(u32, u64)) -> BindStatus 
                 Symbol::Name { name, .. } => resolve_function(name)
                     .or_else(|| resolve_data(&lib.dll_name, name))
                     .or_else(|| {
-                        let dll_mod = kernel32::load_or_find_guest_dll(&lib.dll_name)?;
+                        let dll_mod = kernel32::load_guest_dll_for_import(&lib.dll_name)?;
                         kernel32::resolve_guest_dll_export_by_name(dll_mod, name)
                     }),
                 Symbol::Ordinal(ord) => resolve_ordinal(&lib.dll_name, *ord).or_else(|| {
-                    let dll_mod = kernel32::load_or_find_guest_dll(&lib.dll_name)?;
+                    let dll_mod = kernel32::load_guest_dll_for_import(&lib.dll_name)?;
                     kernel32::resolve_guest_dll_export_by_ordinal(dll_mod, *ord as u32)
                 }),
             };
@@ -986,6 +988,8 @@ pub fn bind_image(img: &Image<'_>, mut put: impl FnMut(u32, u64)) -> BindStatus 
                         Symbol::Ordinal(ord) => format!("#{ord}"),
                     };
                     status.missed.push((lib.dll_name.clone(), label));
+                    #[cfg(target_os = "linux")]
+                    status.missed_slots.push(lib.iat_rva + (i as u32) * 8);
                 }
             }
         }
@@ -1003,11 +1007,11 @@ pub fn bind_delay_imports(img: &Image<'_>, mut put: impl FnMut(u32, u64)) -> Bin
                 Symbol::Name { name, .. } => resolve_function(name)
                     .or_else(|| resolve_data(&lib.dll_name, name))
                     .or_else(|| {
-                        let dll_mod = kernel32::load_or_find_guest_dll(&lib.dll_name)?;
+                        let dll_mod = kernel32::load_guest_dll_for_import(&lib.dll_name)?;
                         kernel32::resolve_guest_dll_export_by_name(dll_mod, name)
                     }),
                 Symbol::Ordinal(ord) => resolve_ordinal(&lib.dll_name, *ord).or_else(|| {
-                    let dll_mod = kernel32::load_or_find_guest_dll(&lib.dll_name)?;
+                    let dll_mod = kernel32::load_guest_dll_for_import(&lib.dll_name)?;
                     kernel32::resolve_guest_dll_export_by_ordinal(dll_mod, *ord as u32)
                 }),
             };
@@ -1023,6 +1027,8 @@ pub fn bind_delay_imports(img: &Image<'_>, mut put: impl FnMut(u32, u64)) -> Bin
                         Symbol::Ordinal(ord) => format!("#{ord}"),
                     };
                     status.missed.push((lib.dll_name.clone(), label));
+                    #[cfg(target_os = "linux")]
+                    status.missed_slots.push(lib.iat_rva + (i as u32) * 8);
                 }
             }
         }

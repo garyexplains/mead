@@ -1,124 +1,51 @@
-# DOSBOX.md — Running `C:\Program Files (x86)\DOSBox-0.74-3\DOSBox.exe` Under `mead`
+# Running DOSBox Staging 0.83.1 under Mead
 
-## 1. Executive Summary & Directory Inventory
+## Target build
 
-Inspection of `C:\Program Files (x86)\DOSBox-0.74-3\` shows the standard Windows distribution of **DOSBox 0.74-3**:
+The target is `testapps/dosbox/dosbox.exe`, from the Windows x64 distribution of **DOSBox Staging 0.83.1**. The bundled README names the release, and the executable contains the build string `0.83.1 (8888e)`. It is a native PE32+ console executable with an image base of `0x140000000`, an entry RVA of `0x5D313C`, and one static TLS callback. The package includes the normal and debugger executables, their companion DLLs, and the `resources/` and `plugins/` directories. Keep the package together when testing. [Package README](testapps/dosbox/README.txt)
 
-| File | Role | Binary Architecture |
-|---|---|---|
-| `DOSBox.exe` | Main DOSBox emulator executable (CPU core, DOS kernel/shell, VGA/SVGA, SoundBlaster/AdLib/GUS, INT 10h/21h/33h) | **32-bit `PE32` (`IMAGE_FILE_MACHINE_I386 = 0x014C`)**, MinGW/GCC C++ build (`ImageBase = 0x00400000`) |
-| `SDL.dll` | Simple DirectMedia Layer 1.2 runtime (window creation, framebuffer blit, keyboard/mouse input, audio ring buffer, timers, threads) | **32-bit `PE32` (`i386`)** |
-| `SDL_net.dll` | SDL_net 1.2 runtime (TCP/UDP socket wrapper for DOSBox IPX and serial modem emulation) | **32-bit `PE32` (`i386`)** |
-| `Video Codec\zmbv.dll` | Zip Motion Blocks Video codec (VFW capture codec for Ctrl+Alt+F5 AVI recording) | **32-bit `PE32` (`i386`)** |
-| `DOSBox 0.74-3 Options.bat` | Launches `DOSBox.exe -editconf notepad.exe` to edit `%LOCALAPPDATA%\DOSBox\dosbox-0.74-3.conf` | Batch script |
+The original DOSBox 0.74-3 analysis covered a separate 32-bit Windows release using SDL 1.2. The Staging build already matches Mead's x86-64 execution architecture and uses SDL2.
 
----
+## Measured import surface
 
-## 2. Why `DOSBox.exe` Cannot Run Under `mead` Yet (The 5 Blockers)
+The import counts below are for the files in this package. A bound import can still lead to a partial implementation or stub.
 
-While `mead-pe` already parses 32-bit `PE32` images (`0x10B` magic, 4-byte import thunks, `HIGHLOW` relocations) and `mead-winapi` (as of Win32 Rung 10) can recursively map companion guest `.dll`s (`SDL.dll` and `SDL_net.dll`) and resolve their `IMAGE_DIRECTORY_ENTRY_EXPORT` tables, running `C:\Program Files (x86)\DOSBox-0.74-3\DOSBox.exe` requires closing **five concrete gaps**:
+| Image | Static imports | Relevant dependencies |
+| --- | ---: | --- |
+| `dosbox.exe` | 696 across 32 DLLs | 141 from `SDL2.dll`, 118 from `KERNEL32.dll`, 105 from `MSVCP140.dll`, 39 from `WS2_32.dll`, and 11 from `WINMM.dll`. The image also imports UCRT API sets, VCRUNTIME140, SDL2_image, and bundled codec and synthesizer DLLs. |
+| `SDL2.dll` | 388 across 19 DLLs | 116 from `USER32.dll`, 80 from `KERNEL32.dll`, 25 from `GDI32.dll`, 20 from `WINMM.dll`, and 10 from `IMM32.dll`. |
+| `SDL2_image.dll` | 123 across 5 DLLs | 65 from SDL2 and 29 from libpng. DOSBox imports `IMG_Load_RW` from this DLL. |
+| `msvcp140.dll` | 198 across 14 DLLs | 83 from KERNEL32, plus VCRUNTIME140 and UCRT API sets. |
+| `libfluidsynth-3.dll` | 176 across 18 DLLs | DirectSound, WinMM, Winsock, COM, and the MSVC runtime. |
 
-### Blocker 1: 32-Bit `PE32` (`i386`) Execution in a 64-Bit `mead` Host Process
-- **The Problem:** `DOSBox.exe`, `SDL.dll`, and `SDL_net.dll` in `C:\Program Files (x86)\DOSBox-0.74-3\` are **32-bit x86 (`i386`)** binaries, whereas `mead` is a 64-bit (`x86_64`) process whose runner jumps directly to guest code in 64-bit long mode (`CS = 0x33`) and writes 8-byte pointers into 8-byte PE32+ IAT slots.
-- **Two Implementation Options:**
-  1. **Option 1A — Native 32-Bit Compatibility Mode (`CS = 0x23`) + Low-4GiB Arena + 32↔64 Thunk Trampolines (Runs the unmodified `C:\Program Files (x86)\DOSBox-0.74-3\DOSBox.exe` binary):**
-     - Map `PE32` images (`is_pe32plus == false`) and all guest arena/heap allocations below 4 GiB (`< 0x7FFF_0000`) so every pointer fits in 32 bits (`u32`).
-     - In `mead_winapi::bind_image`, write **4-byte IAT slots** (`lib.iat_rva + (i as u32) * 4`) when `!img.optional.is_pe32plus` instead of 8-byte slots.
-     - Generate per-import 32-bit `stdcall`/`cdecl` → 64-bit `extern "win64"` far-call trampolines (`ljmp 0x33:...` / `lretf`) that load 32-bit stack arguments (`[esp+4]`, `[esp+8]`, `[esp+12]`, `[esp+16]`) into `rcx`, `rdx`, `r8`, `r9`, switch `CS` from `0x23` (32-bit compatibility mode) to `0x33` (64-bit long mode), align `rsp` to 16 bytes, call the existing `mead-winapi` handler, and pop `N*4` bytes on return for `stdcall` imports.
-     - Provide a 32-bit TEB descriptor (`fs:[0x18]` self-pointer, `fs:[0x00]` SEH chain head, `fs:[0x04]` stack base, `fs:[0x08]` stack limit).
-  2. **Option 1B — Bypass `SDL.dll` / `SDL_net.dll` at the Import Boundary (High-Leverage Shortcut):**
-     - Notice that `DOSBox.exe` does almost all of its OS interaction through `SDL.dll` (~65 functions) and `MSVCRT.dll`!
-     - If `mead-winapi` provides a native `SDL.dll` and `SDL_net.dll` module translation layer (just like `kernel32.dll` and `user32.dll`), `mead` doesn't even have to execute the 32-bit DirectX/WinMM internals of `SDL.dll`—`SDL_SetVideoMode`, `SDL_Flip`, `SDL_PollEvent`, and `SDL_OpenAudio` can be handled directly by `mead-winapi` in Rust!
-  3. **Option 1C — 64-Bit (`PE32+` x64) DOSBox Build:**
-     - If compiled as 64-bit `PE32+` with MSVC/MinGW-w64, Blocker 1 disappears completely and only Blockers 2–5 below remain.
+The main executable imports SDL's window, texture, rendering, input, and audio APIs. Its direct WinMM imports cover multimedia timers and MIDI. The bundled SDL2 DLL also imports wave input and output APIs. The main executable's Winsock table includes both named imports and ordinals. [DOSBox executable](testapps/dosbox/dosbox.exe) · [SDL2 DLL](testapps/dosbox/SDL2.dll)
 
----
+## Linux bring-up
 
-### Blocker 2: `WINMM.dll` Multimedia Timer, Audio (`waveOut*`), and MIDI (`midiOut*`) Surface
-Both `DOSBox.exe` (directly for MPU-401 MIDI, CD audio, and joystick polling) and `SDL.dll` (for `SDL_GetTicks`, `SDL_Delay`, and the `waveout` audio driver) import `WINMM.dll`, which is not yet in `mead-winapi`:
+On Linux x86-64 with Mead at `67a0e79`, normal launch and `--version` both exited with status **139**. Mead located and mapped the bundled `SDL2.dll`, reported **228 bound static imports and 160 misses** for that DLL, then faulted at its entry point, **`SDL2.dll+0x111E8C`**, during `DLL_PROCESS_ATTACH`. DOSBox's executable entry point was never reached, and no window appeared.
 
-| `WINMM.dll` Category | Imported Functions | Required `mead-winapi` Implementation |
-|---|---|---|
-| **High-Res Timers** | `timeGetTime`, `timeBeginPeriod`, `timeEndPeriod`, `timeSetEvent`, `timeKillEvent` | `timeGetTime()` returns milliseconds elapsed since process start (same clock as `GetTickCount`); `timeBeginPeriod`/`timeEndPeriod` return `TIMERR_NOERROR (0)`. |
-| **Waveform Audio (`waveOut`)** | `waveOutGetNumDevs`, `waveOutGetDevCapsA`, `waveOutOpen`, `waveOutPrepareHeader`, `waveOutWrite`, `waveOutUnprepareHeader`, `waveOutReset`, `waveOutClose` | For initial bring-up: `waveOutOpen` creates a pacing thread/timer that marks `WAVEHDR.dwFlags |= WHDR_DONE (1)` and signals the callback/event at the requested sample rate (`44100 Hz`) so DOSBox's SoundBlaster DMA mixer advances without hanging; for audible output, pipe PCM buffers to WASAPI / host audio. |
-| **General MIDI (`midiOut`)** | `midiOutGetNumDevs`, `midiOutGetDevCapsA`, `midiOutOpen`, `midiOutShortMsg`, `midiOutLongMsg`, `midiOutPrepareHeader`, `midiOutUnprepareHeader`, `midiOutReset`, `midiOutClose` | Return `0` devices from `midiOutGetNumDevs()` (or accept `midiOutOpen` with a no-op handle returning `MMSYSERR_NOERROR = 0`). |
-| **Joystick & MCI CD-ROM** | `joyGetNumDevs`, `joyGetPosEx`, `joyGetDevCapsA`, `mciSendCommandA`, `mciGetErrorStringA` | `joyGetNumDevs() -> 0`; `mciSendCommandA() -> MMSYSERR_NODRIVER (6)`. |
+At that baseline, the Linux guest DLL loader used ordinary heap memory for DLL images and called their entry points on the host thread during import binding. The loader now retains an executable mapping for each DLL and binds the dependency graph on the active guest thread. It assigns module TLS slots, runs TLS callbacks before each DLL entry point, and installs named diagnostic traps for unresolved DLL imports. [Guest DLL loader](crates/winapi/src/kernel32/linux_dll.rs) · [Linux runner](crates/mead-run/src/run_linux.rs)
 
----
+With this change, `--version` maps the app-local DLLs, binds **522 of the executable's 696 imports**, and installs 174 diagnostic traps. It begins `vcruntime140.dll` process attachment under the guest TEB, then exits with status 139 during that initialization. The fault is now in a host UTF-16 read. SDL2 attachment and the DOSBox executable entry point have yet to complete. The DLL loader itself was verified with a small dependency graph and both static and dynamic loads, including a TLS callback that the DLL entry point depends on.
 
-### Blocker 3: `SDL.dll` (1.2) Video Backend (`windib` GDI `CreateDIBSection` vs `ddraw.dll` / `opengl32.dll`)
-When `SDL_Init(SDL_INIT_VIDEO)` runs inside `SDL.dll` on Windows:
-1. By default, SDL 1.2 tries to load `ddraw.dll` (`DirectDrawCreate`) for the `windx5` video driver.
-2. If `LoadLibraryA("ddraw.dll")` returns `0` (`NULL`) **or** if `SDL_VIDEODRIVER=windib` is set in the environment (`GUEST_ENV`), SDL 1.2 automatically falls back to its pure Win32 GDI **`windib`** driver!
-3. **What the `windib` GDI path in `SDL.dll` calls (and what `mead-winapi` still needs for it):**
-   - `CreateDIBSection(hdc, pbmi, usage, &ppvBits, hSection, offset)` — **critical!** SDL 1.2 allocates the software framebuffer (`640×400` or `640×480` 8/16/32-bpp) via `CreateDIBSection`, lets DOSBox render pixels directly into `*ppvBits`, and blits it to the window `HDC` on `SDL_Flip` / `SDL_UpdateRects` via `BitBlt` or `StretchBlt`.
-   - `StretchBlt`, `SetDIBColorTable`, `GetDIBColorTable`, `CreatePalette`, `SelectPalette`, `RealizePalette`, `GetSystemPaletteEntries`, `GetDeviceCaps(hdc, BITSPIXEL | PLANES | RASTERCAPS)`.
-   - `USER32.dll` input & cursor calls used by SDL 1.2:
-     - `ShowCursor`, `SetCursorPos`, `ClipCursor`, `GetCursorPos`, `GetKeyState`, `GetAsyncKeyState`, `GetKeyboardState`, `ToAscii`, `MapVirtualKeyA`, `TrackMouseEvent`.
-     - ANSI window APIs (`RegisterClassA`, `CreateWindowExA`, `DefWindowProcA`, `PeekMessageA`, `GetMessageA`, `DispatchMessageA`, `SetWindowTextA`, `SetWindowLongA`, `GetWindowLongA`, `LoadIconA`, `LoadCursorA`, `SystemParametersInfoA`).
-4. **Optional OpenGL Output (`output=opengl` in `dosbox.conf`):**
-   - DOSBox defaults to `output=surface` (pure 2D `CreateDIBSection` + `BitBlt`), so **`OPENGL32.dll` is not required for default `output=surface` startup**.
-   - However, because `DOSBox.exe` statically imports `OPENGL32.dll` (`glBindTexture`, `glTexImage2D`, `glTexSubImage2D`, `glBegin`, `glEnd`, `glVertex2f`, `glTexCoord2f`, `glViewport`, `glOrtho`, `wglCreateContext`, `wglMakeCurrent`, etc.), those ~25 `OPENGL32.dll` symbols must be bound in `mead-winapi` (either as no-op stubs when `output=surface` is active, or forwarded to host `opengl32.dll`).
+To reproduce from the repository root:
 
----
-
-### Blocker 4: ANSI (`*A`) Filesystem, Shell Folder, and MinGW `MSVCRT.dll` Surface
-Unlike `notepad.exe` and `cmd.exe` (which are pure Unicode `*W` executables), `DOSBox.exe` is an **ANSI/MBCS (`*A`)** C++ application compiled with MinGW GCC:
-1. **ANSI Kernel32 Filesystem & Environment Surface:**
-   - `FindFirstFileA`, `FindNextFileA` (converting `WIN32_FIND_DATAW` → 320-byte `WIN32_FIND_DATAA`), `GetFileAttributesA`, `SetFileAttributesA`, `CreateFileA`, `DeleteFileA`, `MoveFileA`, `CreateDirectoryA`, `RemoveDirectoryA`, `GetCurrentDirectoryA`, `SetCurrentDirectoryA`, `GetFullPathNameA`, `GetDriveTypeA`, `GetDiskFreeSpaceA`, `GetLogicalDrives`, `GetLogicalDriveStringsA`, `GetTempPathA`, `GetEnvironmentVariableA`, `SetEnvironmentVariableA`, `GetVersionExA`, `CreateProcessA`.
-   - `AllocConsole`, `FreeConsole`, `SetConsoleTitleA`, `SetConsoleCtrlHandler`.
-   - Dynamic TLS APIs: `TlsAlloc`, `TlsGetValue`, `TlsSetValue`, `TlsFree` (used by MinGW's `__mingwthr_key_dtor` thread-safe exception/errno runtime!).
-2. **`SHELL32.dll` Config Path Discovery:**
-   - `SHGetSpecialFolderPathA` / `SHGetFolderPathA(NULL, CSIDL_LOCAL_APPDATA (0x001C), NULL, 0, path)` — DOSBox calls this at startup to locate or create `C:\Users\<user>\AppData\Local\DOSBox\dosbox-0.74-3.conf`.
-3. **MinGW `MSVCRT.dll` File & POSIX-Style CRT Surface:**
-   - Standard C `FILE*` I/O backed by real host files (`fopen`, `freopen`, `fread`, `fwrite`, `fseek`, `ftell`, `feof`, `ferror`, `clearerr`, `fclose`, `fflush`, `fgets`, `fputs`, `fgetc`, `fputc`, `ungetc`, `fprintf`, `vfprintf`, `sprintf`, `vsprintf`, `_snprintf`, `_vsnprintf`, `sscanf`).
-   - Low-level CRT POSIX descriptors (`_open`, `_close`, `_read`, `_write`, `_lseek`, `_lseeki64`, `_tell`, `_telli64`, `_stat`, `_stati64`, `_fstat`, `_fstati64`, `_access`, `_mkdir`, `_rmdir`, `_unlink`, `_getcwd`, `_chdir`, `_findfirst`, `_findnext`, `_findclose`, `_fileno`, `_setmode`).
-   - MinGW startup & globals (`__getmainargs`, `__p__environ`, `__p__fmode`, `_iob`, `_pctype`, `__mb_cur_max`, `atexit`, `_onexit`, `signal`, `abort`, `getenv`, `putenv`, `bsearch`, `strtod`, `strtol`, `strtoul`, `strchr`, `strrchr`, `strstr`, `strpbrk`, `strncmp`, `_stricmp`, `_strnicmp`, `strncpy`, `strcat`, `strerror`).
-
----
-
-### Blocker 5: `WS2_32.dll` / `WSOCK32.dll` (Imported by `SDL_net.dll`)
-`DOSBox.exe` imports `SDL_net.dll`, and `SDL_net.dll` statically imports `WS2_32.dll` (or `WSOCK32.dll`). Even when IPX/modem networking is disabled in `dosbox.conf`, `SDL_net.dll`'s import table must bind at load time:
-- `WSAStartup`, `WSACleanup`, `WSAGetLastError`, `WSASetLastError`
-- `socket`, `closesocket`, `bind`, `listen`, `accept`, `connect`, `send`, `recv`, `sendto`, `recvfrom`, `select`, `ioctlsocket`, `setsockopt`, `getsockopt`
-- `gethostbyname`, `gethostbyaddr`, `gethostname`, `inet_addr`, `inet_ntoa`, `htons`, `htonl`, `ntohs`, `ntohl`, `__WSAFDIsSet`.
-
----
-
-## 3. Recommended Ladder Plan to Get `DOSBox.exe` Working
-
-To bring up `DOSBox.exe` incrementally with verifiable milestones at each rung:
-
-### Step 1 — Dump & Pin the Exact Import Surfaces (`mead dump`)
-Run `mead dump` on all three binaries in `C:\Program Files (x86)\DOSBox-0.74-3\`:
-```powershell
-.\target\debug\mead.exe dump "C:\Program Files (x86)\DOSBox-0.74-3\DOSBox.exe"
-.\target\debug\mead.exe dump "C:\Program Files (x86)\DOSBox-0.74-3\SDL.dll"
-.\target\debug\mead.exe dump "C:\Program Files (x86)\DOSBox-0.74-3\SDL_net.dll"
+```bash
+cargo build -p mead-run --offline --locked
+./target/debug/mead dump ./testapps/dosbox/dosbox.exe
+./target/debug/mead dump ./testapps/dosbox/SDL2.dll
+./target/debug/mead run ./testapps/dosbox/dosbox.exe --version
 ```
-This gives the exact static import list for `DOSBox.exe`, `SDL.dll`, and `SDL_net.dll`.
 
-### Step 2 — Choose the 32-Bit vs 64-Bit Execution Path
-- **Fastest path to DOSBox running on `mead` (64-bit PE32+ build of DOSBox 0.74-3):**
-  - Compile DOSBox 0.74-3 + SDL 1.2 as x64 `PE32+` with `cl.exe` or `x86_64-w64-mingw32-g++`, keeping `mead` 100% in 64-bit native mode.
-- **Unmodified 32-bit binary path (`C:\Program Files (x86)\DOSBox-0.74-3\DOSBox.exe`):**
-  - Implement 32-bit `PE32` 4-byte IAT binding + low-4GiB arena allocation + `CS=0x23` ↔ `CS=0x33` compatibility-mode call thunks in `mead-run` / `mead-winapi`.
+Package fingerprint for `dosbox.exe` (SHA-256):
 
-### Step 3 — Implement the 4 Missing API Surfaces in `mead-winapi`
-1. **Rung D1 — Dynamic TLS (`TlsAlloc`/`TlsGetValue`/`TlsSetValue`/`TlsFree`) + ANSI Filesystem & `MSVCRT` `FILE*` I/O:**
-   - Implement real host-file-backed `fopen`/`fread`/`fwrite`/`fseek`/`ftell`/`fclose`/`fgets`/`fprintf` and `_open`/`_read`/`_write`/`_stat` in `msvcrt.rs`, plus `FindFirstFileA`/`FindNextFileA`/`GetFileAttributesA`/`SHGetSpecialFolderPathA` so DOSBox can generate and parse `dosbox-0.74-3.conf` and mount host directories (`MOUNT C C:\...`).
-2. **Rung D2 — `CreateDIBSection` + ANSI `USER32` Window/Input Loop (`RegisterClassA`, `CreateWindowExA`, `PeekMessageA`, `GetKeyboardState`, `ShowCursor`):**
-   - Implement `CreateDIBSection` in `user32.rs` (allocating a real host DIB section and returning both the `HBITMAP` and the guest-writable `*ppvBits` pixel pointer) and pre-set `SDL_VIDEODRIVER=windib` in `GUEST_ENV` so `SDL.dll` renders DOSBox's `640×400` VGA screen and `Z:\>` prompt directly through `BitBlt` / `StretchBlt`.
-3. **Rung D3 — `WINMM.dll` (`timeGetTime`, `waveOut*`, `midiOut*`, `joy*`) & `OPENGL32.dll` Stubs:**
-   - Add `crates/winapi/src/winmm.rs` and `crates/winapi/src/opengl32.rs` so all multimedia timer, audio callback pacing, and OpenGL imports bind with `0` traps.
-4. **Rung D4 — `WS2_32.dll` / `WSOCK32.dll` Winsock Stubs for `SDL_net.dll`:**
-   - Add `crates/winapi/src/winsock.rs` so `SDL_net.dll` binds 100% of its Winsock imports.
+```text
+c519d2bea066a11fae2c3c5baab4ec7c08db5b92200aa7dd7bc348682262e59e
+```
 
----
+## Implementation milestones
 
-## 4. Expected End-to-End Execution Flow Once Implemented
-
-1. `mead run "C:\Program Files (x86)\DOSBox-0.74-3\DOSBox.exe"` maps `DOSBox.exe`, sees its imports from `SDL.dll` and `SDL_net.dll`, and uses Rung 10's guest `.dll` loader to map `SDL.dll` and `SDL_net.dll` from `C:\Program Files (x86)\DOSBox-0.74-3\`.
-2. `SDL.dll` initializes its `windib` GDI video driver (`RegisterClassA("SDL_app")`, `CreateWindowExA`, `CreateDIBSection`) and `waveout` audio driver (`waveOutOpen`).
-3. `DOSBox.exe` locates `%LOCALAPPDATA%\DOSBox\dosbox-0.74-3.conf` via `SHGetSpecialFolderPathA` + `fopen`, initializes its emulated x86 CPU core, VGA framebuffer, and internal DOS kernel, and renders the classic blue welcome box and `Z:\>` prompt via `BitBlt`.
-4. Typing `MOUNT C .` and `C:` and `DIR` inside the DOSBox window enumerates the host directory via `FindFirstFileA`/`FindNextFileA` and executes 16-bit/32-bit DOS programs inside DOSBox's emulated CPU.
+1. **Linux guest DLL mapping and attachment.** Executable mappings, dependency-first initialization, module TLS on the attaching thread, and diagnostic traps are in place. Keep checking the DLL sample for named and ordinal exports, and use DLLs with TLS callbacks to exercise initialization order. [DLL sample](testapps/win32-dll-sample)
+2. **Get DOSBox through startup.** Trace the failing UTF-16 read during `vcruntime140.dll` attachment. Continue through MSVC/UCRT initialization and SDL2's Win32 dependencies until `--version` prints and exits cleanly. [Import binder](crates/winapi/src/lib.rs)
+3. **Reach a usable DOS prompt.** Exercise SDL2's software renderer first, then verify keyboard input, resize, and clean shutdown. The bundled SDL2 imports `CreateDIBSection`, `CreateCompatibleDC`, and `BitBlt`. Mead has X11 presentation and basic GDI painting, but the current Linux `BitBlt` is a success stub and no `CreateDIBSection` binding exists. The acceptance test is a visible `Z:\>` prompt and keyboard-driven `MOUNT C .` followed by `DIR` on the mounted drive. [Linux backend plan](LINUXBACKEND.md) · [GDI exports](crates/winapi/src/user32.rs)
+4. **Verify optional hardware and rendering paths separately.** Add tests for audio playback, MIDI, networking, and OpenGL after the base renderer and input loop work. These features have separate runtime paths, though their DLL imports may still need to resolve during startup. [Import binder](crates/winapi/src/lib.rs)

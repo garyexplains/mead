@@ -1,8 +1,10 @@
 //! Linux x86-64 host primitives for the native PE execution path.
 
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::io;
 use std::ptr::NonNull;
+use std::rc::Rc;
 
 const BASE_ALIGNMENT: usize = 0x1_0000;
 const PAGE_SIZE: usize = 0x1000;
@@ -34,6 +36,9 @@ pub struct ExecutableMapping {
     base: NonNull<u8>,
     size: usize,
 }
+
+// The mapping is process-wide and ownership of its munmap can move between threads.
+unsafe impl Send for ExecutableMapping {}
 
 impl ExecutableMapping {
     /// Allocate `size` bytes, preferring `preferred` without replacing an
@@ -132,24 +137,56 @@ impl Drop for ExecutableMapping {
 
 /// Minimal x64 TEB/PEB backing for guest code that reads GS-relative fields.
 /// It is deliberately a layout scaffold, not a full Windows process model.
-pub struct GuestThreadEnvironment {
+pub struct GuestThreadEnvironment(Rc<GuestThreadState>);
+
+struct GuestThreadState {
     teb: Box<[u8]>,
     peb: Box<[u8]>,
     _process_parameters: Box<[u8]>,
-    tls_slots: Box<[usize]>,
-    tls_blocks: Vec<Box<[u8]>>,
+    tls_slots: Box<[Cell<usize>]>,
+    tls_blocks: RefCell<Vec<Option<Box<[u8]>>>>,
+}
+
+thread_local! {
+    static ACTIVE_GUEST: RefCell<Option<Rc<GuestThreadState>>> = const { RefCell::new(None) };
 }
 
 impl GuestThreadEnvironment {
+    pub const STATIC_TLS_SLOTS: usize = 64;
+
+    pub fn is_active() -> bool {
+        ACTIVE_GUEST.with(|active| active.borrow().is_some())
+    }
+
+    pub fn install_active_tls(index: usize, template: &[u8], zero_fill: usize) -> io::Result<()> {
+        ACTIVE_GUEST.with(|active| {
+            let active = active.borrow();
+            let active = active.as_ref().ok_or_else(|| io::Error::other("no active guest TEB"))?;
+            active.install_tls_block(index, template, zero_fill)?;
+            Ok(())
+        })
+    }
+
+    pub fn clear_active_tls(index: usize) {
+        ACTIVE_GUEST.with(|active| {
+            if let Some(active) = active.borrow().as_ref() {
+                if let Some(slot) = active.tls_slots.get(index) {
+                    slot.set(0);
+                    active.tls_blocks.borrow_mut()[index] = None;
+                }
+            }
+        });
+    }
+
     /// Build TEB/PEB pages for this guest image and host thread.
     pub fn new(image_base: u64) -> Self {
         let mut teb = vec![0u8; 0x2000].into_boxed_slice();
         let mut peb = vec![0u8; 0x1000].into_boxed_slice();
         let mut process_parameters = vec![0u8; 0x440].into_boxed_slice();
-        let mut tls_slots = vec![0usize; 64].into_boxed_slice();
+        let tls_slots = vec![Cell::new(0); Self::STATIC_TLS_SLOTS].into_boxed_slice();
         let teb_ptr = teb.as_mut_ptr() as usize;
         let peb_ptr = peb.as_mut_ptr() as usize;
-        let tls_ptr = tls_slots.as_mut_ptr() as usize;
+        let tls_ptr = tls_slots.as_ptr() as usize;
         let teb_len = teb.len();
 
         // x64 TEB layout (the offsets the guest actually reads):
@@ -176,62 +213,46 @@ impl GuestThreadEnvironment {
         process_parameters[8..12].copy_from_slice(&1u32.to_le_bytes()); // Flags: normalized pointers
         write_usize(&mut peb, 0x20, process_parameters.as_ptr() as usize);
 
-        // Ensure this allocation remains observably owned by the environment.
-        tls_slots[0] = 0;
-        Self {
+        Self(Rc::new(GuestThreadState {
             teb,
             peb,
             _process_parameters: process_parameters,
             tls_slots,
-            tls_blocks: Vec::new(),
-        }
+            tls_blocks: RefCell::new(vec![None; Self::STATIC_TLS_SLOTS]),
+        }))
     }
 
     /// TEB base to install as GS base for the guest thread.
     pub fn teb_base(&self) -> usize {
-        self.teb.as_ptr() as usize
+        self.0.teb.as_ptr() as usize
     }
 
     /// Populate one static TLS slot and return its guest-visible data block.
     pub fn install_tls_block(
-        &mut self,
+        &self,
         index: usize,
         template: &[u8],
         zero_fill: usize,
     ) -> io::Result<*mut u8> {
-        if index >= self.tls_slots.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "TLS index out of range",
-            ));
-        }
-        let total = template
-            .len()
-            .checked_add(zero_fill)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "TLS block overflow"))?;
-        let mut block = vec![0u8; total].into_boxed_slice();
-        block[..template.len()].copy_from_slice(template);
-        // Boxed storage stays fixed until this guest thread's environment drops.
-        let ptr = block.as_mut_ptr();
-        self.tls_blocks.push(block);
-        self.tls_slots[index] = ptr as usize;
-        write_usize(&mut self.teb, 0x58, self.tls_slots.as_mut_ptr() as usize);
-        Ok(ptr)
+        self.0.install_tls_block(index, template, zero_fill)
     }
 
     /// Set the TEB's TLS index for a guest thread.
     pub fn tls_slot(&self, index: usize) -> Option<usize> {
-        self.tls_slots.get(index).copied()
+        self.0.tls_slots.get(index).map(Cell::get)
     }
 
     /// Keep the PEB allocation live for the TEB's stored pointer.
     pub fn peb_base(&self) -> usize {
-        self.peb.as_ptr() as usize
+        self.0.peb.as_ptr() as usize
     }
 
     /// Install this thread's TEB as GS base and return a guard that restores
     /// the previous GS value on drop.
     pub fn activate(&self) -> io::Result<GsBaseGuard> {
+        if Self::is_active() {
+            return Err(io::Error::other("a guest TEB is already active on this thread"));
+        }
         let mut previous = 0usize;
         let get_status =
             unsafe { syscall(SYS_ARCH_PRCTL, ARCH_GET_GS, &mut previous as *mut usize) };
@@ -242,13 +263,41 @@ impl GuestThreadEnvironment {
         if set_status != 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(GsBaseGuard { previous })
+        let previous_guest = ACTIVE_GUEST.with(|active| active.replace(Some(self.0.clone())));
+        Ok(GsBaseGuard { previous, previous_guest })
     }
+}
+
+impl GuestThreadState {
+    fn install_tls_block(&self, index: usize, template: &[u8], zero_fill: usize) -> io::Result<*mut u8> {
+        if index >= self.tls_slots.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "TLS index out of range",
+            ));
+        }
+        if self.tls_slots[index].get() != 0 {
+            return Ok(self.tls_slots[index].get() as *mut u8);
+        }
+        let total = template
+            .len()
+            .checked_add(zero_fill)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "TLS block overflow"))?;
+        let mut block = vec![0u8; total].into_boxed_slice();
+        block[..template.len()].copy_from_slice(template);
+        // Boxed storage stays fixed until this guest thread's environment drops.
+        let ptr = block.as_mut_ptr();
+        self.tls_blocks.borrow_mut()[index] = Some(block);
+        self.tls_slots[index].set(ptr as usize);
+        Ok(ptr)
+    }
+
 }
 
 /// Restores the host thread's original GS base.
 pub struct GsBaseGuard {
     previous: usize,
+    previous_guest: Option<Rc<GuestThreadState>>,
 }
 
 /// Guest image extent used to annotate crash addresses.
@@ -583,6 +632,7 @@ pub unsafe fn arm_guest_watchpoints(image_base: u64, rvas: &[u64]) {
 
 impl Drop for GsBaseGuard {
     fn drop(&mut self) {
+        ACTIVE_GUEST.with(|active| active.replace(self.previous_guest.take()));
         unsafe {
             let _ = syscall(SYS_ARCH_PRCTL, ARCH_SET_GS, self.previous);
         }
@@ -676,4 +726,34 @@ pub fn exit_guest_worker(code: u32) -> bool {
         return false;
     }
     unsafe { mead_exit_worker(stack, code) }
+}
+
+#[cfg(test)]
+mod guest_thread_tests {
+    use super::GuestThreadEnvironment;
+
+    #[test]
+    fn active_teb_exposes_independent_static_tls_slots() {
+        let environment = GuestThreadEnvironment::new(0x140000000);
+        assert!(GuestThreadEnvironment::install_active_tls(1, &[7], 0).is_err());
+        let exe_tls = environment.install_tls_block(0, &[42], 1).unwrap();
+        {
+            let _guard = environment.activate().unwrap();
+            GuestThreadEnvironment::install_active_tls(1, &[7], 3).unwrap();
+            let vector: *const usize;
+            unsafe {
+                std::arch::asm!("mov {}, gs:[0x58]", out(reg) vector,
+                    options(nostack, readonly, preserves_flags));
+                assert_eq!(vector.read(), exe_tls as usize);
+                let dll_tls = vector.add(1).read() as *mut u8;
+                assert_eq!(std::slice::from_raw_parts(dll_tls, 4), &[7, 0, 0, 0]);
+                dll_tls.write(8);
+                GuestThreadEnvironment::install_active_tls(1, &[7], 3).unwrap();
+                assert_eq!(dll_tls.read(), 8);
+            }
+            GuestThreadEnvironment::clear_active_tls(1);
+            assert_eq!(environment.tls_slot(1), Some(0));
+        }
+        assert!(!GuestThreadEnvironment::is_active());
+    }
 }
