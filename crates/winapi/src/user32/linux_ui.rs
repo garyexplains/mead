@@ -249,10 +249,58 @@ pub(super) fn post_size(window: &Window) {
     );
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct ScrollBar {
+    pub(super) bounds: [i32; 4],
+    pub(super) extent: usize,
+    pub(super) visible: usize,
+    pub(super) vertical: bool,
+}
+
+impl ScrollBar {
+    fn maximum(self) -> usize {
+        self.extent.saturating_sub(self.visible)
+    }
+
+    fn length(self) -> i32 {
+        let axis = usize::from(self.vertical);
+        self.bounds[axis + 2] - self.bounds[axis]
+    }
+
+    pub(super) fn draw(self, canvas: &Canvas<'_>, position: usize) {
+        canvas.fill(self.bounds, 0xe9e9e9);
+        let maximum = self.maximum();
+        if maximum == 0 {
+            return;
+        }
+        let length = self.length();
+        let thumb = ((length as usize * self.visible) / self.extent) as i32;
+        let thumb = thumb.clamp(12.min(length), length);
+        let offset = ((length - thumb) as usize * position.min(maximum) / maximum) as i32;
+        let [l, t, r, b] = self.bounds;
+        let bounds = if self.vertical {
+            [l + 2, t + offset, r - 2, t + offset + thumb]
+        } else {
+            [l + offset, t + 2, l + offset + thumb, b - 2]
+        };
+        canvas.fill(bounds, 0xa9a9a9);
+    }
+
+    pub(super) fn hit(self, x: i32, y: i32) -> Option<usize> {
+        let [l, t, r, b] = self.bounds;
+        if x < l || x >= r || y < t || y >= b {
+            return None;
+        }
+        let offset = if self.vertical { y - t } else { x - l };
+        Some(offset as usize * self.maximum() / (self.length() - 1).max(1) as usize)
+    }
+}
+
 fn drawable(window: &Window) -> bool {
     window.style & WS_VISIBLE != 0
         && !window.destroying
-        && (window.progress.is_some()
+        && (window.listbox.is_some()
+            || window.progress.is_some()
             || window.edit.is_some()
             || window.class == STATIC_CLASS && window.style & 0x1f <= 2
             || window.class == BUTTON_CLASS && window.style & 0xf <= 1)
@@ -510,6 +558,15 @@ pub(super) fn present_dirty() {
             if child.edit.is_some() {
                 let bounds = control_bounds(child, menu.is_some());
                 linux_edit::draw(&canvas, child, bounds);
+            } else if child.listbox.is_some() {
+                let bounds = control_bounds(child, menu.is_some());
+                child.listbox.as_mut().unwrap().draw(
+                    &canvas,
+                    bounds,
+                    child.style,
+                    child.ui.font,
+                    linux_edit::focus() == child.hwnd,
+                );
             } else if let Some(progress) = &child.progress {
                 progress.draw(&canvas, control_bounds(child, menu.is_some()), child.style);
             } else {

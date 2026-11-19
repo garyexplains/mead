@@ -634,12 +634,15 @@ mod linux_edit;
 #[cfg(target_os = "linux")]
 mod linux_gdi;
 #[cfg(target_os = "linux")]
+mod linux_listbox;
+#[cfg(target_os = "linux")]
 mod linux_progress;
 #[cfg(target_os = "linux")]
 mod linux_ui;
 
 const BUTTON_CLASS: u32 = 0x8080;
 const STATIC_CLASS: u32 = 0x8082;
+const LISTBOX_CLASS: u32 = 0x8083;
 const PROGRESS_CLASS: u32 = 0x8091;
 const WS_CHILD: u32 = 0x4000_0000;
 #[cfg(target_os = "linux")]
@@ -665,6 +668,8 @@ struct Window {
     edit: Option<linux_edit::Edit>,
     #[cfg(target_os = "linux")]
     progress: Option<linux_progress::Progress>,
+    #[cfg(target_os = "linux")]
+    listbox: Option<linux_listbox::ListBox>,
 }
 
 /// Live windows, keyed by handle.
@@ -779,10 +784,12 @@ fn drain_host_events() {
             }
             HostEventKind::MouseDown => {
                 if button_or_vk == 1 && (linux_ui::mouse_button(hwnd, x, y, true)
-                    || linux_edit::mouse(hwnd, x, y, PointerAction::Press { extend_selection: modifiers & 1 != 0 })) {
+                    || linux_edit::mouse(hwnd, x, y, PointerAction::Press { extend_selection: modifiers & 1 != 0 })
+                    || linux_listbox::pointer(hwnd, x, y, None)) {
                     continue;
                 }
-                if matches!(button_or_vk, 4 | 5) && linux_edit::mouse(hwnd, x, y, PointerAction::Scroll { up: button_or_vk == 4 }) {
+                if matches!(button_or_vk, 4 | 5) && (linux_edit::mouse(hwnd, x, y, PointerAction::Scroll { up: button_or_vk == 4 })
+                    || linux_listbox::pointer(hwnd, x, y, Some(button_or_vk == 4))) {
                     continue;
                 }
                 let message = match button_or_vk {
@@ -868,6 +875,10 @@ fn dispatch_to_wndproc(hwnd: usize, message: u32, wp: usize, lp: isize) -> isize
     }
     #[cfg(target_os = "linux")]
     if let Some(result) = linux_progress::message(hwnd, message, wp, lp) {
+        return result;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(result) = linux_listbox::message(hwnd, message, wp, lp) {
         return result;
     }
     #[cfg(target_os = "linux")]
@@ -1005,7 +1016,7 @@ unsafe fn find_class(id_or_name: *const u16) -> Option<WindowClass> {
         "BUTTON" => Some(BUTTON_CLASS),
         "EDIT" => Some(0x8081),
         "STATIC" => Some(STATIC_CLASS),
-        "LISTBOX" => Some(0x8083),
+        "LISTBOX" => Some(LISTBOX_CLASS),
         "SCROLLBAR" => Some(0x8084),
         "COMBOBOX" => Some(0x8085),
         "MDICLIENT" => Some(0x8086),
@@ -1153,6 +1164,8 @@ pub unsafe extern "win64" fn CreateWindowExW(
         edit: (class.atom == linux_edit::EDIT_CLASS).then(linux_edit::Edit::default),
         #[cfg(target_os = "linux")]
         progress: (class.atom == PROGRESS_CLASS).then(linux_progress::Progress::default),
+        #[cfg(target_os = "linux")]
+        listbox: if class.atom == LISTBOX_CLASS { linux_listbox::ListBox::new(style) } else { None },
     });
 
     #[cfg(target_os = "linux")]

@@ -33,54 +33,7 @@ pub(super) struct Edit {
     origin: [i32; 2],
     cell: [i32; 2],
     reveal: bool,
-    scrollbars: [Option<ScrollBar>; 2],
-}
-
-#[derive(Clone, Copy)]
-struct ScrollBar {
-    bounds: [i32; 4],
-    extent: usize,
-    visible: usize,
-    vertical: bool,
-}
-
-impl ScrollBar {
-    fn maximum(self) -> usize {
-        self.extent.saturating_sub(self.visible)
-    }
-
-    fn length(self) -> i32 {
-        let axis = usize::from(self.vertical);
-        self.bounds[axis + 2] - self.bounds[axis]
-    }
-
-    fn draw(self, canvas: &Canvas<'_>, position: usize) {
-        canvas.fill(self.bounds, 0xe9e9e9);
-        let maximum = self.maximum();
-        if maximum == 0 {
-            return;
-        }
-        let length = self.length();
-        let thumb = ((length as usize * self.visible) / self.extent) as i32;
-        let thumb = thumb.clamp(12.min(length), length);
-        let offset = ((length - thumb) as usize * position.min(maximum) / maximum) as i32;
-        let [l, t, r, b] = self.bounds;
-        let bounds = if self.vertical {
-            [l + 2, t + offset, r - 2, t + offset + thumb]
-        } else {
-            [l + offset, t + 2, l + offset + thumb, b - 2]
-        };
-        canvas.fill(bounds, 0xa9a9a9);
-    }
-
-    fn hit(self, x: i32, y: i32) -> Option<usize> {
-        let [l, t, r, b] = self.bounds;
-        if x < l || x >= r || y < t || y >= b {
-            return None;
-        }
-        let offset = if self.vertical { y - t } else { x - l };
-        Some(offset as usize * self.maximum() / (self.length() - 1).max(1) as usize)
-    }
+    scrollbars: [Option<linux_ui::ScrollBar>; 2],
 }
 
 fn selection(edit: &Edit) -> Range<usize> {
@@ -117,7 +70,7 @@ pub(super) fn key_target(hwnd: usize) -> usize {
     if WINDOWS.lock().unwrap().iter().any(|window| {
         window.hwnd == focused
             && window.parent == Some(hwnd)
-            && window.edit.is_some()
+            && (window.edit.is_some() || window.listbox.is_some())
             && window.style & 0x1800_0000 == 0x1000_0000
     }) {
         focused
@@ -330,13 +283,13 @@ pub(super) fn draw(canvas: &Canvas<'_>, window: &mut Window, bounds: [i32; 4]) {
     }
     canvas.restore();
     edit.scrollbars = [
-        vertical.then_some(ScrollBar {
+        vertical.then_some(linux_ui::ScrollBar {
             bounds: [right, t + 1, r - 1, bottom - 1],
             extent: rows.len(),
             visible,
             vertical: true,
         }),
-        horizontal.then(|| ScrollBar {
+        horizontal.then(|| linux_ui::ScrollBar {
             bounds: [l + 1, bottom, right - 1, b - 1],
             extent: rows
                 .iter()
@@ -589,6 +542,7 @@ pub(super) fn message(hwnd: usize, message: u32, wp: usize, lp: isize) -> Option
     if message == 0x30
         && window.parent.is_some()
         && (window.edit.is_some()
+            || window.listbox.is_some()
             || window.class == super::STATIC_CLASS
             || window.class == super::BUTTON_CLASS)
     {
