@@ -267,9 +267,17 @@ pub extern "win64" fn free(_ptr: *mut u8) {}
 /// `operator delete` — same leak-pool story.
 pub extern "win64" fn operator_delete(_ptr: *mut u8) {}
 
-pub fn _errno() -> usize {
-    static SLOT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *SLOT.get_or_init(|| rt::arena().alloc_i32(0) as usize)
+pub extern "win64" fn _errno() -> usize {
+    thread_local! {
+        static ERRNO: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+    }
+    ERRNO.with(|value| value.as_ptr() as usize)
+}
+
+/// The UCRT default abort path terminates the process with exit status 3.
+pub extern "win64" fn abort() -> ! {
+    rt::log(format_args!("msvcrt!abort -> exit(3)"));
+    std::process::exit(3)
 }
 
 pub fn setlocale() -> usize {
@@ -1093,18 +1101,12 @@ pub unsafe extern "win64" fn _vsnwprintf(
     // slots. The guest calls this via a varargs wrapper which passes the
     // address of the homed R9 slot; it is NOT the SysV gp_offset/fp_offset
     // structure. Read exactly as many slots as the format consumes.
-    let argument_count = printf_argument_count(&format_text);
-    if argument_count != 0 && va == 0 {
+    let Some(text) = (unsafe { format_printf(&format_text, va, true) }) else {
         return -1;
-    }
-    let va_slots = va as *const usize;
-    let args = (0..argument_count.min(64))
-        .map(|index| va_slots.add(index).read())
-        .collect::<Vec<_>>();
-    let text = render_wprintf(&format_text, &args);
+    };
+    let preview: String = text.chars().take(160).collect();
     rt::log(format_args!(
-        "msvcrt!_vsnwprintf rendered {} chars: {text:?}",
-        text.encode_utf16().count()
+        "msvcrt!_vsnwprintf rendered {} chars: {preview:?}", text.encode_utf16().count()
     ));
     let units: Vec<u16> = text.encode_utf16().collect();
     let take = units.len().min(count);
@@ -1161,7 +1163,18 @@ unsafe fn narrow_text(ptr: *const u8) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-unsafe fn render_wprintf(fmt: &str, slot_values: &[usize]) -> String {
+pub(crate) unsafe fn format_printf(fmt: &str, va: usize, wide: bool) -> Option<String> {
+    let count = printf_argument_count(fmt);
+    if count != 0 && va == 0 {
+        return None;
+    }
+    let args: Vec<_> = (0..count.min(64))
+        .map(|index| unsafe { (va as *const usize).add(index).read_unaligned() })
+        .collect();
+    Some(unsafe { render_printf(fmt, &args, wide) })
+}
+
+unsafe fn render_printf(fmt: &str, slot_values: &[usize], wide: bool) -> String {
     let mut out = String::new();
     let mut arg_index = 0usize;
     let mut chars = fmt.chars().peekable();
@@ -1189,15 +1202,16 @@ unsafe fn render_wprintf(fmt: &str, slot_values: &[usize]) -> String {
                 break;
             }
         }
-        // MSVC wide printf: `%s`/`%ls` is wide; `%S`/`%hs` is narrow.
-        let mut narrow_string = false;
+        // The unqualified string width follows the format; h/l override it.
+        let mut string_wide = None;
         match chars.peek().copied() {
             Some('h') => {
                 chars.next();
-                narrow_string = true;
+                string_wide = Some(false);
             }
             Some('l' | 'w') => {
                 chars.next();
+                string_wide = Some(true);
             }
             _ => {}
         }
@@ -1209,26 +1223,16 @@ unsafe fn render_wprintf(fmt: &str, slot_values: &[usize]) -> String {
         });
         let Some(spec) = spec else { break };
         let formatted = match spec {
-            's' if narrow_string => {
+            's' | 'S' => {
                 let Some(&slot) = slot_values.get(arg_index) else {
                     break;
                 };
                 arg_index += 1;
-                narrow_text(slot as *const u8)
-            }
-            's' => {
-                let Some(&slot) = slot_values.get(arg_index) else {
-                    break;
-                };
-                arg_index += 1;
-                wide_text(slot as *const u16)
-            }
-            'S' => {
-                let Some(&slot) = slot_values.get(arg_index) else {
-                    break;
-                };
-                arg_index += 1;
-                narrow_text(slot as *const u8)
+                if string_wide.unwrap_or(wide == (spec == 's')) {
+                    wide_text(slot as *const u16)
+                } else {
+                    narrow_text(slot as *const u8)
+                }
             }
             'd' | 'i' => {
                 let Some(&slot) = slot_values.get(arg_index) else {
@@ -1366,5 +1370,97 @@ mod formatting_tests {
             String::from_utf16_lossy(&output[..written as usize]),
             "WilError"
         );
+    }
+}
+
+pub unsafe extern "win64" fn strlen(mut text: *const u8) -> usize {
+    let start = text;
+    while unsafe { text.read() } != 0 {
+        text = unsafe { text.add(1) };
+    }
+    unsafe { text.offset_from(start) as usize }
+}
+
+pub unsafe extern "win64" fn wcslen(mut text: *const u16) -> usize {
+    let start = text;
+    while unsafe { text.read_unaligned() } != 0 {
+        text = unsafe { text.add(1) };
+    }
+    unsafe { text.offset_from(start) as usize }
+}
+
+unsafe fn compare_narrow(a: *const u8, b: *const u8, count: usize, fold_case: bool) -> i32 {
+    for index in 0..count {
+        let (mut left, mut right) = unsafe { (a.add(index).read(), b.add(index).read()) };
+        if fold_case {
+            left = left.to_ascii_lowercase();
+            right = right.to_ascii_lowercase();
+        }
+        if left != right || left == 0 {
+            return i32::from(left) - i32::from(right);
+        }
+    }
+    0
+}
+
+pub unsafe extern "win64" fn strcmp(a: *const u8, b: *const u8) -> i32 {
+    unsafe { compare_narrow(a, b, usize::MAX, false) }
+}
+
+pub unsafe extern "win64" fn strncmp(a: *const u8, b: *const u8, count: usize) -> i32 {
+    unsafe { compare_narrow(a, b, count, false) }
+}
+
+pub unsafe extern "win64" fn _stricmp(a: *const u8, b: *const u8) -> i32 {
+    unsafe { compare_narrow(a, b, usize::MAX, true) }
+}
+
+pub extern "win64" fn tolower(value: i32) -> i32 {
+    if (b'A' as i32..=b'Z' as i32).contains(&value) { value + 32 } else { value }
+}
+
+pub extern "win64" fn toupper(value: i32) -> i32 {
+    if (b'a' as i32..=b'z' as i32).contains(&value) { value - 32 } else { value }
+}
+
+#[cfg(test)]
+mod startup_string_tests {
+    use super::*;
+
+    #[test]
+    fn narrow_format_reads_narrow_arguments() {
+        let args = [c"dosbox-staging".as_ptr() as usize, c"0.83.1".as_ptr() as usize];
+        assert_eq!(
+            unsafe { format_printf("%s, version %s", args.as_ptr() as usize, false) }.as_deref(),
+            Some("dosbox-staging, version 0.83.1")
+        );
+    }
+
+    #[test]
+    fn crt_errno_is_independent_per_thread() {
+        let parent = _errno() as *mut i32;
+        unsafe { parent.write(22) };
+        std::thread::spawn(|| {
+            let child = _errno() as *mut i32;
+            assert_eq!(unsafe { child.read() }, 0);
+            unsafe { child.write(2) };
+        }).join().unwrap();
+        assert_eq!(unsafe { parent.read() }, 22);
+        unsafe { parent.write(0) };
+    }
+
+    #[test]
+    fn strings_distinguish_options_and_count_utf16_units() {
+        unsafe {
+            assert_eq!(_stricmp(c"--VERSION".as_ptr().cast(), c"--version".as_ptr().cast()), 0);
+            assert_ne!(_stricmp(c"--help".as_ptr().cast(), c"--version".as_ptr().cast()), 0);
+            assert_eq!(strncmp(c"prefix1".as_ptr().cast(), c"prefix2".as_ptr().cast(), 6), 0);
+            assert_eq!(strlen(c"hello".as_ptr().cast()), 5);
+            let utf16: Vec<_> = "a😀".encode_utf16().chain([0]).collect();
+            assert_eq!(wcslen(utf16.as_ptr()), 3);
+        }
+        assert_eq!(tolower(i32::from(b'X')), i32::from(b'x'));
+        assert_eq!(toupper(i32::from(b'x')), i32::from(b'X'));
+        assert_eq!(tolower(-1), -1);
     }
 }

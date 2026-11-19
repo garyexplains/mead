@@ -3282,25 +3282,37 @@ pub extern "win64" fn IsDebuggerPresent() -> i32 {
 
 fn build_command_line_string() -> String {
     let args = rt::guest_args();
-    if args.is_empty() {
+    let Some((executable, parameters)) = args.split_first() else {
         return String::from("guest.exe");
-    }
-    args.iter()
-        .enumerate()
-        .map(|(idx, arg)| {
-            let clean = if idx == 0 {
-                arg.replace('/', "\\")
-            } else {
-                arg.clone()
-            };
-            if clean.contains(' ') {
-                format!("\"{clean}\"")
-            } else {
-                clean
+    };
+    let executable = executable.replace('/', "\\");
+    let mut line = if executable.contains([' ', '\t']) {
+        format!("\"{executable}\"")
+    } else {
+        executable
+    };
+    for arg in parameters {
+        line.push(' ');
+        if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+            line.push_str(arg);
+            continue;
+        }
+        line.push('"');
+        let mut slashes = 0;
+        for character in arg.chars() {
+            if character == '\\' {
+                slashes += 1;
+                continue;
             }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+            let count = if character == '"' { 2 * slashes + 1 } else { slashes };
+            line.extend(std::iter::repeat_n('\\', count));
+            line.push(character);
+            slashes = 0;
+        }
+        line.extend(std::iter::repeat_n('\\', 2 * slashes));
+        line.push('"');
+    }
+    line
 }
 
 /// `GetCommandLineW` — arena-backed UTF-16 command line.

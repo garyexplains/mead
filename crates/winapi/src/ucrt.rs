@@ -172,16 +172,12 @@ pub unsafe extern "win64" fn stdio_common_vfprintf(
     _locale: usize,
     va: usize,
 ) -> i32 {
-    let fmt_str = crate::kernel32::ms_string(fmt);
-    let fmt_wide: Vec<u16> = fmt_str.encode_utf16().chain([0]).collect();
-    let mut buf = [0u16; 1024];
-    let n = crate::msvcrt::_vsnwprintf(buf.as_mut_ptr(), buf.len(), fmt_wide.as_ptr(), va);
-    if n > 0 {
-        mead_console::write_stdout(&buf[..n as usize]);
-        n
-    } else {
-        0
-    }
+    let fmt = unsafe { crate::kernel32::ms_string(fmt) };
+    let Some(text) = (unsafe { crate::msvcrt::format_printf(&fmt, va, false) }) else {
+        return -1;
+    };
+    mead_console::write_text_stdout(&text);
+    text.len() as i32
 }
 
 pub unsafe extern "win64" fn stdio_common_vswscanf(

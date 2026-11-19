@@ -199,3 +199,169 @@ pub unsafe extern "win64" fn QueryFullProcessImageNameWStub(
 pub extern "win64" fn WldpStub(_a: usize, _b: usize, _c: usize, _d: usize) -> i32 {
     0 // S_OK
 }
+
+/// Split a Windows command line and return one LocalFree-compatible allocation.
+pub unsafe extern "win64" fn CommandLineToArgvW(
+    command_line: *const u16,
+    argument_count: *mut i32,
+) -> *mut *mut u16 {
+    if command_line.is_null() || argument_count.is_null() {
+        rt::set_guest_last_error(87); // ERROR_INVALID_PARAMETER
+        return std::ptr::null_mut();
+    }
+    unsafe { argument_count.write(0) };
+    let len = unsafe { crate::kernel32::lstrlenW(command_line) } as usize;
+    let args = if len == 0 {
+        let path = rt::guest_args()
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "guest.exe".into());
+        vec![path.replace('/', "\\").encode_utf16().collect()]
+    } else {
+        split_command_line(unsafe { std::slice::from_raw_parts(command_line, len) })
+    };
+    let pointer_bytes = (args.len() + 1) * std::mem::size_of::<*mut u16>();
+    let string_bytes = args.iter().map(|arg| (arg.len() + 1) * 2).sum::<usize>();
+    let argv = crate::kernel32::LocalAlloc(0, pointer_bytes + string_bytes) as *mut *mut u16;
+    if argv.is_null() {
+        rt::set_guest_last_error(8); // ERROR_NOT_ENOUGH_MEMORY
+        return argv;
+    }
+    let mut text = unsafe { argv.cast::<u8>().add(pointer_bytes).cast::<u16>() };
+    for (index, arg) in args.iter().enumerate() {
+        unsafe {
+            argv.add(index).write(text);
+            std::ptr::copy_nonoverlapping(arg.as_ptr(), text, arg.len());
+            text.add(arg.len()).write(0);
+            text = text.add(arg.len() + 1);
+        }
+    }
+    unsafe {
+        argv.add(args.len()).write(std::ptr::null_mut());
+        argument_count.write(args.len() as i32);
+    }
+    argv
+}
+
+fn split_command_line(mut line: &[u16]) -> Vec<Vec<u16>> {
+    const QUOTE: u16 = b'"' as u16;
+    const BACKSLASH: u16 = b'\\' as u16;
+    let separator = |unit| matches!(unit, 0x09 | 0x20);
+
+    // The executable name has its own rules. Backslashes remain literal and
+    // an initial quote ends the name at the next quote.
+    let first = if line.first() == Some(&QUOTE) {
+        line = &line[1..];
+        let end = line
+            .iter()
+            .position(|&unit| unit == QUOTE)
+            .unwrap_or(line.len());
+        let executable = &line[..end];
+        line = &line[(end + 1).min(line.len())..];
+        executable
+    } else {
+        let end = line
+            .iter()
+            .position(|&unit| separator(unit))
+            .unwrap_or(line.len());
+        let executable = &line[..end];
+        line = &line[end..];
+        executable
+    };
+    let mut args = vec![first.to_vec()];
+    let mut input = line.iter().copied().peekable();
+    loop {
+        while input.next_if(|&unit| separator(unit)).is_some() {}
+        if input.peek().is_none() {
+            break;
+        }
+        let mut arg = Vec::new();
+        let mut quotes = 0;
+        while let Some(unit) = input.next_if(|&unit| quotes != 0 || !separator(unit)) {
+            let mut slashes = usize::from(unit == BACKSLASH);
+            if slashes != 0 {
+                while input.next_if_eq(&BACKSLASH).is_some() {
+                    slashes += 1;
+                }
+                if input.next_if_eq(&QUOTE).is_none() {
+                    arg.extend(std::iter::repeat_n(BACKSLASH, slashes));
+                    continue;
+                }
+                arg.extend(std::iter::repeat_n(BACKSLASH, slashes / 2));
+            } else if unit != QUOTE {
+                arg.push(unit);
+                continue;
+            }
+
+            if slashes % 2 == 0 {
+                quotes += 1;
+            } else {
+                arg.push(QUOTE);
+            }
+            // Shell32 emits a literal quote for each group of three quotes
+            // and uses a remaining single quote as the quoted-mode flag.
+            while input.next_if_eq(&QUOTE).is_some() {
+                quotes += 1;
+                if quotes == 3 {
+                    arg.push(QUOTE);
+                    quotes = 0;
+                }
+            }
+            if quotes == 2 {
+                quotes = 0;
+            }
+        }
+        args.push(arg);
+    }
+    args
+}
+
+#[cfg(test)]
+mod command_line_tests {
+    use super::*;
+
+    fn parse(line: &str) -> Vec<String> {
+        split_command_line(&line.encode_utf16().collect::<Vec<_>>())
+            .iter()
+            .map(|arg| String::from_utf16(arg).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn handles_executable_name_spaces_empty_arguments_and_quotes() {
+        assert_eq!(
+            parse(r#""C:\Program Files\guest.exe" --version "" "a b" c\"d"#),
+            [
+                r"C:\Program Files\guest.exe",
+                "--version",
+                "",
+                "a b",
+                "c\"d"
+            ]
+        );
+        assert_eq!(parse(" \t--version"), ["", "--version"]);
+        assert_eq!(
+            parse(r#"guest.exe """quoted""" "left""right""#),
+            ["guest.exe", "\"quoted\"", "left\"right"]
+        );
+        assert_eq!(parse(r#"guest.exe "a b\\""#), ["guest.exe", "a b\\"]);
+    }
+
+    #[test]
+    fn argv_and_strings_share_a_null_terminated_allocation() {
+        let line: Vec<_> = "guest.exe \"日本語\"".encode_utf16().chain([0]).collect();
+        let mut count = 0;
+        unsafe {
+            let argv = CommandLineToArgvW(line.as_ptr(), &mut count);
+            assert!(!argv.is_null());
+            assert_eq!(count, 2);
+            assert_eq!(argv.read(), argv.add(3).cast::<u16>());
+            assert_eq!(
+                rt::wide_to_string(argv.add(1).read()).as_deref(),
+                Some("日本語")
+            );
+            assert!(argv.add(2).read().is_null());
+            assert_eq!(crate::kernel32::LocalFree(argv as usize), 0);
+        }
+    }
+}
