@@ -165,6 +165,41 @@ pub unsafe extern "win64" fn stdio_common_vswprintf_s(
     crate::msvcrt::_vsnwprintf(dst, count, fmt, va)
 }
 
+/// Format a Win64 va_list into a narrow buffer.
+pub unsafe extern "win64" fn stdio_common_vsprintf(
+    options: u64,
+    dst: *mut u8,
+    count: usize,
+    fmt: *const u8,
+    _locale: usize,
+    va: usize,
+) -> i32 {
+    if fmt.is_null() || (dst.is_null() && count != 0) {
+        return -1;
+    }
+    let fmt = unsafe { crate::kernel32::ms_string(fmt) };
+    let Some(text) = (unsafe { crate::msvcrt::format_printf(&fmt, va, false) }) else {
+        return -1;
+    };
+    let Ok(length) = i32::try_from(text.len()) else { return -1 };
+    if count == 0 {
+        return if dst.is_null() || options & 2 != 0 { length } else { -1 };
+    }
+    let legacy = options & 1 != 0 && options & 2 == 0;
+    let copied = text.len().min(if legacy { count } else { count - 1 });
+    unsafe {
+        std::ptr::copy_nonoverlapping(text.as_ptr(), dst, copied);
+        if copied < count {
+            dst.add(copied).write(0);
+        }
+    }
+    if options & 2 != 0 || text.len() < count || (legacy && text.len() == count) {
+        length
+    } else {
+        -1
+    }
+}
+
 pub unsafe extern "win64" fn stdio_common_vfprintf(
     _options: u64,
     _stream: usize,
@@ -503,5 +538,22 @@ mod locale_tests {
                 .all(|name| name.is_null()));
         }
         assert_eq!(lc_codepage_func(), 0);
+    }
+}
+
+#[cfg(test)]
+mod narrow_format_tests {
+    use super::*;
+
+    #[test]
+    fn standard_snprintf_reports_the_untruncated_size() {
+        let mut buffer = [0xff; 5];
+        let args = [c"video".as_ptr() as usize];
+        let count = unsafe {
+            stdio_common_vsprintf(2, buffer.as_mut_ptr(), buffer.len(),
+                c"%s".as_ptr().cast(), 0, args.as_ptr() as usize)
+        };
+        assert_eq!(count, 5);
+        assert_eq!(&buffer, b"vide\0");
     }
 }

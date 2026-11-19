@@ -141,3 +141,62 @@ fn wait_on_address_wakes_after_value_change() {
     unsafe { WakeByAddressSingle((&*value as *const AtomicUsize).cast_mut().cast::<u8>()) };
     assert_eq!(waiter.join().expect("waiter thread"), 1);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn srw_condition_signals_one_then_all_and_reacquires_exclusive() {
+    let lock = std::sync::atomic::AtomicUsize::new(0);
+    let condition = std::sync::atomic::AtomicUsize::new(0);
+    let lock_addr = lock.as_ptr() as usize;
+    let condition_addr = condition.as_ptr() as usize;
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (result_tx, result_rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| unsafe {
+        for _ in 0..2 {
+            let ready = ready_tx.clone();
+            let result = result_tx.clone();
+            scope.spawn(move || {
+                let lock = lock_addr as *mut usize;
+                AcquireSRWLockExclusive(lock);
+                ready.send(()).unwrap();
+                let woke = SleepConditionVariableSRW(condition_addr as *mut usize, lock, 3000, 0);
+                let held = TryAcquireSRWLockShared(lock) == 0;
+                ReleaseSRWLockExclusive(lock);
+                result.send((woke, held)).unwrap();
+            });
+        }
+        let deadline = Duration::from_secs(2);
+        ready_rx.recv_timeout(deadline).unwrap();
+        ready_rx.recv_timeout(deadline).unwrap();
+        // Taking the lock after both ready signals ensures both waits have
+        // released it and are enrolled before the wake.
+        AcquireSRWLockExclusive(lock.as_ptr());
+        WakeConditionVariable(condition.as_ptr());
+        ReleaseSRWLockExclusive(lock.as_ptr());
+        assert_eq!(result_rx.recv_timeout(deadline).unwrap(), (1, true));
+        assert!(result_rx.recv_timeout(Duration::from_millis(20)).is_err());
+        AcquireSRWLockExclusive(lock.as_ptr());
+        WakeAllConditionVariable(condition.as_ptr());
+        ReleaseSRWLockExclusive(lock.as_ptr());
+        assert_eq!(result_rx.recv_timeout(deadline).unwrap(), (1, true));
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn srw_condition_timeout_reacquires_shared_and_does_not_consume_old_wake() {
+    let lock = std::sync::atomic::AtomicUsize::new(0);
+    let condition = std::sync::atomic::AtomicUsize::new(0);
+    unsafe {
+        WakeAllConditionVariable(condition.as_ptr());
+        AcquireSRWLockShared(lock.as_ptr());
+        assert_eq!(SleepConditionVariableSRW(condition.as_ptr(), lock.as_ptr(), 0, 1), 0);
+        assert_eq!(mead_winapi::kernel32::GetLastError(), 1460);
+        assert_eq!(TryAcquireSRWLockExclusive(lock.as_ptr()), 0);
+        assert_eq!(TryAcquireSRWLockShared(lock.as_ptr()), 1);
+        ReleaseSRWLockShared(lock.as_ptr());
+        ReleaseSRWLockShared(lock.as_ptr());
+        assert_eq!(TryAcquireSRWLockExclusive(lock.as_ptr()), 1);
+        ReleaseSRWLockExclusive(lock.as_ptr());
+    }
+}

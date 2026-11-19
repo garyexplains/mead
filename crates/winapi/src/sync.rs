@@ -906,13 +906,13 @@ pub unsafe extern "win64" fn MsgWaitForMultipleObjectsEx(
     }
 }
 
-pub extern "win64" fn AcquireSRWLockExclusive(_lock: *mut usize) {}
-pub extern "win64" fn ReleaseSRWLockExclusive(_lock: *mut usize) {}
-pub extern "win64" fn AcquireSRWLockShared(_lock: *mut usize) {}
-pub extern "win64" fn ReleaseSRWLockShared(_lock: *mut usize) {}
-pub extern "win64" fn TryAcquireSRWLockExclusive(_lock: *mut usize) -> u8 {
-    1
-}
+mod srw;
+pub use srw::{
+    AcquireSRWLockExclusive, AcquireSRWLockShared, InitializeConditionVariable,
+    InitializeSRWLock, ReleaseSRWLockExclusive, ReleaseSRWLockShared,
+    SleepConditionVariableSRW, TryAcquireSRWLockExclusive, TryAcquireSRWLockShared,
+    WakeAllConditionVariable, WakeConditionVariable,
+};
 
 pub unsafe extern "win64" fn InitOnceBeginInitialize(
     init_once: *mut usize,

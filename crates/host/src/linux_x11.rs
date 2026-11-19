@@ -60,6 +60,8 @@ struct Xlib {
     #[allow(dead_code)] // kept for the shutdown path
     XCloseDisplay: unsafe extern "C" fn(display: usize) -> i32,
     XDefaultScreen: unsafe extern "C" fn(display: usize) -> i32,
+    XDisplayWidth: unsafe extern "C" fn(usize, i32) -> i32,
+    XDisplayHeight: unsafe extern "C" fn(usize, i32) -> i32,
     XRootWindow: unsafe extern "C" fn(display: usize, screen: i32) -> usize,
     XCreateSimpleWindow: unsafe extern "C" fn(
         display: usize,
@@ -110,6 +112,8 @@ fn resolve() -> Option<Xlib> {
         XOpenDisplay: transmute_symbol(&library, "XOpenDisplay")?,
         XCloseDisplay: transmute_symbol(&library, "XCloseDisplay")?,
         XDefaultScreen: transmute_symbol(&library, "XDefaultScreen")?,
+        XDisplayWidth: transmute_symbol(&library, "XDisplayWidth")?,
+        XDisplayHeight: transmute_symbol(&library, "XDisplayHeight")?,
         XRootWindow: transmute_symbol(&library, "XRootWindow")?,
         XCreateSimpleWindow: transmute_symbol(&library, "XCreateSimpleWindow")?,
         XStoreName: transmute_symbol(&library, "XStoreName")?,
@@ -167,6 +171,14 @@ fn state() -> Option<&'static X11State> {
             })
         })
         .as_ref()
+}
+
+/// Size of the X11 screen used by guest top-level windows.
+pub fn display_size() -> Option<(i32, i32)> {
+    let state = state()?;
+    let width = unsafe { (state.lib.XDisplayWidth)(state.display, state.screen) };
+    let height = unsafe { (state.lib.XDisplayHeight)(state.display, state.screen) };
+    (width > 0 && height > 0).then_some((width, height))
 }
 
 /// A real host window created for a guest HWND token.

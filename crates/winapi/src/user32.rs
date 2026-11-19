@@ -13,6 +13,10 @@ use mead_rt as rt;
 #[cfg(windows)]
 #[link(name = "user32")]
 unsafe extern "system" {
+    #[link_name = "EnumDisplaySettingsW"]
+    fn host_enum_display_settings_w(device: *const u16, mode: u32, dev_mode: *mut u8) -> i32;
+    #[link_name = "GetClassInfoExW"]
+    fn host_get_class_info_ex_w(instance: usize, name: *const u16, info: *mut u8) -> i32;
     #[link_name = "RegisterClassExW"]
     fn host_register_class_ex_w(window_class: *const u8) -> u16;
     #[link_name = "UnregisterClassW"]
@@ -550,6 +554,14 @@ struct WindowClass {
     #[cfg_attr(windows, allow(dead_code))]
     window_proc: usize,
     menu_name: usize,
+    registration: Option<ClassRegistration>,
+}
+
+#[derive(Clone)]
+struct ClassRegistration {
+    bytes: [u8; 0x50],
+    name: std::sync::Arc<[u16]>,
+    menu: Option<std::sync::Arc<[u16]>>,
 }
 
 /// Registered classes, keyed by atom.
@@ -976,19 +988,90 @@ pub unsafe extern "win64" fn RegisterClassExW(wnd_class: *const u8) -> u16 {
     };
     #[cfg(not(windows))]
     let atom = synthetic_atom;
+    let registration = (!wnd_class.is_null()).then(|| {
+        let bytes = unsafe { wnd_class.cast::<[u8; 0x50]>().read_unaligned() };
+        let menu = if menu_name >= 0x1_0000 {
+            let menu = unsafe { rt::wide_to_string(menu_name as *const u16) }.unwrap_or_default();
+            Some(menu.encode_utf16().chain([0]).collect())
+        } else {
+            None
+        };
+        ClassRegistration { bytes, name: name.encode_utf16().chain([0]).collect(), menu }
+    });
     if let Ok(mut classes) = CLASSES.lock() {
         classes.push(WindowClass {
             atom,
             name: name.clone(),
             style,
             window_proc,
-            menu_name,
+            menu_name: registration.as_ref().and_then(|data| data.menu.as_ref())
+                .map_or(menu_name, |menu| menu.as_ptr() as usize),
+            registration,
         });
     }
     rt::log(format_args!(
         "RegisterClassExW(name={name:?}, style=0x{style:X}, wndproc=0x{window_proc:X}) -> atom 0x{atom:X}"
     ));
     atom as u16
+}
+
+/// Adapt WNDCLASSW to the extended registration used by the class registry.
+pub unsafe extern "win64" fn RegisterClassW(wnd_class: *const u8) -> u16 {
+    if wnd_class.is_null() {
+        return 0;
+    }
+    let mut extended = [0usize; 10];
+    let class = extended.as_mut_ptr().cast::<u8>();
+    unsafe {
+        std::ptr::copy_nonoverlapping(wnd_class, class, 0x48);
+        let style = wnd_class.cast::<u32>().read_unaligned();
+        class.cast::<u32>().write(0x50);
+        class.add(4).cast::<u32>().write(style);
+        RegisterClassExW(class)
+    }
+}
+
+/// Look up the original guest class attributes by name or atom.
+pub unsafe extern "win64" fn GetClassInfoExW(
+    instance: usize, name: *const u16, info: *mut u8,
+) -> i32 {
+    if name.is_null() || info.is_null() {
+        return 0;
+    }
+    let raw = name as usize;
+    let name_text = if raw >= 0x1_0000 { unsafe { rt::wide_to_string(name) } } else { None };
+    let classes = CLASSES.lock().unwrap();
+    if let Some(registration) = classes.iter().rev().find_map(|class| {
+        let matches = if let Some(name) = &name_text {
+            class.name.eq_ignore_ascii_case(name)
+        } else {
+            class.atom as usize == raw
+        };
+        let registration = class.registration.as_ref().filter(|_| matches)?;
+        let owner = usize::from_le_bytes(registration.bytes[0x18..0x20].try_into().unwrap());
+        (owner == instance).then_some(registration)
+    }) {
+        unsafe {
+            info.cast::<[u8; 0x50]>().write_unaligned(registration.bytes);
+            info.add(0x40).cast::<usize>().write_unaligned(registration.name.as_ptr() as usize);
+            if let Some(menu) = &registration.menu {
+                info.add(0x38).cast::<usize>().write_unaligned(menu.as_ptr() as usize);
+            }
+        }
+        return 1;
+    }
+    drop(classes);
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_get_class_info_ex_w(instance, name, info) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[cfg(not(windows))]
+    {
+        rt::set_guest_last_error(1411); // ERROR_CLASS_DOES_NOT_EXIST
+        0
+    }
 }
 
 /// Resolve a class by atom id or by (wide) name pointer.
@@ -1037,6 +1120,7 @@ unsafe fn find_class(id_or_name: *const u16) -> Option<WindowClass> {
         style: 0,
         window_proc: 0,
         menu_name: 0,
+        registration: None,
     })
 }
 
@@ -1742,11 +1826,15 @@ pub unsafe extern "win64" fn GetMonitorInfoW(monitor: usize, info: *mut u8) -> i
     if size < 40 {
         return 0;
     }
-    fill_rect(info.add(4), 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT);
-    fill_rect(info.add(20), 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT);
-    if size >= 0x6C {
-        const DEVICE_NAME: &str = "\\\\.\\DISPLAY1";
-        let units: Vec<u16> = DEVICE_NAME.encode_utf16().collect();
+    #[cfg(not(windows))]
+    let (width, height) = guest_screen_size();
+    #[cfg(windows)]
+    let (width, height) = (SCREEN_WIDTH, SCREEN_HEIGHT);
+    fill_rect(info.add(4), 0, 0, width, height);
+    fill_rect(info.add(20), 0, 0, width, height);
+    info.add(36).cast::<u32>().write_unaligned(1); // MONITORINFOF_PRIMARY
+    if size >= 0x68 {
+        let units: Vec<u16> = PRIMARY_DISPLAY_NAME.encode_utf16().collect();
         let device = info.add(0x28) as *mut u16;
         for (index, unit) in units.iter().enumerate() {
             device.add(index).write(*unit);
@@ -1754,6 +1842,61 @@ pub unsafe extern "win64" fn GetMonitorInfoW(monitor: usize, info: *mut u8) -> i
         device.add(units.len()).write(0);
     }
     1
+}
+
+#[cfg(not(windows))]
+fn guest_screen_size() -> (i32, i32) {
+    #[cfg(target_os = "linux")]
+    if let Some(size) = mead_host::linux_x11::display_size() {
+        return size;
+    }
+    (SCREEN_WIDTH, SCREEN_HEIGHT)
+}
+
+const PRIMARY_DISPLAY_NAME: &str = "\\\\.\\DISPLAY1";
+
+/// Report the current mode for the single display exposed to Linux guests.
+pub unsafe extern "win64" fn EnumDisplaySettingsW(
+    device: *const u16, mode: u32, dev_mode: *mut u8,
+) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_enum_display_settings_w(device, mode, dev_mode) };
+        refresh_guest_tls_after_host_call();
+        result
+    }
+    #[cfg(not(windows))]
+    {
+        const DEV_MODE_SIZE: u16 = 220;
+        const ENUM_CURRENT_SETTINGS: u32 = u32::MAX;
+        const ENUM_REGISTRY_SETTINGS: u32 = u32::MAX - 1;
+        if dev_mode.is_null() || !matches!(mode, 0 | ENUM_CURRENT_SETTINGS | ENUM_REGISTRY_SETTINGS)
+            || unsafe { dev_mode.add(68).cast::<u16>().read_unaligned() } < DEV_MODE_SIZE
+        {
+            return 0;
+        }
+        if !device.is_null() {
+            let name = unsafe { rt::wide_to_string(device) }.unwrap_or_default();
+            if !name.eq_ignore_ascii_case(PRIMARY_DISPLAY_NAME) {
+                return 0;
+            }
+        }
+        let (width, height) = guest_screen_size();
+        unsafe {
+            std::ptr::write_bytes(dev_mode, 0, DEV_MODE_SIZE as usize);
+            for (i, unit) in PRIMARY_DISPLAY_NAME.encode_utf16().enumerate() {
+                dev_mode.cast::<u16>().add(i).write_unaligned(unit);
+            }
+            dev_mode.add(64).cast::<u16>().write_unaligned(0x0401); // dmSpecVersion
+            dev_mode.add(68).cast::<u16>().write_unaligned(DEV_MODE_SIZE);
+            // DM_POSITION | DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT.
+            dev_mode.add(72).cast::<u32>().write_unaligned(0x001c_0020);
+            dev_mode.add(168).cast::<u32>().write_unaligned(32);
+            dev_mode.add(172).cast::<u32>().write_unaligned(width as u32);
+            dev_mode.add(176).cast::<u32>().write_unaligned(height as u32);
+        }
+        1
+    }
 }
 
 /// `EnumDisplayMonitors` — invoke the callback once for the one monitor.
@@ -1776,27 +1919,12 @@ pub unsafe extern "win64" fn EnumDisplayMonitors(
     }
     #[cfg(not(windows))]
     {
-        use std::arch::asm;
         if callback == 0 {
             return 0;
         }
-        // Win64: callback(hmonitor, hdc, clip_rect_ptr, param) -> i32.
-        let monitor: usize = 0x1004_0000;
-        let _result: i32;
-        unsafe {
-            asm!(
-                "call {callback}",
-                callback = in(reg) callback,
-                in("rcx") monitor,
-                in("rdx") 0usize,
-                in("r8") std::ptr::null::<u8>(),
-                in("r9") param,
-                lateout("rax") _result,
-                // clobbered by Win64 ABI
-                lateout("r10") _,
-                lateout("r11") _,
-            );
-        }
+        let (width, height) = guest_screen_size();
+        let rect = [0, 0, width, height];
+        let _ = unsafe { call_guest_win64(callback, 0x1004_0000, _hdc, rect.as_ptr() as usize, param) };
         1
     }
 }
@@ -4966,4 +5094,60 @@ pub unsafe extern "win64" fn GetDpiForMonitor(
         dpi_y.write(96);
     }
     0 // S_OK
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod sdl_video_tests {
+    use super::*;
+
+    #[test]
+    fn primary_monitor_name_and_display_mode_agree() {
+        let mut monitor = [0u32; 26];
+        let monitor = monitor.as_mut_ptr().cast::<u8>();
+        let mut mode = [0u32; 55];
+        let mode = mode.as_mut_ptr().cast::<u8>();
+        unsafe {
+            monitor.cast::<u32>().write_unaligned(104);
+            assert_eq!(GetMonitorInfoW(0x1004_0000, monitor), 1);
+            let name = monitor.add(40).cast::<u16>();
+            let units: Vec<_> = (0..PRIMARY_DISPLAY_NAME.len())
+                .map(|i| name.add(i).read_unaligned())
+                .collect();
+            assert_eq!(String::from_utf16(&units).unwrap(), PRIMARY_DISPLAY_NAME);
+
+            mode.add(68).cast::<u16>().write_unaligned(220);
+            let name: Vec<_> = PRIMARY_DISPLAY_NAME.encode_utf16().chain([0]).collect();
+            assert_eq!(EnumDisplaySettingsW(name.as_ptr(), u32::MAX, mode), 1);
+            for (rect, field) in [(12, 172), (16, 176)] {
+                let extent = monitor.add(rect).cast::<u32>().read_unaligned();
+                assert!(extent > 0);
+                assert_eq!(mode.add(field).cast::<u32>().read_unaligned(), extent);
+            }
+            assert_eq!(EnumDisplaySettingsW(name.as_ptr(), 1, mode), 0);
+        }
+    }
+
+    #[test]
+    fn registered_class_keeps_guest_attributes_and_owns_its_strings() {
+        let mut registration = [0usize; 10];
+        let name: Vec<_> = "mead-video-class-test".encode_utf16().chain([0]).collect();
+        let menu: Vec<_> = "test-menu".encode_utf16().chain([0]).collect();
+        registration[0] = 0x50 | (0x20 << 32);
+        registration[1] = 0x1400_1000;
+        registration[3] = 0x1400_0000;
+        registration[7] = menu.as_ptr() as usize;
+        registration[8] = name.as_ptr() as usize;
+        let atom = unsafe { RegisterClassExW(registration.as_ptr().cast()) };
+        drop(menu);
+        drop(name);
+        let mut result = [0usize; 10];
+        unsafe {
+            assert_eq!(GetClassInfoExW(registration[3], atom as *const u16, result.as_mut_ptr().cast()), 1);
+            assert_eq!(result[0], registration[0]);
+            assert_eq!(result[1], registration[1]);
+            assert_eq!(rt::wide_to_string(result[7] as *const u16).as_deref(), Some("test-menu"));
+            assert_eq!(rt::wide_to_string(result[8] as *const u16).as_deref(), Some("mead-video-class-test"));
+        }
+        CLASSES.lock().unwrap().retain(|class| class.atom != atom as u32);
+    }
 }
