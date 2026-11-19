@@ -364,6 +364,25 @@ fn win32_thread_sample_binds_completely() {
     assert!(status.complete(), "unbound: {:?}", status.missed);
 }
 
+#[test]
+fn win32_notepad_clone_binds_completely() {
+    let path = corpus_path("win32-notepad-clone.exe");
+    if !path.exists() {
+        eprintln!("skipping: win32-notepad-clone.exe absent");
+        return;
+    }
+    let bytes = std::fs::read(&path).unwrap();
+    let img = Image::parse(&bytes).unwrap();
+
+    let status = bind_image(&img, |_rva, _value| {});
+    assert!(
+        status.bound >= 90,
+        "expected >= 90 bound imports for win32-notepad-clone, got {}",
+        status.bound
+    );
+    assert!(status.complete(), "unbound: {:?}", status.missed);
+}
+
 unsafe extern "win64" fn test_guest_worker_proc(param: usize) -> u32 {
     let slot = param as *mut u32;
     let worker_tid = mead_winapi::kernel32::GetCurrentThreadId();
