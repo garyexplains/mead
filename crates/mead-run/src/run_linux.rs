@@ -121,20 +121,14 @@ pub fn run(image_path: &Path, guest_args: &[String]) -> i32 {
     let mut trap_index = 0usize;
     for library in image.imports() {
         for (index, symbol) in library.imports.iter().enumerate() {
+            if mead_winapi::is_import_resolved(&library.dll_name, symbol) {
+                continue;
+            }
+
             let import_name = match symbol {
                 mead_pe::Symbol::Name { name, .. } => Some(name.as_str()),
                 mead_pe::Symbol::Ordinal(_) => None,
             };
-            let implemented = import_name
-                .and_then(mead_winapi::resolve_function)
-                .or_else(|| {
-                    import_name.and_then(|name| mead_winapi::resolve_data(&library.dll_name, name))
-                })
-                .is_some();
-            if implemented {
-                continue;
-            }
-
             let display_name = import_name
                 .map(str::to_string)
                 .or_else(|| {

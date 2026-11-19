@@ -926,6 +926,30 @@ pub fn resolve_ordinal(dll: &str, ordinal: u16) -> Option<usize> {
     }
 }
 
+/// Report whether a symbol is currently resolvable for an import from `dll`.
+///
+/// Runners use this after `bind_image` to decide which IAT slots need
+/// diagnostic trap stubs. Keep it aligned with the binder: in particular,
+/// ordinal imports and already-loaded guest DLL exports are real resolutions,
+/// not trap candidates.
+pub fn is_import_resolved(dll: &str, symbol: &Symbol) -> bool {
+    match symbol {
+        Symbol::Name { name, .. } => resolve_function(name)
+            .or_else(|| resolve_data(dll, name))
+            .or_else(|| {
+                let module = kernel32::find_loaded_guest_dll(dll)?;
+                kernel32::resolve_guest_dll_export_by_name(module, name)
+            })
+            .is_some(),
+        Symbol::Ordinal(ordinal) => resolve_ordinal(dll, *ordinal)
+            .or_else(|| {
+                let module = kernel32::find_loaded_guest_dll(dll)?;
+                kernel32::resolve_guest_dll_export_by_ordinal(module, *ordinal as u32)
+            })
+            .is_some(),
+    }
+}
+
 /// Bind every static import of `img`, writing each resolved host address into
 /// the mapping through `put(rva, value)`.
 ///

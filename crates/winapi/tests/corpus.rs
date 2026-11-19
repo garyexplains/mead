@@ -179,6 +179,16 @@ fn win32_registry_sample_binds_completely() {
         "all 120 win32-registry-sample static imports must bind"
     );
     assert!(status.complete(), "unbound: {:?}", status.missed);
+    for library in img.imports() {
+        for symbol in &library.imports {
+            assert!(
+                mead_winapi::is_import_resolved(&library.dll_name, symbol),
+                "runner trap check disagrees with binder for {}!{:?}",
+                library.dll_name,
+                symbol
+            );
+        }
+    }
 
     let delay_status = mead_winapi::bind_delay_imports(&img, |_rva, _value| {});
     assert_eq!(
@@ -208,6 +218,16 @@ fn notepad_binds_completely() {
         "all 315 notepad.exe static imports must bind"
     );
     assert!(status.complete(), "unbound: {:?}", status.missed);
+    for library in img.imports() {
+        for symbol in &library.imports {
+            assert!(
+                mead_winapi::is_import_resolved(&library.dll_name, symbol),
+                "runner trap check disagrees with binder for {}!{:?}",
+                library.dll_name,
+                symbol
+            );
+        }
+    }
 
     let delay_status = mead_winapi::bind_delay_imports(&img, |_rva, _value| {});
     assert_eq!(
