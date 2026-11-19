@@ -2,12 +2,14 @@
 
 use super::{Window, NEXT_HDC, WINDOWS};
 use mead_host::linux_canvas::Canvas;
+use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::sync::{atomic::Ordering, LazyLock, Mutex};
 
 type Rect = [i32; 4];
 const WHITE_BRUSH: usize = 0x1100_0000;
 const DEFAULT_FONT: usize = 0x1100_0011;
+const DEFAULT_BITMAP: usize = 0x1100_0012;
 const INVALID_COLOR: u32 = u32::MAX;
 
 #[derive(Default)]
@@ -107,9 +109,17 @@ struct Font {
     italic: bool,
 }
 
+struct Bitmap {
+    width: u32,
+    height: u32,
+    top_down: bool,
+    pixels: Box<[UnsafeCell<u32>]>,
+}
+
 enum Object {
     Brush(Option<u32>),
     Font(Font),
+    Bitmap(Bitmap),
 }
 
 struct Dc {
@@ -118,9 +128,26 @@ struct Dc {
     paint: bool,
     brush: usize,
     font: usize,
+    bitmap: usize,
     text_color: u32,
     bk_color: u32,
     bk_mode: i32,
+}
+
+impl Dc {
+    fn new(hwnd: usize, clip: Rect, paint: bool) -> Self {
+        Self {
+            hwnd,
+            clip,
+            paint,
+            brush: WHITE_BRUSH,
+            font: DEFAULT_FONT,
+            bitmap: DEFAULT_BITMAP,
+            text_color: 0,
+            bk_color: 0xffffff,
+            bk_mode: 2,
+        }
+    }
 }
 
 struct Gdi {
@@ -180,19 +207,10 @@ fn allocate_dc(window: &mut Window, clip: Rect, paint: bool) -> usize {
         });
     }
     let hdc = NEXT_HDC.fetch_add(1, Ordering::Relaxed);
-    GDI.lock().unwrap().dcs.insert(
-        hdc,
-        Dc {
-            hwnd: window.hwnd,
-            clip,
-            paint,
-            brush: WHITE_BRUSH,
-            font: DEFAULT_FONT,
-            text_color: 0,
-            bk_color: 0xffffff,
-            bk_mode: 2,
-        },
-    );
+    GDI.lock()
+        .unwrap()
+        .dcs
+        .insert(hdc, Dc::new(window.hwnd, clip, paint));
     hdc
 }
 
@@ -304,7 +322,7 @@ pub(super) fn delete_object(handle: usize) -> Option<bool> {
     if gdi
         .dcs
         .values()
-        .any(|dc| dc.font == handle || dc.brush == handle)
+        .any(|dc| dc.font == handle || dc.brush == handle || dc.bitmap == handle)
     {
         return Some(false);
     }
@@ -313,16 +331,177 @@ pub(super) fn delete_object(handle: usize) -> Option<bool> {
 
 pub(super) fn select_object(hdc: usize, handle: usize) -> Option<usize> {
     let mut gdi = GDI.lock().unwrap();
-    let font = gdi
-        .objects
-        .get(&handle)
-        .map(|object| matches!(object, Object::Font(_)));
-    let dc = gdi.dcs.get_mut(&hdc)?;
-    Some(match font {
-        Some(true) => std::mem::replace(&mut dc.font, handle),
-        Some(false) => std::mem::replace(&mut dc.brush, handle),
-        None => 0,
-    })
+    let Gdi { objects, dcs, .. } = &mut *gdi;
+    let object = objects.get(&handle);
+    if matches!(object, Some(Object::Bitmap(_)))
+        && dcs
+            .iter()
+            .any(|(&other, dc)| other != hdc && dc.bitmap == handle)
+    {
+        return Some(0);
+    }
+    let dc = dcs.get_mut(&hdc)?;
+    let slot = match object {
+        Some(Object::Brush(_)) => &mut dc.brush,
+        Some(Object::Font(_)) => &mut dc.font,
+        Some(Object::Bitmap(_)) if dc.hwnd == 0 => &mut dc.bitmap,
+        None if handle == DEFAULT_BITMAP && dc.hwnd == 0 => &mut dc.bitmap,
+        _ => return Some(0),
+    };
+    Some(std::mem::replace(slot, handle))
+}
+
+pub(super) fn create_compatible_dc(hdc: usize) -> usize {
+    let mut gdi = GDI.lock().unwrap();
+    if hdc != 0 && !gdi.dcs.contains_key(&hdc) {
+        return 0;
+    }
+    let handle = NEXT_HDC.fetch_add(1, Ordering::Relaxed);
+    gdi.dcs.insert(handle, Dc::new(0, [0; 4], false));
+    handle
+}
+
+pub(super) fn delete_dc(hdc: usize) -> bool {
+    let mut gdi = GDI.lock().unwrap();
+    if gdi.dcs.get(&hdc).is_some_and(|dc| dc.hwnd == 0) {
+        gdi.dcs.remove(&hdc);
+        true
+    } else {
+        false
+    }
+}
+
+pub(super) unsafe fn create_dib_section(
+    info: *const u8,
+    usage: u32,
+    bits: *mut *mut u8,
+    section: usize,
+    offset: u32,
+) -> usize {
+    if bits.is_null() {
+        return 0;
+    }
+    unsafe { bits.write_unaligned(std::ptr::null_mut()) };
+    if info.is_null() || usage != 0 || section != 0 || offset != 0 {
+        return 0;
+    }
+    let header_size = unsafe { info.cast::<u32>().read_unaligned() };
+    if header_size < 40 {
+        return 0;
+    }
+    let width = unsafe { info.add(4).cast::<i32>().read_unaligned() };
+    let height = unsafe { info.add(8).cast::<i32>().read_unaligned() };
+    let planes = unsafe { info.add(12).cast::<u16>().read_unaligned() };
+    let depth = unsafe { info.add(14).cast::<u16>().read_unaligned() };
+    let compression = unsafe { info.add(16).cast::<u32>().read_unaligned() };
+    if width <= 0 || planes != 1 || depth != 32 {
+        return 0;
+    }
+    match compression {
+        0 => {}
+        3 => {
+            // BI_BITFIELDS keeps the three masks at offset 40, including
+            // when they are part of a BITMAPV4HEADER or BITMAPV5HEADER.
+            let masks = unsafe { info.add(40).cast::<[u32; 3]>().read_unaligned() };
+            if masks != [0x00ff_0000, 0x0000_ff00, 0x0000_00ff] {
+                return 0;
+            }
+        }
+        _ => return 0,
+    }
+    let size = (width as u32, height.unsigned_abs());
+    let Some(area) = pixel_count(size) else {
+        return 0;
+    };
+    let mut pixels = Vec::new();
+    if pixels.try_reserve_exact(area).is_err() {
+        return 0;
+    }
+    pixels.resize_with(area, || UnsafeCell::new(0));
+    let pixels = pixels.into_boxed_slice();
+    let pixel_ptr = UnsafeCell::raw_get(pixels.as_ptr()).cast::<u8>();
+    let handle = create_object(Object::Bitmap(Bitmap {
+        width: size.0,
+        height: size.1,
+        top_down: height < 0,
+        pixels,
+    }));
+    unsafe { bits.write_unaligned(pixel_ptr) };
+    handle
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn bit_blt(
+    dest: usize,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    src: usize,
+    src_x: i32,
+    src_y: i32,
+    rop: u32,
+) -> Option<()> {
+    let mut windows = WINDOWS.lock().unwrap();
+    let gdi = GDI.lock().unwrap();
+    let dest = gdi.dcs.get(&dest)?;
+    let src = gdi.dcs.get(&src)?;
+    let Object::Bitmap(bitmap) = gdi.objects.get(&src.bitmap)? else {
+        return None;
+    };
+    if rop != 0x00cc_0020 || width < 0 || height < 0 {
+        return None;
+    }
+    let window = windows.iter_mut().find(|window| window.hwnd == dest.hwnd)?;
+    let surface = window.paint.surface.as_mut()?;
+    let clip = intersection(
+        dest.clip,
+        [0, 0, surface.size.0 as i32, surface.size.1 as i32],
+    );
+    let Some([left, top, right, bottom]) = clip else {
+        return Some(());
+    };
+    let columns = blit_span(x, src_x, width, left, right, bitmap.width);
+    let rows = blit_span(y, src_y, height, top, bottom, bitmap.height);
+    if columns.is_empty() || rows.is_empty() {
+        return Some(());
+    }
+    for row in rows {
+        let bitmap_y = (i64::from(src_y) + row) as usize;
+        let bitmap_y = if bitmap.top_down {
+            bitmap_y
+        } else {
+            bitmap.height as usize - 1 - bitmap_y
+        };
+        let bitmap_start = bitmap_y * bitmap.width as usize;
+        let surface_start = (i64::from(y) + row) as usize * surface.size.0 as usize;
+        for col in columns.clone() {
+            let pixel = bitmap.pixels[bitmap_start + (i64::from(src_x) + col) as usize].get();
+            // The guest finishes its writes before blitting the bitmap, as with GDI.
+            surface.pixels[surface_start + (i64::from(x) + col) as usize] =
+                unsafe { pixel.read() } & 0x00ff_ffff;
+        }
+    }
+    surface.drawn = true;
+    if !dest.paint {
+        window.ui.dirty = true;
+    }
+    Some(())
+}
+
+fn blit_span(
+    dest: i32,
+    src: i32,
+    length: i32,
+    start: i32,
+    end: i32,
+    src_length: u32,
+) -> std::ops::Range<i64> {
+    let (dest, src) = (i64::from(dest), i64::from(src));
+    0.max(i64::from(start) - dest).max(-src)
+        ..i64::from(length)
+            .min(i64::from(end) - dest)
+            .min(i64::from(src_length) - src)
 }
 
 pub(super) fn set_bk_mode(hdc: usize, mode: i32) -> i32 {
@@ -537,4 +716,79 @@ pub(super) unsafe fn draw_text(
         Some(height)
     })
     .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod bitmap_tests {
+    use super::*;
+    use crate::user32::{
+        BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
+        SelectObject,
+    };
+
+    #[test]
+    fn dib_pixels_blit_with_row_order_clipping_and_bitmap_lifetime() {
+        let hwnd = usize::MAX;
+        WINDOWS.lock().unwrap().push(Window {
+            hwnd,
+            class: 0,
+            parent: None,
+            control_id: 0,
+            style: 0,
+            bounds: [0, 0, 2, 2],
+            text: Vec::new(),
+            destroying: false,
+            ui: Default::default(),
+            paint: Default::default(),
+            edit: None,
+            progress: None,
+            listbox: None,
+        });
+        let dest = GetDC(hwnd);
+        let src = CreateCompatibleDC(dest);
+        let other = CreateCompatibleDC(0);
+        assert_ne!(src, 0);
+        assert_ne!(other, 0);
+        for (height, compression, expected) in [(2_i32, 0, [4, 2]), (-2, 3, [2, 4])] {
+            let mut info = [0_u32; 13];
+            info[0] = 40;
+            info[1] = 2;
+            info[2] = height as u32;
+            info[3] = (32 << 16) | 1;
+            info[4] = compression;
+            info[10..].copy_from_slice(&[0xff0000, 0x00ff00, 0x0000ff]);
+            let mut bits = std::ptr::null_mut();
+            let bitmap =
+                unsafe { CreateDIBSection(dest, info.as_ptr().cast(), 0, &mut bits, 0, 0) };
+            assert_ne!(bitmap, 0);
+            assert!(!bits.is_null());
+            unsafe {
+                [0xff00_0001_u32, 2, 3, 4]
+                    .as_ptr()
+                    .copy_to_nonoverlapping(bits.cast(), 4);
+            }
+            let previous = SelectObject(src, bitmap);
+            assert_ne!(previous, 0);
+            assert_eq!(SelectObject(other, bitmap), 0);
+            assert_eq!(DeleteObject(bitmap), 0);
+            assert_eq!(BitBlt(dest, -1, 0, 2, 2, src, 0, 0, 0x00cc_0020), 1);
+            {
+                let windows = WINDOWS.lock().unwrap();
+                let window = windows.iter().find(|window| window.hwnd == hwnd).unwrap();
+                let surface = window.paint.surface.as_ref().unwrap();
+                assert!(surface.drawn);
+                assert!(window.ui.dirty);
+                assert_eq!(
+                    surface.pixels,
+                    [expected[0], 0x203040, expected[1], 0x203040]
+                );
+            }
+            assert_eq!(SelectObject(src, previous), bitmap);
+            assert_eq!(DeleteObject(bitmap), 1);
+        }
+        assert_eq!(DeleteDC(src), 1);
+        assert_eq!(DeleteDC(other), 1);
+        assert_eq!(ReleaseDC(hwnd, dest), 1);
+        WINDOWS.lock().unwrap().retain(|window| window.hwnd != hwnd);
+    }
 }

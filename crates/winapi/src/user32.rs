@@ -472,6 +472,15 @@ unsafe extern "system" {
     fn host_create_compatible_dc(hdc: usize) -> usize;
     #[link_name = "DeleteDC"]
     fn host_delete_dc(hdc: usize) -> i32;
+    #[link_name = "CreateDIBSection"]
+    fn host_create_dib_section(
+        hdc: usize,
+        info: *const u8,
+        usage: u32,
+        bits: *mut *mut u8,
+        section: usize,
+        offset: u32,
+    ) -> usize;
     #[link_name = "CreateCompatibleBitmap"]
     fn host_create_compatible_bitmap(hdc: usize, width: i32, height: i32) -> usize;
     #[link_name = "BitBlt"]
@@ -4475,7 +4484,9 @@ pub extern "win64" fn CreateCompatibleDC(_hdc: usize) -> usize {
         refresh_guest_tls_after_host_call();
         return mem_dc;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    return linux_gdi::create_compatible_dc(_hdc);
+    #[cfg(not(any(windows, target_os = "linux")))]
     NEXT_HDC.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
 }
 
@@ -4486,8 +4497,32 @@ pub extern "win64" fn DeleteDC(_hdc: usize) -> i32 {
         refresh_guest_tls_after_host_call();
         return res;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    return i32::from(linux_gdi::delete_dc(_hdc));
+    #[cfg(not(any(windows, target_os = "linux")))]
     1
+}
+
+pub unsafe extern "win64" fn CreateDIBSection(
+    _hdc: usize,
+    _info: *const u8,
+    _usage: u32,
+    _bits: *mut *mut u8,
+    _section: usize,
+    _offset: u32,
+) -> usize {
+    #[cfg(windows)]
+    {
+        let bitmap = unsafe { host_create_dib_section(_hdc, _info, _usage, _bits, _section, _offset) };
+        refresh_guest_tls_after_host_call();
+        bitmap
+    }
+    #[cfg(target_os = "linux")]
+    unsafe {
+        linux_gdi::create_dib_section(_info, _usage, _bits, _section, _offset)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    0
 }
 
 pub extern "win64" fn CreateCompatibleBitmap(_hdc: usize, _width: i32, _height: i32) -> usize {
@@ -4523,7 +4558,12 @@ pub extern "win64" fn BitBlt(
         refresh_guest_tls_after_host_call();
         return res;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    return i32::from(
+        linux_gdi::bit_blt(_hdc_dest, _x, _y, _width, _height, _hdc_src, _x_src, _y_src, _rop)
+            .is_some(),
+    );
+    #[cfg(not(any(windows, target_os = "linux")))]
     1
 }
 

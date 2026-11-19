@@ -274,6 +274,66 @@ pub extern "win64" fn _errno() -> usize {
     ERRNO.with(|value| value.as_ptr() as usize)
 }
 
+/// Parse a Windows long, which is 32 bits even in a 64-bit process.
+pub unsafe extern "win64" fn strtol(input: *const u8, end: *mut *const u8, base: i32) -> i32 {
+    if !end.is_null() {
+        unsafe { end.write_unaligned(input) };
+    }
+    if input.is_null() || (base != 0 && !(2..=36).contains(&base)) {
+        unsafe { (_errno() as *mut i32).write(22) }; // EINVAL
+        return 0;
+    }
+
+    let mut cursor = input;
+    while matches!(unsafe { cursor.read() }, b' ' | b'\t'..=b'\r') {
+        cursor = unsafe { cursor.add(1) };
+    }
+    let sign = unsafe { cursor.read() };
+    let negative = sign == b'-';
+    if matches!(sign, b'+' | b'-') {
+        cursor = unsafe { cursor.add(1) };
+    }
+
+    let mut radix = base as u32;
+    if unsafe { cursor.read() } == b'0' {
+        if matches!(radix, 0 | 16)
+            && matches!(unsafe { cursor.add(1).read() }, b'x' | b'X')
+            && unsafe { cursor.add(2).read() }.is_ascii_hexdigit()
+        {
+            cursor = unsafe { cursor.add(2) };
+            radix = 16;
+        } else if radix == 0 {
+            radix = 8;
+        }
+    }
+    if radix == 0 {
+        radix = 10;
+    }
+
+    let digits = cursor;
+    let limit = u64::from(i32::MAX as u32) + u64::from(negative);
+    let mut value = 0_u64;
+    while let Some(digit) = char::from(unsafe { cursor.read() }).to_digit(radix) {
+        value = (value * u64::from(radix) + u64::from(digit)).min(limit + 1);
+        cursor = unsafe { cursor.add(1) };
+    }
+    if cursor == digits {
+        return 0;
+    }
+    if !end.is_null() {
+        unsafe { end.write_unaligned(cursor) };
+    }
+    if value > limit {
+        unsafe { (_errno() as *mut i32).write(34) }; // ERANGE
+        return if negative { i32::MIN } else { i32::MAX };
+    }
+    if negative {
+        (-(value as i64)) as i32
+    } else {
+        value as i32
+    }
+}
+
 /// The UCRT default abort path terminates the process with exit status 3.
 pub extern "win64" fn abort() -> ! {
     rt::log(format_args!("msvcrt!abort -> exit(3)"));
@@ -1462,5 +1522,33 @@ mod startup_string_tests {
         assert_eq!(tolower(i32::from(b'X')), i32::from(b'x'));
         assert_eq!(toupper(i32::from(b'x')), i32::from(b'X'));
         assert_eq!(tolower(-1), -1);
+    }
+}
+
+#[cfg(test)]
+mod strtol_tests {
+    use super::*;
+
+    #[test]
+    fn uses_win32_long_range_and_reports_where_parsing_stopped() {
+        let cases: &[(&[u8], i32, i32, usize, i32)] = &[
+            (b"\x0b -0x10!\0", 0, -16, 7, 0),
+            (b"0778\0", 0, 63, 3, 0),
+            (b"0x?\0", 16, 0, 1, 0),
+            (b"  +?\0", 10, 0, 0, 0),
+            (b"-2147483648!\0", 10, i32::MIN, 11, 0),
+            (b"2147483648!\0", 10, i32::MAX, 10, 34),
+            (b"-9999999999999999999999x\0", 10, i32::MIN, 23, 34),
+            (b"42\0", 1, 0, 0, 22),
+        ];
+        for &(input, base, expected, consumed, errno) in cases {
+            let mut end = std::ptr::null();
+            unsafe {
+                (_errno() as *mut i32).write(0);
+                assert_eq!(strtol(input.as_ptr(), &mut end, base), expected);
+                assert_eq!(end, input.as_ptr().add(consumed));
+                assert_eq!((_errno() as *const i32).read(), errno);
+            }
+        }
     }
 }
