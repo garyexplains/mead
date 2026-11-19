@@ -699,6 +699,11 @@ fn post_queued(hwnd: usize, message: u32, wp: usize, lp: isize) {
         });
 }
 
+#[cfg(not(windows))]
+fn pack_mouse_lparam(x: i32, y: i32) -> isize {
+    (((y as u16 as u32) << 16) | x as u16 as u32) as isize
+}
+
 /// Translate raw host X11 events into queued guest messages.
 #[cfg(target_os = "linux")]
 fn drain_host_events() {
@@ -722,7 +727,7 @@ fn drain_host_events() {
                 hwnd,
                 WM_MOUSEMOVE,
                 0,
-                (((y as i64) & 0xFFFF) << 16) | ((x as i64) & 0xFFFF),
+                pack_mouse_lparam(x, y),
             ),
             HostEventKind::MouseDown => {
                 let message = match button_or_vk {
@@ -734,7 +739,7 @@ fn drain_host_events() {
                     hwnd,
                     message,
                     0,
-                    (((y as i64) & 0xFFFF) << 16) | ((x as i64) & 0xFFFF),
+                    pack_mouse_lparam(x, y),
                 );
             }
             HostEventKind::MouseUp => {
@@ -747,7 +752,7 @@ fn drain_host_events() {
                     hwnd,
                     message,
                     0,
-                    (((y as i64) & 0xFFFF) << 16) | ((x as i64) & 0xFFFF),
+                    pack_mouse_lparam(x, y),
                 );
             }
         }
@@ -800,14 +805,14 @@ fn dispatch_to_wndproc(hwnd: usize, message: u32, wp: usize, lp: isize) -> isize
         ));
         return 0;
     };
-    let result = unsafe { call_guest_win64(wnd_proc, hwnd, message as usize, wp, lp) };
+    let result = unsafe { call_guest_win64(wnd_proc, hwnd, message as usize, wp, lp as usize) };
     if message == WM_NCDESTROY {
         GUEST_WINDOW_PROCS
             .lock()
             .unwrap()
             .retain(|(registered, _)| *registered != hwnd);
     }
-    result
+    result as isize
 }
 
 /// Call a guest function with the Win64 ABI from host code.
@@ -1007,6 +1012,7 @@ pub unsafe extern "win64" fn CreateWindowExW(
         return 0;
     };
     let title = unsafe { rt::wide_to_string(window_name) }.unwrap_or_default();
+    #[cfg_attr(not(windows), allow(unused_variables))]
     let effective_menu =
         if menu == 0 && (style & 0x4000_0000/* WS_CHILD */) == 0 && class.menu_name != 0 {
             unsafe { LoadMenuW(instance, class.menu_name as *const u16) }
@@ -1221,9 +1227,10 @@ pub extern "win64" fn DestroyWindow(window: usize) -> i32 {
         refresh_guest_tls_after_host_call();
         return result;
     }
-    #[cfg(windows)]
-    #[allow(unreachable_code)]
-    1
+    #[cfg(not(windows))]
+    {
+        1
+    }
 }
 
 /// `IsWindow` — every token is a window.
@@ -2108,11 +2115,23 @@ pub extern "win64" fn DefWindowProcW(_window: usize, message: u32, wp: usize, _l
         refresh_guest_tls_after_host_call();
         return result;
     }
-    #[allow(unreachable_code)]
-    rt::log(format_args!(
-        "DefWindowProcW(msg=0x{message:X}, wp=0x{wp:X})"
-    ));
-    0
+    #[cfg(not(windows))]
+    {
+        match message {
+            WM_NCCREATE => 1, // TRUE: allow CreateWindowExW to finish
+            WM_CLOSE => {
+                let _ = DestroyWindow(_window);
+                0
+            }
+            0x0014 => 1, // WM_ERASEBKGND: claim to have erased the background
+            _ => {
+                rt::log(format_args!(
+                    "DefWindowProcW(msg=0x{message:X}, wp=0x{wp:X})"
+                ));
+                0
+            }
+        }
+    }
 }
 
 /// `PeekMessageW` — drain host events and pop one queued message without blocking.

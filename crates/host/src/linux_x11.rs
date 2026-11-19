@@ -116,8 +116,8 @@ struct X11State {
     lib: Xlib,
     display: usize,
     root: usize,
-    /// The `WM_DELETE_WINDOW` atom: the close button posts a ClientMessage
-    /// carrying it, which mead translates into `WM_CLOSE`.
+    /// Atoms used by the X11 `WM_PROTOCOLS` / `WM_DELETE_WINDOW` handshake.
+    wm_protocols: usize,
     wm_delete_window: usize,
 }
 
@@ -133,12 +133,15 @@ fn state() -> Option<&'static X11State> {
             }
             let screen = unsafe { (lib.XDefaultScreen)(display) };
             let root = unsafe { (lib.XRootWindow)(display, screen) };
-            let protocol = b"WM_DELETE_WINDOW\0";
-            let wm_delete_window = unsafe { (lib.XInternAtom)(display, protocol.as_ptr(), 0) };
+            let protocols = b"WM_PROTOCOLS\0";
+            let wm_protocols = unsafe { (lib.XInternAtom)(display, protocols.as_ptr(), 0) };
+            let delete_window = b"WM_DELETE_WINDOW\0";
+            let wm_delete_window = unsafe { (lib.XInternAtom)(display, delete_window.as_ptr(), 0) };
             Some(X11State {
                 lib,
                 display,
                 root,
+                wm_protocols,
                 wm_delete_window,
             })
         })
@@ -402,7 +405,13 @@ pub fn poll_events() -> Vec<HostEvent> {
                 }),
                 X_CLIENT_MESSAGE => {
                     let message_type = little_usize(&event, 40);
-                    if message_type == state.wm_delete_window && xid != 0 {
+                    let format = little_i32(&event, 48);
+                    let protocol = little_usize(&event, 56) as u32 as usize;
+                    if message_type == state.wm_protocols
+                        && format == 32
+                        && protocol == state.wm_delete_window
+                        && xid != 0
+                    {
                         events.push(HostEvent {
                             kind: HostEventKind::CloseRequested,
                             xid,
