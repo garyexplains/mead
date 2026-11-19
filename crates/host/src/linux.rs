@@ -361,7 +361,7 @@ struct SigAction {
 pub fn install_crash_reporter() {
     unsafe {
         let mut action: SigAction = std::mem::zeroed();
-        action.sa_sigaction = crash_handler as usize;
+        action.sa_sigaction = crash_handler as *const () as usize;
         action.sa_flags = LIBC_SA_SIGINFO | LIBC_SA_NODEFER;
         sigaction(LIBC_SIGSEGV, &action, std::ptr::null_mut());
         sigaction(LIBC_SIGBUS, &action, std::ptr::null_mut());
@@ -438,13 +438,13 @@ extern "C" fn crash_handler(signal: i32, _info: *mut u8, context: *mut u8) {
 }
 
 unsafe extern "C" {
-    fn write(fd: i32, buffer: *const u8, count: usize) -> isize;
+    fn write(fd: i32, buffer: *const c_void, count: usize) -> isize;
     fn _exit(code: i32) -> !;
     fn sigaction(signal: i32, action: *const SigAction, old: *mut SigAction) -> i32;
 }
 
 unsafe fn libc_write(fd: i32, buffer: *const u8, count: usize) {
-    let _ = write(fd, buffer, count);
+    let _ = write(fd, buffer.cast(), count);
 }
 
 unsafe fn libc_exit(code: i32) -> ! {
@@ -504,7 +504,7 @@ mod tracer {
             address.write_volatile(0xCC);
         }
         let mut action: SigAction = std::mem::zeroed();
-        action.sa_sigaction = trap_handler as usize;
+        action.sa_sigaction = trap_handler as *const () as usize;
         action.sa_flags = super::LIBC_SA_SIGINFO | super::LIBC_SA_NODEFER;
         super::sigaction(super::LIBC_SIGTRAP, &action, std::ptr::null_mut());
     }

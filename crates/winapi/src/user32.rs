@@ -481,6 +481,10 @@ unsafe extern "system" {
         section: usize,
         offset: u32,
     ) -> usize;
+    #[link_name = "GetDIBits"]
+    fn host_get_dibits(
+        hdc: usize, bitmap: usize, start: u32, lines: u32, bits: *mut u8, info: *mut u8, usage: u32,
+    ) -> i32;
     #[link_name = "CreateCompatibleBitmap"]
     fn host_create_compatible_bitmap(hdc: usize, width: i32, height: i32) -> usize;
     #[link_name = "BitBlt"]
@@ -4532,8 +4536,35 @@ pub extern "win64" fn CreateCompatibleBitmap(_hdc: usize, _width: i32, _height: 
         refresh_guest_tls_after_host_call();
         return bmp;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    return linux_gdi::create_compatible_bitmap(_hdc, _width, _height);
+    #[cfg(not(any(windows, target_os = "linux")))]
     0x1006_0005
+}
+
+pub unsafe extern "win64" fn GetDIBits(
+    _hdc: usize,
+    _bitmap: usize,
+    _start: u32,
+    _lines: u32,
+    _bits: *mut u8,
+    _info: *mut u8,
+    _usage: u32,
+) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe {
+            host_get_dibits(_hdc, _bitmap, _start, _lines, _bits, _info, _usage)
+        };
+        refresh_guest_tls_after_host_call();
+        result
+    }
+    #[cfg(target_os = "linux")]
+    unsafe {
+        linux_gdi::get_dibits(_hdc, _bitmap, _start, _lines, _bits, _info, _usage)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    0
 }
 
 #[allow(clippy::too_many_arguments)]

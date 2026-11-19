@@ -116,6 +116,35 @@ struct Bitmap {
     pixels: Box<[UnsafeCell<u32>]>,
 }
 
+impl Bitmap {
+    fn new(width: i32, height: i32) -> Option<Self> {
+        if width <= 0 {
+            return None;
+        }
+        let size = (width as u32, height.unsigned_abs());
+        let area = pixel_count(size)?;
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact(area).ok()?;
+        pixels.resize_with(area, || UnsafeCell::new(0));
+        Some(Self {
+            width: size.0,
+            height: size.1,
+            top_down: height < 0,
+            pixels: pixels.into_boxed_slice(),
+        })
+    }
+
+    fn row(&self, y: usize) -> &[UnsafeCell<u32>] {
+        let y = if self.top_down {
+            y
+        } else {
+            self.height as usize - 1 - y
+        };
+        let width = self.width as usize;
+        &self.pixels[y * width..(y + 1) * width]
+    }
+}
+
 enum Object {
     Brush(Option<u32>),
     Font(Font),
@@ -409,25 +438,81 @@ pub(super) unsafe fn create_dib_section(
         }
         _ => return 0,
     }
-    let size = (width as u32, height.unsigned_abs());
-    let Some(area) = pixel_count(size) else {
+    let Some(bitmap) = Bitmap::new(width, height) else {
         return 0;
     };
-    let mut pixels = Vec::new();
-    if pixels.try_reserve_exact(area).is_err() {
-        return 0;
-    }
-    pixels.resize_with(area, || UnsafeCell::new(0));
-    let pixels = pixels.into_boxed_slice();
-    let pixel_ptr = UnsafeCell::raw_get(pixels.as_ptr()).cast::<u8>();
-    let handle = create_object(Object::Bitmap(Bitmap {
-        width: size.0,
-        height: size.1,
-        top_down: height < 0,
-        pixels,
-    }));
+    let pixel_ptr = UnsafeCell::raw_get(bitmap.pixels.as_ptr()).cast::<u8>();
+    let handle = create_object(Object::Bitmap(bitmap));
     unsafe { bits.write_unaligned(pixel_ptr) };
     handle
+}
+
+pub(super) fn create_compatible_bitmap(hdc: usize, width: i32, height: i32) -> usize {
+    if !GDI.lock().unwrap().dcs.contains_key(&hdc) {
+        return 0;
+    }
+    Bitmap::new(width, height).map_or(0, |bitmap| create_object(Object::Bitmap(bitmap)))
+}
+
+pub(super) unsafe fn get_dibits(
+    hdc: usize,
+    handle: usize,
+    start: u32,
+    lines: u32,
+    bits: *mut u8,
+    info: *mut u8,
+    usage: u32,
+) -> i32 {
+    if info.is_null() || usage != 0 || unsafe { info.cast::<u32>().read_unaligned() } < 40 {
+        return 0;
+    }
+    let gdi = GDI.lock().unwrap();
+    if !gdi.dcs.contains_key(&hdc) || gdi.dcs.values().any(|dc| dc.bitmap == handle) {
+        return 0;
+    }
+    let Some(Object::Bitmap(bitmap)) = gdi.objects.get(&handle) else {
+        return 0;
+    };
+    if bits.is_null() {
+        // A null output asks for the format, even when the scan-line count is zero.
+        let fields = [
+            bitmap.width,
+            bitmap.height,
+            (32 << 16) | 1,
+            0,
+            bitmap.width * bitmap.height * 4,
+            0,
+            0,
+            0,
+            0,
+        ];
+        for (i, field) in fields.into_iter().enumerate() {
+            unsafe { info.add(4 + i * 4).cast::<u32>().write_unaligned(field) };
+        }
+        return 1;
+    }
+
+    let width = unsafe { info.add(4).cast::<u32>().read_unaligned() };
+    let height = unsafe { info.add(8).cast::<i32>().read_unaligned() };
+    let format = unsafe { info.add(12).cast::<u32>().read_unaligned() };
+    let compression = unsafe { info.add(16).cast::<u32>().read_unaligned() };
+    if width != bitmap.width
+        || height.unsigned_abs() != bitmap.height
+        || format != (32 << 16) | 1
+        || compression != 0
+    {
+        return 0;
+    }
+    let rows = lines.min(bitmap.height.saturating_sub(start));
+    for line in 0..rows {
+        let y = start + line;
+        let y = if height < 0 { y } else { bitmap.height - 1 - y };
+        let output = unsafe { bits.cast::<u32>().add(line as usize * width as usize) };
+        for (x, pixel) in bitmap.row(y as usize).iter().enumerate() {
+            unsafe { output.add(x).write_unaligned(pixel.get().read()) };
+        }
+    }
+    rows as i32
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -467,16 +552,10 @@ pub(super) fn bit_blt(
         return Some(());
     }
     for row in rows {
-        let bitmap_y = (i64::from(src_y) + row) as usize;
-        let bitmap_y = if bitmap.top_down {
-            bitmap_y
-        } else {
-            bitmap.height as usize - 1 - bitmap_y
-        };
-        let bitmap_start = bitmap_y * bitmap.width as usize;
+        let bitmap_row = bitmap.row((i64::from(src_y) + row) as usize);
         let surface_start = (i64::from(y) + row) as usize * surface.size.0 as usize;
         for col in columns.clone() {
-            let pixel = bitmap.pixels[bitmap_start + (i64::from(src_x) + col) as usize].get();
+            let pixel = bitmap_row[(i64::from(src_x) + col) as usize].get();
             // The guest finishes its writes before blitting the bitmap, as with GDI.
             surface.pixels[surface_start + (i64::from(x) + col) as usize] =
                 unsafe { pixel.read() } & 0x00ff_ffff;
@@ -725,6 +804,43 @@ mod bitmap_tests {
         BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
         SelectObject,
     };
+
+    #[test]
+    fn dibits_queries_compatible_bitmap_and_reads_scan_lines() {
+        use crate::user32::{CreateCompatibleBitmap, GetDIBits};
+
+        let dc = CreateCompatibleDC(0);
+        let compatible = CreateCompatibleBitmap(dc, 2, 3);
+        assert_ne!(compatible, 0);
+        let mut info = [0_u32; 10];
+        info[0] = 40;
+        let header = info.as_mut_ptr().cast();
+        assert_eq!(
+            unsafe { GetDIBits(dc, compatible, 0, 0, std::ptr::null_mut(), header, 0) },
+            1
+        );
+        assert_eq!(info, [40, 2, 3, 0x0020_0001, 0, 24, 0, 0, 0, 0]);
+        assert_eq!(DeleteObject(compatible), 1);
+
+        info[2] = (-3_i32) as u32;
+        let mut bits = std::ptr::null_mut();
+        let bitmap = unsafe { CreateDIBSection(dc, header, 0, &mut bits, 0, 0) };
+        assert_ne!(bitmap, 0);
+        unsafe {
+            [1_u32, 2, 3, 4, 5, 6]
+                .as_ptr()
+                .copy_to_nonoverlapping(bits.cast(), 6)
+        };
+        info[2] = 3;
+        let mut output = [0_u32; 4];
+        assert_eq!(
+            unsafe { GetDIBits(dc, bitmap, 1, 2, output.as_mut_ptr().cast(), header, 0) },
+            2
+        );
+        assert_eq!(output, [3, 4, 1, 2]);
+        assert_eq!(DeleteObject(bitmap), 1);
+        assert_eq!(DeleteDC(dc), 1);
+    }
 
     #[test]
     fn dib_pixels_blit_with_row_order_clipping_and_bitmap_lifetime() {

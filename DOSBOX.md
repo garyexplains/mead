@@ -26,7 +26,7 @@ On Linux x86-64 with Mead at `67a0e79`, normal launch and `--version` both exite
 
 At that baseline, the Linux guest DLL loader used ordinary heap memory for DLL images and called their entry points on the host thread during import binding. The loader now retains an executable mapping for each DLL and binds the dependency graph on the active guest thread. It assigns module TLS slots, runs TLS callbacks before each DLL entry point, and installs named diagnostic traps for unresolved DLL imports. [Guest DLL loader](crates/winapi/src/kernel32/linux_dll.rs) · [Linux runner](crates/mead-run/src/run_linux.rs)
 
-The executable now binds **540 of its 696 imports** and installs 156 diagnostic traps. The first version of the Linux DLL loader faulted during `vcruntime140.dll` process attachment when it passed a rebased UTF-16 pointer to `LoadLibraryExW`. Mead was decoding relocation type 10 as `HIGHLOW` and patching only the low 32 bits. The corrected PE decoder uses type 10 for `DIR64` and type 3 for `HIGHLOW`. [PE relocation decoder](crates/pe/src/reloc.rs)
+The executable now binds **542 of its 696 imports** and installs 154 diagnostic traps. The first version of the Linux DLL loader faulted during `vcruntime140.dll` process attachment when it passed a rebased UTF-16 pointer to `LoadLibraryExW`. Mead was decoding relocation type 10 as `HIGHLOW` and patching only the low 32 bits. The corrected PE decoder uses type 10 for `DIR64` and type 3 for `HIGHLOW`. [PE relocation decoder](crates/pe/src/reloc.rs)
 
 With that correction, both `vcruntime140.dll` and `SDL2.dll` return success from `DLL_PROCESS_ATTACH`. The next fault was at `msvcp140.dll+0x300F`, where the C++ runtime copied the character classification table returned by the unresolved UCRT `__pctype_func`. After supplying that table, the initializer reached `___lc_locale_name_func` and likewise needed a readable array. Mead now supplies stable C-locale classification and name tables, the default code-page query, and the locale lock calls for immutable data. [UCRT locale exports](crates/winapi/src/ucrt.rs)
 
@@ -61,7 +61,9 @@ To exercise the Linux window path, give DOSBox a numeric Voodoo thread count and
     --set 'sdl output=texture'
 ```
 
-The numeric setting bypasses the `std::invalid_argument` throw. With that setting alone, the default renderer stopped at an `OPENGL32.DLL` load failure. With both overrides, DOSBox selected SDL’s software renderer, opened an X11 window, and stayed running for the five-second smoke test. The captured client area remained a solid color, so the DOS prompt is still unverified. The run also reached a `GDI32!GetDIBits` trap while setting up the SDL framebuffer.
+The numeric setting bypasses the `std::invalid_argument` throw. With that setting alone, the default renderer stopped at an `OPENGL32.DLL` load failure. With both overrides, DOSBox selected SDL’s software renderer, opened an X11 window, and stayed running for the five-second smoke test. The captured client area remained a solid color, so the DOS prompt is still unverified. SDL’s framebuffer setup now has a real compatible bitmap and a `GetDIBits` handler for 32-bit bitmap queries and scan-line reads. The X11 rerun cleared the `GetDIBits` trap, but the client area still showed a solid color. That run repeatedly reached unresolved CRT `strcpy` and `strcat` calls. [Linux GDI implementation](crates/winapi/src/user32/linux_gdi.rs)
+
+The CRT now supplies `strcpy` and `strcat`. With both overrides, DOSBox passed the repeated string traps, reached shell history handling and loaded the default key bindings, and then exited with status 139. Two guest return addresses in the crash trace (RVAs `0x5C4F` and `0x7C615`) follow calls to `__stdio_common_vsprintf`. The exact fault in that path remains unverified. [CRT implementation](crates/winapi/src/msvcrt.rs)
 
 Package fingerprint for `dosbox.exe` (SHA-256):
 

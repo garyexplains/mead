@@ -1441,6 +1441,18 @@ pub unsafe extern "win64" fn strlen(mut text: *const u8) -> usize {
     unsafe { text.offset_from(start) as usize }
 }
 
+pub unsafe extern "win64" fn strcpy(dest: *mut u8, src: *const u8) -> *mut u8 {
+    let len = unsafe { strlen(src) };
+    unsafe { std::ptr::copy_nonoverlapping(src, dest, len + 1) };
+    dest
+}
+
+pub unsafe extern "win64" fn strcat(dest: *mut u8, src: *const u8) -> *mut u8 {
+    let len = unsafe { strlen(dest) };
+    unsafe { strcpy(dest.add(len), src) };
+    dest
+}
+
 pub unsafe extern "win64" fn wcslen(mut text: *const u16) -> usize {
     let start = text;
     while unsafe { text.read_unaligned() } != 0 {
