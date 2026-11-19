@@ -1,6 +1,6 @@
 //! Linux USER32 menu storage and software drawing for basic controls.
 
-use super::{linux_gdi, post_queued, Window, BUTTON_CLASS, STATIC_CLASS, WINDOWS};
+use super::{linux_edit, linux_gdi, post_queued, Window, BUTTON_CLASS, STATIC_CLASS, WINDOWS};
 use mead_host::{linux_canvas::Canvas, linux_x11};
 use std::cmp::Ordering::{Equal, Greater, Less};
 use std::collections::HashMap;
@@ -26,6 +26,7 @@ const TEXT: u32 = 0x202020;
 #[derive(Default)]
 pub(super) struct WindowUi {
     pub(super) menu: usize,
+    pub(super) font: usize,
     pub(super) size: (u32, u32),
     pub(super) dirty: bool,
     painted: bool,
@@ -233,14 +234,27 @@ pub(super) fn resize(hwnd: usize, size: (u32, u32)) {
             window.ui.dirty = true;
             linux_gdi::validate(window, None);
             linux_gdi::invalidate(window, None, true);
+            post_size(window);
         }
     }
+}
+
+pub(super) fn post_size(window: &Window) {
+    let [_, _, width, height] = linux_gdi::client_rect(window);
+    post_queued(
+        window.hwnd,
+        0x0005,
+        0,
+        super::pack_mouse_lparam(width, height),
+    );
 }
 
 fn drawable(window: &Window) -> bool {
     window.style & WS_VISIBLE != 0
         && !window.destroying
-        && (window.class == STATIC_CLASS && window.style & 0x1f <= 2
+        && (window.progress.is_some()
+            || window.edit.is_some()
+            || window.class == STATIC_CLASS && window.style & 0x1f <= 2
             || window.class == BUTTON_CLASS && window.style & 0xf <= 1)
 }
 
@@ -437,16 +451,15 @@ pub(super) fn present_dirty() {
         if !std::mem::take(&mut windows[index].ui.dirty) {
             continue;
         }
-        let window = &windows[index];
+        let (before, tail) = windows.split_at_mut(index);
+        let (window, after) = tail.split_first_mut().unwrap();
         if window.destroying || window.parent.is_some() {
             continue;
         }
         let hwnd = window.hwnd;
         let menu = menus.entries.get(&window.ui.menu);
-        let controls = windows
-            .iter()
-            .filter(|child| child.parent == Some(hwnd) && drawable(child));
-        let has_ui = menu.is_some() || controls.clone().next().is_some();
+        let is_control = |child: &Window| child.parent == Some(hwnd) && drawable(child);
+        let has_ui = menu.is_some() || before.iter().chain(after.iter()).any(is_control);
         let surface = window
             .paint
             .surface
@@ -463,8 +476,8 @@ pub(super) fn present_dirty() {
         if !has_ui {
             if let Some(surface) = surface.filter(|surface| surface.size == (width, height)) {
                 linux_x11::present_rgb(host, width, height, &surface.pixels);
-                windows[index].ui.painted = false;
-                windows[index].ui.menu_headers.clear();
+                window.ui.painted = false;
+                window.ui.menu_headers.clear();
                 continue;
             }
         }
@@ -489,21 +502,37 @@ pub(super) fn present_dirty() {
         let Some(canvas) = Canvas::new(&mut pixels, width, height) else {
             continue;
         };
-        for child in controls {
-            draw_control(
-                &canvas,
-                child,
-                menu.is_some(),
-                window.ui.pressed == Some(child.hwnd),
-            );
+        for child in before
+            .iter_mut()
+            .chain(after.iter_mut())
+            .filter(|child| is_control(child))
+        {
+            if child.edit.is_some() {
+                let bounds = control_bounds(child, menu.is_some());
+                linux_edit::draw(&canvas, child, bounds);
+            } else if let Some(progress) = &child.progress {
+                progress.draw(&canvas, control_bounds(child, menu.is_some()), child.style);
+            } else {
+                canvas.save();
+                if child.ui.font != 0 {
+                    linux_gdi::apply_font(&canvas, child.ui.font);
+                }
+                draw_control(
+                    &canvas,
+                    child,
+                    menu.is_some(),
+                    window.ui.pressed == Some(child.hwnd),
+                );
+                canvas.restore();
+            }
         }
         let headers = menu.map_or_else(Vec::new, |items| {
             draw_menu(&canvas, &menus, items, width as i32, &window.ui)
         });
         drop(canvas);
         linux_x11::present_rgb(host, width, height, &pixels);
-        windows[index].ui.painted = has_ui;
-        windows[index].ui.menu_headers = headers;
+        window.ui.painted = has_ui;
+        window.ui.menu_headers = headers;
     }
 }
 

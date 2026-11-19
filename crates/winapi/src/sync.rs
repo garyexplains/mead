@@ -161,15 +161,18 @@ fn track_native_handle(handle: *mut std::ffi::c_void) -> usize {
     handle
 }
 
-/// Close a host synchronization handle created by this module, if applicable.
-/// `storage::CloseHandle` uses this to distinguish native handles from mead's
-/// synthetic file/object namespace.
-pub fn close_native_sync_handle(handle: usize) -> Option<i32> {
+/// Close a synchronization handle created by this module, if applicable.
+/// `storage::CloseHandle` uses this before checking the file handle table.
+pub fn close_sync_handle(handle: usize) -> Option<i32> {
     #[cfg(windows)]
     {
         if NATIVE_SYNC_HANDLES.lock().unwrap().remove(&handle) {
             return Some(unsafe { host_close_handle(handle as *mut std::ffi::c_void) });
         }
+    }
+    #[cfg(not(windows))]
+    if OBJECTS.lock().unwrap().remove(&handle).is_some() {
+        return Some(1);
     }
     let _ = handle;
     None

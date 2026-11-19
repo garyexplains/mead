@@ -630,12 +630,17 @@ pub extern "win64" fn UnregisterClassW(_class: usize, _instance: usize) -> i32 {
 }
 
 #[cfg(target_os = "linux")]
+mod linux_edit;
+#[cfg(target_os = "linux")]
 mod linux_gdi;
+#[cfg(target_os = "linux")]
+mod linux_progress;
 #[cfg(target_os = "linux")]
 mod linux_ui;
 
 const BUTTON_CLASS: u32 = 0x8080;
 const STATIC_CLASS: u32 = 0x8082;
+const PROGRESS_CLASS: u32 = 0x8091;
 const WS_CHILD: u32 = 0x4000_0000;
 #[cfg(target_os = "linux")]
 const HWND_MESSAGE: usize = (-3isize) as usize;
@@ -656,6 +661,10 @@ struct Window {
     ui: linux_ui::WindowUi,
     #[cfg(target_os = "linux")]
     paint: linux_gdi::PaintState,
+    #[cfg(target_os = "linux")]
+    edit: Option<linux_edit::Edit>,
+    #[cfg(target_os = "linux")]
+    progress: Option<linux_progress::Progress>,
 }
 
 /// Live windows, keyed by handle.
@@ -730,6 +739,7 @@ fn pack_mouse_lparam(x: i32, y: i32) -> isize {
 /// Translate raw host X11 events into queued guest messages.
 #[cfg(target_os = "linux")]
 fn drain_host_events() {
+    use linux_edit::PointerAction;
     use mead_host::linux_x11::{HostEvent, HostEventKind};
     linux_ui::present_dirty();
     for event in mead_host::linux_x11::poll_events() {
@@ -741,6 +751,7 @@ fn drain_host_events() {
             param: button_or_vk,
             x,
             y,
+            modifiers,
             ..
         } = event;
         match kind {
@@ -752,19 +763,26 @@ fn drain_host_events() {
             }
             HostEventKind::Resize { width, height } => linux_ui::resize(hwnd, (width, height)),
             HostEventKind::CloseRequested => post_queued(hwnd, WM_CLOSE, 0, 0),
-            HostEventKind::KeyDown => {
+            HostEventKind::KeyDown { text, shift, control } => {
                 if button_or_vk != 0x1b || !linux_ui::dismiss_menu(hwnd) {
-                    post_queued(hwnd, WM_KEYDOWN, button_or_vk as usize, 0);
+                    let data = (text.map_or(0, |ch| ch as usize) << 32)
+                        | if shift { linux_edit::KEY_SHIFT } else { 0 }
+                        | if control { linux_edit::KEY_CONTROL } else { 0 };
+                    post_queued(linux_edit::key_target(hwnd), WM_KEYDOWN, button_or_vk as usize, (data | 1) as isize);
                 }
             }
-            HostEventKind::KeyUp => post_queued(hwnd, WM_KEYUP, button_or_vk as usize, 0),
+            HostEventKind::KeyUp => post_queued(linux_edit::key_target(hwnd), WM_KEYUP, button_or_vk as usize, 0),
             HostEventKind::MouseMove => {
-                if !linux_ui::menu_motion(hwnd, x, y) {
+                if !linux_ui::menu_motion(hwnd, x, y) && !linux_edit::mouse(hwnd, x, y, PointerAction::Move) {
                     post_queued(hwnd, WM_MOUSEMOVE, 0, pack_mouse_lparam(x, y));
                 }
             }
             HostEventKind::MouseDown => {
-                if button_or_vk == 1 && linux_ui::mouse_button(hwnd, x, y, true) {
+                if button_or_vk == 1 && (linux_ui::mouse_button(hwnd, x, y, true)
+                    || linux_edit::mouse(hwnd, x, y, PointerAction::Press { extend_selection: modifiers & 1 != 0 })) {
+                    continue;
+                }
+                if matches!(button_or_vk, 4 | 5) && linux_edit::mouse(hwnd, x, y, PointerAction::Scroll { up: button_or_vk == 4 }) {
                     continue;
                 }
                 let message = match button_or_vk {
@@ -780,7 +798,11 @@ fn drain_host_events() {
                 );
             }
             HostEventKind::MouseUp => {
-                if button_or_vk == 1 && linux_ui::mouse_button(hwnd, x, y, false) {
+                if button_or_vk == 1 && (linux_ui::mouse_button(hwnd, x, y, false)
+                    || linux_edit::mouse(hwnd, x, y, PointerAction::Release)) {
+                    continue;
+                }
+                if matches!(button_or_vk, 4 | 5) {
                     continue;
                 }
                 let message = match button_or_vk {
@@ -840,6 +862,16 @@ fn wndproc_for(hwnd: usize) -> Option<usize> {
 /// Call a guest wndproc and drop the registration on `WM_NCDESTROY`.
 #[cfg(not(windows))]
 fn dispatch_to_wndproc(hwnd: usize, message: u32, wp: usize, lp: isize) -> isize {
+    #[cfg(target_os = "linux")]
+    if let Some(result) = linux_edit::message(hwnd, message, wp, lp) {
+        return result;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(result) = linux_progress::message(hwnd, message, wp, lp) {
+        return result;
+    }
+    #[cfg(target_os = "linux")]
+    let lp = if message == WM_KEYDOWN { lp as u32 as i32 as isize } else { lp };
     let Some(wnd_proc) = wndproc_for(hwnd) else {
         #[cfg(target_os = "linux")]
         if message == WM_PAINT {
@@ -978,7 +1010,7 @@ unsafe fn find_class(id_or_name: *const u16) -> Option<WindowClass> {
         "COMBOBOX" => Some(0x8085),
         "MDICLIENT" => Some(0x8086),
         "MSCTLS_STATUSBAR32" => Some(0x8090),
-        "MSCTLS_PROGRESS32" => Some(0x8091),
+        "MSCTLS_PROGRESS32" => Some(PROGRESS_CLASS),
         "MSCTLS_TRACKBAR32" => Some(0x8092),
         "MSCTLS_UPDOWN32" => Some(0x8093),
         "SYSLISTVIEW32" => Some(0x8094),
@@ -1117,6 +1149,10 @@ pub unsafe extern "win64" fn CreateWindowExW(
         ui: linux_ui::WindowUi::default(),
         #[cfg(target_os = "linux")]
         paint: linux_gdi::PaintState::default(),
+        #[cfg(target_os = "linux")]
+        edit: (class.atom == linux_edit::EDIT_CLASS).then(linux_edit::Edit::default),
+        #[cfg(target_os = "linux")]
+        progress: (class.atom == PROGRESS_CLASS).then(linux_progress::Progress::default),
     });
 
     #[cfg(target_os = "linux")]
@@ -1225,6 +1261,7 @@ pub unsafe extern "win64" fn CreateWindowExW(
             entry.ui.dirty = true;
             linux_gdi::invalidate(entry, None, true);
             mead_host::linux_x11::register_guest_window(window, host_window);
+            linux_ui::post_size(entry);
             rt::log(format_args!(
                 "  host window xid 0x{:X} ({}x{})",
                 host_window.xid, host_w, host_h
@@ -1297,6 +1334,7 @@ pub extern "win64" fn DestroyWindow(window: usize) -> i32 {
     }
     #[cfg(target_os = "linux")]
     {
+        linux_edit::forget(window);
         linux_gdi::destroy_window(window);
         mead_host::linux_x11::unregister_guest_window(window);
     }
@@ -1370,6 +1408,14 @@ pub extern "win64" fn MoveWindow(
         let result = unsafe { host_move_window(_window, _x, _y, _width, _height, _repaint) };
         refresh_guest_tls_after_host_call();
         return result;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut windows = WINDOWS.lock().unwrap();
+        if let Some(window) = windows.iter_mut().find(|window| window.hwnd == _window && window.parent.is_some()) {
+            window.bounds = [_x, _y, _x.saturating_add(_width.max(0)), _y.saturating_add(_height.max(0))];
+            linux_ui::invalidate(&mut windows, _window);
+        }
     }
     #[allow(unreachable_code)]
     1
@@ -1500,11 +1546,24 @@ pub unsafe extern "win64" fn SetWindowTextW(window: usize, text: *const u16) -> 
     }
     #[cfg(not(windows))]
     {
-        let caption = unsafe { rt::wide_to_string(text) }.unwrap_or_default();
         let mut windows = WINDOWS.lock().unwrap();
         let Some(entry) = windows.iter_mut().find(|entry| entry.hwnd == window) else {
             return 0;
         };
+        #[cfg(target_os = "linux")]
+        if entry.edit.is_some() {
+            let mut length = 0;
+            if !text.is_null() {
+                while unsafe { text.add(length).read_unaligned() } != 0 {
+                    length += 1;
+                }
+            }
+            entry.text = (0..length).map(|index| unsafe { text.add(index).read_unaligned() }).collect();
+            linux_edit::reset(entry);
+            linux_ui::invalidate(&mut windows, window);
+            return 1;
+        }
+        let caption = unsafe { rt::wide_to_string(text) }.unwrap_or_default();
         entry.text = caption.encode_utf16().collect();
         #[cfg(target_os = "linux")]
         if entry.parent.is_some() {
@@ -1579,6 +1638,15 @@ pub extern "win64" fn SetWindowLongPtrW(_window: usize, _index: i32, _value: isi
         let result = unsafe { host_set_window_long_ptr_w(_window, _index, _value) };
         refresh_guest_tls_after_host_call();
         return result;
+    }
+    #[cfg(target_os = "linux")]
+    if _index == -16 { // GWL_STYLE
+        let mut windows = WINDOWS.lock().unwrap();
+        if let Some(window) = windows.iter_mut().find(|window| window.hwnd == _window) {
+            let previous = std::mem::replace(&mut window.style, _value as u32);
+            linux_ui::invalidate(&mut windows, _window);
+            return previous as i32 as isize;
+        }
     }
     #[allow(unreachable_code)]
     0
@@ -2274,7 +2342,11 @@ pub extern "win64" fn SetFocus(_window: usize) -> usize {
         refresh_guest_tls_after_host_call();
         return prev;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_edit::set_focus(_window)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     _window
 }
 
@@ -2286,7 +2358,11 @@ pub extern "win64" fn GetFocus() -> usize {
         refresh_guest_tls_after_host_call();
         return hwnd;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_edit::focus()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     0
 }
 
@@ -2461,6 +2537,25 @@ pub unsafe extern "win64" fn TranslateMessage(_message: *const u8) -> i32 {
         refresh_guest_tls_after_host_call();
         return result;
     }
+    #[cfg(target_os = "linux")]
+    {
+        if _message.is_null() || unsafe { _message.add(8).cast::<u32>().read_unaligned() } != WM_KEYDOWN {
+            return 0;
+        }
+        let lp = unsafe { _message.add(0x18).cast::<usize>().read_unaligned() };
+        let value = ((lp >> 32) & 0x1f_ffff) as u32;
+        if let Some(ch) = char::from_u32(value).filter(|&ch| ch != '\0') {
+            let hwnd = unsafe { _message.cast::<usize>().read_unaligned() };
+            let mut units = [0; 2];
+            // Deliver the translated units before later input already in the queue.
+            let mut queue = MESSAGE_QUEUE.lock().unwrap();
+            for &unit in ch.encode_utf16(&mut units).iter().rev() {
+                queue.push_front(QueuedMessage { hwnd, message: linux_edit::WM_CHAR,
+                    wp: unit as usize, lp: lp as u32 as i32 as isize });
+            }
+        }
+        return 1;
+    }
     #[allow(unreachable_code)]
     1
 }
@@ -2566,6 +2661,10 @@ pub unsafe extern "win64" fn MessageBoxW(
     #[allow(unreachable_code)]
     let body = unsafe { rt::wide_to_string(text) }.unwrap_or_default();
     let caption = unsafe { rt::wide_to_string(caption) }.unwrap_or_default();
+    #[cfg(target_os = "linux")]
+    if let Some(result) = mead_host::linux_dialogs::message(&caption, &body, _kind) {
+        return result;
+    }
     rt::log(format_args!(
         "MessageBoxW({caption:?}) — blocking until dismissed"
     ));
@@ -4049,6 +4148,65 @@ unsafe fn populate_openfilename_path(ofn: *mut u8, path: &str) -> i32 {
     1
 }
 
+#[cfg(target_os = "linux")]
+unsafe fn pick_file(ofn: *mut u8, save: bool) -> i32 {
+    use mead_host::linux_dialogs;
+    if ofn.is_null() || unsafe { ofn.cast::<u32>().read_unaligned() } < 112 {
+        return 0;
+    }
+    let pointer = |offset| unsafe { ofn.add(offset).cast::<*const u16>().read_unaligned() };
+    let string = |offset| unsafe { rt::wide_to_string(pointer(offset)) }.unwrap_or_default();
+    let mut title = string(0x58);
+    if title.is_empty() {
+        title = if save { "Save As" } else { "Open" }.into();
+    }
+    let mut initial = std::path::PathBuf::from(string(0x30));
+    let directory = string(0x50);
+    if !directory.is_empty() && !initial.is_absolute() {
+        if initial.as_os_str().is_empty() {
+            initial = std::path::PathBuf::from(directory).join("");
+        } else {
+            initial = std::path::Path::new(&directory).join(initial);
+        }
+    }
+    let mut filters = Vec::new();
+    let filter = pointer(0x18);
+    if !filter.is_null() {
+        let mut offset = 0;
+        while offset < 4096 && unsafe { filter.add(offset).read_unaligned() } != 0 {
+            let read = |start| -> Option<(String, usize)> {
+                let end = (start..4096).find(|&i| unsafe { filter.add(i).read_unaligned() } == 0)?;
+                let units: Vec<_> = (start..end).map(|i| unsafe { filter.add(i).read_unaligned() }).collect();
+                Some((String::from_utf16_lossy(&units), end + 1))
+            };
+            let Some((name, next)) = read(offset) else { break };
+            let Some((patterns, next)) = read(next) else { break };
+            let patterns = patterns.split(';').map(|p| if p == "*.*" { "*" } else { p }).collect::<Vec<_>>().join(" ");
+            filters.push((name, patterns));
+            offset = next;
+        }
+    }
+    let Some(mut path) = linux_dialogs::choose_file(save, &title, &initial.to_string_lossy(), &filters) else {
+        return 0;
+    };
+    let flags = unsafe { ofn.add(0x60).cast::<u32>().read_unaligned() };
+    let extension = string(0x68);
+    if save && !extension.is_empty() && path.extension().is_none() {
+        path.set_extension(extension.trim_start_matches('.'));
+        if flags & 2 != 0 && path.exists()
+            && linux_dialogs::message(&title, &format!("Replace {}?", path.display()), 0x34) != Some(6)
+        {
+            return 0;
+        }
+    }
+    let path = path.to_string_lossy();
+    let capacity = unsafe { ofn.add(0x38).cast::<u32>().read_unaligned() } as usize;
+    if path.is_empty() || path.encode_utf16().count() >= capacity {
+        return 0;
+    }
+    unsafe { populate_openfilename_path(ofn, &path) }
+}
+
 pub unsafe extern "win64" fn GetOpenFileNameW(ofn: *mut u8) -> i32 {
     if let Ok(path) = std::env::var("MEAD_FILE_DIALOG_PATH") {
         rt::log(format_args!(
@@ -4062,7 +4220,11 @@ pub unsafe extern "win64" fn GetOpenFileNameW(ofn: *mut u8) -> i32 {
         refresh_guest_tls_after_host_call();
         return res;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        unsafe { pick_file(ofn, false) }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     0
 }
 
@@ -4079,7 +4241,11 @@ pub unsafe extern "win64" fn GetSaveFileNameW(ofn: *mut u8) -> i32 {
         refresh_guest_tls_after_host_call();
         return res;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        unsafe { pick_file(ofn, true) }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     0
 }
 

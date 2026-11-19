@@ -135,6 +135,14 @@ impl<'a> Canvas<'a> {
         unsafe { (self.cairo.fill)(self.context) };
     }
 
+    pub fn save(&self) {
+        unsafe { (self.cairo.save)(self.context) };
+    }
+
+    pub fn restore(&self) {
+        unsafe { (self.cairo.restore)(self.context) };
+    }
+
     pub fn clip(&self, bounds: [i32; 4]) {
         self.path(bounds);
         unsafe { (self.cairo.clip)(self.context) };

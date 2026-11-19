@@ -1122,6 +1122,26 @@ pub extern "win64" fn GlobalFree(_pointer: usize) -> usize {
     0
 }
 
+/// Copy up to count - 1 UTF-16 units and terminate a nonempty destination.
+pub unsafe extern "win64" fn lstrcpynW(dst: *mut u16, src: *const u16, count: i32) -> *mut u16 {
+    if dst.is_null() || src.is_null() {
+        return std::ptr::null_mut();
+    }
+    if count > 0 {
+        let mut i = 0;
+        while i < count as usize - 1 {
+            let unit = unsafe { src.add(i).read_unaligned() };
+            if unit == 0 {
+                break;
+            }
+            unsafe { dst.add(i).write_unaligned(unit) };
+            i += 1;
+        }
+        unsafe { dst.add(i).write_unaligned(0) };
+    }
+    dst
+}
+
 /// `lstrlenW` — count UTF-16 units.
 pub unsafe extern "win64" fn lstrlenW(string: *const u16) -> i32 {
     if string.is_null() {
@@ -2070,32 +2090,34 @@ pub unsafe extern "win64" fn WideCharToMultiByte(
     _default_char: *const u8,
     _used: *mut i32,
 ) -> i32 {
-    if wide.is_null() {
+    if wide.is_null() || wide_chars < -1 || wide_chars == 0 || out_bytes < 0 {
+        rt::set_guest_last_error(87); // ERROR_INVALID_PARAMETER
         return 0;
     }
-    let source = if wide_chars < 0 {
-        rt::wide_to_string(wide).unwrap_or_default()
-    } else {
-        String::from_utf16_lossy(std::slice::from_raw_parts(wide, wide_chars as usize))
-    };
+    let includes_nul = wide_chars == -1;
+    let units = if includes_nul { unsafe { lstrlenW(wide) } } else { wide_chars };
+    let source = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(wide, units as usize) });
     // UTF-8 pass-through; other "code pages" degrade to Latin-1-ish bytes.
-    let bytes: Vec<u8> = match code_page {
+    let mut bytes: Vec<u8> = match code_page {
         65001 => source.into_bytes(),
-        _ => source
-            .chars()
-            .map(|c| if (c as u32) < 256 { c as u8 } else { b'?' })
-            .collect(),
+        _ => source.chars().map(|c| u8::try_from(c).unwrap_or(b'?')).collect(),
     };
-    let needed = bytes.len() as i32 + 1;
-    if out.is_null() {
+    if includes_nul {
+        bytes.push(0);
+    }
+    let Ok(needed) = i32::try_from(bytes.len()) else { return 0 };
+    if out_bytes == 0 {
         return needed;
+    }
+    if out.is_null() {
+        rt::set_guest_last_error(87);
+        return 0;
     }
     if out_bytes < needed {
         rt::set_guest_last_error(122); // ERROR_INSUFFICIENT_BUFFER
         return 0;
     }
-    std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len());
-    out.add(bytes.len()).write(0);
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len()) };
     needed
 }
 
@@ -2635,6 +2657,22 @@ static THREAD_EXIT_CODES: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<usize, u32>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
+#[cfg(target_os = "linux")]
+type LinuxTlsTemplate = (usize, Vec<u8>, usize);
+
+#[cfg(target_os = "linux")]
+static LINUX_TLS_TEMPLATE: std::sync::OnceLock<LinuxTlsTemplate> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "linux")]
+pub fn register_linux_tls_template(index: usize, template: Vec<u8>, zero_fill: usize) {
+    let _ = LINUX_TLS_TEMPLATE.set((index, template, zero_fill));
+}
+
+#[cfg(not(windows))]
+pub(crate) fn forget_thread_handle(handle: usize) {
+    THREAD_EXIT_CODES.lock().unwrap().remove(&handle);
+}
+
 /// `CreateThread` — spawn a real host thread that executes the guest's
 /// `LPTHREAD_START_ROUTINE` (`extern "win64" fn(usize) -> u32`), records its
 /// exit code for `GetExitCodeThread`, and signals the returned thread handle
@@ -2653,9 +2691,12 @@ pub unsafe extern "win64" fn CreateThread(
         return 0;
     }
     let h_thread = crate::sync::CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
+    if h_thread == 0 {
+        return 0;
+    }
     THREAD_EXIT_CODES.lock().unwrap().insert(h_thread, 259); // STILL_ACTIVE
 
-    let (tid_tx, tid_rx) = std::sync::mpsc::channel::<u32>();
+    let (tid_tx, tid_rx) = std::sync::mpsc::channel::<Result<u32, u32>>();
     let builder = std::thread::Builder::new()
         .name("mead-guest-worker".into())
         .stack_size(stack_size.max(4 * 1024 * 1024));
@@ -2664,23 +2705,55 @@ pub unsafe extern "win64" fn CreateThread(
         #[cfg(windows)]
         install_guest_static_tls_on_worker_thread();
 
+        #[cfg(target_os = "linux")]
+        let mut teb = mead_host::linux::GuestThreadEnvironment::new(rt::guest_image_base());
+        #[cfg(target_os = "linux")]
+        let _gs = {
+            if let Some((index, template, zero_fill)) = LINUX_TLS_TEMPLATE.get() {
+                if let Err(err) = teb.install_tls_block(*index, template, *zero_fill) {
+                    rt::log(format_args!("Worker TLS setup failed: {err}"));
+                    let _ = tid_tx.send(Err(8));
+                    return;
+                }
+            }
+            match teb.activate() {
+                Ok(guard) => guard,
+                Err(err) => {
+                    rt::log(format_args!("Worker TEB setup failed: {err}"));
+                    let _ = tid_tx.send(Err(8));
+                    return;
+                }
+            }
+        };
+
         let tid = GetCurrentThreadId();
-        let _ = tid_tx.send(tid);
+        let _ = tid_tx.send(Ok(tid));
 
-        let start_fn: unsafe extern "win64" fn(usize) -> u32 =
-            unsafe { std::mem::transmute(start_address) };
-        let code = unsafe { start_fn(parameter) };
+        #[cfg(target_os = "linux")]
+        let code = unsafe { mead_host::linux::call_guest_worker(start_address, parameter) };
+        #[cfg(not(target_os = "linux"))]
+        let code = {
+            let start_fn: unsafe extern "win64" fn(usize) -> u32 =
+                unsafe { std::mem::transmute(start_address) };
+            unsafe { start_fn(parameter) }
+        };
 
-        THREAD_EXIT_CODES.lock().unwrap().insert(h_thread, code);
-        crate::sync::SetEvent(h_thread);
+        let mut exit_codes = THREAD_EXIT_CODES.lock().unwrap();
+        if let Some(exit_code) = exit_codes.get_mut(&h_thread) {
+            *exit_code = code;
+            crate::sync::SetEvent(h_thread);
+        }
     });
 
-    if spawn_res.is_err() {
-        rt::set_guest_last_error(8); // ERROR_NOT_ENOUGH_MEMORY
-        return 0;
-    }
-
-    let tid = tid_rx.recv().unwrap_or(101);
+    let started = if spawn_res.is_ok() { tid_rx.recv().unwrap_or(Err(8)) } else { Err(8) };
+    let tid = match started {
+        Ok(tid) => tid,
+        Err(error) => {
+            crate::storage::CloseHandle(h_thread);
+            rt::set_guest_last_error(error);
+            return 0;
+        }
+    };
     if !thread_id_out.is_null() {
         thread_id_out.write(tid);
     }
@@ -2706,7 +2779,16 @@ pub unsafe extern "win64" fn GetExitCodeThread(thread: usize, exit_code: *mut u3
     1
 }
 
-pub extern "win64" fn ExitThread(_exit_code: u32) {}
+pub extern "win64" fn ExitThread(_exit_code: u32) {
+    #[cfg(target_os = "linux")]
+    mead_host::linux::exit_guest_worker(_exit_code);
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn FreeLibraryAndExitThread(module: usize, exit_code: u32) {
+    FreeLibrary(module);
+    ExitThread(exit_code);
+}
 
 pub extern "win64" fn SwitchToThread() -> i32 {
     std::thread::yield_now();

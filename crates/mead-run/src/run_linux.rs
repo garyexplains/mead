@@ -167,6 +167,10 @@ pub fn run(image_path: &Path, guest_args: &[String]) -> i32 {
         }
     };
 
+    if let Some((index, template, zero_fill)) = &tls {
+        mead_winapi::kernel32::register_linux_tls_template(*index, template.clone(), *zero_fill);
+    }
+
     let entry_va = actual_base + image.optional.entry_rva as u64;
     let tls_callbacks = tls_callbacks(&image);
     rt::log(format_args!(

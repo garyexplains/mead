@@ -267,7 +267,11 @@ pub unsafe extern "win64" fn WriteFile(
 
 /// `CloseHandle` — close a guest file handle.
 pub extern "win64" fn CloseHandle(handle: usize) -> i32 {
-    if let Some(result) = crate::sync::close_native_sync_handle(handle) {
+    if let Some(result) = crate::sync::close_sync_handle(handle) {
+        #[cfg(not(windows))]
+        if result != 0 {
+            crate::kernel32::forget_thread_handle(handle);
+        }
         return result;
     }
     if handle < FILE_HANDLE_BASE {

@@ -412,6 +412,17 @@ unsafe fn read_text(text: *const u16, count: i32) -> Option<String> {
     Some(text.replace('\0', ""))
 }
 
+pub(super) fn apply_font(canvas: &Canvas<'_>, handle: usize) {
+    if let Some(Object::Font(font)) = GDI.lock().unwrap().objects.get(&handle) {
+        let family = if font.family.eq_ignore_ascii_case("Consolas") {
+            "monospace"
+        } else {
+            &font.family
+        };
+        canvas.set_font(family, font.height, font.bold, font.italic);
+    }
+}
+
 fn select_font(canvas: &Canvas<'_>, dc: &Dc, gdi: &Gdi) {
     if let Some(Object::Font(font)) = gdi.objects.get(&dc.font) {
         canvas.set_font(&font.family, font.height, font.bold, font.italic);

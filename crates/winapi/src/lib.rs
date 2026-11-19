@@ -214,6 +214,7 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "GlobalUnlock" => Some(fn_addr!(kernel32::GlobalUnlock)),
         "GlobalSize" => Some(fn_addr!(kernel32::GlobalSize)),
         "GlobalFree" => Some(fn_addr!(kernel32::GlobalFree)),
+        "lstrcpynW" => Some(fn_addr!(kernel32::lstrcpynW)),
         "lstrlenW" => Some(fn_addr!(kernel32::lstrlenW)),
         "lstrcpyW" => Some(fn_addr!(kernel32::lstrcpyW)),
         "QueryPerformanceFrequency" => Some(fn_addr!(kernel32::QueryPerformanceFrequency)),
@@ -267,6 +268,8 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "ReadProcessMemory" => Some(fn_addr!(kernel32::ReadProcessMemory)),
         "CreateThread" => Some(fn_addr!(kernel32::CreateThread)),
         "GetExitCodeThread" => Some(fn_addr!(kernel32::GetExitCodeThread)),
+        #[cfg(target_os = "linux")]
+        "FreeLibraryAndExitThread" => Some(fn_addr!(kernel32::FreeLibraryAndExitThread)),
         "ExitThread" => Some(fn_addr!(kernel32::ExitThread)),
         "SwitchToThread" => Some(fn_addr!(kernel32::SwitchToThread)),
         "SetThreadPriority" => Some(fn_addr!(kernel32::SetThreadPriority)),

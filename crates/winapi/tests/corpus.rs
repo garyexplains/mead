@@ -426,6 +426,29 @@ fn create_thread_executes_guest_worker_and_signals_handle() {
     assert_eq!(mead_winapi::storage::CloseHandle(h_thread), 1);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn crt_thread_exit_signals_the_handle_without_returning_to_the_guest() {
+    const EXIT_CODE: u32 = 0xf123_4567;
+
+    unsafe extern "win64" fn worker(_: usize) -> u32 {
+        mead_winapi::kernel32::FreeLibraryAndExitThread(0, EXIT_CODE);
+        0
+    }
+
+    let handle = unsafe {
+        mead_winapi::kernel32::CreateThread(
+            std::ptr::null(), 0, worker as *const () as usize, 0, 0, std::ptr::null_mut(),
+        )
+    };
+    assert_ne!(handle, 0);
+    assert_eq!(mead_winapi::sync::WaitForSingleObject(handle, 5000), 0);
+    let mut code = 0;
+    assert_eq!(unsafe { mead_winapi::kernel32::GetExitCodeThread(handle, &mut code) }, 1);
+    assert_eq!(code, EXIT_CODE);
+    assert_eq!(mead_winapi::storage::CloseHandle(handle), 1);
+}
+
 #[test]
 fn win32_dll_sample_and_plugin_bind_completely() {
     let dll_path = corpus_path("mead-plugin.dll");

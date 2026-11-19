@@ -137,6 +137,7 @@ pub struct GuestThreadEnvironment {
     peb: Box<[u8]>,
     _process_parameters: Box<[u8]>,
     tls_slots: Box<[usize]>,
+    tls_blocks: Vec<Box<[u8]>>,
 }
 
 impl GuestThreadEnvironment {
@@ -182,6 +183,7 @@ impl GuestThreadEnvironment {
             peb,
             _process_parameters: process_parameters,
             tls_slots,
+            tls_blocks: Vec::new(),
         }
     }
 
@@ -209,9 +211,9 @@ impl GuestThreadEnvironment {
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "TLS block overflow"))?;
         let mut block = vec![0u8; total].into_boxed_slice();
         block[..template.len()].copy_from_slice(template);
-        // Leak the block for the guest thread lifetime; all guest TLS pointers
-        // must remain stable after the loader hands them out.
-        let ptr = Box::leak(block).as_mut_ptr();
+        // Boxed storage stays fixed until this guest thread's environment drops.
+        let ptr = block.as_mut_ptr();
+        self.tls_blocks.push(block);
         self.tls_slots[index] = ptr as usize;
         write_usize(&mut self.teb, 0x58, self.tls_slots.as_mut_ptr() as usize);
         Ok(ptr)
@@ -606,4 +608,72 @@ fn align_up(value: usize, alignment: usize) -> io::Result<usize> {
 
 fn is_map_failed(ptr: *mut c_void) -> bool {
     ptr as isize == -1
+}
+
+// A Win32 thread may exit from inside its entry point, without returning
+// through the guest CRT. Keep the SysV worker's continuation outside that call.
+thread_local! {
+    static WORKER_STACK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+std::arch::global_asm!(
+    ".text",
+    ".globl mead_call_worker",
+    ".hidden mead_call_worker",
+    ".type mead_call_worker,@function",
+    "mead_call_worker:",
+    "push rbp",
+    "push rbx",
+    "push r12",
+    "push r13",
+    "push r14",
+    "push r15",
+    "mov [rdx], rsp",
+    "mov rcx, rsi",
+    "sub rsp, 40", // Win64 home space and call alignment.
+    "call rdi",
+    "add rsp, 40",
+    "jmp .Lmead_worker_return",
+    ".size mead_call_worker, .-mead_call_worker",
+    ".globl mead_exit_worker",
+    ".hidden mead_exit_worker",
+    ".type mead_exit_worker,@function",
+    "mead_exit_worker:",
+    "mov rsp, rdi",
+    "mov eax, esi",
+    ".Lmead_worker_return:",
+    "pop r15",
+    "pop r14",
+    "pop r13",
+    "pop r12",
+    "pop rbx",
+    "pop rbp",
+    "ret",
+    ".size mead_exit_worker, .-mead_exit_worker",
+);
+
+unsafe extern "C" {
+    fn mead_call_worker(start: usize, parameter: usize, stack: *mut usize) -> u32;
+    fn mead_exit_worker(stack: usize, code: u32) -> !;
+}
+
+/// Call a Win64 thread entry point, returning its explicit exit code or result.
+///
+/// The guest may terminate without unwinding. Callers must keep host cleanup
+/// outside the guest call.
+pub unsafe fn call_guest_worker(start: usize, parameter: usize) -> u32 {
+    WORKER_STACK.with(|stack| {
+        let code = unsafe { mead_call_worker(start, parameter, stack.as_ptr()) };
+        stack.set(0);
+        code
+    })
+}
+
+/// Exit the current managed worker. Returns false outside a worker entry.
+pub fn exit_guest_worker(code: u32) -> bool {
+    let stack = WORKER_STACK.with(|stack| stack.get());
+    if stack == 0 {
+        return false;
+    }
+    unsafe { mead_exit_worker(stack, code) }
 }

@@ -150,7 +150,9 @@ pub unsafe extern "win64" fn beginthreadex(
     )
 }
 
-pub extern "win64" fn endthreadex(_retval: u32) {}
+pub extern "win64" fn endthreadex(retval: u32) {
+    crate::kernel32::ExitThread(retval);
+}
 
 pub unsafe extern "win64" fn stdio_common_vswprintf_s(
     _options: u64,

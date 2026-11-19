@@ -84,6 +84,7 @@ struct Xlib {
         unsafe extern "C" fn(display: usize, name: *const u8, only_if_exists: i32) -> usize,
     XSetWMProtocols:
         unsafe extern "C" fn(display: usize, window: usize, atoms: *const usize, count: i32) -> i32,
+    XkbLookupKeySym: unsafe extern "C" fn(usize, u8, u32, *mut u32, *mut u64) -> i32,
     XLookupKeysym: unsafe extern "C" fn(key_event: *const u8, index: i32) -> u64,
 }
 
@@ -121,6 +122,7 @@ fn resolve() -> Option<Xlib> {
         XNextEvent: transmute_symbol(&library, "XNextEvent")?,
         XInternAtom: transmute_symbol(&library, "XInternAtom")?,
         XSetWMProtocols: transmute_symbol(&library, "XSetWMProtocols")?,
+        XkbLookupKeySym: transmute_symbol(&library, "XkbLookupKeySym")?,
         XLookupKeysym: transmute_symbol(&library, "XLookupKeysym")?,
     })
 }
@@ -353,7 +355,7 @@ pub enum HostEventKind {
     MouseDown,
     MouseUp,
     MouseMove,
-    KeyDown,
+    KeyDown { text: Option<char>, shift: bool, control: bool },
     KeyUp,
     Expose,
     Resize { width: u32, height: u32 },
@@ -372,6 +374,7 @@ pub struct HostEvent {
     pub x: i32,
     /// Client-relative pointer position (mouse events only).
     pub y: i32,
+    pub modifiers: u32,
 }
 
 /// X11 event types mead translates.
@@ -447,7 +450,23 @@ pub fn poll_events() -> Vec<HostEvent> {
                 X_KEY_PRESS | X_KEY_RELEASE => {
                     let keysym = (state.lib.XLookupKeysym)(event.as_ptr(), 0);
                     let kind = if event_type == X_KEY_PRESS {
-                        HostEventKind::KeyDown
+                        let modifiers = little_u32(&event, 80);
+                        let mut effective_modifiers = 0;
+                        let mut symbol = keysym;
+                        (state.lib.XkbLookupKeySym)(state.display, little_u32(&event, 84) as u8,
+                            modifiers, &mut effective_modifiers, &mut symbol);
+                        let text = if modifiers & (4 | 8) == 0 {
+                            match symbol {
+                                0xff0d | 0xff8d => Some('\r'),
+                                0xff09 => Some('\t'),
+                                0x20..=0x7e | 0xa0..=0xff => char::from_u32(symbol as u32),
+                                0x01000100..=0x0110ffff => char::from_u32(symbol as u32 & 0xffffff),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        HostEventKind::KeyDown { text, shift: modifiers & 1 != 0, control: modifiers & 4 != 0 }
                     } else {
                         HostEventKind::KeyUp
                     };
@@ -457,6 +476,7 @@ pub fn poll_events() -> Vec<HostEvent> {
                         param: keysym_to_virtual_key(keysym),
                         x: 0,
                         y: 0,
+                        modifiers: 0,
                     });
                 }
                 X_BUTTON_PRESS | X_BUTTON_RELEASE => {
@@ -471,6 +491,7 @@ pub fn poll_events() -> Vec<HostEvent> {
                         param: little_u32(&event, OFFSET_STATE_BUTTON),
                         x: little_i32(&event, OFFSET_X),
                         y: little_i32(&event, OFFSET_Y),
+                        modifiers: little_u32(&event, 80),
                     });
                 }
                 X_MOTION_NOTIFY => events.push(HostEvent {
@@ -479,6 +500,7 @@ pub fn poll_events() -> Vec<HostEvent> {
                     param: 0,
                     x: little_i32(&event, OFFSET_X),
                     y: little_i32(&event, OFFSET_Y),
+                        modifiers: little_u32(&event, 80),
                 }),
                 X_EXPOSE | X_CONFIGURE_NOTIFY => {
                     let (xid, kind) = if event_type == X_EXPOSE {
@@ -489,7 +511,7 @@ pub fn poll_events() -> Vec<HostEvent> {
                             height: little_u32(&event, 60),
                         })
                     };
-                    events.push(HostEvent { kind, xid, param: 0, x: 0, y: 0 });
+                    events.push(HostEvent { kind, xid, param: 0, x: 0, y: 0, modifiers: 0 });
                 }
                 X_CLIENT_MESSAGE => {
                     let message_type = little_usize(&event, 40);
@@ -506,6 +528,7 @@ pub fn poll_events() -> Vec<HostEvent> {
                             param: 0,
                             x: 0,
                             y: 0,
+                        modifiers: 0,
                         });
                     }
                 }
