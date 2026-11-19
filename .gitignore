@@ -1,5 +1,8 @@
 /target
 /testapps/*.exe
+/testapps/*.dll
+/testapps/*.lib
+/testapps/*.exp
 *.obj
 *.pdb
 /0

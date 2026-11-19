@@ -2,14 +2,18 @@
 
 Short-term, actionable. Long-term direction lives in [PLAN.md](PLAN.md).
 
-Current verified state: **44 tests green (Windows), clippy-clean,
-format-clean**. `calc.exe` runs to completion. DiskPart binds 119/119 and
-prints its banner on Windows. **softoxide-calculator (egui/winit, 313 imports)
-renders and accepts a basic mouse click on Windows**. **notepad.exe (50 DLLs,
-315 static + 25 delay-load imports) runs and opens files on Windows** (`mead
-run testapps\notepad.exe WIN32-SAMPLE.md`). Linux still completes startup to a
-visible X11 window for softoxide-calculator; the remaining renderer decision
-is specific to Linux.
+Current verified state: **51 tests green (Windows), clippy-clean,
+format-clean**. `calc.exe` runs to completion. **DiskPart binds 119/119, prints
+its banner, and initializes its diskless VDS COM service (`CLSID_VdsLoader` /
+`IVdsServiceLoader` / `IVdsService` / `IEnumVdsObject`)**. **softoxide-calculator
+(egui/winit, 313 imports) renders and accepts a basic mouse click on Windows**.
+**notepad.exe (50 DLLs, 315 static + 25 delay-load imports) runs and opens
+files on Windows** (`mead run testapps\notepad.exe WIN32-SAMPLE.md`). **cmd.exe
+(43 DLLs, 286 static + 19 delay-load imports) runs `/c dir`, `/c echo`, and
+spawns child processes via recursive `CreateProcessW` on Windows**. **Win32
+Sample Rungs 1–10 (`win32-sample` through `win32-dll-sample` + `mead-plugin.dll`)**
+are implemented. Linux still completes startup to a visible X11 window for
+softoxide-calculator; the remaining renderer decision is specific to Linux.
 
 ---
 
@@ -34,11 +38,9 @@ is specific to Linux.
 - [x] Check DiskPart's first console handles: `GetStdHandle(STD_OUTPUT)`
   returns the mead stdout token, `GetFileType` returns `FILE_TYPE_CHAR`, and
   `GetConsoleMode` succeeds. These are not the version-check failure.
-- [ ] **Implement the VDS COM service surface** (`CLSID_VdsLoader` /
-  `IVdsServiceLoader`) or a deliberate diskless stub. DiskPart now visibly
-  reports “error starting the COM services” because `CoCreateInstance`
-  returns `E_NOINTERFACE`; determine the smallest fake VDS behavior that lets
-  it reach its command loop and report that there are no disks.
+- [x] **Implement the VDS COM service surface** (`CLSID_VdsLoader` /
+  `IVdsServiceLoader`) with a diskless `IVdsService` and `IEnumVdsObject`
+  (`Next` returning `S_FALSE`). Pinned by `diskpart_vds_com_loader_round_trip`.
 - [ ] Trace why the current run remains active after the COM error and verify
   that redirected `exit` input is consumed once the command loop is reached.
 - [ ] Pin captured console output (banner and the diskless/COM status) in a
@@ -46,13 +48,12 @@ is specific to Linux.
 
 ## Soon — console + correctness hardening
 
-- [ ] **Console fidelity:** proper line-input echo semantics (Windows console
-  echoes typed characters), `SetConsoleTextAttribute`/cursor-position mapped
-  to ANSI escapes (Linux-ready), `GetConsoleScreenBufferInfo` returning an
-  80×25 model instead of zeros.
-- [ ] **Delay-load resolution** in `mead-loader`: pre-resolve `.didat`
-  chains like static imports (pINT enumeration, both `grAttrs` modes).
-  Needed by notepad and cmd; cheap now.
+- [x] **Console fidelity:** `GetConsoleScreenBufferInfo` returning an 80×25
+  screen-buffer model (`dwSize = 80×300`, `srWindow = 0,0..79,24`),
+  `SetConsoleMode`, `ReadConsoleW`, `SetConsoleTextAttribute`, and
+  `SetConsoleCursorPosition`.
+- [x] **Delay-load resolution** in `mead-winapi::bind_delay_imports`: pre-bind
+  `.didat` `pIAT` chains at load time (both named symbols and ordinals).
 - [ ] **Rust `static` mojibake cleanup:** fix the comment lines corrupted by
   the PowerShell round-trip (`â€"` artifacts) in `winapi/src/*.rs`.
 - [ ] Extend the printf subset only as DiskPart's later command paths require

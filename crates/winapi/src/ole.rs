@@ -40,16 +40,262 @@ pub extern "win64" fn CoInitializeSecurity(
     0
 }
 
-/// No COM classes implemented; the guest should degrade gracefully.
+unsafe extern "win64" fn com_query_interface(
+    this: usize,
+    riid: *const u8,
+    ppv: *mut usize,
+) -> i32 {
+    let iid = format_guid_raw(riid);
+    rt::log(format_args!(
+        "VDS!QueryInterface(this=0x{this:X}, IID={iid}) -> S_OK"
+    ));
+    if ppv.is_null() {
+        return 0x8000_4003u32 as i32; // E_POINTER
+    }
+    ppv.write(this);
+    0 // S_OK
+}
+
+extern "win64" fn com_add_ref(_this: usize) -> u32 {
+    2
+}
+
+extern "win64" fn com_release(_this: usize) -> u32 {
+    1
+}
+
+unsafe extern "win64" fn vds_enum_next(
+    _this: usize,
+    _celt: u32,
+    pp_object_array: *mut usize,
+    pc_fetched: *mut u32,
+) -> i32 {
+    if !pp_object_array.is_null() {
+        pp_object_array.write(0);
+    }
+    if !pc_fetched.is_null() {
+        pc_fetched.write(0);
+    }
+    1 // S_FALSE (0 objects returned: diskless runtime)
+}
+
+extern "win64" fn vds_enum_skip(_this: usize, _celt: u32) -> i32 {
+    1 // S_FALSE
+}
+
+extern "win64" fn vds_enum_reset(_this: usize) -> i32 {
+    0 // S_OK
+}
+
+unsafe extern "win64" fn vds_enum_clone(this: usize, pp_enum: *mut usize) -> i32 {
+    if !pp_enum.is_null() {
+        pp_enum.write(this);
+    }
+    0 // S_OK
+}
+
+fn vds_empty_enum_object() -> usize {
+    static ENUM_OBJ: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *ENUM_OBJ.get_or_init(|| {
+        let vtbl = rt::arena().alloc_usize_array(8);
+        unsafe {
+            vtbl.add(0).write(com_query_interface as *const () as usize);
+            vtbl.add(1).write(com_add_ref as *const () as usize);
+            vtbl.add(2).write(com_release as *const () as usize);
+            vtbl.add(3).write(vds_enum_next as *const () as usize);
+            vtbl.add(4).write(vds_enum_skip as *const () as usize);
+            vtbl.add(5).write(vds_enum_reset as *const () as usize);
+            vtbl.add(6).write(vds_enum_clone as *const () as usize);
+        }
+        rt::arena().alloc_usize(vtbl as usize) as usize
+    })
+}
+
+extern "win64" fn vds_service_ok(_this: usize) -> i32 {
+    0 // S_OK
+}
+
+unsafe extern "win64" fn vds_service_get_properties(_this: usize, props: *mut u8) -> i32 {
+    if !props.is_null() {
+        // VDS_SERVICE_PROP (16 bytes on x64): LPWSTR pwszVersion, ULONG ulFlags
+        let ver: Vec<u16> = "10.0.26100.1".encode_utf16().collect();
+        let ver_ptr = rt::arena().alloc_utf16(&ver) as usize;
+        props.cast::<usize>().write_unaligned(ver_ptr);
+        props.add(8).cast::<u32>().write_unaligned(0);
+    }
+    0 // S_OK
+}
+
+unsafe extern "win64" fn vds_service_query_providers(
+    _this: usize,
+    masks: u32,
+    pp_enum: *mut usize,
+) -> i32 {
+    rt::log(format_args!(
+        "IVdsService::QueryProviders(masks=0x{masks:X}) -> empty enumerator"
+    ));
+    if !pp_enum.is_null() {
+        pp_enum.write(vds_empty_enum_object());
+    }
+    0 // S_OK
+}
+
+unsafe extern "win64" fn vds_service_query_disks(_this: usize, pp_enum: *mut usize) -> i32 {
+    if !pp_enum.is_null() {
+        pp_enum.write(vds_empty_enum_object());
+    }
+    0 // S_OK
+}
+
+unsafe extern "win64" fn vds_service_get_object(
+    _this: usize,
+    _obj_id: *const u8,
+    _obj_type: u32,
+    pp_unk: *mut usize,
+) -> i32 {
+    if !pp_unk.is_null() {
+        pp_unk.write(0);
+    }
+    0x8004_2405u32 as i32 // VDS_E_OBJECT_NOT_FOUND
+}
+
+unsafe extern "win64" fn vds_service_query_drive_letters(
+    _this: usize,
+    _first: u16,
+    count: u32,
+    arr: *mut u8,
+) -> i32 {
+    if !arr.is_null() && count > 0 {
+        // VDS_DRIVE_LETTER_PROP is 24 bytes on x64
+        std::ptr::write_bytes(arr, 0, (count as usize) * 24);
+    }
+    0 // S_OK
+}
+
+unsafe extern "win64" fn vds_service_query_fs_types(
+    _this: usize,
+    pp_props: *mut usize,
+    p_count: *mut i32,
+) -> i32 {
+    if !pp_props.is_null() {
+        pp_props.write(0);
+    }
+    if !p_count.is_null() {
+        p_count.write(0);
+    }
+    0 // S_OK
+}
+
+unsafe extern "win64" fn vds_service_advise(
+    _this: usize,
+    _sink: usize,
+    cookie: *mut u32,
+) -> i32 {
+    if !cookie.is_null() {
+        cookie.write(1);
+    }
+    0 // S_OK
+}
+
+extern "win64" fn vds_service_u32_ok(_this: usize, _arg: u32) -> i32 {
+    0 // S_OK
+}
+
+fn vds_service_object() -> usize {
+    static SERVICE_OBJ: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *SERVICE_OBJ.get_or_init(|| {
+        let vtbl = rt::arena().alloc_usize_array(32);
+        unsafe {
+            vtbl.add(0).write(com_query_interface as *const () as usize);
+            vtbl.add(1).write(com_add_ref as *const () as usize);
+            vtbl.add(2).write(com_release as *const () as usize);
+            vtbl.add(3).write(vds_service_ok as *const () as usize); // IsServiceReady
+            vtbl.add(4).write(vds_service_ok as *const () as usize); // WaitForServiceReady
+            vtbl.add(5)
+                .write(vds_service_get_properties as *const () as usize); // GetProperties
+            vtbl.add(6)
+                .write(vds_service_query_providers as *const () as usize); // QueryProviders
+            vtbl.add(7)
+                .write(vds_service_query_disks as *const () as usize); // QueryMaskedDisks
+            vtbl.add(8)
+                .write(vds_service_query_disks as *const () as usize); // QueryUnallocatedDisks
+            vtbl.add(9)
+                .write(vds_service_get_object as *const () as usize); // GetObject
+            vtbl.add(10)
+                .write(vds_service_query_drive_letters as *const () as usize); // QueryDriveLetters
+            vtbl.add(11)
+                .write(vds_service_query_fs_types as *const () as usize); // QueryFileSystemTypes
+            vtbl.add(12).write(vds_service_ok as *const () as usize); // Reenumerate
+            vtbl.add(13).write(vds_service_ok as *const () as usize); // Refresh
+            vtbl.add(14).write(vds_service_ok as *const () as usize); // CleanupObsoleteMountPoints
+            vtbl.add(15).write(vds_service_advise as *const () as usize); // Advise
+            vtbl.add(16).write(vds_service_u32_ok as *const () as usize); // Unadvise
+            vtbl.add(17).write(vds_service_ok as *const () as usize); // Reboot
+            vtbl.add(18).write(vds_service_u32_ok as *const () as usize); // SetFlags
+            vtbl.add(19).write(vds_service_u32_ok as *const () as usize); // ClearFlags
+            for slot in 20..32 {
+                vtbl.add(slot).write(vds_service_ok as *const () as usize);
+            }
+        }
+        rt::arena().alloc_usize(vtbl as usize) as usize
+    })
+}
+
+unsafe extern "win64" fn vds_loader_load_service(
+    _this: usize,
+    machine_name: *const u16,
+    pp_service: *mut usize,
+) -> i32 {
+    let machine = rt::wide_to_string(machine_name).unwrap_or_default();
+    rt::log(format_args!(
+        "IVdsServiceLoader::LoadService(machine={machine:?}) -> S_OK (diskless IVdsService)"
+    ));
+    if pp_service.is_null() {
+        return 0x8000_4003u32 as i32; // E_POINTER
+    }
+    pp_service.write(vds_service_object());
+    0 // S_OK
+}
+
+fn vds_loader_object() -> usize {
+    static LOADER_OBJ: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LOADER_OBJ.get_or_init(|| {
+        let vtbl = rt::arena().alloc_usize_array(8);
+        unsafe {
+            vtbl.add(0).write(com_query_interface as *const () as usize);
+            vtbl.add(1).write(com_add_ref as *const () as usize);
+            vtbl.add(2).write(com_release as *const () as usize);
+            vtbl.add(3)
+                .write(vds_loader_load_service as *const () as usize);
+            for slot in 4..8 {
+                vtbl.add(slot).write(vds_service_ok as *const () as usize);
+            }
+        }
+        rt::arena().alloc_usize(vtbl as usize) as usize
+    })
+}
+
+/// `CoCreateInstance` — return our diskless `IVdsServiceLoader` COM object
+/// for `CLSID_VdsLoader` (`61ED389C-65D5-2847-AEEE-C80952F0ECDE` in raw bytes),
+/// or `E_NOINTERFACE` for unimplemented COM classes.
 pub unsafe extern "win64" fn CoCreateInstance(
     _clsid: *const u8,
     _outer: *const u8,
     _context: u32,
     _iid: *const u8,
-    _out: *mut u8,
+    out: *mut u8,
 ) -> i32 {
     let clsid = unsafe { format_guid_raw(_clsid) };
     let iid = unsafe { format_guid_raw(_iid) };
+    // CLSID_VdsLoader {9C38ED61-D565-4728-AEEE-C80952F0ECDE} in little-endian memory order:
+    if clsid == "61ED389C65D52847AEEEC80952F0ECDE" && !out.is_null() {
+        let obj = vds_loader_object();
+        out.cast::<usize>().write_unaligned(obj);
+        rt::log(format_args!(
+            "CoCreateInstance(CLSID_VdsLoader, context=0x{_context:X}, IID={iid}) -> S_OK (0x{obj:X})"
+        ));
+        return 0; // S_OK
+    }
     rt::log(format_args!(
         "CoCreateInstance(CLSID={clsid}, context=0x{_context:X}, IID={iid}) -> E_NOINTERFACE"
     ));
@@ -266,6 +512,12 @@ pub unsafe extern "win64" fn RoGetActivationFactory(
 pub extern "win64" fn SetRestrictedErrorInfo(_err: usize) -> i32 {
     0
 }
+
+pub extern "win64" fn RoInitialize(_multithreaded: u32) -> i32 {
+    0 // S_OK
+}
+
+pub extern "win64" fn RoUninitialize() {}
 
 pub unsafe extern "win64" fn RoGetMatchingRestrictedErrorInfo(
     _hr: i32,

@@ -67,9 +67,23 @@ Notice the split in Section 1:
 
 ## 4. Recommended Next Ladder Rungs for Win32 Apps
 
-1. **Rung 1 — Standard "Textbook Win32" App (`GetMessageW` + `PostQuitMessage` + `UpdateWindow` + default MSVC CRT):**
-   - Implement `GetMessageW`, `PostQuitMessage`, `UpdateWindow`, and the remaining default MSVC CRT startup imports (`GetCommandLineW`, `GetCommandLineA`, `IsProcessorFeaturePresent`, `InitializeCriticalSectionAndSpinCount`, `DeleteCriticalSection`, `EnterCriticalSection`, `LeaveCriticalSection`) so any standard C/C++ Win32 program compiled with default `cl.exe main.cpp user32.lib` runs without `/NODEFAULTLIB`.
-2. **Rung 2 — `WM_PAINT` + GDI Text & Shapes (`BeginPaint`, `EndPaint`, `FillRect`, `TextOutW`, `DrawTextW`, `GetStockObject`):**
-   - Let the sample window draw its click history and instructions directly onto its client area canvas.
-3. **Rung 3 — Built-in System Controls (`BUTTON`, `STATIC`, `EDIT`) + `WM_COMMAND`:**
-   - Pre-register built-in classes (`BUTTON`, `STATIC`, `EDIT`) in `user32::find_class` so a Win32 calculator or form with child buttons (`0`–`9`, `+`, `-`, `=`, `C`) and a static/edit display works under `mead`.
+1. **Rung 1 — Standard "Textbook Win32" App (`testapps\win32-sample.exe`, 89 imports):**
+   - `GetMessageW`, `PostQuitMessage`, `UpdateWindow`, and default MSVC CRT startup without `/NODEFAULTLIB`.
+2. **Rung 2 — `WM_PAINT` + GDI Text & Shapes (`testapps\win32-paint-sample.exe`, 104 imports):**
+   - `BeginPaint`, `EndPaint`, `FillRect`, `TextOutW`, `DrawTextW`, `GetStockObject`, `CreateSolidBrush`, `CreatePen`, `Rectangle`, `Ellipse`.
+3. **Rung 3 — Built-in System Controls (`testapps\win32-controls-sample.exe`, 92 imports):**
+   - `BUTTON`, `STATIC`, `EDIT` child controls, `WM_COMMAND`, `GetWindowTextW`, `SetWindowTextW`, `SendMessageW`.
+4. **Rung 4 — Menus, Timers, Keyboard & Clipboard (`testapps\win32-menu-sample.exe`, 108 imports):**
+   - `CreateMenu`, `CreatePopupMenu`, `AppendMenuW`, `SetMenu`, `SetTimer`, `KillTimer`, `OpenClipboard`, `SetClipboardData`, `GetClipboardData`.
+5. **Rung 5 — `.rc` Resource Script: `RT_MENU`, `RT_DIALOG`, `RT_STRING`, `RT_ACCELERATOR` (`testapps\win32-resource-sample.exe`, 104 imports):**
+   - `LoadMenuW`, `LoadStringW`, `LoadAcceleratorsW`, `TranslateAcceleratorW`, `DialogBoxParamW`, `EndDialog`, `SetDlgItemTextW`, `GetDlgItemTextW`.
+6. **Rung 6 — Common Controls (`COMCTL32`) & Common Dialogs (`COMDLG32`) (`testapps\win32-comctl-sample.exe`, 104 imports):**
+   - `InitCommonControlsEx`, `msctls_statusbar32`, `msctls_progress32`, `GetOpenFileNameW`, `GetSaveFileNameW`, `CommDlgExtendedError`.
+7. **Rung 7 — Registry Persistence (`ADVAPI32`), Font Metrics, Offscreen `BitBlt`, & Delay-Load (`testapps\win32-registry-sample.exe`, 120 static + 1 delay import):**
+   - `RegCreateKeyExW`, `RegSetValueExW`, `RegOpenKeyExW`, `RegQueryValueExW`, `RegGetValueW`, `RegDeleteValueW`, `CreateFontIndirectW`, `GetTextMetricsW`, `GetTextExtentPoint32W`, `CreateCompatibleDC`, `CreateCompatibleBitmap`, `BitBlt`, `.didat` delay-load binding.
+8. **Rung 8 — Directory Explorer (`FindFirstFileW`/`FindNextFileW`) & Recursive Child Process Spawning (`CreateProcessW`) (`testapps\win32-process-sample.exe`):**
+   - Enumerates the current working directory into a `LISTBOX` via `FindFirstFileW`/`FindNextFileW`/`FindClose`, queries volume metadata via `GetVolumeInformationW`, round-trips guest environment variables via `SetEnvironmentVariableW`/`GetEnvironmentVariableW`, and spawns recursive child guest processes under `mead` via `CreateProcessW` + `WaitForSingleObject` + `GetExitCodeProcess`.
+9. **Rung 9 — Real Guest Multi-Threading (`CreateThread`, `_beginthreadex`, `GetExitCodeThread`, `WaitForMultipleObjects`, `PostMessageW`) (`testapps\win32-thread-sample.exe`):**
+   - Spawns real host OS worker threads that inherit the guest's static TLS layout, execute guest Win64 `LPTHREAD_START_ROUTINE` / `_beginthreadex` procedures concurrently, synchronize via `CRITICAL_SECTION` and `CreateEventW`/`SetEvent`, post `WM_APP` progress notifications to the main GUI window, signal their waitable thread handles on exit for `WaitForSingleObject` / `WaitForMultipleObjects`, and report their exit codes via `GetExitCodeThread`.
+10. **Rung 10 — Guest User `.dll` Loader (`IMAGE_DIRECTORY_ENTRY_EXPORT` in `mead-pe` + Recursive `LoadLibraryW` / `GetProcAddress` / `FreeLibrary` / `DllMain`) (`testapps\win32-dll-sample.exe` + `testapps\mead-plugin.dll`):**
+    - Parses PE Export Directories (`IMAGE_EXPORT_DIRECTORY`: named exports, ordinal-only exports, and forwarder strings) in `mead-pe`, maps and relocates companion guest `.dll` files into executable memory on `LoadLibraryW` (or static import resolution), binds the guest `.dll`'s own IAT, registers its `.pdata`, invokes `DllMain(DLL_PROCESS_ATTACH)` and `DllMain(DLL_PROCESS_DETACH)`, and resolves both named and ordinal (`MAKEINTRESOURCEA(7)`) guest exports in `GetProcAddress`.

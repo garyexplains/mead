@@ -47,6 +47,10 @@ unsafe fn current_teb_tls_vector() -> *mut *mut usize {
     }
 }
 
+#[cfg(windows)]
+static PROCESS_GUEST_STATIC_TLS: std::sync::Mutex<Option<GuestStaticTlsContext>> =
+    std::sync::Mutex::new(None);
+
 /// Register this thread's manually-mapped PE TLS block so it can be restored
 /// after the host loader grows/replaces the static TLS vector.
 #[cfg(windows)]
@@ -57,20 +61,35 @@ pub unsafe fn register_guest_static_tls(
     vector: *mut usize,
     layout: GuestTlsLayoutCallback,
 ) {
+    let ctx = GuestStaticTlsContext {
+        index,
+        index_address: index_address as usize,
+        block: block as usize,
+        vector: vector as usize,
+        layout,
+    };
+    *PROCESS_GUEST_STATIC_TLS.lock().unwrap() = Some(ctx);
     GUEST_STATIC_TLS.with(|context| {
-        *context.borrow_mut() = Some(GuestStaticTlsContext {
-            index,
-            index_address: index_address as usize,
-            block: block as usize,
-            vector: vector as usize,
-            layout,
-        });
+        *context.borrow_mut() = Some(ctx);
     });
+}
+
+#[cfg(windows)]
+fn install_guest_static_tls_on_worker_thread() {
+    let Some(mut ctx) = *PROCESS_GUEST_STATIC_TLS.lock().unwrap() else {
+        return;
+    };
+    ctx.vector = 0;
+    GUEST_STATIC_TLS.with(|context| {
+        *context.borrow_mut() = Some(ctx);
+    });
+    refresh_guest_static_tls();
 }
 
 /// Forget the current thread's guest TLS context after guest entry returns.
 #[cfg(windows)]
 pub fn clear_guest_static_tls() {
+    *PROCESS_GUEST_STATIC_TLS.lock().unwrap() = None;
     GUEST_STATIC_TLS.with(|context| *context.borrow_mut() = None);
 }
 
@@ -183,6 +202,10 @@ unsafe extern "system" {
     fn host_local_size(mem: usize) -> usize;
     #[link_name = "LocalFree"]
     fn host_local_free(mem: usize) -> usize;
+    #[link_name = "VirtualAlloc"]
+    fn host_virtual_alloc(base: usize, size: usize, alloc_type: u32, protect: u32) -> usize;
+    #[link_name = "RtlAddFunctionTable"]
+    fn host_rtl_add_function_table(table: *mut u8, entry_count: u32, base_address: u64) -> i32;
 }
 
 #[cfg(windows)]
@@ -392,33 +415,89 @@ pub unsafe extern "win64" fn FormatMessageW(
     args: usize,
 ) -> u32 {
     const FORMAT_MESSAGE_ALLOCATE_BUFFER: u32 = 0x0000_0100;
+    const FORMAT_MESSAGE_IGNORE_INSERTS: u32 = 0x0000_0200;
     const FORMAT_MESSAGE_FROM_STRING: u32 = 0x0000_0400;
+    const FORMAT_MESSAGE_ARGUMENT_ARRAY: u32 = 0x0000_2000;
 
-    let text = if (flags & FORMAT_MESSAGE_FROM_STRING != 0) && !source.is_null() {
-        let pattern = rt::wide_to_string(source as *const u16).unwrap_or_default();
+    let pattern = if (flags & FORMAT_MESSAGE_FROM_STRING != 0) && !source.is_null() {
+        rt::wide_to_string(source as *const u16).unwrap_or_default()
+    } else if let Some(msg) = crate::resources::lookup_message_table(message_id) {
+        msg
+    } else {
+        format!("Mead runtime: error {message_id}")
+    };
+
+    let text = if (flags & FORMAT_MESSAGE_IGNORE_INSERTS != 0) || args == 0 {
+        pattern
+    } else {
+        let arg_array: *const usize = if flags & FORMAT_MESSAGE_ARGUMENT_ARRAY != 0 {
+            args as *const usize
+        } else {
+            // Without FORMAT_MESSAGE_ARGUMENT_ARRAY, `Arguments` is `va_list*`.
+            let candidate = (args as *const usize).read_unaligned();
+            if candidate > 0x1_0000 {
+                candidate as *const usize
+            } else {
+                args as *const usize
+            }
+        };
         let mut rendered = String::new();
         let mut chars = pattern.chars().peekable();
         while let Some(c) = chars.next() {
             if c == '%' {
-                if let Some(&digit @ '1'..='9') = chars.peek() {
-                    chars.next();
-                    let idx = (digit as usize) - ('1' as usize);
-                    if args != 0 {
-                        let ptr = (args as *const usize).add(idx).read_unaligned();
-                        if ptr > 0x1_0000 {
-                            if let Some(arg_str) = rt::wide_to_string(ptr as *const u16) {
-                                rendered.push_str(&arg_str);
+                match chars.peek().copied() {
+                    Some('%') => {
+                        chars.next();
+                        rendered.push('%');
+                        continue;
+                    }
+                    Some('0') => {
+                        chars.next();
+                        break;
+                    }
+                    Some('n') => {
+                        chars.next();
+                        rendered.push_str("\r\n");
+                        continue;
+                    }
+                    Some('r') => {
+                        chars.next();
+                        rendered.push('\r');
+                        continue;
+                    }
+                    Some('t') => {
+                        chars.next();
+                        rendered.push('\t');
+                        continue;
+                    }
+                    Some(digit @ '1'..='9') => {
+                        chars.next();
+                        let idx = (digit as usize) - ('1' as usize);
+                        // Optional `!format!` suffix after `%1`, e.g. `%1!s!`
+                        if chars.peek() == Some(&'!') {
+                            chars.next();
+                            for ch in chars.by_ref() {
+                                if ch == '!' {
+                                    break;
+                                }
                             }
                         }
+                        if !arg_array.is_null() {
+                            let ptr = arg_array.add(idx).read_unaligned();
+                            if ptr > 0x1_0000 {
+                                if let Some(arg_str) = rt::wide_to_string(ptr as *const u16) {
+                                    rendered.push_str(&arg_str);
+                                }
+                            }
+                        }
+                        continue;
                     }
-                    continue;
+                    _ => {}
                 }
             }
             rendered.push(c);
         }
         rendered
-    } else {
-        format!("Mead runtime: error {message_id}")
     };
 
     let units: Vec<u16> = text.encode_utf16().collect();
@@ -557,6 +636,220 @@ fn host_backend_module(name: &str) -> bool {
     )
 }
 
+struct GuestDllModule {
+    name: String,
+    path: std::path::PathBuf,
+    base: usize,
+    size: usize,
+    entry_rva: u32,
+    exports: Option<mead_pe::ExportDirectory>,
+    ref_count: usize,
+}
+
+static GUEST_DLL_MODULES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<usize, GuestDllModule>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn normalize_dll_stem(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    let file = lower.rsplit(['\\', '/']).next().unwrap_or(&lower);
+    file.strip_suffix(".dll").unwrap_or(file).to_string()
+}
+
+pub fn find_loaded_guest_dll(name: &str) -> Option<usize> {
+    let target_stem = normalize_dll_stem(name);
+    if target_stem.is_empty() {
+        return None;
+    }
+    let modules = GUEST_DLL_MODULES.lock().unwrap();
+    modules.values().find_map(|m| {
+        (normalize_dll_stem(&m.name) == target_stem).then_some(m.base)
+    })
+}
+
+pub fn find_guest_dll_by_address(address: usize) -> Option<usize> {
+    let modules = GUEST_DLL_MODULES.lock().unwrap();
+    modules.values().find_map(|m| {
+        (address >= m.base && address < m.base.saturating_add(m.size)).then_some(m.base)
+    })
+}
+
+pub fn get_guest_dll_path(module: usize) -> Option<String> {
+    let modules = GUEST_DLL_MODULES.lock().unwrap();
+    modules
+        .get(&module)
+        .map(|m| m.path.to_string_lossy().into_owned())
+}
+
+fn resolve_guest_dll_path(name: &str) -> Option<std::path::PathBuf> {
+    let clean = name.trim().replace('/', "\\");
+    if clean.is_empty() {
+        return None;
+    }
+    let with_ext = if clean.to_ascii_lowercase().ends_with(".dll") {
+        clean.clone()
+    } else {
+        format!("{clean}.dll")
+    };
+    let file_only = std::path::Path::new(&with_ext)
+        .file_name()
+        .map(std::path::PathBuf::from)?;
+
+    let mut candidates = vec![
+        std::path::PathBuf::from(&clean),
+        std::path::PathBuf::from(&with_ext),
+    ];
+    if let Some(first_arg) = rt::guest_args().first() {
+        if let Some(parent) = std::path::Path::new(first_arg).parent() {
+            if !parent.as_os_str().is_empty() {
+                candidates.push(parent.join(&file_only));
+            }
+        }
+    }
+    candidates.push(std::path::PathBuf::from("testapps").join(&file_only));
+
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+pub fn load_or_find_guest_dll(name: &str) -> Option<usize> {
+    if let Some(existing_base) = find_loaded_guest_dll(name) {
+        if let Some(m) = GUEST_DLL_MODULES.lock().unwrap().get_mut(&existing_base) {
+            m.ref_count += 1;
+        }
+        return Some(existing_base);
+    }
+
+    let path = resolve_guest_dll_path(name)?;
+    let bytes = std::fs::read(&path).ok()?;
+    let img = mead_pe::Image::parse(&bytes).ok()?;
+    let size = img.optional.size_of_image as usize;
+    if size == 0 {
+        return None;
+    }
+
+    #[cfg(windows)]
+    let actual_base = {
+        let ptr = unsafe { host_virtual_alloc(0, size, 0x3000, 0x40) };
+        if ptr == 0 {
+            return None;
+        }
+        ptr
+    };
+    #[cfg(not(windows))]
+    let actual_base = rt::arena().alloc_tracked(size, 0x1_0000) as usize;
+
+    let mapped = mead_loader::MappedImage::rebased(&img, actual_base as u64).ok()?;
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            mapped.bytes().as_ptr(),
+            actual_base as *mut u8,
+            mapped.size(),
+        );
+    }
+
+    // Store module metadata before binding/DllMain so recursive lookups succeed.
+    let exports = img.exports().cloned();
+    let entry_rva = img.optional.entry_rva;
+    let file_label = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| name.to_string());
+    GUEST_DLL_MODULES.lock().unwrap().insert(
+        actual_base,
+        GuestDllModule {
+            name: file_label.clone(),
+            path: path.clone(),
+            base: actual_base,
+            size,
+            entry_rva,
+            exports,
+            ref_count: 1,
+        },
+    );
+
+    let status = crate::bind_image(&img, |rva, value| unsafe {
+        ((actual_base + rva as usize) as *mut u64).write(value);
+    });
+    let delay_status = crate::bind_delay_imports(&img, |rva, value| unsafe {
+        ((actual_base + rva as usize) as *mut u64).write(value);
+    });
+
+    #[cfg(windows)]
+    unsafe {
+        if let Some(entry) = img.data_directories.get(mead_pe::Directory::Exception) {
+            let count = entry.size / 12;
+            let table = (actual_base + entry.rva as usize) as *mut u8;
+            let _ = host_rtl_add_function_table(table, count, actual_base as u64);
+        }
+    }
+
+    rt::log(format_args!(
+        "mapped guest DLL {} at 0x{actual_base:X} (size 0x{size:X}, bound {} static + {} delay imports, {} missed)",
+        path.display(),
+        status.bound,
+        delay_status.bound,
+        status.missed.len()
+    ));
+
+    if entry_rva != 0 {
+        let dll_main: unsafe extern "win64" fn(usize, u32, usize) -> i32 =
+            unsafe { std::mem::transmute(actual_base + entry_rva as usize) };
+        let ok = unsafe { dll_main(actual_base, 1 /* DLL_PROCESS_ATTACH */, 0) };
+        rt::log(format_args!(
+            "guest DLL {file_label} DllMain(DLL_PROCESS_ATTACH) -> {ok}"
+        ));
+        if ok == 0 {
+            GUEST_DLL_MODULES.lock().unwrap().remove(&actual_base);
+            return None;
+        }
+    }
+
+    Some(actual_base)
+}
+
+fn resolve_export_target(base: usize, target: &mead_pe::ExportTarget) -> Option<usize> {
+    match target {
+        mead_pe::ExportTarget::Rva(rva) => Some(base + (*rva as usize)),
+        mead_pe::ExportTarget::Forwarder(fwd) => {
+            let (dll_part, sym_part) = fwd.split_once('.')?;
+            if let Some(addr) = crate::resolve_function(sym_part) {
+                return Some(addr);
+            }
+            let target_mod = load_or_find_guest_dll(dll_part)?;
+            if let Some(ord_str) = sym_part.strip_prefix('#') {
+                let ord = ord_str.parse::<u32>().ok()?;
+                resolve_guest_dll_export_by_ordinal(target_mod, ord)
+            } else {
+                resolve_guest_dll_export_by_name(target_mod, sym_part)
+            }
+        }
+    }
+}
+
+pub fn resolve_guest_dll_export_by_name(module: usize, name: &str) -> Option<usize> {
+    let target = {
+        let modules = GUEST_DLL_MODULES.lock().unwrap();
+        let m = modules.get(&module)?;
+        let exports = m.exports.as_ref()?;
+        exports.find_by_name(name)?.target.clone()
+    };
+    resolve_export_target(module, &target)
+}
+
+pub fn resolve_guest_dll_export_by_ordinal(module: usize, ordinal: u32) -> Option<usize> {
+    let target = {
+        let modules = GUEST_DLL_MODULES.lock().unwrap();
+        let m = modules.get(&module)?;
+        let exports = m.exports.as_ref()?;
+        exports.find_by_ordinal(ordinal)?.target.clone()
+    };
+    resolve_export_target(module, &target)
+}
+
+pub extern "win64" fn DisableThreadLibraryCalls(_module: usize) -> i32 {
+    1
+}
+
 pub unsafe extern "win64" fn LoadLibraryA(name: *const u8) -> usize {
     let text = ms_string(name);
     #[cfg(windows)]
@@ -572,6 +865,13 @@ pub unsafe extern "win64" fn LoadLibraryA(name: *const u8) -> usize {
         return module;
     }
     if !mead_module(&text) {
+        if let Some(guest_dll) = load_or_find_guest_dll(&text) {
+            rt::set_guest_last_error(0);
+            rt::log(format_args!(
+                "LoadLibraryA({text:?}) -> guest DLL 0x{guest_dll:X}"
+            ));
+            return guest_dll;
+        }
         rt::set_guest_last_error(126); // ERROR_MOD_NOT_FOUND
         rt::log(format_args!("LoadLibraryA({text:?}) -> 0 (not translated)"));
         return 0;
@@ -598,6 +898,13 @@ pub unsafe extern "win64" fn LoadLibraryW(name: *const u16) -> usize {
         return module;
     }
     if !mead_module(&text) {
+        if let Some(guest_dll) = load_or_find_guest_dll(&text) {
+            rt::set_guest_last_error(0);
+            rt::log(format_args!(
+                "LoadLibraryW({text:?}) -> guest DLL 0x{guest_dll:X}"
+            ));
+            return guest_dll;
+        }
         rt::set_guest_last_error(126); // ERROR_MOD_NOT_FOUND
         rt::log(format_args!("LoadLibraryW({text:?}) -> 0 (not translated)"));
         return 0;
@@ -624,6 +931,13 @@ pub unsafe extern "win64" fn LoadLibraryExW(name: *const u16, _file: usize, _fla
         return module;
     }
     if !mead_module(&text) {
+        if let Some(guest_dll) = load_or_find_guest_dll(&text) {
+            rt::set_guest_last_error(0);
+            rt::log(format_args!(
+                "LoadLibraryExW({text:?}) -> guest DLL 0x{guest_dll:X}"
+            ));
+            return guest_dll;
+        }
         rt::set_guest_last_error(126); // ERROR_MOD_NOT_FOUND
         rt::log(format_args!(
             "LoadLibraryExW({text:?}) -> 0 (not translated)"
@@ -654,6 +968,13 @@ pub unsafe extern "win64" fn LoadLibraryExA(name: *const u8, _file: usize, _flag
         return module;
     }
     if !mead_module(&text) {
+        if let Some(guest_dll) = load_or_find_guest_dll(&text) {
+            rt::set_guest_last_error(0);
+            rt::log(format_args!(
+                "LoadLibraryExA({text:?}) -> guest DLL 0x{guest_dll:X}"
+            ));
+            return guest_dll;
+        }
         rt::set_guest_last_error(126); // ERROR_MOD_NOT_FOUND
         rt::log(format_args!(
             "LoadLibraryExA({text:?}) -> 0 (not translated)"
@@ -668,13 +989,35 @@ pub unsafe extern "win64" fn LoadLibraryExA(name: *const u8, _file: usize, _flag
     token
 }
 
-/// `FreeLibrary` — tokens are not real modules.
+/// `FreeLibrary` — release a loaded guest DLL or host backend module.
 pub extern "win64" fn FreeLibrary(_module: usize) -> i32 {
     #[cfg(windows)]
     if HOST_BACKEND_MODULES.lock().unwrap().remove(&_module) {
         let result = unsafe { host_free_library(_module) };
         refresh_guest_static_tls();
         return result;
+    }
+    let detach_entry = {
+        let mut modules = GUEST_DLL_MODULES.lock().unwrap();
+        if let Some(m) = modules.get_mut(&_module) {
+            if m.ref_count > 1 {
+                m.ref_count -= 1;
+                None
+            } else {
+                let entry_rva = m.entry_rva;
+                modules.remove(&_module);
+                (entry_rva != 0).then_some(_module + entry_rva as usize)
+            }
+        } else {
+            None
+        }
+    };
+    if let Some(entry_va) = detach_entry {
+        let dll_main: unsafe extern "win64" fn(usize, u32, usize) -> i32 =
+            unsafe { std::mem::transmute(entry_va) };
+        unsafe {
+            let _ = dll_main(_module, 0 /* DLL_PROCESS_DETACH */, 0);
+        }
     }
     1
 }
@@ -797,11 +1140,14 @@ pub unsafe extern "win64" fn QueryPerformanceFrequency(frequency: *mut i64) -> i
 pub unsafe extern "win64" fn GetProcAddress(module: usize, procedure: *const u8) -> usize {
     let raw = procedure as usize;
     if raw < 0x1_0000 {
-        // MAKEINTRESOURCEA: ordinal export. Mead imports by name only.
-        rt::log(format_args!(
-            "GetProcAddress(ordinal {}) -> 0",
-            raw & 0xFFFF
-        ));
+        let ordinal = (raw & 0xFFFF) as u32;
+        if let Some(addr) = resolve_guest_dll_export_by_ordinal(module, ordinal) {
+            rt::log(format_args!(
+                "GetProcAddress(guest DLL 0x{module:X}, ordinal {ordinal}) -> 0x{addr:X}"
+            ));
+            return addr;
+        }
+        rt::log(format_args!("GetProcAddress(ordinal {ordinal}) -> 0"));
         return 0;
     }
     let mut bytes = Vec::new();
@@ -813,6 +1159,13 @@ pub unsafe extern "win64" fn GetProcAddress(module: usize, procedure: *const u8)
         bytes.push(byte);
     }
     let name = String::from_utf8_lossy(&bytes).into_owned();
+
+    if let Some(addr) = resolve_guest_dll_export_by_name(module, &name) {
+        rt::log(format_args!(
+            "GetProcAddress(guest DLL 0x{module:X}, {name}) -> 0x{addr:X}"
+        ));
+        return addr;
+    }
 
     #[cfg(windows)]
     if HOST_BACKEND_MODULES.lock().unwrap().contains(&module) {
@@ -1196,16 +1549,13 @@ pub unsafe extern "win64" fn GetEnvironmentVariableW(
     size: u32,
 ) -> u32 {
     let name = rt::wide_to_string(name).unwrap_or_default();
-    let Ok(value) = std::env::var(&name) else {
-        rt::set_guest_last_error(123); // ERROR_ENVVAR_NOT_FOUND
+    let Some(value) = crate::storage::lookup_guest_env(&name) else {
+        rt::set_guest_last_error(203); // ERROR_ENVVAR_NOT_FOUND
         return 0;
     };
     let units: Vec<u16> = value.encode_utf16().collect();
     let needed = units.len() as u32 + 1;
-    if buffer.is_null() {
-        return needed;
-    }
-    if size < needed {
+    if buffer.is_null() || size < needed {
         rt::set_guest_last_error(122); // ERROR_INSUFFICIENT_BUFFER
         return needed;
     }
@@ -1214,7 +1564,7 @@ pub unsafe extern "win64" fn GetEnvironmentVariableW(
     }
     buffer.add(units.len()).write(0);
     rt::set_guest_last_error(0);
-    needed
+    units.len() as u32
 }
 
 /// `GetTempPathW` — a stable temporary directory for the guest.
@@ -1268,7 +1618,65 @@ pub extern "win64" fn SetThreadDescription(_thread: usize, _description: *const 
     0 // S_OK
 }
 
-/// `GetFullPathNameW` — mead treats the guest path as already absolute.
+/// Resolve a guest DOS path into an absolute `C:\...` path without requiring
+/// the leaf (which may be a wildcard like `*` or a not-yet-created file) to exist.
+pub fn resolve_dos_full_path(raw: &str) -> String {
+    let normalized = raw.replace('/', "\\");
+    if let Ok(canon) = std::fs::canonicalize(&normalized) {
+        let s = canon.to_string_lossy().into_owned();
+        return s.strip_prefix(r"\\?\").unwrap_or(&s).to_string();
+    }
+    let cwd = std::env::current_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| String::from(r"C:\"));
+    let combined = if normalized.len() >= 2 && normalized.as_bytes()[1] == b':' {
+        if normalized.len() == 2 || normalized.as_bytes().get(2) != Some(&b'\\') {
+            let drive_key = format!("={}", &normalized[..2]);
+            let base = crate::storage::lookup_guest_env(&drive_key).unwrap_or_else(|| cwd.clone());
+            let rest = &normalized[2..];
+            if rest.is_empty() {
+                base
+            } else {
+                format!("{}\\{rest}", base.trim_end_matches('\\'))
+            }
+        } else {
+            normalized.clone()
+        }
+    } else if let Some(stripped) = normalized.strip_prefix('\\') {
+        let drive = cwd.get(0..2).unwrap_or("C:");
+        format!("{drive}\\{stripped}")
+    } else if normalized.is_empty() || normalized == "." {
+        cwd
+    } else {
+        format!("{}\\{normalized}", cwd.trim_end_matches('\\'))
+    };
+
+    let (prefix, rest) = if combined.len() >= 2 && combined.as_bytes()[1] == b':' {
+        (combined[..2].to_string(), &combined[2..])
+    } else {
+        (String::from("C:"), combined.as_str())
+    };
+    let trailing_slash = combined.ends_with('\\') && combined.len() > 3;
+    let mut parts: Vec<&str> = Vec::new();
+    for part in rest.split('\\') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        format!("{prefix}\\")
+    } else if trailing_slash {
+        format!("{prefix}\\{}\\", parts.join("\\"))
+    } else {
+        format!("{prefix}\\{}", parts.join("\\"))
+    }
+}
+
+/// `GetFullPathNameW` — resolve `path` against the current directory and fill `*part`.
 pub unsafe extern "win64" fn GetFullPathNameW(
     path: *const u16,
     size: u32,
@@ -1276,13 +1684,7 @@ pub unsafe extern "win64" fn GetFullPathNameW(
     part: *mut *mut u16,
 ) -> u32 {
     let raw = rt::wide_to_string(path).unwrap_or_default();
-    let full = std::fs::canonicalize(&raw)
-        .ok()
-        .map(|p| {
-            let s = p.to_string_lossy().into_owned();
-            s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
-        })
-        .unwrap_or(raw);
+    let full = resolve_dos_full_path(&raw);
     let units: Vec<u16> = full.encode_utf16().collect();
     let needed = units.len() as u32 + 1;
     if buffer.is_null() || size < needed {
@@ -1294,11 +1696,15 @@ pub unsafe extern "win64" fn GetFullPathNameW(
     }
     buffer.add(units.len()).write(0);
     if !part.is_null() {
-        let file_start = full
-            .rfind(['\\', '/'])
-            .map(|idx| full[..=idx].encode_utf16().count())
-            .unwrap_or(0);
-        part.write(buffer.add(file_start));
+        if full.ends_with('\\') {
+            part.write(std::ptr::null_mut());
+        } else {
+            let file_start = full
+                .rfind('\\')
+                .map(|idx| full[..=idx].encode_utf16().count())
+                .unwrap_or(0);
+            part.write(buffer.add(file_start));
+        }
     }
     rt::set_guest_last_error(0);
     units.len() as u32
@@ -1359,9 +1765,12 @@ pub unsafe extern "win64" fn GetModuleHandleA(module_name: *const u8) -> usize {
     if module_name.is_null() {
         return mead_rt::guest_image_base() as usize;
     }
+    let name = unsafe { ms_string(module_name) };
+    if let Some(guest_dll) = find_loaded_guest_dll(&name) {
+        return guest_dll;
+    }
     #[cfg(windows)]
     {
-        let name = unsafe { ms_string(module_name) };
         if host_backend_module(&name) {
             return unsafe { host_get_module_handle_a(module_name) };
         }
@@ -1395,6 +1804,11 @@ pub unsafe extern "win64" fn GetModuleHandleExW(
             rt::set_guest_last_error(0);
             return 1;
         }
+        if let Some(dll_base) = find_guest_dll_by_address(address) {
+            module.write(dll_base);
+            rt::set_guest_last_error(0);
+            return 1;
+        }
         rt::set_guest_last_error(127); // ERROR_PROC_NOT_FOUND
         return 0;
     }
@@ -1404,6 +1818,11 @@ pub unsafe extern "win64" fn GetModuleHandleExW(
         return 1;
     }
     let named = rt::wide_to_string(name).unwrap_or_default();
+    if let Some(dll_base) = find_loaded_guest_dll(&named) {
+        module.write(dll_base);
+        rt::set_guest_last_error(0);
+        return 1;
+    }
     #[cfg(windows)]
     if host_backend_module(&named) {
         let host_module = unsafe { host_get_module_handle_w(name) };
@@ -1497,11 +1916,16 @@ pub extern "win64" fn SetLastError(code: u32) -> i32 {
 }
 
 pub unsafe extern "win64" fn GetModuleFileNameW(
-    _module: usize,
+    module: usize,
     buffer: *mut u16,
     size: u32,
 ) -> u32 {
-    let path = rt::guest_args().first().cloned().unwrap_or_default();
+    let path = if module != 0 {
+        get_guest_dll_path(module)
+            .unwrap_or_else(|| rt::guest_args().first().cloned().unwrap_or_default())
+    } else {
+        rt::guest_args().first().cloned().unwrap_or_default()
+    };
     let units: Vec<u16> = path.encode_utf16().collect();
     let result = units.len().min((size as usize).max(1) - 1) as u32;
     let _ = write_wide_zero_terminated(buffer, &units[..result as usize]);
@@ -1758,8 +2182,13 @@ pub unsafe extern "win64" fn FindResourceExW(
     FindResourceW(module, name, kind)
 }
 
-pub unsafe extern "win64" fn GetModuleFileNameA(_module: usize, buffer: *mut u8, size: u32) -> u32 {
-    let path = rt::guest_args().first().cloned().unwrap_or_default();
+pub unsafe extern "win64" fn GetModuleFileNameA(module: usize, buffer: *mut u8, size: u32) -> u32 {
+    let path = if module != 0 {
+        get_guest_dll_path(module)
+            .unwrap_or_else(|| rt::guest_args().first().cloned().unwrap_or_default())
+    } else {
+        rt::guest_args().first().cloned().unwrap_or_default()
+    };
     let bytes = path.as_bytes();
     let result = bytes.len().min((size as usize).max(1) - 1);
     if !buffer.is_null() && size > 0 {
@@ -2035,24 +2464,559 @@ pub extern "win64" fn WaitForThreadpoolTimerCallbacks(_pti: usize, _cancel_pendi
 
 pub extern "win64" fn CloseThreadpoolTimer(_pti: usize) {}
 
-pub extern "win64" fn CreateProcessW(
-    _app_name: *const u16,
-    _cmd_line: *mut u16,
+static CHILD_EXIT_CODES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<usize, u32>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn split_windows_cmdline(cmdline: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    for ch in cmdline.chars() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            ' ' | '\t' if !in_quotes => {
+                if !current.is_empty() {
+                    args.push(std::mem::take(&mut current));
+                }
+            }
+            _ => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        args.push(current);
+    }
+    args
+}
+
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "win64" fn CreateProcessW(
+    app_name: *const u16,
+    cmd_line: *mut u16,
     _proc_attrs: *const u8,
     _thread_attrs: *const u8,
     _inherit_handles: i32,
     _creation_flags: u32,
     _environment: *const u8,
-    _current_dir: *const u16,
+    current_dir: *const u16,
     _startup_info: *const u8,
-    _proc_info: *mut u8,
+    proc_info: *mut u8,
 ) -> i32 {
-    rt::set_guest_last_error(2);
-    0
+    let app = rt::wide_to_string(app_name).unwrap_or_default();
+    let line = rt::wide_to_string(cmd_line).unwrap_or_default();
+    let tokens = split_windows_cmdline(&line);
+    let target_exe = if !app.is_empty() {
+        app
+    } else if let Some(first) = tokens.first() {
+        first.clone()
+    } else {
+        rt::set_guest_last_error(2);
+        return 0;
+    };
+    let child_args: &[String] = if tokens.len() > 1 { &tokens[1..] } else { &[] };
+
+    let Ok(mead_exe) = std::env::current_exe() else {
+        rt::set_guest_last_error(2);
+        return 0;
+    };
+
+    rt::log(format_args!(
+        "CreateProcessW(target={target_exe:?}, args={child_args:?}) -> spawning recursive mead"
+    ));
+
+    let mut command = std::process::Command::new(mead_exe);
+    command.arg("run").arg(&target_exe).args(child_args);
+    if !current_dir.is_null() {
+        if let Some(dir) = rt::wide_to_string(current_dir) {
+            if !dir.is_empty() {
+                command.current_dir(dir);
+            }
+        }
+    }
+
+    let Ok(mut child) = command.spawn() else {
+        rt::set_guest_last_error(2);
+        return 0;
+    };
+    let child_pid = child.id();
+    let exit_code = child.wait().ok().and_then(|s| s.code()).unwrap_or(1) as u32;
+
+    let h_process = crate::sync::CreateEventW(std::ptr::null(), 1, 1, std::ptr::null());
+    CHILD_EXIT_CODES
+        .lock()
+        .unwrap()
+        .insert(h_process, exit_code);
+
+    if !proc_info.is_null() {
+        // PROCESS_INFORMATION on x64 (24 bytes): hProcess, hThread, dwProcessId, dwThreadId
+        proc_info.cast::<usize>().write_unaligned(h_process);
+        proc_info
+            .add(8)
+            .cast::<usize>()
+            .write_unaligned(CURRENT_THREAD);
+        proc_info.add(16).cast::<u32>().write_unaligned(child_pid);
+        proc_info.add(20).cast::<u32>().write_unaligned(child_pid);
+    }
+    rt::set_guest_last_error(0);
+    1
 }
 
 pub extern "win64" fn IsTextUnicode(_buffer: *const u8, _size: i32, _result: *mut i32) -> i32 {
     0
+}
+
+// --- cmd.exe kernel32 / console / process / memory / environment surface ----
+
+pub extern "win64" fn VirtualAlloc(
+    _address: usize,
+    size: usize,
+    _alloc_type: u32,
+    _protect: u32,
+) -> usize {
+    if size == 0 {
+        return 0;
+    }
+    let ptr = mead_rt::arena().alloc_tracked(size.max(4096), 4096);
+    unsafe {
+        std::ptr::write_bytes(ptr, 0, size.max(4096));
+    }
+    ptr as usize
+}
+
+pub extern "win64" fn VirtualFree(_address: usize, _size: usize, _free_type: u32) -> i32 {
+    1
+}
+
+pub unsafe extern "win64" fn ReadProcessMemory(
+    _process: usize,
+    base_address: *const u8,
+    buffer: *mut u8,
+    size: usize,
+    number_of_bytes_read: *mut usize,
+) -> i32 {
+    if base_address.is_null() || buffer.is_null() {
+        return 0;
+    }
+    std::ptr::copy_nonoverlapping(base_address, buffer, size);
+    if !number_of_bytes_read.is_null() {
+        number_of_bytes_read.write(size);
+    }
+    1
+}
+
+static THREAD_EXIT_CODES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<usize, u32>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// `CreateThread` — spawn a real host thread that executes the guest's
+/// `LPTHREAD_START_ROUTINE` (`extern "win64" fn(usize) -> u32`), records its
+/// exit code for `GetExitCodeThread`, and signals the returned thread handle
+/// when the thread procedure returns so `WaitForSingleObject` /
+/// `WaitForMultipleObjects` unblock naturally.
+pub unsafe extern "win64" fn CreateThread(
+    _thread_attrs: *const u8,
+    stack_size: usize,
+    start_address: usize,
+    parameter: usize,
+    creation_flags: u32,
+    thread_id_out: *mut u32,
+) -> usize {
+    if start_address == 0 {
+        rt::set_guest_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    let h_thread = crate::sync::CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
+    THREAD_EXIT_CODES.lock().unwrap().insert(h_thread, 259); // STILL_ACTIVE
+
+    let (tid_tx, tid_rx) = std::sync::mpsc::channel::<u32>();
+    let builder = std::thread::Builder::new()
+        .name("mead-guest-worker".into())
+        .stack_size(stack_size.max(4 * 1024 * 1024));
+
+    let spawn_res = builder.spawn(move || {
+        #[cfg(windows)]
+        install_guest_static_tls_on_worker_thread();
+
+        let tid = GetCurrentThreadId();
+        let _ = tid_tx.send(tid);
+
+        let start_fn: unsafe extern "win64" fn(usize) -> u32 =
+            unsafe { std::mem::transmute(start_address) };
+        let code = unsafe { start_fn(parameter) };
+
+        THREAD_EXIT_CODES.lock().unwrap().insert(h_thread, code);
+        crate::sync::SetEvent(h_thread);
+    });
+
+    if spawn_res.is_err() {
+        rt::set_guest_last_error(8); // ERROR_NOT_ENOUGH_MEMORY
+        return 0;
+    }
+
+    let tid = tid_rx.recv().unwrap_or(101);
+    if !thread_id_out.is_null() {
+        thread_id_out.write(tid);
+    }
+    rt::log(format_args!(
+        "CreateThread(start=0x{start_address:X}, param=0x{parameter:X}, flags=0x{creation_flags:X}) -> handle=0x{h_thread:X}, tid={tid}"
+    ));
+    rt::set_guest_last_error(0);
+    h_thread
+}
+
+pub unsafe extern "win64" fn GetExitCodeThread(thread: usize, exit_code: *mut u32) -> i32 {
+    if exit_code.is_null() {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    let code = THREAD_EXIT_CODES
+        .lock()
+        .unwrap()
+        .get(&thread)
+        .copied()
+        .unwrap_or(0);
+    exit_code.write(code);
+    1
+}
+
+pub extern "win64" fn ExitThread(_exit_code: u32) {}
+
+pub extern "win64" fn SwitchToThread() -> i32 {
+    std::thread::yield_now();
+    1
+}
+
+pub extern "win64" fn SetThreadPriority(_thread: usize, _priority: i32) -> i32 {
+    1
+}
+
+pub extern "win64" fn GetThreadPriority(_thread: usize) -> i32 {
+    0 // THREAD_PRIORITY_NORMAL
+}
+
+pub extern "win64" fn OpenThread(
+    _desired_access: u32,
+    _inherit_handle: i32,
+    _thread_id: u32,
+) -> usize {
+    CURRENT_THREAD
+}
+
+pub extern "win64" fn ResumeThread(_thread: usize) -> u32 {
+    1
+}
+
+pub unsafe extern "win64" fn GetExitCodeProcess(process: usize, exit_code: *mut u32) -> i32 {
+    if !exit_code.is_null() {
+        let code = CHILD_EXIT_CODES
+            .lock()
+            .unwrap()
+            .get(&process)
+            .copied()
+            .unwrap_or(0);
+        exit_code.write(code);
+    }
+    1
+}
+
+pub unsafe extern "win64" fn InitializeProcThreadAttributeList(
+    _list: *mut u8,
+    _count: u32,
+    _flags: u32,
+    size: *mut usize,
+) -> i32 {
+    if !size.is_null() {
+        size.write(64);
+    }
+    1
+}
+
+#[allow(clippy::too_many_arguments)]
+pub extern "win64" fn UpdateProcThreadAttribute(
+    _list: *mut u8,
+    _flags: u32,
+    _attribute: usize,
+    _value: *const u8,
+    _size: usize,
+    _prev_value: *mut u8,
+    _return_size: *mut usize,
+) -> i32 {
+    1
+}
+
+pub extern "win64" fn DeleteProcThreadAttributeList(_list: *mut u8) {}
+
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "win64" fn CreateProcessAsUserW(
+    _token: usize,
+    app_name: *const u16,
+    cmd_line: *mut u16,
+    proc_attrs: *const u8,
+    thread_attrs: *const u8,
+    inherit_handles: i32,
+    creation_flags: u32,
+    environment: *const u8,
+    current_dir: *const u16,
+    startup_info: *const u8,
+    proc_info: *mut u8,
+) -> i32 {
+    CreateProcessW(
+        app_name,
+        cmd_line,
+        proc_attrs,
+        thread_attrs,
+        inherit_handles,
+        creation_flags,
+        environment,
+        current_dir,
+        startup_info,
+        proc_info,
+    )
+}
+
+pub unsafe extern "win64" fn DuplicateHandle(
+    _source_process: usize,
+    source_handle: usize,
+    _target_process: usize,
+    target_handle: *mut usize,
+    _desired_access: u32,
+    _inherit_handle: i32,
+    _options: u32,
+) -> i32 {
+    if !target_handle.is_null() {
+        target_handle.write(source_handle);
+    }
+    1
+}
+
+pub extern "win64" fn SetErrorMode(_mode: u32) -> u32 {
+    0
+}
+
+pub extern "win64" fn GetThreadLocale() -> u32 {
+    0x0409 // en-US
+}
+
+pub extern "win64" fn SetThreadLocale(_locale: u32) -> i32 {
+    1
+}
+
+pub extern "win64" fn GetUserDefaultLCID() -> u32 {
+    0x0409 // en-US
+}
+
+pub extern "win64" fn GetVersion() -> u32 {
+    // Major=10 (low byte), Minor=0, Build=26100 (high word)
+    (26100u32 << 16) | 10u32
+}
+
+pub unsafe extern "win64" fn GetSystemTime(st: *mut u16) {
+    GetLocalTime(st);
+}
+
+pub extern "win64" fn SetLocalTime(_st: *const u16) -> i32 {
+    1
+}
+
+pub unsafe extern "win64" fn SystemTimeToFileTime(_st: *const u16, ft: *mut u32) -> i32 {
+    if !ft.is_null() {
+        ft.write(0xD550_0000);
+        ft.add(1).write(0x01DB_3A00);
+    }
+    1
+}
+
+pub unsafe extern "win64" fn FileTimeToSystemTime(_ft: *const u32, st: *mut u16) -> i32 {
+    GetLocalTime(st);
+    1
+}
+
+pub unsafe extern "win64" fn FileTimeToLocalFileTime(in_ft: *const u64, out_ft: *mut u64) -> i32 {
+    if !in_ft.is_null() && !out_ft.is_null() {
+        out_ft.write(in_ft.read_unaligned());
+    }
+    1
+}
+
+pub unsafe extern "win64" fn CompareFileTime(ft1: *const u64, ft2: *const u64) -> i32 {
+    if ft1.is_null() || ft2.is_null() {
+        return 0;
+    }
+    match ft1.read_unaligned().cmp(&ft2.read_unaligned()) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    }
+}
+
+pub unsafe extern "win64" fn GetNumaHighestNodeNumber(highest_node: *mut u32) -> i32 {
+    if !highest_node.is_null() {
+        highest_node.write(0);
+    }
+    1
+}
+
+pub unsafe extern "win64" fn GetNumaNodeProcessorMaskEx(
+    _node: u16,
+    processor_mask: *mut u8,
+) -> i32 {
+    if !processor_mask.is_null() {
+        std::ptr::write_bytes(processor_mask, 0, 16);
+        processor_mask.cast::<usize>().write_unaligned(0xF);
+    }
+    1
+}
+
+pub unsafe extern "win64" fn GetThreadGroupAffinity(
+    _thread: usize,
+    group_affinity: *mut u8,
+) -> i32 {
+    if !group_affinity.is_null() {
+        std::ptr::write_bytes(group_affinity, 0, 16);
+        group_affinity.cast::<usize>().write_unaligned(0xF);
+    }
+    1
+}
+
+pub unsafe extern "win64" fn lstrcmpW(a: *const u16, b: *const u16) -> i32 {
+    CompareStringOrdinal(a, -1, b, -1, 0) - 2
+}
+
+pub unsafe extern "win64" fn ApiSetQueryApiSetPresence(
+    _namespace: *const u8,
+    present: *mut u8,
+) -> i32 {
+    if !present.is_null() {
+        present.write(0);
+    }
+    0 // STATUS_SUCCESS
+}
+
+pub extern "win64" fn SetConsoleMode(_handle: usize, _mode: u32) -> i32 {
+    1
+}
+
+pub unsafe extern "win64" fn ReadConsoleW(
+    _handle: usize,
+    buffer: *mut u16,
+    chars_to_read: u32,
+    chars_read: *mut u32,
+    _input_control: *const u8,
+) -> i32 {
+    if buffer.is_null() {
+        return 0;
+    }
+    let Some(mut line) = mead_console::read_line_stdin() else {
+        if !chars_read.is_null() {
+            chars_read.write(0);
+        }
+        return 1;
+    };
+    line.push(b'\r' as u16);
+    line.push(b'\n' as u16);
+    let take = line.len().min(chars_to_read as usize);
+    std::ptr::copy_nonoverlapping(line.as_ptr(), buffer, take);
+    if !chars_read.is_null() {
+        chars_read.write(take as u32);
+    }
+    1
+}
+
+/// `GetConsoleScreenBufferInfo` — return an 80×25 screen buffer model.
+///
+/// `CONSOLE_SCREEN_BUFFER_INFO` (22 bytes):
+/// `0x00`: `dwSize` (`X=80, Y=300`)
+/// `0x04`: `dwCursorPosition` (`X=0, Y=0`)
+/// `0x08`: `wAttributes` (`0x0007`, light gray on black)
+/// `0x0A`: `srWindow` (`Left=0, Top=0, Right=79, Bottom=24`)
+/// `0x12`: `dwMaximumWindowSize` (`X=80, Y=25`)
+pub unsafe extern "win64" fn GetConsoleScreenBufferInfo(_handle: usize, info: *mut u16) -> i32 {
+    if info.is_null() {
+        return 0;
+    }
+    info.write(80); // dwSize.X
+    info.add(1).write(300); // dwSize.Y
+    info.add(2).write(0); // dwCursorPosition.X
+    info.add(3).write(0); // dwCursorPosition.Y
+    info.add(4).write(0x0007); // wAttributes
+    info.add(5).write(0); // srWindow.Left
+    info.add(6).write(0); // srWindow.Top
+    info.add(7).write(79); // srWindow.Right
+    info.add(8).write(24); // srWindow.Bottom
+    info.add(9).write(80); // dwMaximumWindowSize.X
+    info.add(10).write(25); // dwMaximumWindowSize.Y
+    1
+}
+
+pub extern "win64" fn SetConsoleTextAttribute(_handle: usize, _attributes: u16) -> i32 {
+    1
+}
+
+pub extern "win64" fn SetConsoleCursorPosition(_handle: usize, _coord: u32) -> i32 {
+    1
+}
+
+pub extern "win64" fn ScrollConsoleScreenBufferW(
+    _handle: usize,
+    _scroll_rect: *const u8,
+    _clip_rect: *const u8,
+    _dest_origin: u32,
+    _fill: *const u8,
+) -> i32 {
+    1
+}
+
+pub unsafe extern "win64" fn FillConsoleOutputCharacterW(
+    _handle: usize,
+    _character: u16,
+    length: u32,
+    _write_coord: u32,
+    written: *mut u32,
+) -> i32 {
+    if !written.is_null() {
+        written.write(length);
+    }
+    1
+}
+
+pub unsafe extern "win64" fn FillConsoleOutputAttribute(
+    _handle: usize,
+    _attribute: u16,
+    length: u32,
+    _write_coord: u32,
+    written: *mut u32,
+) -> i32 {
+    if !written.is_null() {
+        written.write(length);
+    }
+    1
+}
+
+pub extern "win64" fn FlushConsoleInputBuffer(_handle: usize) -> i32 {
+    1
+}
+
+pub extern "win64" fn SetConsoleTitleW(_title: *const u16) -> i32 {
+    1
+}
+
+pub unsafe extern "win64" fn GetConsoleTitleW(title: *mut u16, size: u32) -> u32 {
+    let units: Vec<u16> = "Command Prompt".encode_utf16().collect();
+    if title.is_null() || size == 0 {
+        return 0;
+    }
+    let take = units.len().min((size as usize).saturating_sub(1));
+    std::ptr::copy_nonoverlapping(units.as_ptr(), title, take);
+    title.add(take).write(0);
+    take as u32
+}
+
+pub extern "win64" fn GetConsoleWindow() -> usize {
+    0
+}
+
+pub extern "win64" fn NeedCurrentDirectoryForExePathW(_exe_name: *const u16) -> i32 {
+    1
 }
 
 /// `SetStdHandle` — accept standard handle reassignment.
@@ -2160,11 +3124,17 @@ fn build_command_line_string() -> String {
         return String::from("guest.exe");
     }
     args.iter()
-        .map(|arg| {
-            if arg.contains(' ') {
-                format!("\"{arg}\"")
+        .enumerate()
+        .map(|(idx, arg)| {
+            let clean = if idx == 0 {
+                arg.replace('/', "\\")
             } else {
                 arg.clone()
+            };
+            if clean.contains(' ') {
+                format!("\"{clean}\"")
+            } else {
+                clean
             }
         })
         .collect::<Vec<_>>()
@@ -2380,6 +3350,8 @@ pub unsafe extern "win64" fn RtlPcToFileHeader(pc: usize, base_of_image: *mut us
     let size = mead_rt::guest_image_size() as usize;
     let resolved = if base != 0 && pc >= base && pc < base + size {
         base
+    } else if let Some(dll_base) = find_guest_dll_by_address(pc) {
+        dll_base
     } else {
         0
     };

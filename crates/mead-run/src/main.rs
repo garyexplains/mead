@@ -131,6 +131,15 @@ fn cmd_dump(path: &Path) -> i32 {
         println!("    *** .NET (CLI) image ***");
     }
 
+    if let Some(exports) = image.exports() {
+        println!(
+            "    Exports ({}, ordinal_base={}): {} symbols",
+            exports.dll_name,
+            exports.ordinal_base,
+            exports.exports.len()
+        );
+    }
+
     println!(
         "    Import summary: {} DLLs, {} functions",
         image.imports().len(),

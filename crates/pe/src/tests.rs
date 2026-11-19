@@ -292,3 +292,50 @@ fn rva_range_must_stay_within_one_raw_section() {
         Err(Error::UnmappedRva(0x21FF))
     ));
 }
+
+#[test]
+fn export_directory_parses_named_ordinal_and_forwarder_exports() {
+    let mut buf = build_test_image(true);
+    let optional = 0x58;
+    let dirs = optional + 112;
+    // Place Export Directory at RVA 0x2120 (file offset 0x720), size 0x80
+    buf[dirs..dirs + 4].copy_from_slice(&0x2120u32.to_le_bytes());
+    buf[dirs + 4..dirs + 8].copy_from_slice(&0x80u32.to_le_bytes());
+
+    let exp = 0x720;
+    buf[exp + 12..exp + 16].copy_from_slice(&0x2160u32.to_le_bytes()); // Name RVA
+    buf[exp + 16..exp + 20].copy_from_slice(&1u32.to_le_bytes()); // Base = 1
+    buf[exp + 20..exp + 24].copy_from_slice(&2u32.to_le_bytes()); // NumberOfFunctions = 2
+    buf[exp + 24..exp + 28].copy_from_slice(&1u32.to_le_bytes()); // NumberOfNames = 1
+    buf[exp + 28..exp + 32].copy_from_slice(&0x2148u32.to_le_bytes()); // AddressOfFunctions
+    buf[exp + 32..exp + 36].copy_from_slice(&0x2150u32.to_le_bytes()); // AddressOfNames
+    buf[exp + 36..exp + 40].copy_from_slice(&0x2154u32.to_le_bytes()); // AddressOfNameOrdinals
+
+    // EAT[0] = code RVA 0x1010; EAT[1] = forwarder RVA 0x2180 (inside 0x2120..0x21A0)
+    buf[0x748..0x74C].copy_from_slice(&0x1010u32.to_le_bytes());
+    buf[0x74C..0x750].copy_from_slice(&0x2180u32.to_le_bytes());
+    // Name table[0] -> RVA 0x2170 ("PluginAdd"), ordinal index 0
+    buf[0x750..0x754].copy_from_slice(&0x2170u32.to_le_bytes());
+    buf[0x754..0x756].copy_from_slice(&0u16.to_le_bytes());
+
+    buf[0x760..0x76B].copy_from_slice(b"plugin.dll\0");
+    buf[0x770..0x77A].copy_from_slice(b"PluginAdd\0");
+    buf[0x780..0x795].copy_from_slice(b"KERNEL32.GetVersion\0");
+
+    let img = Image::parse(&buf).unwrap();
+    let exports = img.exports().expect("export directory parsed");
+    assert_eq!(exports.dll_name, "plugin.dll");
+    assert_eq!(exports.ordinal_base, 1);
+    assert_eq!(exports.exports.len(), 2);
+
+    let by_name = exports.find_by_name("PluginAdd").expect("named export");
+    assert_eq!(by_name.ordinal, 1);
+    assert_eq!(by_name.target, crate::ExportTarget::Rva(0x1010));
+
+    let by_ord2 = exports.find_by_ordinal(2).expect("ordinal 2 export");
+    assert_eq!(by_ord2.name, None);
+    assert_eq!(
+        by_ord2.target,
+        crate::ExportTarget::Forwarder("KERNEL32.GetVersion".into())
+    );
+}

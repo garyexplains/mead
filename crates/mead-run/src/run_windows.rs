@@ -693,7 +693,7 @@ fn install_guest_string_resources(image_path: &Path, image: &Image<'_>) {
         let count = mead_winapi::resources::merge_string_resources(mui_image.resources());
         if count > 0 {
             rt::log(format_args!(
-                "loaded {count} RT_STRING entries from MUI satellite {}",
+                "loaded {count} resource entries from MUI satellite {}",
                 candidate.display()
             ));
             return;

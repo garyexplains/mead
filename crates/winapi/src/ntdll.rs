@@ -47,7 +47,7 @@ fn host_fd(handle: usize) -> Option<i32> {
 
 /// `UNICODE_STRING` on x64: length, maximum length, buffer pointer.
 #[repr(C)]
-struct UnicodeString {
+pub struct UnicodeString {
     length: u16,
     maximum_length: u16,
     _padding: u32,
@@ -270,5 +270,223 @@ pub extern "win64" fn RtlNtStatusToDosError(status: NtStatus) -> u32 {
         STATUS_ACCESS_DENIED => 5,
         STATUS_INVALID_PARAMETER => 87,
         _ => 1, // ERROR_INVALID_FUNCTION as the generic fallback
+    }
+}
+
+// --- cmd.exe ntdll surface --------------------------------------------------
+
+pub extern "win64" fn NtClose(handle: usize) -> NtStatus {
+    let _ = crate::storage::CloseHandle(handle);
+    STATUS_SUCCESS
+}
+
+pub unsafe extern "win64" fn NtOpenProcessToken(
+    _process: usize,
+    _desired_access: u32,
+    token_handle: *mut usize,
+) -> NtStatus {
+    if !token_handle.is_null() {
+        token_handle.write(0x2_0088);
+    }
+    STATUS_SUCCESS
+}
+
+pub unsafe extern "win64" fn NtOpenThreadToken(
+    _thread: usize,
+    _desired_access: u32,
+    _open_as_self: u32,
+    token_handle: *mut usize,
+) -> NtStatus {
+    if !token_handle.is_null() {
+        token_handle.write(0);
+    }
+    0xC000_007Cu32 as i32 // STATUS_NO_TOKEN
+}
+
+pub unsafe extern "win64" fn NtQueryInformationToken(
+    _token: usize,
+    _info_class: u32,
+    info: *mut u8,
+    info_len: u32,
+    return_len: *mut u32,
+) -> NtStatus {
+    if !return_len.is_null() {
+        return_len.write(4);
+    }
+    if info.is_null() || info_len < 4 {
+        return 0xC000_0023u32 as i32; // STATUS_BUFFER_TOO_SMALL
+    }
+    std::ptr::write_bytes(info, 0, info_len as usize);
+    STATUS_SUCCESS
+}
+
+pub unsafe extern "win64" fn NtQueryInformationProcess(
+    _process: usize,
+    _info_class: u32,
+    info: *mut u8,
+    info_len: u32,
+    return_len: *mut u32,
+) -> NtStatus {
+    if !info.is_null() && info_len > 0 {
+        std::ptr::write_bytes(info, 0, info_len as usize);
+    }
+    if !return_len.is_null() {
+        return_len.write(info_len);
+    }
+    STATUS_SUCCESS
+}
+
+pub extern "win64" fn NtSetInformationProcess(
+    _process: usize,
+    _info_class: u32,
+    _info: *const u8,
+    _info_len: u32,
+) -> NtStatus {
+    STATUS_SUCCESS
+}
+
+pub unsafe extern "win64" fn NtQueryVolumeInformationFile(
+    _file: usize,
+    io_status: *mut u8,
+    fs_info: *mut u8,
+    length: u32,
+    _fs_info_class: u32,
+) -> NtStatus {
+    if !fs_info.is_null() && length > 0 {
+        std::ptr::write_bytes(fs_info, 0, length as usize);
+    }
+    write_io_status(io_status, STATUS_SUCCESS, 0);
+    STATUS_SUCCESS
+}
+
+pub unsafe extern "win64" fn NtSetInformationFile(
+    _file: usize,
+    io_status: *mut u8,
+    _file_info: *const u8,
+    _length: u32,
+    _file_info_class: u32,
+) -> NtStatus {
+    write_io_status(io_status, STATUS_SUCCESS, 0);
+    STATUS_SUCCESS
+}
+
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "win64" fn NtFsControlFile(
+    _file: usize,
+    _event: usize,
+    _apc_routine: usize,
+    _apc_context: usize,
+    io_status: *mut u8,
+    _fs_control_code: u32,
+    _input_buffer: *const u8,
+    _input_length: u32,
+    _output_buffer: *mut u8,
+    _output_length: u32,
+) -> NtStatus {
+    write_io_status(io_status, STATUS_UNSUCCESSFUL, 0);
+    STATUS_UNSUCCESSFUL
+}
+
+pub unsafe extern "win64" fn NtCancelSynchronousIoFile(
+    _thread: usize,
+    _io_request: *const u8,
+    io_status: *mut u8,
+) -> NtStatus {
+    write_io_status(io_status, STATUS_SUCCESS, 0);
+    STATUS_SUCCESS
+}
+
+pub extern "win64" fn RtlFreeHeap(_heap: usize, _flags: u32, _base: usize) -> u8 {
+    1
+}
+
+pub unsafe extern "win64" fn RtlCreateUnicodeStringFromAsciiz(
+    dest: *mut UnicodeString,
+    src: *const u8,
+) -> u8 {
+    if dest.is_null() {
+        return 0;
+    }
+    let text = crate::kernel32::ms_string(src);
+    let mut units: Vec<u16> = text.encode_utf16().collect();
+    let byte_len = (units.len() * 2) as u16;
+    units.push(0);
+    let max_len = (units.len() * 2) as u16;
+    let buf = rt::arena().alloc_tracked(max_len as usize, 8) as *mut u16;
+    std::ptr::copy_nonoverlapping(units.as_ptr(), buf, units.len());
+    (*dest).length = byte_len;
+    (*dest).maximum_length = max_len;
+    (*dest)._padding = 0;
+    (*dest).buffer = buf;
+    1
+}
+
+pub extern "win64" fn RtlFreeUnicodeString(_unicode_string: *mut u8) {}
+
+pub unsafe extern "win64" fn RtlDosPathNameToNtPathName_U(
+    dos_name: *const u16,
+    nt_name: *mut UnicodeString,
+    file_part: *mut *const u16,
+    relative_name: *mut u8,
+) -> u8 {
+    if nt_name.is_null() {
+        return 0;
+    }
+    let raw = rt::wide_to_string(dos_name).unwrap_or_default();
+    let nt_text = if raw.starts_with(r"\??\") {
+        raw.clone()
+    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        format!(r"\??\{stripped}")
+    } else {
+        let full = crate::kernel32::resolve_dos_full_path(&raw);
+        format!(r"\??\{full}")
+    };
+    let mut units: Vec<u16> = nt_text.encode_utf16().collect();
+    let byte_len = (units.len() * 2) as u16;
+    units.push(0);
+    let max_len = (units.len() * 2) as u16;
+    let buf = rt::arena().alloc_tracked(max_len as usize, 8) as *mut u16;
+    std::ptr::copy_nonoverlapping(units.as_ptr(), buf, units.len());
+    (*nt_name).length = byte_len;
+    (*nt_name).maximum_length = max_len;
+    (*nt_name)._padding = 0;
+    (*nt_name).buffer = buf;
+    if !file_part.is_null() {
+        if nt_text.ends_with('\\') {
+            file_part.write(std::ptr::null());
+        } else {
+            let start = nt_text
+                .rfind(['\\', '/'])
+                .map(|idx| nt_text[..=idx].encode_utf16().count())
+                .unwrap_or(0);
+            file_part.write(buf.add(start));
+        }
+    }
+    if !relative_name.is_null() {
+        std::ptr::write_bytes(relative_name, 0, 32);
+    }
+    1
+}
+
+pub unsafe extern "win64" fn RtlDosPathNameToRelativeNtPathName_U_WithStatus(
+    dos_name: *const u16,
+    nt_name: *mut UnicodeString,
+    file_part: *mut *const u16,
+    relative_name: *mut u8,
+) -> NtStatus {
+    if RtlDosPathNameToNtPathName_U(dos_name, nt_name, file_part, relative_name) != 0 {
+        STATUS_SUCCESS
+    } else {
+        STATUS_OBJECT_NAME_NOT_FOUND
+    }
+}
+
+pub extern "win64" fn RtlReleaseRelativeName(_relative_name: *mut u8) {}
+
+pub extern "win64" fn RtlFindLeastSignificantBit(ul: u64) -> i8 {
+    if ul == 0 {
+        -1
+    } else {
+        ul.trailing_zeros() as i8
     }
 }

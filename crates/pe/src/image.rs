@@ -4,6 +4,7 @@ use crate::data_dir::{DataDirectories, Directory};
 use crate::delay_imports::DelayImportLibrary;
 use crate::dos::DosHeader;
 use crate::error::{Error, Result};
+use crate::exports::ExportDirectory;
 use crate::headers::{CoffHeader, OptionalHeader};
 use crate::imports::ImportLibrary;
 use crate::reloc::RelocationBlock;
@@ -28,6 +29,8 @@ pub struct Image<'a> {
     pub data_directories: DataDirectories,
     /// Section table.
     pub sections: Vec<SectionHeader>,
+    /// Parsed export directory, when present.
+    exports: Option<ExportDirectory>,
     /// Parsed static import table (empty when the image imports nothing).
     imports: Vec<ImportLibrary>,
     /// Parsed delay-load import table (empty when absent).
@@ -88,6 +91,7 @@ impl<'a> Image<'a> {
             optional,
             data_directories,
             sections,
+            exports: None,
             imports: Vec::new(),
             delay_imports: Vec::new(),
             tls: None,
@@ -95,6 +99,10 @@ impl<'a> Image<'a> {
             resources: None,
         };
 
+        image.exports = match image.data_directories.get(Directory::Export) {
+            Some(entry) => Some(ExportDirectory::parse(&image, entry)?),
+            None => None,
+        };
         image.imports = match image.data_directories.get(Directory::Import) {
             Some(entry) => crate::imports::parse(&image, entry)?,
             None => Vec::new(),
@@ -122,6 +130,11 @@ impl<'a> Image<'a> {
     /// The raw bytes backing this image.
     pub fn data(&self) -> &'a [u8] {
         self.data
+    }
+
+    /// Parsed export directory, when the image exports symbols.
+    pub fn exports(&self) -> Option<&ExportDirectory> {
+        self.exports.as_ref()
     }
 
     /// Parsed static imports, in directory order.

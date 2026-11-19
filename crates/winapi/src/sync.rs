@@ -907,6 +907,49 @@ pub extern "win64" fn AcquireSRWLockExclusive(_lock: *mut usize) {}
 pub extern "win64" fn ReleaseSRWLockExclusive(_lock: *mut usize) {}
 pub extern "win64" fn AcquireSRWLockShared(_lock: *mut usize) {}
 pub extern "win64" fn ReleaseSRWLockShared(_lock: *mut usize) {}
+pub extern "win64" fn TryAcquireSRWLockExclusive(_lock: *mut usize) -> u8 {
+    1
+}
+
+pub unsafe extern "win64" fn InitOnceBeginInitialize(
+    init_once: *mut usize,
+    flags: u32,
+    pending: *mut i32,
+    context: *mut usize,
+) -> i32 {
+    if init_once.is_null() {
+        return 0;
+    }
+    let val = init_once.read();
+    if (val & 3) == 2 {
+        if !pending.is_null() {
+            pending.write(0);
+        }
+        if !context.is_null() {
+            context.write(val & !3);
+        }
+        return 1;
+    }
+    if flags & 1 != 0 {
+        // INIT_ONCE_CHECK_ONLY
+        return 0;
+    }
+    if !pending.is_null() {
+        pending.write(1);
+    }
+    1
+}
+
+pub unsafe extern "win64" fn InitOnceComplete(
+    init_once: *mut usize,
+    _flags: u32,
+    context: usize,
+) -> i32 {
+    if !init_once.is_null() {
+        init_once.write((context & !3) | 2);
+    }
+    1
+}
 
 pub unsafe extern "win64" fn CreateEventExW(
     security: *const u8,
@@ -927,6 +970,15 @@ pub unsafe extern "win64" fn CreateMutexExW(
 ) -> usize {
     let initial_owner = (flags & 0x0000_0001) as i32;
     CreateMutexW(security, initial_owner, name)
+}
+
+pub unsafe extern "win64" fn CreateSemaphoreW(
+    security: *const u8,
+    initial_count: i32,
+    maximum_count: i32,
+    name: *const u16,
+) -> usize {
+    CreateSemaphoreExW(security, initial_count, maximum_count, name, 0, 0)
 }
 
 pub unsafe extern "win64" fn CreateSemaphoreExW(

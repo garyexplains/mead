@@ -38,12 +38,13 @@ pub fn install_string_resources(root: Option<&ResourceDirectory<'_>>) -> usize {
     count
 }
 
-fn merge_raw_resources(root: Option<&ResourceDirectory<'_>>) {
+fn merge_raw_resources(root: Option<&ResourceDirectory<'_>>) -> usize {
     let mut id_table = raw_resources().lock().unwrap();
     let mut name_table = named_resources().lock().unwrap();
     let Some(root) = root else {
-        return;
+        return 0;
     };
+    let mut added = 0usize;
     for type_entry in &root.entries {
         let Some(type_id) = type_entry.name.id() else {
             continue;
@@ -71,8 +72,10 @@ fn merge_raw_resources(root: Option<&ResourceDirectory<'_>>) {
                     name_table.insert((type_id, name.to_ascii_lowercase()), ptr as usize);
                 }
             }
+            added += 1;
         }
     }
+    added
 }
 
 /// Look up an arena-backed resource payload by `(type_id, resource_id)` and
@@ -106,15 +109,83 @@ pub unsafe fn find_resource_by_name_or_id(
     Some((ptr as *const u8, size))
 }
 
-/// Merge a satellite resource tree into the current guest string table.
+/// Merge a satellite resource tree into the current guest string and raw resource tables.
 /// Satellite values replace same-ID neutral values, matching language
-/// preference behavior.
+/// preference behavior. Returns the total count of string and raw resource entries merged.
 pub fn merge_string_resources(root: Option<&ResourceDirectory<'_>>) -> usize {
     let strings = collect_string_resources(root);
     let count = strings.len();
     string_table().lock().unwrap().extend(strings);
-    merge_raw_resources(root);
-    count
+    let raw_count = merge_raw_resources(root);
+    count + raw_count
+}
+
+/// Look up a message string by `message_id` in the guest's `RT_MESSAGETABLE` (`type_id = 11`).
+pub fn lookup_message_table(message_id: u32) -> Option<String> {
+    const RT_MESSAGETABLE: u32 = 11;
+    let table = raw_resources().lock().unwrap();
+    let ptr = table
+        .iter()
+        .find_map(|(&(type_id, _), &ptr)| (type_id == RT_MESSAGETABLE).then_some(ptr))?;
+    drop(table);
+    let size = rt::arena().tracked_size(ptr)?;
+    let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, size) };
+    decode_message_table_entry(bytes, message_id)
+}
+
+fn decode_message_table_entry(bytes: &[u8], target_id: u32) -> Option<String> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    let num_blocks = u32::from_le_bytes(bytes[0..4].try_into().ok()?) as usize;
+    let blocks_end = 4usize.checked_add(num_blocks.checked_mul(12)?)?;
+    if bytes.len() < blocks_end {
+        return None;
+    }
+    for i in 0..num_blocks {
+        let b_off = 4 + i * 12;
+        let low_id = u32::from_le_bytes(bytes[b_off..b_off + 4].try_into().ok()?);
+        let high_id = u32::from_le_bytes(bytes[b_off + 4..b_off + 8].try_into().ok()?);
+        let entries_off =
+            u32::from_le_bytes(bytes[b_off + 8..b_off + 12].try_into().ok()?) as usize;
+        if target_id < low_id || target_id > high_id {
+            continue;
+        }
+        let mut cursor = entries_off;
+        for current_id in low_id..=high_id {
+            if cursor + 4 > bytes.len() {
+                return None;
+            }
+            let entry_len = u16::from_le_bytes([bytes[cursor], bytes[cursor + 1]]) as usize;
+            let flags = u16::from_le_bytes([bytes[cursor + 2], bytes[cursor + 3]]);
+            if entry_len < 4 || cursor + entry_len > bytes.len() {
+                return None;
+            }
+            if current_id == target_id {
+                let payload = &bytes[cursor + 4..cursor + entry_len];
+                if flags & 0x0001 != 0 {
+                    // MESSAGE_RESOURCE_UNICODE (UTF-16LE)
+                    let mut units = Vec::with_capacity(payload.len() / 2);
+                    for chunk in payload.as_chunks::<2>().0 {
+                        let u = u16::from_le_bytes(*chunk);
+                        if u == 0 {
+                            break;
+                        }
+                        units.push(u);
+                    }
+                    return Some(String::from_utf16_lossy(&units));
+                } else {
+                    let end = payload
+                        .iter()
+                        .position(|&b| b == 0)
+                        .unwrap_or(payload.len());
+                    return Some(String::from_utf8_lossy(&payload[..end]).into_owned());
+                }
+            }
+            cursor += entry_len;
+        }
+    }
+    None
 }
 
 fn collect_string_resources(root: Option<&ResourceDirectory<'_>>) -> HashMap<u32, Vec<u16>> {

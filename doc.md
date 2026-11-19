@@ -13,10 +13,10 @@ The project target suite lives in `testapps/`:
 | App | What it proves / unlocks |
 |---|---|
 | `calc.exe` (34 imports) | ✅ **runs today** — `mead run testapps\calc.exe` executes the guest to completion: entry → CRT startup → `ShellExecuteW("ms-calculator:")` → `exit(0)`. The `ShellExecuteW` trap delegates to the host shell, so **the Windows Calculator window opens on screen, launched on behalf of the guest** |
-| `diskpart.exe` (console, msvcrt C++) | 🔶 binds all 119 imports; parses its RT_VERSION and MUI string satellite; prints the version/copyright/computer banner. Next blocker: VDS COM services are unsupported. |
+| `diskpart.exe` (console, msvcrt C++, 119 imports) | ✅ **runs to interactive `DISKPART>` loop** — binds all 119 imports; parses its `RT_VERSION` and MUI string satellite; prints the version/copyright/computer banner; and emulates a diskless VDS COM service (`CLSID_VdsLoader` → `IVdsServiceLoader::LoadService` → `IVdsService` → `IEnumVdsObject::Next` returning `S_FALSE`) |
 | `softoxide-calculator.exe` (Rust/egui, 313 imports) | ✅ **renders and accepts basic mouse input on Windows** — full startup, native host HWND, D3D12 device, egui textures, and a live 550×750 calculator window. A host-injected native mouse click on `7` changed the guest display from `0` to `7`; the trace confirmed guest `WM_LBUTTONDOWN`/`WM_LBUTTONUP` and capture/release. Linux still reaches an empty X11 window, then exits because this binary is DX12-only. Next: Linux renderer path and broader input/accessibility APIs |
 | `notepad.exe` (GDI/dialogs/registry, 315+25 imports) | ✅ **runs and opens files on Windows** — binds all 315 static imports (including `COMCTL32` and `shcore` ordinals) and all 25 delay-load imports; loads `RT_STRING`, `RT_MENU`, `RT_DIALOG`, and `RT_ACCELERATOR` from `notepad.exe.mui`; opens a live interactive Notepad window with menu bar, status bar, and full file rendering (`mead run testapps\notepad.exe WIN32-SAMPLE.md`) |
-| `cmd.exe` (process spawning) | final boss: recursive process model |
+| `cmd.exe` (process spawning, 286+19 imports) | ✅ **runs built-in commands (`dir`, `echo`, `ver`, etc.) and spawns child processes on Windows** — binds all 286 static imports and all 19 delay-load imports (including `ext-ms-win-cmd-util-l1-1-0.dll` and `Wldp.dll` ordinals); parses `RT_MESSAGETABLE` from `cmd.exe.mui`; enumerates directories via `FindFirstFileExW`/`FindNextFileW` (`mead run testapps\cmd.exe /c dir`); and delegates `CreateProcessW` recursively to `mead` |
 
 ## Layout
 

@@ -344,3 +344,48 @@ pub extern "win64" fn DuplicateEncryptionInfoFile(
 ) -> u32 {
     0
 }
+
+#[allow(clippy::too_many_arguments)]
+pub extern "win64" fn RegEnumKeyExW(
+    _key: usize,
+    _index: u32,
+    _name: *mut u16,
+    _cch_name: *mut u32,
+    _reserved: *mut u32,
+    _class: *mut u16,
+    _cch_class: *mut u32,
+    _last_write: *mut u8,
+) -> i32 {
+    259 // ERROR_NO_MORE_ITEMS
+}
+
+pub unsafe extern "win64" fn GetFileSecurityW(
+    _file_name: *const u16,
+    _requested_info: u32,
+    _security_descriptor: *mut u8,
+    _length: u32,
+    needed: *mut u32,
+) -> i32 {
+    if !needed.is_null() {
+        needed.write(0);
+    }
+    0
+}
+
+pub unsafe extern "win64" fn GetSecurityDescriptorOwner(
+    _security_descriptor: *const u8,
+    owner: *mut usize,
+    owner_defaulted: *mut i32,
+) -> i32 {
+    if !owner.is_null() {
+        owner.write(0);
+    }
+    if !owner_defaulted.is_null() {
+        owner_defaulted.write(0);
+    }
+    1
+}
+
+pub extern "win64" fn RevertToSelf() -> i32 {
+    1
+}

@@ -133,18 +133,212 @@ pub unsafe extern "win64" fn stdio_common_vswprintf(
 }
 
 pub unsafe extern "win64" fn beginthreadex(
-    _security: usize,
-    _stack_size: usize,
-    _start_address: usize,
-    _arglist: usize,
-    _initflag: u32,
+    security: usize,
+    stack_size: usize,
+    start_address: usize,
+    arglist: usize,
+    initflag: u32,
     thrdaddr: *mut u32,
 ) -> usize {
-    if !thrdaddr.is_null() {
-        thrdaddr.write(100);
-    }
-    0x2_0099
+    crate::kernel32::CreateThread(
+        security as *const u8,
+        stack_size,
+        start_address,
+        arglist,
+        initflag,
+        thrdaddr,
+    )
 }
+
+pub extern "win64" fn endthreadex(_retval: u32) {}
+
+pub unsafe extern "win64" fn stdio_common_vswprintf_s(
+    _options: u64,
+    dst: *mut u16,
+    count: usize,
+    fmt: *const u16,
+    _locale: usize,
+    va: usize,
+) -> i32 {
+    crate::msvcrt::_vsnwprintf(dst, count, fmt, va)
+}
+
+pub unsafe extern "win64" fn stdio_common_vfprintf(
+    _options: u64,
+    _stream: usize,
+    fmt: *const u8,
+    _locale: usize,
+    va: usize,
+) -> i32 {
+    let fmt_str = crate::kernel32::ms_string(fmt);
+    let fmt_wide: Vec<u16> = fmt_str.encode_utf16().chain([0]).collect();
+    let mut buf = [0u16; 1024];
+    let n = crate::msvcrt::_vsnwprintf(buf.as_mut_ptr(), buf.len(), fmt_wide.as_ptr(), va);
+    if n > 0 {
+        mead_console::write_stdout(&buf[..n as usize]);
+        n
+    } else {
+        0
+    }
+}
+
+pub unsafe extern "win64" fn stdio_common_vswscanf(
+    _options: u64,
+    src: *const u16,
+    _src_count: usize,
+    fmt: *const u16,
+    _locale: usize,
+    va: usize,
+) -> i32 {
+    if va == 0 {
+        return 0;
+    }
+    let slots = va as *const usize;
+    crate::msvcrt::swscanf(
+        src,
+        fmt,
+        slots.read(),
+        slots.add(1).read(),
+        slots.add(2).read(),
+        slots.add(3).read(),
+    )
+}
+
+pub extern "win64" fn acrt_iob_func(index: u32) -> usize {
+    crate::msvcrt::std_files()[index.min(2) as usize]
+}
+
+pub extern "win64" fn get_osfhandle(fd: i32) -> usize {
+    match fd {
+        0 => mead_console::HSTD_INPUT,
+        1 => mead_console::HSTD_OUTPUT,
+        2 => mead_console::HSTD_ERROR,
+        other if other > 2 => other as usize,
+        _ => usize::MAX,
+    }
+}
+
+pub extern "win64" fn open_osfhandle(osfhandle: usize, _flags: i32) -> i32 {
+    if osfhandle == mead_console::HSTD_INPUT {
+        0
+    } else if osfhandle == mead_console::HSTD_OUTPUT {
+        1
+    } else if osfhandle == mead_console::HSTD_ERROR {
+        2
+    } else {
+        osfhandle as i32
+    }
+}
+
+pub extern "win64" fn setmode(_fd: i32, mode: i32) -> i32 {
+    mode
+}
+
+pub extern "win64" fn dup(fd: i32) -> i32 {
+    fd
+}
+
+pub extern "win64" fn dup2(_fd1: i32, _fd2: i32) -> i32 {
+    0
+}
+
+pub extern "win64" fn close_fd(_fd: i32) -> i32 {
+    0
+}
+
+pub extern "win64" fn tell_fd(_fd: i32) -> i32 {
+    0
+}
+
+pub unsafe extern "win64" fn pipe_fds(pfds: *mut i32, _psize: u32, _textmode: i32) -> i32 {
+    if !pfds.is_null() {
+        pfds.write(3);
+        pfds.add(1).write(4);
+    }
+    0
+}
+
+pub extern "win64" fn wpopen(_command: *const u16, _mode: *const u16) -> usize {
+    0
+}
+
+pub extern "win64" fn pclose(_stream: usize) -> i32 {
+    0
+}
+
+pub extern "win64" fn getch() -> i32 {
+    -1
+}
+
+pub extern "win64" fn local_unwind(_frame: usize, _target: usize) {}
+
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".global mead_intrinsic_setjmp",
+    "mead_intrinsic_setjmp:",
+    "mov [rcx + 0x00], rdx",
+    "mov [rcx + 0x08], rbx",
+    "lea rax, [rsp + 8]",
+    "mov [rcx + 0x10], rax",
+    "mov [rcx + 0x18], rbp",
+    "mov [rcx + 0x20], rsi",
+    "mov [rcx + 0x28], rdi",
+    "mov [rcx + 0x30], r12",
+    "mov [rcx + 0x38], r13",
+    "mov [rcx + 0x40], r14",
+    "mov [rcx + 0x48], r15",
+    "mov rax, [rsp]",
+    "mov [rcx + 0x50], rax",
+    "movdqu [rcx + 0x60], xmm6",
+    "movdqu [rcx + 0x70], xmm7",
+    "movdqu [rcx + 0x80], xmm8",
+    "movdqu [rcx + 0x90], xmm9",
+    "movdqu [rcx + 0xA0], xmm10",
+    "movdqu [rcx + 0xB0], xmm11",
+    "movdqu [rcx + 0xC0], xmm12",
+    "movdqu [rcx + 0xD0], xmm13",
+    "movdqu [rcx + 0xE0], xmm14",
+    "movdqu [rcx + 0xF0], xmm15",
+    "xor eax, eax",
+    "ret",
+    ".global mead_longjmp",
+    "mead_longjmp:",
+    "mov eax, edx",
+    "test eax, eax",
+    "jnz 2f",
+    "mov eax, 1",
+    "2:",
+    "mov rbx, [rcx + 0x08]",
+    "mov rbp, [rcx + 0x18]",
+    "mov rsi, [rcx + 0x20]",
+    "mov rdi, [rcx + 0x28]",
+    "mov r12, [rcx + 0x30]",
+    "mov r13, [rcx + 0x38]",
+    "mov r14, [rcx + 0x40]",
+    "mov r15, [rcx + 0x48]",
+    "movdqu xmm6, [rcx + 0x60]",
+    "movdqu xmm7, [rcx + 0x70]",
+    "movdqu xmm8, [rcx + 0x80]",
+    "movdqu xmm9, [rcx + 0x90]",
+    "movdqu xmm10, [rcx + 0xA0]",
+    "movdqu xmm11, [rcx + 0xB0]",
+    "movdqu xmm12, [rcx + 0xC0]",
+    "movdqu xmm13, [rcx + 0xD0]",
+    "movdqu xmm14, [rcx + 0xE0]",
+    "movdqu xmm15, [rcx + 0xF0]",
+    "mov rdx, [rcx + 0x50]",
+    "mov rsp, [rcx + 0x10]",
+    "jmp rdx",
+);
+
+#[cfg(target_arch = "x86_64")]
+extern "win64" {
+    pub fn mead_intrinsic_setjmp(buf: *mut u8, frame: usize) -> i32;
+    pub fn mead_longjmp(buf: *const u8, value: i32) -> !;
+}
+
+pub use mead_intrinsic_setjmp as intrinsic_setjmp;
+pub use mead_longjmp as longjmp;
 
 /// Walk a CRT initializer table, stopping on the first nonzero initializer
 /// result. Entries use the guest's Win64 ABI.
@@ -183,6 +377,12 @@ pub unsafe extern "win64" fn initialize_onexit_table(table: *mut usize) -> i32 {
 pub unsafe extern "win64" fn register_onexit_function(_table: *mut usize, _callback: usize) -> i32 {
     0
 }
+
+pub extern "win64" fn execute_onexit_table(_table: *mut usize) -> i32 {
+    0
+}
+
+pub extern "win64" fn std_type_info_destroy_list(_root: *mut usize) {}
 
 /// The initial-thread TLS atexit registration hook is a no-op until guest TLS
 /// callback semantics are expanded.

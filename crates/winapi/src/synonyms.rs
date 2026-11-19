@@ -33,6 +33,19 @@ pub unsafe extern "win64" fn GetModuleHandleW(module_name: *const u16) -> usize 
         rt::guest_image_base() as usize
     } else {
         let name = unsafe { rt::wide_to_string(module_name) }.unwrap_or_default();
+        if let Some(guest_dll) = crate::kernel32::find_loaded_guest_dll(&name) {
+            return guest_dll;
+        }
+        let lower = name.to_ascii_lowercase();
+        let file = lower.rsplit(['\\', '/']).next().unwrap_or(&lower);
+        let stem = file.strip_suffix(".dll").unwrap_or(file);
+        if matches!(
+            stem,
+            "kernel32" | "kernelbase" | "ntdll" | "user32" | "gdi32" | "advapi32"
+        ) || stem.starts_with("api-ms-win-")
+        {
+            return 0x2_0900;
+        }
         rt::log(format_args!(
             "GetModuleHandleW(\"{name}\") -> 0 (unimplemented for named modules)"
         ));

@@ -605,6 +605,154 @@ pub unsafe extern "win64" fn wcsnlen(s: *const u16, max_len: usize) -> usize {
     len
 }
 
+pub unsafe extern "win64" fn wcsncmp(mut a: *const u16, mut b: *const u16, mut n: usize) -> i32 {
+    if a.is_null() || b.is_null() || n == 0 {
+        return 0;
+    }
+    while n > 0 {
+        let ca = a.read();
+        let cb = b.read();
+        if ca != cb || ca == 0 {
+            return (ca as i32) - (cb as i32);
+        }
+        a = a.add(1);
+        b = b.add(1);
+        n -= 1;
+    }
+    0
+}
+
+pub unsafe extern "win64" fn _wcslwr(str_in: *mut u16) -> *mut u16 {
+    if str_in.is_null() {
+        return std::ptr::null_mut();
+    }
+    let mut p = str_in;
+    loop {
+        let u = p.read();
+        if u == 0 {
+            break;
+        }
+        if let Some(ch) = char::from_u32(u as u32) {
+            p.write(ch.to_lowercase().next().unwrap_or(ch) as u16);
+        }
+        p = p.add(1);
+    }
+    str_in
+}
+
+pub extern "win64" fn towlower(c: i32) -> i32 {
+    let ch = char::from_u32(c as u32).unwrap_or('\u{FFFD}');
+    ch.to_lowercase().next().unwrap_or(ch) as i32
+}
+
+pub extern "win64" fn iswspace(c: i32) -> i32 {
+    (c >= 0 && char::from_u32(c as u32).is_some_and(|ch| ch.is_whitespace())) as i32
+}
+
+pub extern "win64" fn iswxdigit(c: i32) -> i32 {
+    (c >= 0 && char::from_u32(c as u32).is_some_and(|ch| ch.is_ascii_hexdigit())) as i32
+}
+
+pub extern "win64" fn calloc(num: usize, size: usize) -> usize {
+    let total = num.saturating_mul(size);
+    if total == 0 {
+        return 0;
+    }
+    let ptr = rt::arena().alloc_tracked(total, 16);
+    unsafe {
+        std::ptr::write_bytes(ptr, 0, total);
+    }
+    ptr as usize
+}
+
+pub extern "win64" fn realloc(ptr: usize, size: usize) -> usize {
+    crate::kernel32::HeapReAlloc(crate::kernel32::PROCESS_HEAP, 0, ptr, size)
+}
+
+pub extern "win64" fn feof(_file: usize) -> i32 {
+    1
+}
+
+pub extern "win64" fn ferror(_file: usize) -> i32 {
+    0
+}
+
+pub extern "win64" fn fflush(_file: usize) -> i32 {
+    0
+}
+
+pub extern "win64" fn fgets(_buf: *mut u8, _max_count: i32, _file: usize) -> *mut u8 {
+    std::ptr::null_mut()
+}
+
+pub unsafe extern "win64" fn _time32(dest: *mut u32) -> u32 {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as u32)
+        .unwrap_or(1_795_000_000);
+    if !dest.is_null() {
+        dest.write(secs);
+    }
+    secs
+}
+
+static RAND_SEED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+pub extern "win64" fn srand(seed: u32) {
+    RAND_SEED.store(seed.max(1), std::sync::atomic::Ordering::SeqCst);
+}
+
+pub extern "win64" fn rand() -> i32 {
+    let prev = RAND_SEED.load(std::sync::atomic::Ordering::SeqCst);
+    let next = prev.wrapping_mul(214_013).wrapping_add(2_531_011);
+    RAND_SEED.store(next, std::sync::atomic::Ordering::SeqCst);
+    ((next >> 16) & 0x7FFF) as i32
+}
+
+pub unsafe extern "win64" fn _ultoa(val: u32, dst: *mut u8, radix: i32) -> *mut u8 {
+    let _ = _ultoa_s(val, dst, 64, radix);
+    dst
+}
+
+pub unsafe extern "win64" fn _ultoa_s(val: u32, dst: *mut u8, size: usize, radix: i32) -> i32 {
+    if dst.is_null() || size == 0 {
+        return 22; // EINVAL
+    }
+    let s = match radix {
+        16 => format!("{val:x}"),
+        8 => format!("{val:o}"),
+        2 => format!("{val:b}"),
+        _ => format!("{val}"),
+    };
+    let bytes = s.as_bytes();
+    let take = bytes.len().min(size - 1);
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, take);
+    dst.add(take).write(0);
+    0
+}
+
+pub unsafe extern "win64" fn qsort(base: *mut u8, num: usize, width: usize, compare: usize) {
+    if base.is_null() || num <= 1 || width == 0 || compare == 0 {
+        return;
+    }
+    let cmp: unsafe extern "win64" fn(*const u8, *const u8) -> i32 = std::mem::transmute(compare);
+    let mut temp = vec![0u8; width];
+    for i in 1..num {
+        let mut j = i;
+        while j > 0 {
+            let prev = base.add((j - 1) * width);
+            let curr = base.add(j * width);
+            if cmp(prev, curr) <= 0 {
+                break;
+            }
+            std::ptr::copy_nonoverlapping(prev, temp.as_mut_ptr(), width);
+            std::ptr::copy_nonoverlapping(curr, prev, width);
+            std::ptr::copy_nonoverlapping(temp.as_ptr(), curr, width);
+            j -= 1;
+        }
+    }
+}
+
 pub extern "win64" fn towupper(c: i32) -> i32 {
     let ch = char::from_u32(c as u32).unwrap_or('\u{FFFD}');
     ch.to_uppercase().next().unwrap_or(ch) as i32
@@ -1090,6 +1238,15 @@ unsafe fn render_wprintf(fmt: &str, slot_values: &[usize]) -> String {
                 };
                 arg_index += 1;
                 format!("{slot:X}")
+            }
+            'c' | 'C' => {
+                let Some(&slot) = slot_values.get(arg_index) else {
+                    break;
+                };
+                arg_index += 1;
+                char::from_u32((slot & 0xFFFF) as u32)
+                    .map(|ch| ch.to_string())
+                    .unwrap_or_default()
             }
             _ => String::new(),
         };

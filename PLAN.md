@@ -87,10 +87,10 @@ hard, enumerable finish line.
 | # | App | Surface | What it unlocks | Status |
 |---|-----|---------|-----------------|--------|
 | 1 | `testapps\calc.exe` | 7 DLLs, **34 fns** | loader + CRT + `ShellExecuteW`; the "hello world" | ✅ **runs to completion** |
-| 2 | `testapps\diskpart.exe` | 12 DLLs, **119 fns** | console layer (`mead-console`), heap/FILE machinery, wchar helpers, C++ runtime symbols, COM/UUID/version/registry stubs | 🔶 version check passes; MUI strings and formatted banner print; next blocker is the VDS COM service — see TODO |
+| 2 | `testapps\diskpart.exe` | 12 DLLs, **119 fns** | console layer (`mead-console`), heap/FILE machinery, wchar helpers, C++ runtime symbols, COM/UUID/version/registry stubs + diskless VDS COM service (`CLSID_VdsLoader` / `IVdsServiceLoader` / `IVdsService` / `IEnumVdsObject`) | ✅ **reaches `DISKPART>` loop and reports diskless runtime** |
 | 3 | `testapps\softoxide-calculator.exe` | 23 DLLs, **313 fns** | windowing + message loop; native Windows D3D12/DXGI rendering and basic mouse input; Linux renderer remains open | ✅ Windows renders |
 | 4 | `testapps\notepad.exe` | 50 DLLs, **315+25 fns** | GDI text (`TextOutW` et al.), common dialogs (backed by host-native pickers), registry, comctl32 ordinals, clipboard | ✅ **runs and opens files on Windows** |
-| 5 | `testapps\cmd.exe` | 43 DLLs, **286+19 fns** | full console emulation + **child process spawning** (`CreateProcessW` → mead recursing into itself). When `mead cmd /c dir` works, this is a platform | ⬜ |
+| 5 | `testapps\cmd.exe` | 43 DLLs, **286+19 fns** | full console emulation + **child process spawning** (`CreateProcessW` → mead recursing into itself). When `mead cmd /c dir` works, this is a platform | ✅ **`mead run testapps\cmd.exe /c dir` and recursive child spawning work on Windows** |
 
 Measured corpus facts (pinned in `crates/pe/tests/corpus.rs`): all x64
 PE32+, none .NET, image base `0x140000000`, Windows-11-26100-era builds,

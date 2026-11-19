@@ -8,6 +8,7 @@ edition.workspace = true
 
 [dependencies]
 mead-pe = { path = "../pe" }
+mead-loader = { path = "../loader" }
 mead-rt = { path = "../rt" }
 mead-console = { path = "../console" }
 mead-host = { path = "../host" }
