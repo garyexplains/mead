@@ -18,7 +18,7 @@ $pluginLib = Join-Path $testappsDir 'mead-plugin.lib'
 $pluginExp = Join-Path $testappsDir 'mead-plugin.exp'
 
 Write-Host "[build] Compiling guest DLL $pluginSrc -> $pluginDll ..."
-& $cl /nologo /utf-8 /LD $pluginSrc /Fo"$pluginObj" /Fe"$pluginDll" kernel32.lib user32.lib /link /EXPORT:PluginTransformByOrdinal,@7 /IMPLIB:"$pluginLib"
+& $cl /nologo /utf-8 /LD $pluginSrc /Fo"$pluginObj" /Fe"$pluginDll" kernel32.lib user32.lib /link '/EXPORT:PluginTransformByOrdinal,@7' /IMPLIB:"$pluginLib"
 if ($LASTEXITCODE -ne 0) {
     throw "DLL compilation failed with exit code $LASTEXITCODE"
 }
