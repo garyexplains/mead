@@ -307,4 +307,8 @@ fn install_guest_string_resources(image_path: &Path, image: &Image<'_>) {
             return;
         }
     }
+    rt::log(format_args!(
+        "no embedded or discoverable MUI resources for {} (searched app-local paths; set MEAD_MUI_DIR / MEAD_UI_LANGUAGE)",
+        image_path.display()
+    ));
 }
