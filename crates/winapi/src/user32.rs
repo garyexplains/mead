@@ -629,6 +629,11 @@ pub extern "win64" fn UnregisterClassW(_class: usize, _instance: usize) -> i32 {
     1
 }
 
+#[cfg(target_os = "linux")]
+mod linux_ui;
+
+const BUTTON_CLASS: u32 = 0x8080;
+const STATIC_CLASS: u32 = 0x8082;
 const WS_CHILD: u32 = 0x4000_0000;
 #[cfg(target_os = "linux")]
 const HWND_MESSAGE: usize = (-3isize) as usize;
@@ -637,7 +642,7 @@ const HWND_MESSAGE: usize = (-3isize) as usize;
 #[cfg(not(windows))]
 struct Window {
     hwnd: usize,
-    #[allow(dead_code)] // Used by the control renderer.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     class: u32,
     parent: Option<usize>,
     control_id: i32,
@@ -645,6 +650,8 @@ struct Window {
     bounds: [i32; 4],
     text: Vec<u16>,
     destroying: bool,
+    #[cfg(target_os = "linux")]
+    ui: linux_ui::WindowUi,
 }
 
 /// Live windows, keyed by handle.
@@ -730,6 +737,10 @@ fn drain_host_events() {
             ..
         } = event;
         match kind {
+            HostEventKind::Expose => {
+                linux_ui::invalidate(&mut WINDOWS.lock().unwrap(), hwnd);
+            }
+            HostEventKind::Resize { width, height } => linux_ui::resize(hwnd, (width, height)),
             HostEventKind::CloseRequested => post_queued(hwnd, WM_CLOSE, 0, 0),
             HostEventKind::KeyDown => post_queued(hwnd, WM_KEYDOWN, button_or_vk as usize, 0),
             HostEventKind::KeyUp => post_queued(hwnd, WM_KEYUP, button_or_vk as usize, 0),
@@ -740,6 +751,9 @@ fn drain_host_events() {
                 pack_mouse_lparam(x, y),
             ),
             HostEventKind::MouseDown => {
+                if button_or_vk == 1 && linux_ui::mouse_button(hwnd, x, y, true) {
+                    continue;
+                }
                 let message = match button_or_vk {
                     1 => WM_LBUTTONDOWN,
                     2 => WM_MBUTTONDOWN,
@@ -753,6 +767,9 @@ fn drain_host_events() {
                 );
             }
             HostEventKind::MouseUp => {
+                if button_or_vk == 1 && linux_ui::mouse_button(hwnd, x, y, false) {
+                    continue;
+                }
                 let message = match button_or_vk {
                     1 => WM_LBUTTONUP,
                     2 => WM_MBUTTONUP,
@@ -767,6 +784,7 @@ fn drain_host_events() {
             }
         }
     }
+    linux_ui::present_dirty();
 }
 
 /// Fill a guest `MSG` buffer (x64 layout: hwnd@0x00, message@0x08,
@@ -959,9 +977,9 @@ unsafe fn find_class(id_or_name: *const u16) -> Option<WindowClass> {
     // and `COMCTL32` common control classes (`msctls_statusbar32`, `msctls_progress32`, etc.)
     // are pre-registered by USER32/COMCTL32 and use native control WndProcs (`window_proc = 0`).
     let builtin_atom = match name.to_ascii_uppercase().as_str() {
-        "BUTTON" => Some(0x8080),
+        "BUTTON" => Some(BUTTON_CLASS),
         "EDIT" => Some(0x8081),
-        "STATIC" => Some(0x8082),
+        "STATIC" => Some(STATIC_CLASS),
         "LISTBOX" => Some(0x8083),
         "SCROLLBAR" => Some(0x8084),
         "COMBOBOX" => Some(0x8085),
@@ -1102,7 +1120,16 @@ pub unsafe extern "win64" fn CreateWindowExW(
         bounds: [x, y, x.saturating_add(width), y.saturating_add(height)],
         text: title.encode_utf16().collect(),
         destroying: false,
+        #[cfg(target_os = "linux")]
+        ui: linux_ui::WindowUi::default(),
     });
+
+    #[cfg(target_os = "linux")]
+    if style & WS_CHILD != 0 {
+        linux_ui::invalidate(&mut WINDOWS.lock().unwrap(), parent);
+    } else if effective_menu != 0 {
+        linux_ui::set_menu(window, effective_menu);
+    }
 
     // CREATESTRUCTW in host memory (the guest only reads it).
     #[cfg(not(windows))]
@@ -1179,10 +1206,11 @@ pub unsafe extern "win64" fn CreateWindowExW(
     // those have no host representation.
     #[cfg(target_os = "linux")]
     if style & WS_CHILD == 0 && parent != HWND_MESSAGE && class.name != "Winit Thread Event Target" {
-        let windows = WINDOWS.lock().unwrap();
-        if !windows.iter().any(|entry| entry.hwnd == window && !entry.destroying) {
+        let mut windows = WINDOWS.lock().unwrap();
+        let Some(entry) = windows.iter_mut().find(|entry| entry.hwnd == window && !entry.destroying)
+        else {
             return 0;
-        }
+        };
         let title_for_host: &str = if title.is_empty() {
             "mead guest"
         } else {
@@ -1201,6 +1229,8 @@ pub unsafe extern "win64" fn CreateWindowExW(
         if let Some(host_window) =
             mead_host::linux_x11::create_window(title_for_host, host_w as u32, host_h as u32)
         {
+            entry.ui.size = (host_w as u32, host_h as u32);
+            entry.ui.dirty = true;
             mead_host::linux_x11::register_guest_window(window, host_window);
             rt::log(format_args!(
                 "  host window xid 0x{:X} ({}x{})",
@@ -1251,7 +1281,21 @@ pub extern "win64" fn DestroyWindow(window: usize) -> i32 {
                 .unwrap()
                 .retain(|(registered, _)| *registered != window);
         }
-        WINDOWS.lock().unwrap().retain(|entry| entry.hwnd != window);
+        {
+            let mut windows = WINDOWS.lock().unwrap();
+            if let Some(index) = windows.iter().position(|entry| entry.hwnd == window) {
+                let entry = windows.remove(index);
+                #[cfg(target_os = "linux")]
+                if let Some(parent) = entry.parent {
+                    linux_ui::invalidate(&mut windows, parent);
+                }
+                #[cfg(target_os = "linux")]
+                if entry.ui.menu != 0 {
+                    drop(windows);
+                    linux_ui::destroy_menu(entry.ui.menu);
+                }
+            }
+        }
         // Windows drops pending messages for destroyed windows.
         MESSAGE_QUEUE
             .lock()
@@ -1458,6 +1502,8 @@ pub unsafe extern "win64" fn SetWindowTextW(window: usize, text: *const u16) -> 
             return 0;
         };
         entry.text = caption.encode_utf16().collect();
+        #[cfg(target_os = "linux")]
+        linux_ui::invalidate(&mut windows, window);
         1
     }
 }
@@ -2293,6 +2339,8 @@ pub extern "win64" fn UpdateWindow(_window: usize) -> i32 {
         refresh_guest_tls_after_host_call();
         return result;
     }
+    #[cfg(target_os = "linux")]
+    linux_ui::present_dirty();
     #[allow(unreachable_code)]
     1
 }
@@ -3090,7 +3138,11 @@ pub extern "win64" fn CreateMenu() -> usize {
         refresh_guest_tls_after_host_call();
         return menu;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_ui::create_menu()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     0x1007_0001
 }
 
@@ -3101,7 +3153,11 @@ pub extern "win64" fn CreatePopupMenu() -> usize {
         refresh_guest_tls_after_host_call();
         return menu;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_ui::create_menu()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     0x1007_0002
 }
 
@@ -3112,7 +3168,11 @@ pub extern "win64" fn DestroyMenu(_menu: usize) -> i32 {
         refresh_guest_tls_after_host_call();
         return result;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_ui::destroy_menu(_menu)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     1
 }
 
@@ -3128,7 +3188,11 @@ pub unsafe extern "win64" fn AppendMenuW(
         refresh_guest_tls_after_host_call();
         return result;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        unsafe { linux_ui::add_menu_item(_menu, None, _flags, _new_item_id, _new_item) }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     1
 }
 
@@ -3146,7 +3210,11 @@ pub unsafe extern "win64" fn InsertMenuW(
         refresh_guest_tls_after_host_call();
         return result;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        unsafe { linux_ui::add_menu_item(_menu, Some(_position), _flags, _new_item_id, _new_item) }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     1
 }
 
@@ -3157,7 +3225,11 @@ pub extern "win64" fn SetMenu(_window: usize, _menu: usize) -> i32 {
         refresh_guest_tls_after_host_call();
         return result;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_ui::set_menu(_window, _menu)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     1
 }
 
@@ -3168,7 +3240,12 @@ pub extern "win64" fn GetMenu(_window: usize) -> usize {
         refresh_guest_tls_after_host_call();
         return menu;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        WINDOWS.lock().unwrap().iter().find(|window| window.hwnd == _window)
+            .map_or(0, |window| window.ui.menu)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     0
 }
 
@@ -3179,7 +3256,11 @@ pub extern "win64" fn GetSubMenu(_menu: usize, _pos: i32) -> usize {
         refresh_guest_tls_after_host_call();
         return submenu;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_ui::submenu(_menu, _pos)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     0x1007_0003
 }
 
@@ -3201,7 +3282,11 @@ pub extern "win64" fn DrawMenuBar(_window: usize) -> i32 {
         refresh_guest_tls_after_host_call();
         return result;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        i32::from(linux_ui::invalidate(&mut WINDOWS.lock().unwrap(), _window))
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     1
 }
 

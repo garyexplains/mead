@@ -49,6 +49,13 @@ impl HostLibrary {
 /// The typed Xlib entry points mead needs.
 #[allow(non_snake_case)]
 struct Xlib {
+    XInitThreads: unsafe extern "C" fn() -> i32,
+    XDefaultVisual: unsafe extern "C" fn(usize, i32) -> usize,
+    XDefaultDepth: unsafe extern "C" fn(usize, i32) -> i32,
+    XDefaultGC: unsafe extern "C" fn(usize, i32) -> usize,
+    XCreateImage: unsafe extern "C" fn(usize, usize, u32, i32, i32, *mut u8, u32, u32, i32, i32) -> *mut XImage,
+    XDestroyImage: unsafe extern "C" fn(*mut XImage) -> i32,
+    XPutImage: unsafe extern "C" fn(usize, usize, usize, *mut XImage, i32, i32, i32, i32, u32, u32) -> i32,
     XOpenDisplay: unsafe extern "C" fn(name: *const u8) -> usize,
     #[allow(dead_code)] // kept for the shutdown path
     XCloseDisplay: unsafe extern "C" fn(display: usize) -> i32,
@@ -92,6 +99,13 @@ fn transmute_symbol<T>(library: &HostLibrary, name: &str) -> Option<T> {
 fn resolve() -> Option<Xlib> {
     let library = HostLibrary::load("libX11.so.6")?;
     Some(Xlib {
+        XInitThreads: transmute_symbol(&library, "XInitThreads")?,
+        XDefaultVisual: transmute_symbol(&library, "XDefaultVisual")?,
+        XDefaultDepth: transmute_symbol(&library, "XDefaultDepth")?,
+        XDefaultGC: transmute_symbol(&library, "XDefaultGC")?,
+        XCreateImage: transmute_symbol(&library, "XCreateImage")?,
+        XDestroyImage: transmute_symbol(&library, "XDestroyImage")?,
+        XPutImage: transmute_symbol(&library, "XPutImage")?,
         XOpenDisplay: transmute_symbol(&library, "XOpenDisplay")?,
         XCloseDisplay: transmute_symbol(&library, "XCloseDisplay")?,
         XDefaultScreen: transmute_symbol(&library, "XDefaultScreen")?,
@@ -116,6 +130,7 @@ struct X11State {
     lib: Xlib,
     display: usize,
     root: usize,
+    screen: i32,
     /// Atoms used by the X11 `WM_PROTOCOLS` / `WM_DELETE_WINDOW` handshake.
     wm_protocols: usize,
     wm_delete_window: usize,
@@ -127,6 +142,9 @@ fn state() -> Option<&'static X11State> {
     STATE
         .get_or_init(|| {
             let lib = resolve()?;
+            if unsafe { (lib.XInitThreads)() } == 0 {
+                return None;
+            }
             let display = unsafe { (lib.XOpenDisplay)(std::ptr::null()) };
             if display == 0 {
                 return None;
@@ -141,6 +159,7 @@ fn state() -> Option<&'static X11State> {
                 lib,
                 display,
                 root,
+                screen,
                 wm_protocols,
                 wm_delete_window,
             })
@@ -209,6 +228,59 @@ pub fn create_window(title: &str, width: u32, height: u32) -> Option<HostWindow>
     }
     unsafe { (state.lib.XFlush)(state.display) };
     Some(HostWindow { xid })
+}
+
+// Public XImage fields through the channel masks, in Xlib's native layout.
+#[repr(C)]
+struct XImage {
+    width: i32,
+    height: i32,
+    xoffset: i32,
+    format: i32,
+    data: *mut u8,
+    byte_order: i32,
+    bitmap_unit: i32,
+    bitmap_bit_order: i32,
+    bitmap_pad: i32,
+    depth: i32,
+    bytes_per_line: i32,
+    bits_per_pixel: i32,
+    red_mask: usize,
+    green_mask: usize,
+    blue_mask: usize,
+}
+
+/// Upload tightly packed native-endian XRGB8888 pixels to a host window.
+pub fn present_rgb(window: HostWindow, width: u32, height: u32, pixels: &[u32]) {
+    let Some(state) = state() else { return };
+    let Some(stride) = width.checked_mul(4).and_then(|n| i32::try_from(n).ok()) else { return };
+    if width == 0 || height == 0 || pixels.len() != width as usize * height as usize {
+        return;
+    }
+    unsafe {
+        let lib = &state.lib;
+        let visual = (lib.XDefaultVisual)(state.display, state.screen);
+        let depth = (lib.XDefaultDepth)(state.display, state.screen);
+        const Z_PIXMAP: i32 = 2;
+        let image = (lib.XCreateImage)(state.display, visual, depth as u32, Z_PIXMAP, 0,
+            pixels.as_ptr().cast_mut().cast(), width, height, 32, stride);
+        if image.is_null() {
+            return;
+        }
+        // XPutImage copies the borrowed data before returning. XDestroyImage
+        // would otherwise free that buffer along with the image descriptor.
+        if (*image).bits_per_pixel == 32 && (*image).bytes_per_line == stride
+            && (*image).byte_order == i32::from(cfg!(target_endian = "big"))
+            && ((*image).red_mask, (*image).green_mask, (*image).blue_mask)
+                == (0xff0000, 0x00ff00, 0x0000ff)
+        {
+            let gc = (lib.XDefaultGC)(state.display, state.screen);
+            (lib.XPutImage)(state.display, window.xid, gc, image, 0, 0, 0, 0, width, height);
+            (lib.XFlush)(state.display);
+        }
+        (*image).data = std::ptr::null_mut();
+        (lib.XDestroyImage)(image);
+    }
 }
 
 /// Update a window's title.
@@ -283,6 +355,8 @@ pub enum HostEventKind {
     MouseMove,
     KeyDown,
     KeyUp,
+    Expose,
+    Resize { width: u32, height: u32 },
 }
 
 /// One translated host input event, ready for the guest message queue.
@@ -306,6 +380,8 @@ const X_KEY_RELEASE: i32 = 3;
 const X_BUTTON_PRESS: i32 = 4;
 const X_BUTTON_RELEASE: i32 = 5;
 const X_MOTION_NOTIFY: i32 = 6;
+const X_EXPOSE: i32 = 12;
+const X_CONFIGURE_NOTIFY: i32 = 22;
 const X_CLIENT_MESSAGE: i32 = 33;
 
 /// `XKeyEvent`/`XButtonEvent` field offsets inside a 192-byte `XEvent` (x86-64).
@@ -403,6 +479,17 @@ pub fn poll_events() -> Vec<HostEvent> {
                     x: little_i32(&event, OFFSET_X),
                     y: little_i32(&event, OFFSET_Y),
                 }),
+                X_EXPOSE | X_CONFIGURE_NOTIFY => {
+                    let (xid, kind) = if event_type == X_EXPOSE {
+                        (xid, HostEventKind::Expose)
+                    } else {
+                        (little_usize(&event, 40), HostEventKind::Resize {
+                            width: little_u32(&event, 56),
+                            height: little_u32(&event, 60),
+                        })
+                    };
+                    events.push(HostEvent { kind, xid, param: 0, x: 0, y: 0 });
+                }
                 X_CLIENT_MESSAGE => {
                     let message_type = little_usize(&event, 40);
                     let format = little_i32(&event, 48);
