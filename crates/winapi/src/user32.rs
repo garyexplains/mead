@@ -2706,13 +2706,13 @@ pub unsafe extern "win64" fn DispatchMessageW(message: *const u8) -> isize {
     #[cfg(windows)]
     {
         if !message.is_null() && std::env::var_os("MEAD_TRACE_INPUT").is_some() {
-            let message = unsafe { message.add(8).cast::<u32>().read_unaligned() };
-            if (0x0200..=0x020E).contains(&message) || (0x0100..=0x0109).contains(&message) {
+            let message_id = unsafe { message.add(8).cast::<u32>().read_unaligned() };
+            if (0x0200..=0x020E).contains(&message_id) || (0x0100..=0x0109).contains(&message_id) {
                 let window = unsafe { message.cast::<usize>().read_unaligned() };
                 let wp = unsafe { message.add(0x10).cast::<usize>().read_unaligned() };
                 let lp = unsafe { message.add(0x18).cast::<isize>().read_unaligned() };
                 rt::log(format_args!(
-                    "DispatchMessageW(hwnd=0x{window:X}, msg=0x{message:X}, wp=0x{wp:X}, lp=0x{lp:X})"
+                    "DispatchMessageW(hwnd=0x{window:X}, msg=0x{message_id:X}, wp=0x{wp:X}, lp=0x{lp:X})"
                 ));
             }
         }
