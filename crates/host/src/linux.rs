@@ -135,6 +135,7 @@ impl Drop for ExecutableMapping {
 pub struct GuestThreadEnvironment {
     teb: Box<[u8]>,
     peb: Box<[u8]>,
+    _process_parameters: Box<[u8]>,
     tls_slots: Box<[usize]>,
 }
 
@@ -143,6 +144,7 @@ impl GuestThreadEnvironment {
     pub fn new(image_base: u64) -> Self {
         let mut teb = vec![0u8; 0x2000].into_boxed_slice();
         let mut peb = vec![0u8; 0x1000].into_boxed_slice();
+        let mut process_parameters = vec![0u8; 0x440].into_boxed_slice();
         let mut tls_slots = vec![0usize; 64].into_boxed_slice();
         let teb_ptr = teb.as_mut_ptr() as usize;
         let peb_ptr = peb.as_mut_ptr() as usize;
@@ -152,7 +154,7 @@ impl GuestThreadEnvironment {
         // x64 TEB layout (the offsets the guest actually reads):
         //   +0x00 ExceptionList, +0x08 StackBase, +0x10 StackLimit,
         //   +0x28 StackCookie, +0x30 Self (GS:[0x30]), +0x58 TlsSlots,
-        //   +0x68 ProcessEnvironmentBlock.
+        //   +0x60 ProcessEnvironmentBlock, +0x68 LastErrorValue.
         // Getting these wrong makes the guest read a heap pointer as the PEB and
         // follow a garbage function pointer.
         write_usize(&mut teb, 0x08, teb_ptr + teb_len);
@@ -162,16 +164,23 @@ impl GuestThreadEnvironment {
         write_usize(&mut teb, 0x40, std::process::id() as usize);
         write_usize(&mut teb, 0x48, current_thread_id() as usize);
         write_usize(&mut teb, 0x58, tls_ptr);
-        write_usize(&mut teb, 0x68, peb_ptr);
+        write_usize(&mut teb, 0x60, peb_ptr);
 
         // PEB: +0x10 ImageBaseAddress, +0x18 Ldr, +0x20 ProcessParameters.
         write_usize(&mut peb, 0x10, image_base as usize);
+        // The CRT reads ProcessParameters.Flags during normal shutdown.
+        let length = (process_parameters.len() as u32).to_le_bytes();
+        process_parameters[0..4].copy_from_slice(&length); // MaximumLength
+        process_parameters[4..8].copy_from_slice(&length); // Length
+        process_parameters[8..12].copy_from_slice(&1u32.to_le_bytes()); // Flags: normalized pointers
+        write_usize(&mut peb, 0x20, process_parameters.as_ptr() as usize);
 
         // Ensure this allocation remains observably owned by the environment.
         tls_slots[0] = 0;
         Self {
             teb,
             peb,
+            _process_parameters: process_parameters,
             tls_slots,
         }
     }

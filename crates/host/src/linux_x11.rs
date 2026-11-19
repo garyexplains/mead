@@ -423,7 +423,8 @@ fn keysym_to_virtual_key(keysym: u64) -> u32 {
         0xFF63 => 0x2D,  // Insert
         0xFFFF => 0x2E,  // Delete
         0xFFBE..=0xFFC7 => (keysym - 0xFFBE) as u32 + 0x70, // F1..F10
-        0x0020..=0x007E => keysym as u32, // printable ASCII shares VK codes
+        0x0061..=0x007A => keysym as u32 - 0x20, // VK_A through VK_Z
+        0x0020..=0x007E => keysym as u32,
         _ => 0,
     }
 }

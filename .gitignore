@@ -6,6 +6,7 @@
 /testapps/*.mui
 /testapps/dosbox/
 /testapps/en-US/
+/testapps/npp/
 *.obj
 *.pdb
 /0

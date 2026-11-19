@@ -37,6 +37,16 @@ struct TextExtents {
     y_advance: f64,
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct FontExtents {
+    ascent: f64,
+    descent: f64,
+    height: f64,
+    max_x_advance: f64,
+    max_y_advance: f64,
+}
+
 cairo! {
     image_surface_create_for_data: unsafe extern "C" fn(*mut u8, i32, i32, i32, i32) -> Handle,
     surface_status: unsafe extern "C" fn(Handle) -> i32,
@@ -53,6 +63,7 @@ cairo! {
     move_to: unsafe extern "C" fn(Handle, f64, f64),
     select_font_face: unsafe extern "C" fn(Handle, *const u8, i32, i32),
     set_font_size: unsafe extern "C" fn(Handle, f64),
+    font_extents: unsafe extern "C" fn(Handle, *mut FontExtents),
     text_extents: unsafe extern "C" fn(Handle, *const u8, *mut TextExtents),
     show_text: unsafe extern "C" fn(Handle, *const u8),
 }
@@ -122,6 +133,47 @@ impl<'a> Canvas<'a> {
         self.color(rgb);
         self.path(bounds);
         unsafe { (self.cairo.fill)(self.context) };
+    }
+
+    pub fn clip(&self, bounds: [i32; 4]) {
+        self.path(bounds);
+        unsafe { (self.cairo.clip)(self.context) };
+    }
+
+    pub fn set_font(&self, family: &str, size: i32, bold: bool, italic: bool) {
+        let family = CString::new(family).ok();
+        let family = family.as_deref().unwrap_or(c"sans-serif");
+        unsafe {
+            (self.cairo.select_font_face)(
+                self.context,
+                family.as_ptr().cast(),
+                i32::from(italic),
+                i32::from(bold),
+            );
+            (self.cairo.set_font_size)(self.context, f64::from(size));
+        }
+    }
+
+    fn font_extents(&self) -> FontExtents {
+        let mut extents = FontExtents::default();
+        unsafe { (self.cairo.font_extents)(self.context, &mut extents) };
+        extents
+    }
+
+    pub fn line_height(&self) -> i32 {
+        let extents = self.font_extents();
+        extents.height.max(extents.ascent + extents.descent).ceil() as i32
+    }
+
+    /// Draw at the top-left of the font's line box.
+    pub fn text_at(&self, x: i32, y: i32, text: &str, rgb: u32) {
+        let Ok(text) = CString::new(text) else { return };
+        let baseline = f64::from(y) + self.font_extents().ascent;
+        self.color(rgb);
+        unsafe {
+            (self.cairo.move_to)(self.context, f64::from(x), baseline);
+            (self.cairo.show_text)(self.context, text.as_ptr().cast());
+        }
     }
 
     pub fn text_width(&self, text: &str) -> i32 {

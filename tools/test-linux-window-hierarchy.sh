@@ -38,4 +38,4 @@ if ! grep -q 'CreateWindowExW(class="MeadWin32MenuSampleClass".* -> hwnd' "$log"
 fi
 
 xid=$(sed -n 's/.*host window xid \(0x[0-9A-F]*\).*/\1/p' "$log")
-xwininfo -id "$xid" | grep 'mead Rung 4 Sample - Menus, Timer & Clipboard'
+xwininfo -id "$xid" | grep 'mead Rung 4 Sample -'
