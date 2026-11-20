@@ -805,8 +805,13 @@ pub unsafe extern "win64" fn FindFirstFileExW(
     handle
 }
 
+#[cfg(target_os = "linux")]
+static STREAM_SEARCHES: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
 /// `FindClose` — close a search handle.
 pub extern "win64" fn FindClose(handle: usize) -> i32 {
+    #[cfg(target_os = "linux")]
+    STREAM_SEARCHES.lock().unwrap().retain(|&search| search != handle);
     SEARCH_HANDLES.lock().unwrap().remove(&handle);
     1
 }
@@ -1117,6 +1122,131 @@ pub unsafe extern "win64" fn PathIsFileSpecW(path: *const u16) -> i32 {
     (!p.contains('\\') && !p.contains('/') && !p.contains(':')) as i32
 }
 
+pub unsafe extern "win64" fn PathRemoveFileSpecW(path: *mut u16) -> i32 {
+    if path.is_null() {
+        return 0;
+    }
+    let length = unsafe { crate::kernel32::lstrlenW(path) } as usize;
+    let units: Vec<_> = (0..length).map(|index| unsafe { path.add(index).read_unaligned() }).collect();
+    let slash = u16::from(b'\\');
+    let drive_prefix = |units: &[u16]| {
+        units.get(1) == Some(&u16::from(b':'))
+            && u8::try_from(units[0]).is_ok_and(|letter| letter.is_ascii_alphabetic())
+    };
+    let mut root = if units.starts_with(&[slash, slash, b'?' as u16, slash])
+        && drive_prefix(&units[4..])
+    {
+        6
+    } else if drive_prefix(&units) {
+        2
+    } else if units.starts_with(&[slash, slash]) {
+        2
+    } else {
+        0
+    };
+    if units.get(root) == Some(&slash) {
+        root += 1;
+    }
+    if root == length {
+        return 0;
+    }
+    let mut end = units[root..].iter().rposition(|&ch| ch == slash)
+        .map_or(root, |index| root + index);
+    if end > root && units[end - 1] == slash {
+        end -= 1;
+    }
+    unsafe { path.add(end).write_unaligned(0) };
+    1
+}
+
+fn matches_path_mask(path: &[u16], mask: &[u16]) -> bool {
+    const STAR: u16 = b'*' as u16;
+    const ANY: u16 = b'?' as u16;
+
+    fn upper(unit: u16) -> u16 {
+        if let Some(ch) = char::from_u32(u32::from(unit)) {
+            let mut uppercase = ch.to_uppercase();
+            let first = uppercase.next().unwrap() as u32;
+            if uppercase.next().is_none() && first <= u16::MAX as u32 {
+                return first as u16;
+            }
+        }
+        unit
+    }
+
+    let (mut position, mut pattern) = (0, 0);
+    let mut retry = None;
+    while position < path.len() {
+        match mask.get(pattern).copied() {
+            Some(STAR) => {
+                pattern += 1;
+                retry = Some((position, pattern));
+            }
+            Some(unit) if unit == ANY || upper(unit) == upper(path[position]) => {
+                position += 1;
+                pattern += 1;
+            }
+            _ => {
+                let Some((last, after_star)) = retry else { return false };
+                position = last + 1;
+                pattern = after_star;
+                retry = Some((position, pattern));
+            }
+        }
+    }
+    mask[pattern..].iter().all(|&unit| unit == STAR)
+}
+
+fn path_matches_spec(path: &[u16], mask: &[u16]) -> bool {
+    const DOT_STAR: &[u16] = &[b'*' as u16, b'.' as u16, b'*' as u16];
+    if mask == DOT_STAR {
+        return true;
+    }
+    if mask.is_empty() {
+        return false;
+    }
+    let mask = mask.strip_suffix(&[b';' as u16]).unwrap_or(mask);
+    mask.split(|&unit| unit == b';' as u16)
+        .any(|pattern| {
+            let start = pattern.iter().position(|&unit| unit != b' ' as u16).unwrap_or(pattern.len());
+            matches_path_mask(path, &pattern[start..])
+        })
+}
+
+pub unsafe extern "win64" fn PathMatchSpecW(path: *const u16, mask: *const u16) -> i32 {
+    if path.is_null() || mask.is_null() {
+        return 0;
+    }
+    let read = |text: *const u16| {
+        let length = unsafe { crate::kernel32::lstrlenW(text) } as usize;
+        (0..length).map(|index| unsafe { text.add(index).read_unaligned() }).collect::<Vec<_>>()
+    };
+    i32::from(path_matches_spec(&read(path), &read(mask)))
+}
+
+pub unsafe extern "win64" fn PathFindFileNameW(path: *const u16) -> *const u16 {
+    if path.is_null() {
+        return path;
+    }
+    let is_slash = |unit| unit == u16::from(b'\\') || unit == u16::from(b'/');
+    let mut file_name = path;
+    let mut cursor = path;
+    loop {
+        let unit = unsafe { cursor.read_unaligned() };
+        if unit == 0 {
+            return file_name;
+        }
+        let next = unsafe { cursor.add(1) };
+        if is_slash(unit) || unit == u16::from(b':') {
+            let unit = unsafe { next.read_unaligned() };
+            if unit != 0 && !is_slash(unit) {
+                file_name = next;
+            }
+        }
+        cursor = next;
+    }
+}
+
 pub unsafe extern "win64" fn PathFindExtensionW(path: *const u16) -> *const u16 {
     if path.is_null() {
         return std::ptr::null();
@@ -1136,6 +1266,13 @@ pub unsafe extern "win64" fn PathFindExtensionW(path: *const u16) -> *const u16 
         len += 1;
     }
     path.add(last_dot.unwrap_or(len))
+}
+
+pub unsafe extern "win64" fn PathRemoveExtensionW(path: *mut u16) {
+    let extension = unsafe { PathFindExtensionW(path) };
+    if !extension.is_null() {
+        unsafe { extension.cast_mut().write_unaligned(0) };
+    }
 }
 
 pub unsafe extern "win64" fn SHStrDupW(src: *const u16, ppwsz: *mut *mut u16) -> i32 {
@@ -1509,6 +1646,21 @@ pub extern "win64" fn FreeEnvironmentStringsW(_block: usize) -> i32 {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn path_masks_support_lists_and_windows_wildcards() {
+        let matches = |path: &str, mask: &str| {
+            super::path_matches_spec(&path.encode_utf16().collect::<Vec<_>>(), &mask.encode_utf16().collect::<Vec<_>>())
+        };
+        assert!(matches("C:\\report.LOG", "*.txt; *.l?g"));
+        assert!(matches("README", "*.*"));
+        assert!(matches("Étage.TXT", "é*.txt"));
+        assert!(matches("abcabc.txt", "*abc.txt"));
+        assert!(!matches("README", "*.txt;*.*"));
+        assert!(!matches("x.txt", "*.txt "));
+        assert!(!matches("abc", "a?"));
+    }
+
     use super::*;
 
     #[test]
@@ -1557,4 +1709,94 @@ mod tests {
         assert_eq!(contents, b"mead");
         let _ = std::fs::remove_file(&path);
     }
+}
+
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn PathIsNetworkPathW(path: *const u16) -> i32 {
+    let Some(path) = (unsafe { rt::wide_to_string(path) }) else { return 0 };
+    i32::from(path.starts_with(r"\\"))
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn PathIsRelativeW(path: *const u16) -> i32 {
+    let Some(path) = (unsafe { rt::wide_to_string(path) }) else { return 1 };
+    i32::from(!path.starts_with('\\') && path.as_bytes().get(1) != Some(&b':'))
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn PathCanonicalizeW(output: *mut u16, path: *const u16) -> i32 {
+    if output.is_null() || path.is_null() {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    let path = unsafe { rt::wide_to_string(path) }.unwrap_or_default();
+    let mut prefix = String::new();
+    let mut rest = path.as_str();
+    let unc = rest.starts_with(r"\\");
+    if unc {
+        prefix.push_str(r"\\");
+        rest = &rest[2..];
+    } else if rest.as_bytes().get(1) == Some(&b':') && rest.is_char_boundary(2) {
+        prefix.push_str(&rest[..2]);
+        rest = &rest[2..];
+    }
+    if let Some(tail) = rest.strip_prefix('\\') {
+        prefix.push('\\');
+        rest = tail;
+    }
+    let mut parts = Vec::new();
+    for part in rest.split('\\') {
+        match part {
+            "." | "" => {}
+            ".." if parts.len() > if unc { 2 } else { 0 } => { parts.pop(); }
+            ".." if prefix.ends_with('\\') => {}
+            _ => parts.push(part),
+        }
+    }
+    prefix.push_str(&parts.join("\\"));
+    if prefix.is_empty() || prefix.ends_with(':') || (path.ends_with('\\') && !prefix.ends_with('\\')) {
+        prefix.push('\\');
+    }
+    let units: Vec<_> = prefix.encode_utf16().chain([0]).collect();
+    if units.len() > 260 {
+        unsafe { output.write_unaligned(0) };
+        rt::set_guest_last_error(122);
+        return 0;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(units.as_ptr(), output, units.len()) };
+    1
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn FindFirstStreamW(
+    path: *const u16, level: i32, output: *mut u8, flags: u32,
+) -> usize {
+    if level != 0 || output.is_null() || flags != 0 || path.is_null() {
+        rt::set_guest_last_error(87);
+        return usize::MAX;
+    }
+    let path = unsafe { rt::wide_to_string(path) }.unwrap_or_default();
+    let size = match host_path(&path).and_then(std::fs::metadata) {
+        Ok(metadata) if metadata.is_file() => metadata.len(),
+        Ok(_) => { rt::set_guest_last_error(38); return usize::MAX; }
+        Err(error) => { rt::set_guest_last_error(file_error(&error)); return usize::MAX; }
+    };
+    unsafe {
+        output.cast::<u64>().write_unaligned(size);
+        for (index, unit) in "::$DATA".encode_utf16().chain([0]).enumerate() {
+            output.add(8 + index * 2).cast::<u16>().write_unaligned(unit);
+        }
+    }
+    let handle = NEXT_SEARCH_HANDLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    STREAM_SEARCHES.lock().unwrap().push(handle);
+    handle
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn FindNextStreamW(handle: usize, output: *mut u8) -> i32 {
+    let error = if !STREAM_SEARCHES.lock().unwrap().contains(&handle) { 6 }
+        else if output.is_null() { 87 } else { 38 };
+    rt::set_guest_last_error(error);
+    0
 }

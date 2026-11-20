@@ -1,0 +1,269 @@
+//! Vulkan buffers and dedicated memory for committed D3D12 buffers.
+use super::{backend, Device, Handle, MemoryProperties};
+use mead_host::linux_x11::HostLibrary;
+use std::{
+    ffi::c_void,
+    ptr,
+    sync::{Arc, OnceLock},
+};
+
+type Destroy = unsafe extern "C" fn(Handle, Handle, *const c_void);
+struct Api {
+    create: unsafe extern "C" fn(Handle, *const BufferInfo, *const c_void, *mut Handle) -> i32,
+    destroy: Destroy,
+    requirements: unsafe extern "C" fn(Handle, Handle, *mut Requirements),
+    allocate: unsafe extern "C" fn(Handle, *const MemoryInfo, *const c_void, *mut Handle) -> i32,
+    free: Destroy,
+    bind: unsafe extern "C" fn(Handle, Handle, Handle, u64) -> i32,
+    map: unsafe extern "C" fn(Handle, Handle, u64, u64, u32, *mut *mut c_void) -> i32,
+    unmap: unsafe extern "C" fn(Handle, Handle),
+}
+
+fn api() -> Option<&'static Api> {
+    static API: OnceLock<Option<Api>> = OnceLock::new();
+    API.get_or_init(|| {
+        let library = HostLibrary::load("libvulkan.so.1")?;
+        macro_rules! load {
+            ($name:literal) => {
+                unsafe { std::mem::transmute(library.symbol($name)?) }
+            };
+        }
+        Some(Api {
+            create: load!("vkCreateBuffer"),
+            destroy: load!("vkDestroyBuffer"),
+            requirements: load!("vkGetBufferMemoryRequirements"),
+            allocate: load!("vkAllocateMemory"),
+            free: load!("vkFreeMemory"),
+            bind: load!("vkBindBufferMemory"),
+            map: load!("vkMapMemory"),
+            unmap: load!("vkUnmapMemory"),
+        })
+    })
+    .as_ref()
+}
+
+#[repr(C)]
+struct BufferInfo {
+    kind: u32,
+    next: *const c_void,
+    flags: u32,
+    size: u64,
+    usage: u32,
+    sharing: u32,
+    family_count: u32,
+    families: *const u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Requirements {
+    size: u64,
+    alignment: u64,
+    types: u32,
+}
+
+#[repr(C)]
+struct MemoryInfo {
+    kind: u32,
+    next: *const c_void,
+    size: u64,
+    index: u32,
+}
+
+const INVALID: i32 = 0x80070057u32 as i32;
+const UNSUPPORTED: i32 = 0x80004001u32 as i32;
+const OUT_OF_MEMORY: i32 = 0x8007000eu32 as i32;
+
+fn check(result: i32) -> Result<(), i32> {
+    match result {
+        0 => Ok(()),
+        -1 | -2 => Err(OUT_OF_MEMORY),
+        -4 => Err(0x887a0005u32 as i32),
+        _ => Err(0x80004005u32 as i32),
+    }
+}
+
+pub(in crate::d3d12) struct Buffer {
+    api: &'static Api,
+    device: Handle,
+    pub handle: Handle,
+    memory: Option<Arc<HeapMemory>>,
+    offset: u64,
+}
+
+pub(in crate::d3d12) struct HeapMemory {
+    api: &'static Api,
+    device: Handle,
+    handle: Handle,
+    size: u64,
+    index: u32,
+    mapped: usize,
+}
+
+impl HeapMemory {
+    fn new(
+        device: &Device,
+        physical: Handle,
+        requirements: &Requirements,
+        heap: u32,
+    ) -> Result<Arc<Self>, i32> {
+        let api = api().ok_or(UNSUPPORTED)?;
+        let size = requirements.size;
+        if heap != 1 && size > isize::MAX as u64 {
+            return Err(OUT_OF_MEMORY);
+        }
+        let mut memory: MemoryProperties = unsafe { std::mem::zeroed() };
+        unsafe { (backend().ok_or(UNSUPPORTED)?.vk.memory)(physical, &mut memory) };
+        let required = if heap == 1 { 1 } else { 0x6 };
+        let preferred = if heap == 3 { 0x8 } else { required };
+        let index = memory
+            .types
+            .iter()
+            .take(memory.type_count as usize)
+            .enumerate()
+            .filter(|(index, ty)| {
+                requirements.types & (1 << index) != 0 && ty[0] & required == required
+            })
+            .min_by_key(|(_, ty)| u32::from(ty[0] & preferred != preferred))
+            .map(|(index, _)| index as u32)
+            .ok_or(UNSUPPORTED)?;
+        let info = MemoryInfo {
+            kind: 5,
+            next: ptr::null(),
+            size,
+            index,
+        };
+        let mut memory = Self {
+            api,
+            device: device.handle,
+            handle: 0,
+            size,
+            index,
+            mapped: 0,
+        };
+        check(unsafe { (api.allocate)(device.handle, &info, ptr::null(), &mut memory.handle) })?;
+        if heap != 1 {
+            let mut mapping = ptr::null_mut();
+            check(unsafe { (api.map)(device.handle, memory.handle, 0, size, 0, &mut mapping) })?;
+            memory.mapped = mapping as usize;
+            unsafe { mapping.cast::<u8>().write_bytes(0, size as usize) };
+        }
+        Ok(Arc::new(memory))
+    }
+
+    pub(in crate::d3d12) fn for_buffers(
+        device: &Device,
+        physical: Handle,
+        size: u64,
+        heap: u32,
+    ) -> Result<Arc<Self>, i32> {
+        let (_, requirements) = Buffer::unbound(device, size)?;
+        Self::new(device, physical, &requirements, heap)
+    }
+}
+
+impl Drop for HeapMemory {
+    fn drop(&mut self) {
+        unsafe {
+            if self.mapped != 0 {
+                (self.api.unmap)(self.device, self.handle);
+            }
+            if self.handle != 0 {
+                (self.api.free)(self.device, self.handle, ptr::null());
+            }
+        }
+    }
+}
+
+fn buffer_info(size: u64) -> Option<BufferInfo> {
+    Some(BufferInfo {
+        kind: 12,
+        next: ptr::null(),
+        flags: 0,
+        size: size.checked_next_multiple_of(4)?,
+        usage: 0xf3,
+        sharing: 0,
+        family_count: 0,
+        families: ptr::null(),
+    })
+}
+
+pub(in crate::d3d12) fn allocation_requirements(device: &Device, size: u64) -> Option<(u64, u64)> {
+    let (_, requirements) = Buffer::unbound(device, size).ok()?;
+    Some((requirements.size, requirements.alignment))
+}
+
+impl Buffer {
+    fn unbound(device: &Device, size: u64) -> Result<(Self, Requirements), i32> {
+        let api = api().ok_or(UNSUPPORTED)?;
+        let info = buffer_info(size).ok_or(OUT_OF_MEMORY)?;
+        let mut buffer = Self {
+            api,
+            device: device.handle,
+            handle: 0,
+            memory: None,
+            offset: 0,
+        };
+        check(unsafe { (api.create)(device.handle, &info, ptr::null(), &mut buffer.handle) })?;
+        let mut requirements = Requirements::default();
+        unsafe { (api.requirements)(device.handle, buffer.handle, &mut requirements) };
+        Ok((buffer, requirements))
+    }
+
+    fn bind(
+        mut self,
+        requirements: Requirements,
+        memory: Arc<HeapMemory>,
+        offset: u64,
+    ) -> Result<Self, i32> {
+        if requirements.types & (1 << memory.index) == 0
+            || offset % requirements.alignment != 0
+            || offset
+                .checked_add(requirements.size)
+                .is_none_or(|end| end > memory.size)
+        {
+            return Err(INVALID);
+        }
+        check(unsafe { (self.api.bind)(self.device, self.handle, memory.handle, offset) })?;
+        self.memory = Some(memory);
+        self.offset = offset;
+        Ok(self)
+    }
+
+    pub(in crate::d3d12) fn new(
+        device: &Device,
+        physical: Handle,
+        size: u64,
+        heap: u32,
+    ) -> Result<Self, i32> {
+        let (buffer, requirements) = Self::unbound(device, size)?;
+        let memory = HeapMemory::new(device, physical, &requirements, heap)?;
+        buffer.bind(requirements, memory, 0)
+    }
+
+    pub(in crate::d3d12) fn placed(
+        device: &Device,
+        size: u64,
+        memory: Arc<HeapMemory>,
+        offset: u64,
+    ) -> Result<Self, i32> {
+        let (buffer, requirements) = Self::unbound(device, size)?;
+        buffer.bind(requirements, memory, offset)
+    }
+
+    pub(in crate::d3d12) fn mapping(&self) -> Option<*mut c_void> {
+        let memory = self.memory.as_ref()?;
+        if memory.mapped == 0 {
+            return None;
+        }
+        Some(unsafe { (memory.mapped as *mut u8).add(self.offset as usize).cast() })
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        if self.handle != 0 {
+            unsafe { (self.api.destroy)(self.device, self.handle, ptr::null()) };
+        }
+    }
+}

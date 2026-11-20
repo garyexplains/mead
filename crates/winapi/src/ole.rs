@@ -1,9 +1,9 @@
-//! COM plumbing needed by `diskpart.exe` — init lifecycle + GUID helpers.
-//! `CoCreateInstance` returns `E_NOINTERFACE` for now; the guest's failure
-//! handling treats that as "feature unavailable".
+//! COM initialization, GUID helpers, and supported object factories.
 
 use mead_rt as rt;
 pub(crate) mod automation;
+#[cfg(target_os = "linux")]
+pub(crate) mod file_dialog;
 
 static COM_STATE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -291,6 +291,10 @@ pub unsafe extern "win64" fn CoCreateInstance(
     out: *mut u8,
 ) -> i32 {
     let clsid = unsafe { format_guid_raw(_clsid) };
+    #[cfg(target_os = "linux")]
+    if let Some(status) = unsafe { file_dialog::create(&clsid, _iid, _outer, out.cast()) } {
+        return status;
+    }
     let iid = unsafe { format_guid_raw(_iid) };
     // CLSID_VdsLoader {9C38ED61-D565-4728-AEEE-C80952F0ECDE} in little-endian memory order:
     if clsid == "61ED389C65D52847AEEEC80952F0ECDE" && !out.is_null() {
@@ -600,4 +604,46 @@ pub unsafe extern "win64" fn FindMimeFromData(
         ppwz_mime_out.write(std::ptr::null_mut());
     }
     0x8000_4005u32 as i32
+}
+
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn OleInitialize(reserved: *mut u8) -> i32 {
+    CoInitializeEx(reserved, 2)
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn OleUninitialize() {
+    CoUninitialize();
+}
+
+#[cfg(target_os = "linux")]
+static DROP_TARGETS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<usize, usize>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(target_os = "linux")]
+unsafe fn drop_target_ref(target: usize, method: usize) {
+    let vtable = unsafe { (target as *const *const usize).read() };
+    let callback: unsafe extern "win64" fn(usize) -> u32 = unsafe { std::mem::transmute(vtable.add(method).read()) };
+    unsafe { callback(target) };
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn RegisterDragDrop(window: usize, target: usize) -> i32 {
+    if crate::user32::IsWindow(window) == 0 { return 0x8004_0102u32 as i32; }
+    if target == 0 { return 0x8007_0057u32 as i32; }
+    let mut targets = DROP_TARGETS.lock().unwrap();
+    if targets.contains_key(&window) { return 0x8004_0101u32 as i32; }
+    targets.insert(window, target);
+    drop(targets);
+    unsafe { drop_target_ref(target, 1) };
+    0
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn RevokeDragDrop(window: usize) -> i32 {
+    let target = DROP_TARGETS.lock().unwrap().remove(&window);
+    let Some(target) = target else { return 0x8004_0100u32 as i32; };
+    unsafe { drop_target_ref(target, 2) };
+    0
 }

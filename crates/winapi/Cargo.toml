@@ -12,3 +12,7 @@ mead-loader = { path = "../loader" }
 mead-rt = { path = "../rt" }
 mead-console = { path = "../console" }
 mead-host = { path = "../host" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+hmac = "0.12"
+sha2 = "0.10"

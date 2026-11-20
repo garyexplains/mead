@@ -54,6 +54,10 @@ pub unsafe extern "win64" fn GetFileVersionInfoSizeExW(
     }
 }
 
+pub unsafe extern "win64" fn GetFileVersionInfoSizeW(path: *const u16, handle: *mut u32) -> u32 {
+    unsafe { GetFileVersionInfoSizeExW(1, path, handle) } // FILE_VER_GET_LOCALISED
+}
+
 /// `GetFileVersionInfoExW(flags, path, handle, len, data)`.
 pub unsafe extern "win64" fn GetFileVersionInfoExW(
     _flags: u32,
@@ -239,4 +243,11 @@ mod tests {
             0
         );
     }
+}
+
+
+pub unsafe extern "win64" fn GetFileVersionInfoW(
+    path: *const u16, handle: u32, len: u32, data: *mut u8,
+) -> i32 {
+    unsafe { GetFileVersionInfoExW(1, path, handle, len, data) }
 }

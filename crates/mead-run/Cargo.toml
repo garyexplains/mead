@@ -16,3 +16,7 @@ mead-host = { path = "../host" }
 [[bin]]
 name = "mead"
 path = "src/main.rs"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+cfb = "0.12"
+encoding_rs = "0.8"

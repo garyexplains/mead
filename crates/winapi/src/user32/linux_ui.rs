@@ -11,6 +11,7 @@ const WS_DISABLED: u32 = 0x0800_0000;
 const WS_BORDER: u32 = 0x0080_0000;
 const MF_DISABLED: u32 = 0x0003;
 const MF_CHECKED: u32 = 0x0008;
+const MFT_RADIOCHECK: u32 = 0x0200;
 const MF_BYPOSITION: u32 = 0x0400;
 const MF_POPUP: u32 = 0x0010;
 const MF_SEPARATOR: u32 = 0x0800;
@@ -25,20 +26,36 @@ const TEXT: u32 = 0x202020;
 
 #[derive(Default)]
 pub(super) struct WindowUi {
+    pub(super) clipboard_listener: bool,
+    pub(super) theme: (Option<String>, Option<String>),
+    pub(super) theme_texture: u32,
+    pub(super) scroll: HashMap<i32, super::linux_scroll::ScrollInfo>,
     pub(super) menu: usize,
     pub(super) font: usize,
     pub(super) size: (u32, u32),
     pub(super) dirty: bool,
     pub(super) check: u32,
     pub(super) tree: super::linux_treeview::Tree,
+    pub(super) tabs: Option<super::linux_tabs::Tabs>,
     combo_items: Vec<(Vec<u16>, isize)>,
     combo_selection: Option<usize>,
     painted: bool,
     pressed: Option<usize>,
     menu_headers: Vec<MenuHeader>,
     open_header: Option<usize>,
-    hovered_row: Option<usize>,
+    hovered_row: Option<(usize, usize)>,
+    submenu_rows: Vec<usize>,
+    open_popups: Vec<(usize, PopupLayout)>,
     menu_press: Option<MenuPress>,
+}
+
+impl WindowUi {
+    pub(super) fn for_class(class: u32) -> Self {
+        Self {
+            tabs: (class == super::linux_tabs::CLASS).then(super::linux_tabs::Tabs::default),
+            ..Self::default()
+        }
+    }
 }
 
 enum MenuPress {
@@ -52,7 +69,6 @@ type Bounds = [i32; 4];
 struct MenuHeader {
     index: usize,
     bounds: Bounds,
-    popup: Option<PopupLayout>,
 }
 
 struct PopupLayout {
@@ -245,10 +261,23 @@ pub(super) fn destroy_menu(handle: usize) -> i32 {
         .filter(|window| window.ui.menu != 0)
     {
         window.ui.dirty = true;
-        window.ui.set_open_header(None);
-        window.ui.clear_menu_layout();
         if removed.contains(&window.ui.menu) {
+            window.ui.set_open_header(None);
+            window.ui.clear_menu_layout();
             window.ui.menu = 0;
+        } else if let Some(level) = window
+            .ui
+            .open_popups
+            .iter()
+            .position(|(menu, _)| removed.contains(menu))
+        {
+            if level == 0 {
+                window.ui.set_open_header(None);
+            } else {
+                window.ui.submenu_rows.truncate(level - 1);
+                window.ui.open_popups.truncate(level);
+                window.ui.hovered_row = None;
+            }
         }
     }
     1
@@ -350,6 +379,219 @@ fn menu_item_index(items: &[MenuItem], value: u32, position: i32) -> Option<usiz
             .iter()
             .position(|item| item.flags & MF_POPUP == 0 && item.id == value as usize)
     }
+}
+
+impl Menus {
+    fn tree(&self, root: usize) -> impl Iterator<Item = usize> + '_ {
+        let mut pending = vec![root];
+        let mut seen = std::collections::HashSet::new();
+        std::iter::from_fn(move || {
+            while let Some(handle) = pending.pop() {
+                if let Some(items) = self.entries.get(&handle).filter(|_| seen.insert(handle)) {
+                    pending.extend(
+                        items
+                            .iter()
+                            .rev()
+                            .filter(|item| item.flags & MF_POPUP != 0)
+                            .map(|item| item.id),
+                    );
+                    return Some(handle);
+                }
+            }
+            None
+        })
+    }
+
+    fn find_item(&self, menu: usize, id: u32, flags: u32) -> Option<(usize, usize)> {
+        if flags & MF_BYPOSITION != 0 {
+            return self
+                .entries
+                .get(&menu)?
+                .get(id as usize)
+                .map(|_| (menu, id as usize));
+        }
+        self.tree(menu).find_map(|handle| {
+            let items = self.entries.get(&handle)?;
+            menu_item_index(items, id, 0).map(|position| (handle, position))
+        })
+    }
+}
+
+pub(crate) unsafe extern "win64" fn GetMenuStringW(
+    menu: usize,
+    id: u32,
+    output: *mut u16,
+    capacity: i32,
+    flags: u32,
+) -> i32 {
+    let menus = MENUS.lock().unwrap();
+    let item = menus
+        .find_item(menu, id, flags)
+        .map(|(handle, index)| &menus.entries[&handle][index]);
+    let text = item
+        .filter(|item| item.is_text())
+        .map_or("", |item| item.text.as_str());
+    if output.is_null() {
+        return text.encode_utf16().count() as i32;
+    }
+    if capacity <= 0 {
+        return 0;
+    }
+    let mut count = 0;
+    for unit in text.encode_utf16().take(capacity as usize - 1) {
+        unsafe { output.add(count).write_unaligned(unit) };
+        count += 1;
+    }
+    unsafe { output.add(count).write_unaligned(0) };
+    count as i32
+}
+
+pub(crate) extern "win64" fn GetMenuState(menu: usize, id: u32, flags: u32) -> u32 {
+    let menus = MENUS.lock().unwrap();
+    let Some((handle, index)) = menus.find_item(menu, id, flags) else {
+        return u32::MAX;
+    };
+    let item = &menus.entries[&handle][index];
+    let state = item.flags & !MF_BYPOSITION;
+    if state & MF_POPUP == 0 {
+        state
+    } else {
+        menus.entries.get(&item.id).map_or(u32::MAX, |children| {
+            ((children.len() as u32) << 8) | (state & 0xff)
+        })
+    }
+}
+
+pub(crate) unsafe extern "win64" fn ModifyMenuW(
+    menu: usize,
+    item: u32,
+    flags: u32,
+    id: usize,
+    text: *const u16,
+) -> i32 {
+    let mut menus = MENUS.lock().unwrap();
+    let Some((handle, index)) = menus.find_item(menu, item, flags) else {
+        return 0;
+    };
+    if flags & MF_POPUP != 0
+        && (!menus.entries.contains_key(&id) || menus.tree(id).any(|node| node == handle))
+    {
+        return 0;
+    }
+    let entry = &mut menus.entries.get_mut(&handle).unwrap()[index];
+    entry.flags = flags & !MF_BYPOSITION;
+    if entry.is_text() && text.is_null() {
+        entry.flags |= MF_SEPARATOR;
+    }
+    if entry.flags & MF_SEPARATOR != 0 {
+        entry.flags |= MF_DISABLED;
+    }
+    entry.id = id;
+    if flags & MF_POPUP == 0 {
+        entry.popup_id = 0;
+    }
+    entry.text = if entry.is_text() {
+        unsafe { super::rt::wide_to_string(text) }.unwrap_or_default()
+    } else {
+        String::new()
+    };
+    drop(menus);
+    refresh_menus();
+    1
+}
+
+fn remove_menu_item(menu: usize, id: u32, flags: u32, delete: bool) -> i32 {
+    let (handle, removed) = {
+        let mut menus = MENUS.lock().unwrap();
+        let Some((handle, index)) = menus.find_item(menu, id, flags) else {
+            return 0;
+        };
+        (
+            handle,
+            menus.entries.get_mut(&handle).unwrap().remove(index),
+        )
+    };
+    if delete && removed.flags & MF_POPUP != 0 {
+        destroy_menu(removed.id);
+    }
+    for window in WINDOWS
+        .lock()
+        .unwrap()
+        .iter_mut()
+        .filter(|window| window.ui.menu != 0)
+    {
+        if window.ui.menu == handle {
+            window.ui.set_open_header(None);
+            window.ui.clear_menu_layout();
+        } else if window
+            .ui
+            .open_popups
+            .iter()
+            .any(|(menu, _)| *menu == handle)
+        {
+            window.ui.submenu_rows.clear();
+            window.ui.hovered_row = None;
+        }
+        window.ui.dirty = true;
+    }
+    1
+}
+
+pub(crate) extern "win64" fn RemoveMenu(menu: usize, id: u32, flags: u32) -> i32 {
+    remove_menu_item(menu, id, flags, false)
+}
+
+pub(crate) extern "win64" fn DeleteMenu(menu: usize, id: u32, flags: u32) -> i32 {
+    remove_menu_item(menu, id, flags, true)
+}
+
+pub(crate) extern "win64" fn CheckMenuRadioItem(
+    menu: usize,
+    first: u32,
+    last: u32,
+    check: u32,
+    flags: u32,
+) -> i32 {
+    let mut menus = MENUS.lock().unwrap();
+    let Some(items) = menus.entries.get(&menu) else {
+        return 0;
+    };
+    let mut ids = if flags & MF_BYPOSITION != 0 {
+        (first..=last.min((items.len() as u32).saturating_sub(1))).collect::<Vec<_>>()
+    } else {
+        menus
+            .tree(menu)
+            .flat_map(|handle| &menus.entries[&handle])
+            .filter(|item| item.flags & MF_POPUP == 0)
+            .map(|item| item.id as u32)
+            .filter(|id| (first..=last).contains(id))
+            .collect::<Vec<_>>()
+    };
+    ids.sort_unstable();
+    ids.dedup();
+    let mut group = None;
+    let mut checked = false;
+    for id in ids {
+        let Some((handle, index)) = menus.find_item(menu, id, flags) else {
+            continue;
+        };
+        if *group.get_or_insert(handle) != handle {
+            continue;
+        }
+        let item = &mut menus.entries.get_mut(&handle).unwrap()[index];
+        if item.flags & MF_SEPARATOR != 0 {
+            continue;
+        }
+        if id == check {
+            item.flags |= MFT_RADIOCHECK | MF_CHECKED;
+            checked = true;
+        } else {
+            item.flags &= !MF_CHECKED;
+        }
+    }
+    drop(menus);
+    refresh_menus();
+    i32::from(checked)
 }
 
 pub(crate) unsafe extern "win64" fn GetMenuItemInfoW(
@@ -649,11 +891,14 @@ pub(super) fn descendant_bounds(
     root: usize,
     window: &Window,
 ) -> Option<[i32; 4]> {
+    if window.destroying || window.style & WS_VISIBLE == 0 {
+        return None;
+    }
     let mut parent = window.parent;
     for _ in 0..windows.len() {
         let next = windows.iter().find(|item| Some(item.hwnd) == parent)?;
         if next.hwnd == root {
-            return drawable(window).then(|| window_rect(windows, window));
+            return Some(window_rect(windows, window));
         }
         if next.destroying || next.style & WS_VISIBLE == 0 {
             return None;
@@ -668,6 +913,7 @@ fn drawable(window: &Window) -> bool {
         && !window.destroying
         && (window.bar.is_some()
             || window.listview.is_some()
+            || window.ui.tabs.is_some()
             || window.listbox.is_some()
             || window.progress.is_some()
             || window.edit.is_some()
@@ -675,17 +921,6 @@ fn drawable(window: &Window) -> bool {
             || window.class == super::COMBOBOX_CLASS
             || window.class == STATIC_CLASS && matches!(window.style & 0x1f, 0..=2 | 11 | 12)
             || window.class == BUTTON_CLASS && matches!(window.style & 0xf, 0..=9))
-}
-
-fn control_bounds(window: &Window, has_menu: bool) -> [i32; 4] {
-    let [left, top, right, bottom] = window.bounds;
-    let offset = if has_menu { MENU_HEIGHT } else { 0 };
-    [
-        left,
-        top.saturating_add(offset),
-        right,
-        bottom.saturating_add(offset),
-    ]
 }
 
 fn menu_label(text: &str) -> String {
@@ -705,7 +940,14 @@ fn contains([left, top, right, bottom]: Bounds, x: i32, y: i32) -> bool {
     x >= left && x < right && y >= top && y < bottom
 }
 
-fn layout_popup(canvas: &Canvas<'_>, items: &[MenuItem], x: i32, width: i32) -> PopupLayout {
+fn layout_popup(
+    canvas: &Canvas<'_>,
+    items: &[MenuItem],
+    anchor: Bounds,
+    width: i32,
+    height: i32,
+    nested: bool,
+) -> PopupLayout {
     let text_width = items
         .iter()
         .filter(|item| item.is_text())
@@ -713,25 +955,43 @@ fn layout_popup(canvas: &Canvas<'_>, items: &[MenuItem], x: i32, width: i32) -> 
         .max()
         .unwrap_or(0);
     let popup_width = (text_width.saturating_add(46)).max(120).min(width);
-    let left = x.min(width - popup_width);
+    let extent: i32 = items.iter().map(menu_row_height).sum::<i32>() + 2;
+    let x = if nested && anchor[2] + popup_width > width {
+        anchor[0] - popup_width
+    } else if nested {
+        anchor[2]
+    } else {
+        anchor[0]
+    };
+    let left = x.clamp(0, width - popup_width);
     let right = left + popup_width;
-    let mut top = MENU_HEIGHT + 1;
+    let origin_y = if nested { anchor[1] - 1 } else { MENU_HEIGHT };
+    let top_edge = if nested {
+        origin_y.min(height - extent).max(MENU_HEIGHT)
+    } else {
+        origin_y
+    };
+    let mut top = top_edge + 1;
     let rows = items
         .iter()
         .map(|item| {
-            let height = if item.flags & MF_SEPARATOR != 0 {
-                MENU_SEPARATOR_HEIGHT
-            } else {
-                MENU_ROW_HEIGHT
-            };
+            let height = menu_row_height(item);
             let bounds = [left + 1, top, right - 1, top + height];
             top += height;
             bounds
         })
         .collect();
     PopupLayout {
-        bounds: [left, MENU_HEIGHT, right, top + 1],
+        bounds: [left, top_edge, right, top + 1],
         rows,
+    }
+}
+
+fn menu_row_height(item: &MenuItem) -> i32 {
+    if item.flags & MF_SEPARATOR != 0 {
+        MENU_SEPARATOR_HEIGHT
+    } else {
+        MENU_ROW_HEIGHT
     }
 }
 
@@ -740,8 +1000,9 @@ fn draw_menu(
     menus: &Menus,
     items: &[MenuItem],
     width: i32,
+    height: i32,
     ui: &WindowUi,
-) -> Vec<MenuHeader> {
+) -> (Vec<MenuHeader>, Vec<(usize, PopupLayout)>) {
     canvas.fill([0, 0, width, MENU_HEIGHT], 0xf7f7f7);
     canvas.fill([0, MENU_HEIGHT - 1, width, MENU_HEIGHT], 0xb4b4b4);
     let mut x: i32 = 0;
@@ -762,30 +1023,28 @@ fn draw_menu(
             Less,
             item.color(),
         );
-        let popup = menus
-            .popup_items(item)
-            .map(|items| layout_popup(canvas, items, x, width));
-        headers.push(MenuHeader {
-            index,
-            bounds,
-            popup,
-        });
+        headers.push(MenuHeader { index, bounds });
         x = right;
         if x >= width {
             break;
         }
     }
 
+    let mut popups = Vec::new();
     let active = headers
         .iter()
-        .find(|header| Some(header.index) == ui.open_header)
-        .and_then(|header| {
-            Some((
-                header.popup.as_ref()?,
-                menus.popup_items(&items[header.index])?,
-            ))
-        });
-    if let Some((popup, items)) = active {
+        .find(|header| Some(header.index) == ui.open_header);
+    let Some(header) = active else {
+        return (headers, popups);
+    };
+    let mut item = &items[header.index];
+    let mut anchor = header.bounds;
+    for level in 0..=ui.submenu_rows.len() {
+        let Some(items) = menus.popup_items(item) else {
+            break;
+        };
+        let handle = item.id;
+        let popup = layout_popup(canvas, items, anchor, width, height, level != 0);
         let [left, top, right, bottom] = popup.bounds;
         canvas.fill(popup.bounds, 0x858585);
         canvas.fill([left + 1, top + 1, right - 1, bottom - 1], 0xf7f7f7);
@@ -794,11 +1053,26 @@ fn draw_menu(
                 let middle = (t + b) / 2;
                 canvas.fill([l + 5, middle, r - 5, middle + 1], 0xc0c0c0);
             } else if item.is_text() {
-                if ui.hovered_row == Some(index) && item.enabled() {
+                if (ui.hovered_row == Some((level, index))
+                    || ui.submenu_rows.get(level) == Some(&index))
+                    && item.enabled()
+                {
                     canvas.fill([l, t, r, b], MENU_HIGHLIGHT);
                 }
                 if item.flags & MF_CHECKED != 0 {
-                    canvas.text([l, t, (l + 22).min(r), b], "✓", Equal, item.color());
+                    canvas.text(
+                        [l, t, (l + 22).min(r), b],
+                        if item.flags & MFT_RADIOCHECK != 0 {
+                            "●"
+                        } else {
+                            "✓"
+                        },
+                        Equal,
+                        item.color(),
+                    );
+                }
+                if item.flags & MF_POPUP != 0 {
+                    canvas.text([r - 18, t, r - 4, b], "›", Equal, item.color());
                 }
                 canvas.text(
                     [l + 24, t, r - 5, b],
@@ -808,8 +1082,16 @@ fn draw_menu(
                 );
             }
         }
+        let next = ui
+            .submenu_rows
+            .get(level)
+            .and_then(|&index| Some((items.get(index)?, *popup.rows.get(index)?)));
+        popups.push((handle, popup));
+        let Some((child, row)) = next else { break };
+        item = child;
+        anchor = row;
     }
-    headers
+    (headers, popups)
 }
 
 impl Menus {
@@ -928,8 +1210,7 @@ pub(super) fn button_message(hwnd: usize, message: u32, value: usize) -> Option<
     }
 }
 
-fn draw_control(canvas: &Canvas<'_>, window: &Window, has_menu: bool, pressed: bool) {
-    let [l, t, r, b] = control_bounds(window, has_menu);
+fn draw_control(canvas: &Canvas<'_>, window: &Window, [l, t, r, b]: Bounds, pressed: bool) {
     if r.saturating_sub(l) < 3 || b.saturating_sub(t) < 3 {
         return;
     }
@@ -1016,6 +1297,7 @@ fn draw_control(canvas: &Canvas<'_>, window: &Window, has_menu: bool, pressed: b
 }
 
 pub(super) fn present_dirty() {
+    super::linux_caret::tick();
     let mut windows = WINDOWS.lock().unwrap();
     let menus = MENUS.lock().unwrap();
     for index in 0..windows.len() {
@@ -1023,10 +1305,22 @@ pub(super) fn present_dirty() {
             continue;
         }
         let root = windows[index].hwnd;
+        let locked = super::WINDOW_UPDATE_LOCK.load(std::sync::atomic::Ordering::Relaxed);
+        if locked == root || (locked != 0 && super::is_descendant(&windows, root, locked)) {
+            windows[index].ui.dirty = true;
+            continue;
+        }
+        let caret = super::linux_caret::bounds(&windows, root);
         let nested = windows
             .iter()
             .filter_map(|child| {
-                if child.listview.is_some() || child.bar.is_some() {
+                if drawable(child)
+                    || child
+                        .paint
+                        .surface
+                        .as_ref()
+                        .is_some_and(|surface| surface.drawn)
+                {
                     descendant_bounds(&windows, root, child).map(|bounds| (child.hwnd, bounds))
                 } else {
                     None
@@ -1040,10 +1334,9 @@ pub(super) fn present_dirty() {
         }
         let hwnd = window.hwnd;
         let menu = menus.entries.get(&window.ui.menu);
-        let is_control = |child: &Window| {
-            nested.contains_key(&child.hwnd) || child.parent == Some(hwnd) && drawable(child)
-        };
-        let has_ui = menu.is_some() || before.iter().chain(after.iter()).any(is_control);
+        let is_control = |child: &Window| nested.contains_key(&child.hwnd);
+        let has_ui =
+            caret.is_some() || menu.is_some() || before.iter().chain(after.iter()).any(is_control);
         let surface = window
             .paint
             .surface
@@ -1083,6 +1376,31 @@ pub(super) fn present_dirty() {
                     .copy_from_slice(&surface.pixels[source..source + copy_width]);
             }
         }
+        for child in before.iter().chain(after.iter()) {
+            let Some([left, top, right, bottom]) = nested.get(&child.hwnd).copied() else {
+                continue;
+            };
+            let Some(surface) = child.paint.surface.as_ref().filter(|surface| surface.drawn) else {
+                continue;
+            };
+            let right = right
+                .min(left.saturating_add(surface.size.0 as i32))
+                .min(width as i32);
+            let bottom = bottom
+                .min(top.saturating_add(surface.size.1 as i32))
+                .min(height as i32);
+            let start_x = left.max(0);
+            if right <= start_x {
+                continue;
+            }
+            let count = (right - start_x) as usize;
+            for y in top.max(menu_height as i32)..bottom {
+                let source =
+                    (y - top) as usize * surface.size.0 as usize + (start_x - left) as usize;
+                let dest = y as usize * width as usize + start_x as usize;
+                pixels[dest..dest + count].copy_from_slice(&surface.pixels[source..source + count]);
+            }
+        }
         let Some(canvas) = Canvas::new(&mut pixels, width, height) else {
             continue;
         };
@@ -1099,11 +1417,15 @@ pub(super) fn present_dirty() {
                 if let Some(bounds) = nested.get(&child.hwnd) {
                     bar.draw(&canvas, *bounds, child);
                 }
+            } else if let Some(tabs) = &child.ui.tabs {
+                if let Some(bounds) = nested.get(&child.hwnd) {
+                    tabs.draw(&canvas, *bounds);
+                }
             } else if child.edit.is_some() {
-                let bounds = control_bounds(child, menu.is_some());
+                let bounds = nested[&child.hwnd];
                 linux_edit::draw(&canvas, child, bounds);
             } else if child.listbox.is_some() {
-                let bounds = control_bounds(child, menu.is_some());
+                let bounds = nested[&child.hwnd];
                 child.listbox.as_mut().unwrap().draw(
                     &canvas,
                     bounds,
@@ -1112,8 +1434,8 @@ pub(super) fn present_dirty() {
                     linux_edit::focus() == child.hwnd,
                 );
             } else if let Some(progress) = &child.progress {
-                progress.draw(&canvas, control_bounds(child, menu.is_some()), child.style);
-            } else {
+                progress.draw(&canvas, nested[&child.hwnd], child.style);
+            } else if drawable(child) {
                 canvas.save();
                 if child.ui.font != 0 {
                     linux_gdi::apply_font(&canvas, child.ui.font);
@@ -1121,19 +1443,30 @@ pub(super) fn present_dirty() {
                 draw_control(
                     &canvas,
                     child,
-                    menu.is_some(),
+                    nested[&child.hwnd],
                     window.ui.pressed == Some(child.hwnd),
                 );
                 canvas.restore();
             }
         }
-        let headers = menu.map_or_else(Vec::new, |items| {
-            draw_menu(&canvas, &menus, items, width as i32, &window.ui)
+        if let Some(bounds) = caret {
+            canvas.fill(bounds, 0x202020);
+        }
+        let (headers, popups) = menu.map_or_else(Default::default, |items| {
+            draw_menu(
+                &canvas,
+                &menus,
+                items,
+                width as i32,
+                height as i32,
+                &window.ui,
+            )
         });
         drop(canvas);
         linux_x11::present_rgb(host, width, height, &pixels);
         window.ui.painted = has_ui;
         window.ui.menu_headers = headers;
+        window.ui.open_popups = popups;
     }
 }
 
@@ -1148,6 +1481,7 @@ impl WindowUi {
 
     fn clear_menu_layout(&mut self) {
         self.menu_headers.clear();
+        self.open_popups.clear();
         if self.menu_press.is_some() {
             self.menu_press = Some(MenuPress::Consumed);
         }
@@ -1157,6 +1491,8 @@ impl WindowUi {
         self.dirty |= self.open_header != header || self.hovered_row.is_some();
         self.open_header = header;
         self.hovered_row = None;
+        self.submenu_rows.clear();
+        self.open_popups.clear();
     }
 
     fn header_at(&self, x: i32, y: i32) -> Option<usize> {
@@ -1166,17 +1502,42 @@ impl WindowUi {
             .map(|header| header.index)
     }
 
-    fn row_at(&self, x: i32, y: i32) -> Option<usize> {
-        let header = self
-            .menu_headers
+    fn row_at(&self, x: i32, y: i32) -> Option<(usize, usize)> {
+        self.open_popups
             .iter()
-            .find(|header| Some(header.index) == self.open_header)?;
-        header
-            .popup
-            .as_ref()?
-            .rows
-            .iter()
-            .position(|&bounds| contains(bounds, x, y))
+            .enumerate()
+            .rev()
+            .find_map(|(level, (_, popup))| {
+                popup
+                    .rows
+                    .iter()
+                    .position(|&bounds| contains(bounds, x, y))
+                    .map(|row| (level, row))
+            })
+    }
+
+    fn hover_popup(&mut self, hwnd: usize, menus: &Menus, hovered: Option<(usize, usize)>) {
+        self.dirty |= self.hovered_row != hovered;
+        self.hovered_row = hovered;
+        let Some((level, row)) = hovered else { return };
+        let Some(item) = self
+            .open_popups
+            .get(level)
+            .and_then(|(handle, _)| menus.entries.get(handle)?.get(row))
+        else {
+            return;
+        };
+        let opens_popup = item.enabled() && menus.popup_items(item).is_some();
+        if self.submenu_rows.get(level) == Some(&row) && opens_popup {
+            return;
+        }
+        self.dirty |= self.submenu_rows.len() > level || opens_popup;
+        self.submenu_rows.truncate(level);
+        self.open_popups.truncate(level + 1);
+        if opens_popup {
+            self.submenu_rows.push(row);
+            post_queued(hwnd, 0x0117, item.id, row as isize); // WM_INITMENUPOPUP
+        }
     }
 
     fn menu_click(&mut self, hwnd: usize, x: i32, y: i32, down: bool) -> bool {
@@ -1189,7 +1550,11 @@ impl WindowUi {
                 self.menu_press = Some(MenuPress::Consumed);
                 if item.enabled() {
                     if menus.popup_items(item).is_some() && self.open_header != Some(index) {
+                        if self.open_header.is_none() {
+                            post_queued(hwnd, 0x0116, self.menu, 0); // WM_INITMENU
+                        }
                         self.set_open_header(Some(index));
+                        post_queued(hwnd, 0x0117, item.id, index as isize);
                         self.menu_press = Some(MenuPress::Popup);
                     } else {
                         self.set_open_header(None);
@@ -1220,10 +1585,10 @@ impl WindowUi {
             (MenuPress::CommandHeader(index), Some(items)) if header == Some(index) => {
                 items.get(index)
             }
-            (MenuPress::Popup, Some(items)) => self
-                .open_header
-                .and_then(|index| menus.popup_items(items.get(index)?))
-                .and_then(|items| items.get(popup_row?)),
+            (MenuPress::Popup, _) => popup_row.and_then(|(level, row)| {
+                let (handle, _) = self.open_popups.get(level)?;
+                menus.entries.get(handle)?.get(row)
+            }),
             _ => None,
         };
         if let Some(item) =
@@ -1231,7 +1596,9 @@ impl WindowUi {
         {
             self.set_open_header(None);
             post_queued(hwnd, WM_COMMAND, item.id as u16 as usize, 0);
-        } else if header.is_none() && popup_row.is_none() {
+        } else if popup_row.is_some() {
+            self.hover_popup(hwnd, &menus, popup_row);
+        } else if header.is_none() {
             self.set_open_header(None);
         }
         true
@@ -1247,8 +1614,8 @@ pub(super) fn menu_motion(hwnd: usize, x: i32, y: i32) -> bool {
     let Some(open) = ui.open_header else {
         return false;
     };
+    let menus = MENUS.lock().unwrap();
     if let Some(header) = ui.header_at(x, y).filter(|&header| header != open) {
-        let menus = MENUS.lock().unwrap();
         if let Some(item) = menus
             .entries
             .get(&ui.menu)
@@ -1256,12 +1623,14 @@ pub(super) fn menu_motion(hwnd: usize, x: i32, y: i32) -> bool {
         {
             if item.enabled() && menus.popup_items(item).is_some() {
                 ui.set_open_header(Some(header));
+                post_queued(hwnd, 0x0117, item.id, header as isize);
             }
         }
     }
-    let hovered = ui.row_at(x, y);
-    ui.dirty |= ui.hovered_row != hovered;
-    ui.hovered_row = hovered;
+    ui.hover_popup(hwnd, &menus, ui.row_at(x, y));
+    drop(menus);
+    drop(windows);
+    present_dirty();
     true
 }
 
@@ -1278,33 +1647,7 @@ pub(super) fn dismiss_menu(hwnd: usize) -> bool {
 /// Update the checked or disabled bits and return their previous value.
 pub(super) fn set_menu_item_state(menu: usize, item: u32, flags: u32, mask: u32) -> Option<u32> {
     let mut menus = MENUS.lock().unwrap();
-    let (menu, index) = if flags & MF_BYPOSITION != 0 {
-        (menu, item as usize)
-    } else {
-        let mut pending = vec![menu];
-        let mut seen = std::collections::HashSet::new();
-        loop {
-            let handle = pending.pop()?;
-            if !seen.insert(handle) {
-                continue;
-            }
-            let Some(items) = menus.entries.get(&handle) else {
-                continue;
-            };
-            if let Some(index) = items.iter().position(|entry| {
-                entry.flags & (MF_POPUP | MF_SEPARATOR) == 0 && entry.id == item as usize
-            }) {
-                break (handle, index);
-            }
-            pending.extend(
-                items
-                    .iter()
-                    .rev()
-                    .filter(|entry| entry.flags & MF_POPUP != 0)
-                    .map(|entry| entry.id),
-            );
-        }
-    };
+    let (menu, index) = menus.find_item(menu, item, flags)?;
     let item = menus.entries.get_mut(&menu)?.get_mut(index)?;
     let previous = item.flags & mask;
     item.flags = (item.flags & !mask) | (flags & mask);
@@ -1327,36 +1670,31 @@ pub(super) fn mouse_button(hwnd: usize, x: i32, y: i32, down: bool) -> bool {
         return false;
     };
     if windows[index].ui.menu_click(hwnd, x, y, down) {
+        drop(windows);
+        present_dirty();
         return true;
     }
-    let has_menu = windows[index].ui.menu != 0;
     let hovered = windows
         .iter()
         .rev()
         .find(|child| {
-            if child.parent != Some(hwnd)
-                || !drawable(child)
-                || child.class == BUTTON_CLASS && child.style & 0xf == 7
-            {
+            if !drawable(child) || child.class == BUTTON_CLASS && child.style & 0xf == 7 {
                 return false;
             }
-            let [l, t, r, b] = control_bounds(child, has_menu);
-            x >= l && x < r && y >= t && y < b
+            descendant_bounds(&windows, hwnd, child).is_some_and(|bounds| contains(bounds, x, y))
         })
-        .filter(|child| {
-            child.class == BUTTON_CLASS && child.style & WS_DISABLED == 0 && child.style & 0xf != 7
-        })
-        .map(|child| (child.hwnd, child.control_id));
+        .filter(|child| child.class == BUTTON_CLASS && child.style & WS_DISABLED == 0)
+        .map(|child| (child.hwnd, child.control_id, child.parent.unwrap_or(hwnd)));
     let ui = &mut windows[index].ui;
     let previous = ui.pressed;
     ui.pressed = if down {
-        hovered.map(|(child, _)| child)
+        hovered.map(|(child, ..)| child)
     } else {
         None
     };
     ui.dirty |= previous != ui.pressed;
     if !down {
-        if let Some((child, _)) = hovered.filter(|(child, _)| Some(*child) == previous) {
+        if let Some((child, _, parent)) = hovered.filter(|(child, ..)| Some(*child) == previous) {
             if let Some(index) = windows.iter().position(|window| window.hwnd == child) {
                 match windows[index].style & 0xf {
                     3 => windows[index].ui.check = u32::from(windows[index].ui.check == 0),
@@ -1366,16 +1704,16 @@ pub(super) fn mouse_button(hwnd: usize, x: i32, y: i32, down: bool) -> bool {
                         let start = (0..=index)
                             .rev()
                             .find(|&i| {
-                                windows[i].parent == Some(hwnd) && windows[i].style & group != 0
+                                windows[i].parent == Some(parent) && windows[i].style & group != 0
                             })
                             .unwrap_or(0);
                         let end = (index + 1..windows.len())
                             .find(|&i| {
-                                windows[i].parent == Some(hwnd) && windows[i].style & group != 0
+                                windows[i].parent == Some(parent) && windows[i].style & group != 0
                             })
                             .unwrap_or(windows.len());
                         for radio in &mut windows[start..end] {
-                            if radio.parent == Some(hwnd)
+                            if radio.parent == Some(parent)
                                 && radio.class == BUTTON_CLASS
                                 && radio.style & 0xf == 9
                             {
@@ -1390,9 +1728,51 @@ pub(super) fn mouse_button(hwnd: usize, x: i32, y: i32, down: bool) -> bool {
     }
     drop(windows);
     if !down {
-        if let Some((child, id)) = hovered.filter(|(child, _)| Some(*child) == previous) {
-            post_queued(hwnd, WM_COMMAND, id as u16 as usize, child as isize);
+        if let Some((child, id, parent)) = hovered.filter(|(child, ..)| Some(*child) == previous) {
+            post_queued(parent, WM_COMMAND, id as u16 as usize, child as isize);
         }
     }
     previous.is_some() || (down && hovered.is_some())
+}
+
+#[cfg(test)]
+mod menu_edit_tests {
+    use super::*;
+
+    #[test]
+    fn edits_nested_commands_and_preserves_detached_submenus() {
+        let root = create_menu();
+        let popup = create_menu();
+        let text: Vec<u16> = "Example".encode_utf16().chain([0]).collect();
+        unsafe {
+            assert_eq!(add_menu_item(root, None, MF_POPUP, popup, text.as_ptr()), 1);
+            assert_eq!(add_menu_item(popup, None, MF_CHECKED, 20, text.as_ptr()), 1);
+            assert_eq!(add_menu_item(popup, None, 0, 21, text.as_ptr()), 1);
+            assert_eq!(ModifyMenuW(root, 21, 0, 22, text.as_ptr()), 1);
+            let mut output = [0; 4];
+            assert_eq!(GetMenuStringW(root, 22, output.as_mut_ptr(), 4, 0), 3);
+            assert_eq!(output, [69, 120, 97, 0]);
+        }
+        assert_eq!(GetMenuState(root, 0, MF_BYPOSITION), 0x0210);
+        assert_eq!(CheckMenuRadioItem(root, 20, 22, 22, 0), 1);
+        assert_eq!(GetMenuState(root, 20, 0), 0);
+        assert_eq!(GetMenuState(root, 22, 0), MFT_RADIOCHECK | MF_CHECKED);
+        assert_eq!(RemoveMenu(root, 0, MF_BYPOSITION), 1);
+        assert_eq!(GetMenuItemCount(popup), 2);
+        unsafe { assert_eq!(add_menu_item(root, None, MF_POPUP, popup, text.as_ptr()), 1) };
+        assert_eq!(DeleteMenu(root, 0, MF_BYPOSITION), 1);
+        assert_eq!(GetMenuItemCount(popup), -1);
+        assert_eq!(destroy_menu(root), 1);
+    }
+}
+
+pub(crate) extern "win64" fn GetMenuItemID(menu: usize, index: i32) -> u32 {
+    MENUS
+        .lock()
+        .unwrap()
+        .entries
+        .get(&menu)
+        .and_then(|items| items.get(index as usize))
+        .filter(|item| item.flags & MF_POPUP == 0)
+        .map_or(u32::MAX, |item| item.id as u32)
 }

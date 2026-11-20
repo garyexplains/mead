@@ -616,6 +616,7 @@ fn mead_module(name: &str) -> bool {
     ) || stem.starts_with("api-ms-win-core-")
         || stem.starts_with("api-ms-win-crt-")
         || file == "vulkan-1.dll"
+        || matches!(stem, "d3d12" | "dxgi" | "d3dcompiler_47")
         || (stem == "opengl32" && crate::opengl::available())
 }
 
@@ -727,6 +728,20 @@ pub fn get_guest_dll_path(module: usize) -> Option<String> {
         .map(|m| m.path.to_string_lossy().into_owned())
 }
 
+#[cfg(target_os = "linux")]
+static DEFAULT_DLL_DIRS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn SetDefaultDllDirectories(flags: u32) -> i32 {
+    const ALLOWED: u32 = 0x0200 | 0x0400 | 0x0800 | 0x1000;
+    if flags == 0 || flags & !ALLOWED != 0 {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    DEFAULT_DLL_DIRS.store(if flags & 0x1000 != 0 { flags | 0x0e00 } else { flags }, std::sync::atomic::Ordering::Relaxed);
+    1
+}
+
 fn resolve_guest_dll_path(name: &str) -> Option<std::path::PathBuf> {
     #[cfg(target_os = "linux")]
     let clean = name.trim().replace('\\', "/");
@@ -744,11 +759,18 @@ fn resolve_guest_dll_path(name: &str) -> Option<std::path::PathBuf> {
         .file_name()
         .map(std::path::PathBuf::from)?;
 
-    let mut candidates: Vec<_> = [clean.as_str(), with_ext.as_str()].into_iter()
-        .filter_map(|name| crate::storage::host_path(name).ok())
-        .collect();
-    let qualified = clean.starts_with(['/', '\\']) || clean.as_bytes().get(1) == Some(&b':');
-    if !qualified {
+    let qualified = clean.contains('/') || clean.contains('\\') || clean.as_bytes().get(1) == Some(&b':');
+    #[cfg(target_os = "linux")]
+    let search = DEFAULT_DLL_DIRS.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(target_os = "linux"))]
+    let search = 0;
+    let mut candidates: Vec<_> = if qualified || search == 0 {
+        [clean.as_str(), with_ext.as_str()].into_iter()
+            .filter_map(|name| crate::storage::host_path(name).ok()).collect()
+    } else {
+        Vec::new()
+    };
+    if !qualified && (search == 0 || search & 0x0200 != 0) {
         if let Some(first) = rt::guest_args().first() {
             if let Some((parent, _)) = first.rsplit_once(['/', '\\']) {
                 let candidate = format!("{parent}/{}", file_only.to_string_lossy());
@@ -756,6 +778,12 @@ fn resolve_guest_dll_path(name: &str) -> Option<std::path::PathBuf> {
                     candidates.push(path);
                 }
             }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if !qualified && search & 0x0800 != 0 {
+        if let Ok(path) = crate::storage::host_path(&format!(r"C:\Windows\System32\{}", file_only.display())) {
+            candidates.push(path);
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -1214,6 +1242,23 @@ pub unsafe extern "win64" fn lstrcpynW(dst: *mut u16, src: *const u16, count: i3
             i += 1;
         }
         unsafe { dst.add(i).write_unaligned(0) };
+    }
+    dst
+}
+
+pub unsafe extern "win64" fn lstrcpynA(dst: *mut u8, src: *const u8, count: i32) -> *mut u8 {
+    if dst.is_null() || src.is_null() {
+        return std::ptr::null_mut();
+    }
+    if count > 0 {
+        let mut length = 0;
+        while length < count as usize - 1 && unsafe { src.add(length).read() } != 0 {
+            length += 1;
+        }
+        unsafe {
+            std::ptr::copy(src, dst, length);
+            dst.add(length).write(0);
+        }
     }
     dst
 }
@@ -2139,6 +2184,41 @@ pub unsafe extern "win64" fn GetModuleFileNameW(
     result
 }
 
+#[cfg(target_os = "linux")]
+fn linux_version_info(info: *mut u8, basic: u32) -> i32 {
+    if info.is_null() {
+        rt::set_guest_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    let size = unsafe { info.cast::<u32>().read_unaligned() };
+    if size != basic && size != basic + 8 {
+        rt::set_guest_last_error(122); // ERROR_INSUFFICIENT_BUFFER
+        return 0;
+    }
+    let version = GetVersion();
+    unsafe {
+        info.add(4).write_bytes(0, size as usize - 4);
+        for (index, value) in [version & 0xff, (version >> 8) & 0xff, version >> 16, 2].into_iter().enumerate() {
+            info.add(4 + index * 4).cast::<u32>().write_unaligned(value);
+        }
+        if size != basic {
+            info.add(basic as usize + 6).write(1); // VER_NT_WORKSTATION
+        }
+    }
+    1
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn GetVersionExA(info: *mut u8) -> i32 {
+    linux_version_info(info, 148)
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn GetVersionExW(info: *mut u8) -> i32 {
+    linux_version_info(info, 276)
+}
+
+#[cfg(not(target_os = "linux"))]
 pub extern "win64" fn GetVersionExW(info: *mut u8) -> i32 {
     // OSVERSIONINFOEXW on x64: size field then version fields.
     unsafe {
@@ -2190,6 +2270,7 @@ pub extern "win64" fn LocalFree(_mem: usize) -> usize {
     0 // leak-pool phases never reclaim
 }
 
+#[cfg(not(target_os = "linux"))]
 pub extern "win64" fn RegisterApplicationRestart(_cmdline: *const u16, _flags: u32) -> i32 {
     0 // S_OK, but nothing restarts us
 }
@@ -2532,12 +2613,32 @@ pub extern "win64" fn GetUserDefaultUILanguage() -> u16 {
     0x0409 // en-US
 }
 
+#[cfg(target_os = "linux")]
+pub extern "win64" fn IsValidLocale(locale: u32, flags: u32) -> i32 {
+    i32::from(matches!(locale, 0x007f | 0x0400 | 0x0409 | 0x0800) && flags & !3 == 0)
+}
+
 pub unsafe extern "win64" fn GetLocaleInfoW(
     _locale: u32,
     _lctype: u32,
     buffer: *mut u16,
     cch: i32,
 ) -> i32 {
+    #[cfg(target_os = "linux")]
+    if _lctype & 0xffff == 0x005c {
+        let name: Vec<_> = if _locale == 0x007f { "" } else { "en-US" }
+            .encode_utf16().chain(std::iter::once(0)).collect();
+        let length = name.len() as i32;
+        if cch == 0 {
+            return length;
+        }
+        if buffer.is_null() || cch < length {
+            rt::set_guest_last_error(122);
+            return 0;
+        }
+        unsafe { std::ptr::copy_nonoverlapping(name.as_ptr(), buffer, name.len()) };
+        return length;
+    }
     let val: [u16; 2] = [b'.' as u16, 0];
     if cch == 0 {
         return 2;
@@ -3757,4 +3858,70 @@ pub unsafe extern "win64" fn ResolveDelayLoadedAPI(
         "ResolveDelayLoadedAPI({symbol:?}) -> 0x{resolved:X}"
     ));
     resolved
+}
+
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn GetNativeSystemInfo(info: *mut u8) {
+    unsafe { GetSystemInfo(info) }
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn AreFileApisANSI() -> i32 { 1 }
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn GetSystemTimePreciseAsFileTime(output: *mut u64) {
+    unsafe { crate::host::GetSystemTimeAsFileTime(output) }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn RtlGetNtVersionNumbers(major: *mut u32, minor: *mut u32, build: *mut u32) {
+    let version = GetVersion();
+    for (output, value) in [(major, version & 255), (minor, version >> 8 & 255), (build, 0xf000_0000 | version >> 16)] {
+        if !output.is_null() { unsafe { output.write_unaligned(value) }; }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn GetProductInfo(_major: u32, _minor: u32, _sp_major: u32, _sp_minor: u32, product: *mut u32) -> i32 {
+    if product.is_null() { return 0; }
+    unsafe { product.write_unaligned(0x30) }; // PRODUCT_PROFESSIONAL, a workstation edition
+    1
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) mod linux_nls;
+
+#[cfg(target_os = "linux")]
+static RESTART_SETTINGS: std::sync::Mutex<Option<(Vec<u16>, u32)>> = std::sync::Mutex::new(None);
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn RegisterApplicationRestart(command: *const u16, flags: u32) -> i32 {
+    let command: Vec<_> = unsafe { rt::wide_to_string(command) }.unwrap_or_default().encode_utf16().chain([0]).collect();
+    if command.len() > 1024 || flags & !15 != 0 { return 0x8007_0057u32 as i32; }
+    *RESTART_SETTINGS.lock().unwrap() = Some((command, flags));
+    0
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn UnregisterApplicationRestart() -> i32 {
+    RESTART_SETTINGS.lock().unwrap().take();
+    0
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn GetApplicationRestartSettings(
+    process: usize, command: *mut u16, length: *mut u32, flags: *mut u32,
+) -> i32 {
+    if process != GetCurrentProcess() { return 0x8007_0006u32 as i32; }
+    if length.is_null() { return 0x8007_0057u32 as i32; }
+    let state = RESTART_SETTINGS.lock().unwrap();
+    let Some((stored, options)) = state.as_ref() else { return 0x8007_0490u32 as i32; };
+    let capacity = unsafe { length.read_unaligned() };
+    unsafe { length.write_unaligned(stored.len() as u32) };
+    if !flags.is_null() { unsafe { flags.write_unaligned(*options) }; }
+    if command.is_null() { return 0; }
+    if (capacity as usize) < stored.len() { return 0x8007_007au32 as i32; }
+    unsafe { std::ptr::copy_nonoverlapping(stored.as_ptr(), command, stored.len()) };
+    0
 }

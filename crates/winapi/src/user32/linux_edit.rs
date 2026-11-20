@@ -67,12 +67,14 @@ pub(super) fn forget(hwnd: usize) {
 
 pub(super) fn key_target(hwnd: usize) -> usize {
     let focused = focus();
-    if WINDOWS.lock().unwrap().iter().any(|window| {
-        window.hwnd == focused
-            && window.parent == Some(hwnd)
-            && (window.edit.is_some() || window.listbox.is_some())
-            && window.style & 0x1800_0000 == 0x1000_0000
-    }) {
+    let windows = WINDOWS.lock().unwrap();
+    if super::is_descendant(&windows, hwnd, focused)
+        && windows.iter().any(|window| {
+            window.hwnd == focused
+                && !window.destroying
+                && window.style & 0x1800_0000 == 0x1000_0000
+        })
+    {
         focused
     } else {
         hwnd
@@ -318,24 +320,25 @@ pub(super) enum PointerAction {
 
 pub(super) fn mouse(hwnd: usize, x: i32, y: i32, action: PointerAction) -> bool {
     let mut windows = WINDOWS.lock().unwrap();
-    let offset = windows
-        .iter()
-        .find(|window| window.hwnd == hwnd)
-        .map_or(0, |window| window.ui.menu_height());
-    let window = windows.iter_mut().rev().find(|window| {
-        if window.parent != Some(hwnd) || window.style & 0x1800_0000 != 0x1000_0000 {
+    let index = windows.iter().rposition(|window| {
+        if window.style & 0x1800_0000 != 0x1000_0000 {
             return false;
         }
         let Some(edit) = &window.edit else {
             return false;
         };
-        let [l, t, r, b] = window.bounds;
+        let Some([left, top, right, bottom]) = linux_ui::descendant_bounds(&windows, hwnd, window)
+        else {
+            return false;
+        };
         match action {
             PointerAction::Move | PointerAction::Release => edit.drag,
-            _ => x >= l && x < r && y >= t.saturating_add(offset) && y < b.saturating_add(offset),
+            _ => x >= left && x < right && y >= top && y < bottom,
         }
     });
-    let Some(window) = window else { return false };
+    let Some(window) = index.and_then(|index| windows.get_mut(index)) else {
+        return false;
+    };
     let edit = window.edit.as_mut().unwrap();
     if edit.columns == 0 {
         return false;
@@ -551,6 +554,18 @@ pub(super) fn message(hwnd: usize, message: u32, wp: usize, lp: isize) -> Option
             linux_ui::invalidate(&mut windows, hwnd);
         }
         return Some(0);
+    }
+    if window.edit.is_some() && matches!(message, 0x000c..=0x000e) {
+        drop(windows);
+        return Some(match message {
+            0x000c => (unsafe { super::SetWindowTextW(hwnd, lp as *const u16) }) as isize,
+            0x000d => {
+                (unsafe {
+                    super::GetWindowTextW(hwnd, lp as *mut u16, wp.min(i32::MAX as usize) as i32)
+                }) as isize
+            }
+            _ => super::GetWindowTextLengthW(hwnd) as isize,
+        });
     }
     let style = window.style;
     let edit = window.edit.as_mut()?;

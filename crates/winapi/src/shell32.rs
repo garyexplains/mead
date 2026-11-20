@@ -28,6 +28,92 @@ pub unsafe extern "win64" fn ShellExecuteW(
 /// DragAcceptFiles: "no files dropped, ever" — guest keeps running.
 pub extern "win64" fn DragAcceptFiles(_hwnd: usize) {}
 
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn SHGetFolderPathA(
+    window: usize, folder: i32, token: usize, kind: u32, output: *mut u8,
+) -> i32 {
+    let mut wide = [0u16; 260];
+    if !output.is_null() {
+        unsafe { output.write(0) };
+    }
+    let status = unsafe { SHGetFolderPathW(window, folder, token, kind, wide.as_mut_ptr()) };
+    if status >= 0 && !output.is_null() {
+        let length = wide.iter().position(|&unit| unit == 0).unwrap_or(wide.len());
+        let path = String::from_utf16_lossy(&wide[..length]);
+        if path.len() >= wide.len() {
+            return 0x8007_007a_u32 as i32; // HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER)
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(path.as_ptr(), output, path.len());
+            output.add(path.len()).write(0);
+        }
+    }
+    status
+}
+
+/// Convert a COLORREF to the Win32 HLS scale of 0 through 240.
+pub unsafe extern "win64" fn ColorRGBToHLS(
+    color: u32, hue: *mut u16, lightness: *mut u16, saturation: *mut u16,
+) {
+    let [r, g, b, _] = color.to_le_bytes().map(i32::from);
+    let high = r.max(g).max(b);
+    let low = r.min(g).min(b);
+    let sum = high + low;
+    let light = (sum * 240 + 255) / 510;
+    let delta = high - low;
+    let (angle, sat) = if delta == 0 {
+        (160, 0)
+    } else {
+        let span = if light <= 120 { sum } else { 510 - sum };
+        let distance = |channel| ((high - channel) * 40 + delta / 2) / delta;
+        let angle = if high == r {
+            distance(b) - distance(g)
+        } else if high == g {
+            80 + distance(r) - distance(b)
+        } else {
+            160 + distance(g) - distance(r)
+        };
+        let angle = match angle {
+            ..0 => angle + 240,
+            241.. => angle - 240,
+            _ => angle,
+        };
+        (angle, (delta * 240 + span / 2) / span)
+    };
+    for (output, value) in [(hue, angle), (lightness, light), (saturation, sat)] {
+        if !output.is_null() {
+            unsafe { output.write_unaligned(value as u16) };
+        }
+    }
+}
+
+pub extern "win64" fn ColorHLSToRGB(hue: u16, lightness: u16, saturation: u16) -> u32 {
+    let [hue, light, sat] = [hue, lightness, saturation].map(i64::from);
+    if sat == 0 {
+        let gray = (light * 255 / 240) as u8;
+        return u32::from_le_bytes([gray, gray, gray, 0]);
+    }
+    let high = if light > 120 {
+        sat + light - (sat * light + 120) / 240
+    } else {
+        ((sat + 240) * light + 120) / 240
+    } as u16;
+    let low = (2 * light - i64::from(high)) as u16;
+    let (low, high) = (i64::from(low), i64::from(high));
+    let channel = |offset| {
+        let hue = hue + offset;
+        let hue = if hue > 240 { hue - 240 } else if hue < 0 { hue + 240 } else { hue };
+        let value = match hue {
+            161.. => low,
+            121..=160 => low + ((160 - hue) * (high - low) + 20) / 40,
+            41..=120 => high,
+            _ => low + (hue * (high - low) + 20) / 40,
+        } as u16;
+        ((u32::from(value) * 255 + 120) / 240) as u8
+    };
+    u32::from_le_bytes([channel(80), channel(0), channel(-80), 0])
+}
+
 pub unsafe extern "win64" fn SHGetFolderPathW(
     _window: usize,
     folder: i32,
@@ -48,6 +134,9 @@ pub unsafe extern "win64" fn SHGetFolderPathW(
         0x0b => r"C:\Users\Default\AppData\Roaming\Microsoft\Windows\Start Menu",
         0x16 => r"C:\ProgramData\Microsoft\Windows\Start Menu",
         0x17 => r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs",
+        0x1a => r"C:\Users\Default\AppData\Roaming",
+        0x1c => r"C:\Users\Default\AppData\Local",
+        0x28 => r"C:\Users\Default",
         0x23 => r"C:\ProgramData",
         0x26 => crate::storage::PROGRAM_FILES,
         0x2a => r"C:\Program Files (x86)",
@@ -89,10 +178,15 @@ pub unsafe extern "win64" fn SHCreateItemFromParsingName(
     _riid: *const u8,
     ppv: *mut usize,
 ) -> i32 {
-    if !ppv.is_null() {
-        ppv.write(0);
+    #[cfg(target_os = "linux")]
+    return unsafe { crate::ole::file_dialog::item_from_path(_path, _riid, ppv) };
+    #[cfg(not(target_os = "linux"))]
+    {
+        if !ppv.is_null() {
+            ppv.write(0);
+        }
+        0x8000_4002u32 as i32 // E_NOINTERFACE
     }
-    0x8000_4002u32 as i32 // E_NOINTERFACE
 }
 
 pub extern "win64" fn ShellAboutW(
@@ -401,4 +495,89 @@ mod command_line_tests {
             assert_eq!(crate::kernel32::LocalFree(argv as usize), 0);
         }
     }
+}
+
+#[cfg(test)]
+mod color_tests {
+    use super::*;
+
+    #[test]
+    fn hls_uses_win32_channel_order_and_integer_rounding() {
+        for (rgb, expected) in [
+            (0x0000ff, (0, 120, 240)),
+            (0x00ff00, (80, 120, 240)),
+            (0xff0000, (160, 120, 240)),
+            (0xff00ff, (200, 120, 240)),
+            (0x808080, (160, 120, 0)),
+        ] {
+            let mut hue = 0;
+            let mut lightness = 0;
+            let mut saturation = 0;
+            unsafe { ColorRGBToHLS(rgb, &mut hue, &mut lightness, &mut saturation) };
+            assert_eq!((hue, lightness, saturation), expected);
+            if saturation != 0 {
+                assert_eq!(ColorHLSToRGB(hue, lightness, saturation), rgb);
+            }
+        }
+        assert_eq!(ColorHLSToRGB(160, 120, 0), 0x7f7f7f);
+        assert_eq!(ColorHLSToRGB(0, 60, 120), 0x202060);
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn AssocQueryStringW(
+    flags: u32, kind: u32, association: *const u16, extra: *const u16,
+    output: *mut u16, count: *mut u32,
+) -> i32 {
+    if association.is_null() || count.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    let association = unsafe { rt::wide_to_string(association) }.unwrap_or_default();
+    let verb = unsafe { rt::wide_to_string(extra) }.filter(|verb| !verb.is_empty()).unwrap_or_else(|| "open".into());
+    let registry = |suffix: &str, value| {
+        for root in [r"HKCU\Software\Classes", r"HKLM\Software\Classes"] {
+            if let Some(result) = crate::advapi32::installer_registry_string(&format!("{root}\\{suffix}"), value).ok().flatten() {
+                return Some(result);
+            }
+        }
+        None
+    };
+    let class = if association.starts_with('.') { registry(&association, "") } else { Some(association.clone()) };
+    let command = || {
+        let class = class.as_deref()?;
+        registry(&format!(r"{class}\shell\{verb}\command"), "")
+    };
+    let result = match kind {
+        1 => command(),
+        2 => command().and_then(|command| {
+            let command = command.trim_start();
+            if let Some(quoted) = command.strip_prefix('"') {
+                quoted.split_once('"').map(|(file, _)| file.to_owned())
+            } else {
+                command.split_whitespace().next().map(str::to_owned)
+            }
+        }),
+        3 => class.as_deref().and_then(|class| registry(class, "")),
+        14 => registry(&association, "Content Type"),
+        15 => class.as_deref().and_then(|class| registry(&format!(r"{class}\DefaultIcon"), "")),
+        20 => class,
+        _ => None,
+    };
+    let Some(result) = result else { return 0x8007_0483u32 as i32; }; // ERROR_NO_ASSOCIATION
+    let units: Vec<_> = result.encode_utf16().chain([0]).collect();
+    let capacity = unsafe { count.read_unaligned() } as usize;
+    unsafe { count.write_unaligned(units.len() as u32) };
+    if output.is_null() { return 1; }
+    if capacity >= units.len() {
+        unsafe { std::ptr::copy_nonoverlapping(units.as_ptr(), output, units.len()) };
+        return 0;
+    }
+    if capacity != 0 {
+        let take = if flags & 0x20 == 0 { capacity - 1 } else { 0 };
+        unsafe {
+            std::ptr::copy_nonoverlapping(units.as_ptr(), output, take);
+            output.add(take).write_unaligned(0);
+        }
+    }
+    0x8000_4003u32 as i32
 }

@@ -77,6 +77,7 @@ struct Xlib {
         background: usize,
     ) -> usize,
     XStoreName: unsafe extern "C" fn(display: usize, window: usize, name: *const u8) -> i32,
+    XMoveResizeWindow: unsafe extern "C" fn(usize, usize, i32, i32, u32, u32) -> i32,
     XMapWindow: unsafe extern "C" fn(display: usize, window: usize) -> i32,
     XUnmapWindow: unsafe extern "C" fn(display: usize, window: usize) -> i32,
     XFlush: unsafe extern "C" fn(display: usize) -> i32,
@@ -122,6 +123,7 @@ fn resolve() -> Option<Xlib> {
         XRootWindow: transmute_symbol(&library, "XRootWindow")?,
         XCreateSimpleWindow: transmute_symbol(&library, "XCreateSimpleWindow")?,
         XStoreName: transmute_symbol(&library, "XStoreName")?,
+        XMoveResizeWindow: transmute_symbol(&library, "XMoveResizeWindow")?,
         XMapWindow: transmute_symbol(&library, "XMapWindow")?,
         XUnmapWindow: transmute_symbol(&library, "XUnmapWindow")?,
         XFlush: transmute_symbol(&library, "XFlush")?,
@@ -274,11 +276,11 @@ struct XImage {
 }
 
 /// Upload tightly packed native-endian XRGB8888 pixels to a host window.
-pub fn present_rgb(window: HostWindow, width: u32, height: u32, pixels: &[u32]) {
-    let Some(state) = state() else { return };
-    let Some(stride) = width.checked_mul(4).and_then(|n| i32::try_from(n).ok()) else { return };
+pub fn present_rgb(window: HostWindow, width: u32, height: u32, pixels: &[u32]) -> bool {
+    let Some(state) = state() else { return false };
+    let Some(stride) = width.checked_mul(4).and_then(|n| i32::try_from(n).ok()) else { return false };
     if width == 0 || height == 0 || pixels.len() != width as usize * height as usize {
-        return;
+        return false;
     }
     unsafe {
         let lib = &state.lib;
@@ -288,21 +290,31 @@ pub fn present_rgb(window: HostWindow, width: u32, height: u32, pixels: &[u32]) 
         let image = (lib.XCreateImage)(state.display, visual, depth as u32, Z_PIXMAP, 0,
             pixels.as_ptr().cast_mut().cast(), width, height, 32, stride);
         if image.is_null() {
-            return;
+            return false;
         }
         // XPutImage copies the borrowed data before returning. XDestroyImage
         // would otherwise free that buffer along with the image descriptor.
-        if (*image).bits_per_pixel == 32 && (*image).bytes_per_line == stride
+        let compatible = (*image).bits_per_pixel == 32 && (*image).bytes_per_line == stride
             && (*image).byte_order == i32::from(cfg!(target_endian = "big"))
             && ((*image).red_mask, (*image).green_mask, (*image).blue_mask)
-                == (0xff0000, 0x00ff00, 0x0000ff)
-        {
+                == (0xff0000, 0x00ff00, 0x0000ff);
+        if compatible {
             let gc = (lib.XDefaultGC)(state.display, state.screen);
             (lib.XPutImage)(state.display, window.xid, gc, image, 0, 0, 0, 0, width, height);
             (lib.XFlush)(state.display);
         }
         (*image).data = std::ptr::null_mut();
         (lib.XDestroyImage)(image);
+        compatible
+    }
+}
+
+pub fn move_resize_window(window: HostWindow, x: i32, y: i32, width: u32, height: u32) {
+    if let Some(state) = state() {
+        unsafe {
+            (state.lib.XMoveResizeWindow)(state.display, window.xid, x, y, width.max(1), height.max(1));
+            (state.lib.XFlush)(state.display);
+        }
     }
 }
 
@@ -386,6 +398,12 @@ pub fn window_xid(hwnd: usize) -> Option<usize> {
         .unwrap()
         .get(&hwnd)
         .map(|window| window.xid)
+}
+
+/// Present to a registered guest window while keeping its X11 drawable alive.
+pub fn present_guest_rgb(hwnd: usize, width: u32, height: u32, pixels: &[u32]) -> bool {
+    let windows = GUEST_WINDOWS.lock().unwrap();
+    windows.get(&hwnd).is_some_and(|&window| present_rgb(window, width, height, pixels))
 }
 
 /// Forget a guest HWND token (window destroyed).

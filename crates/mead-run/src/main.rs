@@ -13,6 +13,8 @@
 mod run_linux;
 #[cfg(target_os = "linux")]
 mod install_msi;
+#[cfg(target_os = "linux")]
+mod msi_database;
 #[cfg(windows)]
 mod run_windows;
 
@@ -29,6 +31,16 @@ fn main() {
         Some("summary") if args.len() >= 2 => {
             cmd_summary(&args[1..].iter().map(PathBuf::from).collect::<Vec<_>>())
         }
+        #[cfg(target_os = "linux")]
+        Some("msi-inspect") if (2..=3).contains(&args.len()) => {
+            match msi_database::inspect(Path::new(&args[1]), args.get(2).map(String::as_str)) {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("error: {}: {error}", args[1]);
+                    1
+                }
+            }
+        }
         Some("run") if args.len() >= 2 => cmd_run(Path::new(&args[1]), &args[2..]),
         _ => {
             eprintln!("usage:");
@@ -38,6 +50,8 @@ fn main() {
             eprintln!("  mead run <image> [args..]  execute the image (native x64 host)");
             #[cfg(target_os = "linux")]
             eprintln!("  mead run <package.msi> /qn  silent PuTTY 0.85 x64 installation");
+            #[cfg(target_os = "linux")]
+            eprintln!("  mead msi-inspect <package.msi> [table]  list MSI tables or print a table");
             2
         }
     };

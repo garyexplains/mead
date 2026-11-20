@@ -17,6 +17,16 @@ pub(super) fn dispatch<T>(message: u32, key: usize, data: isize, call: impl FnOn
     result
 }
 
+pub(super) fn key_state(key: i32) -> i16 {
+    if !(0..256).contains(&key) {
+        return 0;
+    }
+    let mut keys = [0u8; 256];
+    unsafe { get_state(keys.as_mut_ptr()) };
+    let value = keys[key as usize];
+    (i16::from(value & 0x80) << 8) | i16::from(value & 1)
+}
+
 pub(super) unsafe fn get_state(state: *mut u8) -> i32 {
     if state.is_null() {
         return 0;

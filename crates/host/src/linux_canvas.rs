@@ -1,11 +1,99 @@
 //! CPU drawing into an XRGB8888 buffer. Cairo supplies font rasterization.
 
 use super::linux_x11::HostLibrary;
-use std::ffi::{c_void, CString};
+use std::ffi::{CString, c_void};
+use std::path::PathBuf;
 use std::sync::OnceLock;
 
 type Handle = *mut c_void;
 type Unary = unsafe extern "C" fn(Handle);
+
+fn app_font_directory() -> Option<&'static PathBuf> {
+    static DIRECTORY: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIRECTORY
+        .get_or_init(|| {
+            std::env::var_os("MEAD_CONFIG_DIR")
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".mead")))
+                .and_then(|dir| std::path::absolute(dir.join("fonts")).ok())
+        })
+        .as_ref()
+}
+
+fn register_app_fonts() -> Option<()> {
+    let fonts = app_font_directory()?;
+    if !fonts.is_dir() {
+        return None;
+    }
+    let path = CString::new(fonts.as_os_str().as_encoded_bytes()).ok()?;
+    let library = HostLibrary::load("libfontconfig.so.1")?;
+    let add_dir: unsafe extern "C" fn(Handle, *const u8) -> i32 =
+        unsafe { std::mem::transmute(library.symbol("FcConfigAppFontAddDir")?) };
+    // A null FcConfig selects Fontconfig's current configuration in this process.
+    unsafe { add_dir(std::ptr::null_mut(), path.as_ptr().cast()) };
+    Some(())
+}
+
+struct BitmapFonts {
+    create_pattern: unsafe extern "C" fn() -> Handle,
+    destroy_pattern: Unary,
+    add_string: unsafe extern "C" fn(Handle, *const u8, *const u8) -> i32,
+    add_integer: unsafe extern "C" fn(Handle, *const u8, i32) -> i32,
+    add_bool: unsafe extern "C" fn(Handle, *const u8, i32) -> i32,
+    create_face: unsafe extern "C" fn(Handle) -> Handle,
+}
+
+impl BitmapFonts {
+    fn load() -> Option<Self> {
+        let fc = HostLibrary::load("libfontconfig.so.1")?;
+        let cairo = HostLibrary::load("libcairo.so.2")?;
+        unsafe {
+            Some(Self {
+                create_pattern: std::mem::transmute(fc.symbol("FcPatternCreate")?),
+                destroy_pattern: std::mem::transmute(fc.symbol("FcPatternDestroy")?),
+                add_string: std::mem::transmute(fc.symbol("FcPatternAddString")?),
+                add_integer: std::mem::transmute(fc.symbol("FcPatternAddInteger")?),
+                add_bool: std::mem::transmute(fc.symbol("FcPatternAddBool")?),
+                create_face: std::mem::transmute(
+                    cairo.symbol("cairo_ft_font_face_create_for_pattern")?,
+                ),
+            })
+        }
+    }
+
+    fn face(family: &str) -> Option<Handle> {
+        let filename = match family.to_ascii_lowercase().as_str() {
+            "courier" => "courier.ttf",
+            "fixedsys" => "fixedsys.ttf",
+            "ms sans serif" => "ms_sans_serif.ttf",
+            "small fonts" => "small_fonts.ttf",
+            "system" => "system.ttf",
+            _ => return None,
+        };
+        let font = app_font_directory()?.join(filename);
+        if !font.is_file() {
+            return None;
+        }
+        let path = CString::new(font.as_os_str().as_encoded_bytes()).ok()?;
+        static BITMAP_FONTS: OnceLock<Option<BitmapFonts>> = OnceLock::new();
+        let api = BITMAP_FONTS.get_or_init(Self::load).as_ref()?;
+        // Host Fontconfig rules can reject bitmap-only fonts from family matches.
+        unsafe {
+            let pattern = (api.create_pattern)();
+            if pattern.is_null() {
+                return None;
+            }
+            let face = ((api.add_string)(pattern, c"file".as_ptr().cast(), path.as_ptr().cast())
+                != 0
+                && (api.add_integer)(pattern, c"index".as_ptr().cast(), 0) != 0
+                && (api.add_bool)(pattern, c"scalable".as_ptr().cast(), 0) != 0
+                && (api.add_bool)(pattern, c"embeddedbitmap".as_ptr().cast(), 1) != 0)
+                .then(|| (api.create_face)(pattern));
+            (api.destroy_pattern)(pattern);
+            face
+        }
+    }
+}
 
 macro_rules! cairo {
     ($($name:ident: $ty:ty),+ $(,)?) => {
@@ -62,6 +150,9 @@ cairo! {
     clip: Unary,
     move_to: unsafe extern "C" fn(Handle, f64, f64),
     select_font_face: unsafe extern "C" fn(Handle, *const u8, i32, i32),
+    set_font_face: unsafe extern "C" fn(Handle, Handle),
+    font_face_status: unsafe extern "C" fn(Handle) -> i32,
+    font_face_destroy: Unary,
     set_font_size: unsafe extern "C" fn(Handle, f64),
     font_extents: unsafe extern "C" fn(Handle, *mut FontExtents),
     text_extents: unsafe extern "C" fn(Handle, *const u8, *mut TextExtents),
@@ -79,7 +170,13 @@ pub struct Canvas<'a> {
 impl<'a> Canvas<'a> {
     pub fn new(pixels: &'a mut [u32], width: u32, height: u32) -> Option<Self> {
         static CAIRO: OnceLock<Option<Cairo>> = OnceLock::new();
-        let cairo = CAIRO.get_or_init(Cairo::load).as_ref()?;
+        let cairo = CAIRO
+            .get_or_init(|| {
+                let cairo = Cairo::load()?;
+                register_app_fonts();
+                Some(cairo)
+            })
+            .as_ref()?;
         let stride = i32::try_from(width.checked_mul(4)?).ok()?;
         let w = i32::try_from(width).ok()?;
         let h = i32::try_from(height).ok()?;
@@ -101,7 +198,7 @@ impl<'a> Canvas<'a> {
                 return None;
             }
             let context = (cairo.create)(surface);
-            (cairo.select_font_face)(context, c"sans-serif".as_ptr().cast(), 0, 0);
+            (cairo.select_font_face)(context, c"Tahoma".as_ptr().cast(), 0, 0);
             (cairo.set_font_size)(context, 14.0);
             Some(Self {
                 cairo,
@@ -149,6 +246,21 @@ impl<'a> Canvas<'a> {
     }
 
     pub fn set_font(&self, family: &str, size: i32, bold: bool, italic: bool) {
+        if !bold && !italic {
+            if let Some(face) = BitmapFonts::face(family) {
+                unsafe {
+                    let status = (self.cairo.font_face_status)(face);
+                    if status == 0 {
+                        (self.cairo.set_font_face)(self.context, face);
+                    }
+                    (self.cairo.font_face_destroy)(face);
+                    if status == 0 {
+                        (self.cairo.set_font_size)(self.context, f64::from(size));
+                        return;
+                    }
+                }
+            }
+        }
         let family = CString::new(family).ok();
         let family = family.as_deref().unwrap_or(c"sans-serif");
         unsafe {

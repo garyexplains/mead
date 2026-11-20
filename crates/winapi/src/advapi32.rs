@@ -487,3 +487,36 @@ pub extern "win64" fn RevertToSelf() -> i32 {
 
 #[cfg(target_os = "linux")]
 pub(crate) mod linux_ansi;
+
+#[cfg(target_os = "linux")]
+static ALLOCATED_SIDS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<usize, Box<[u8]>>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn AllocateAndInitializeSid(
+    authority: *const [u8; 6], count: u8,
+    first: u32, second: u32, third: u32, fourth: u32,
+    fifth: u32, sixth: u32, seventh: u32, eighth: u32, output: *mut usize,
+) -> i32 {
+    if authority.is_null() || output.is_null() || count > 8 {
+        mead_rt::set_guest_last_error(87);
+        return 0;
+    }
+    let mut sid = Vec::with_capacity(8 + 4 * usize::from(count));
+    sid.extend([1, count]);
+    sid.extend(unsafe { authority.read_unaligned() });
+    for value in [first,second,third,fourth,fifth,sixth,seventh,eighth].into_iter().take(count.into()) {
+        sid.extend(value.to_le_bytes());
+    }
+    let sid = sid.into_boxed_slice();
+    let address = sid.as_ptr() as usize;
+    ALLOCATED_SIDS.lock().unwrap().insert(address, sid);
+    unsafe { output.write_unaligned(address) };
+    1
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn FreeSid(sid: usize) -> usize {
+    ALLOCATED_SIDS.lock().unwrap().remove(&sid);
+    0
+}

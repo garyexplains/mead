@@ -96,8 +96,11 @@ pub(super) fn pending_paint(hwnd: usize) -> Option<usize> {
         .find(|window| {
             (hwnd == 0 || window.hwnd == hwnd)
                 && !window.destroying
-                && window.ui.size != (0, 0)
                 && window.paint.update.is_some()
+                && (window.ui.size != (0, 0)
+                    || window.parent.is_some()
+                        && window.style & 0x1000_0000 != 0
+                        && super::wndproc_for(window.hwnd).is_some())
         })
         .map(|window| window.hwnd)
 }
@@ -141,6 +144,8 @@ pub(super) unsafe fn get_update_rect(hwnd: usize, rect: *mut u8, erase: bool) ->
 }
 
 struct Font {
+    logical: [u8; 28],
+    face: String,
     family: String,
     height: i32,
     bold: bool,
@@ -187,8 +192,10 @@ enum Object {
     Brush(Option<u32>),
     Font(Font),
     Bitmap(Bitmap),
+    Region(Option<Rect>),
 }
 
+#[derive(Clone)]
 struct Dc {
     hwnd: usize,
     clip: Rect,
@@ -200,6 +207,7 @@ struct Dc {
     bk_color: u32,
     bk_mode: i32,
     text_align: u32,
+    saved: Vec<Dc>,
 }
 
 impl Dc {
@@ -215,6 +223,7 @@ impl Dc {
             bk_color: 0xffffff,
             bk_mode: 2,
             text_align: 0,
+            saved: Vec::new(),
         }
     }
 }
@@ -237,15 +246,20 @@ fn gdi() -> &'static Mutex<Gdi> {
         }
         objects.insert(WHITE_BRUSH + 5, Object::Brush(None));
         for index in [10, 11, 12, 13, 14, 16, 17] {
+            let family = match index {
+                10 | 16 => "Fixedsys",
+                11 => "Courier",
+                12 => "MS Sans Serif",
+                13 => "System",
+                14 => "monospace",
+                _ => "Tahoma",
+            };
             objects.insert(
                 WHITE_BRUSH + index,
                 Object::Font(Font {
-                    family: if matches!(index, 10 | 11 | 16) {
-                        "monospace"
-                    } else {
-                        "sans-serif"
-                    }
-                    .into(),
+                    logical: font_fields([14, 0, 0, 0, 400], [0; 8]),
+                    face: family.into(),
+                    family: family.into(),
                     height: 14,
                     bold: false,
                     italic: false,
@@ -263,15 +277,13 @@ fn gdi() -> &'static Mutex<Gdi> {
 fn allocate_dc(window: &mut Window, clip: Rect, paint: bool) -> usize {
     let [_, _, w, h] = client_rect(window);
     let size = (w as u32, h as u32);
-    let Some(area) = pixel_count(size) else {
-        return 0;
-    };
-    if window
+    // A window can query DC properties before it has a drawable client area.
+    let needs_surface = window
         .paint
         .surface
         .as_ref()
-        .is_none_or(|surface| surface.size != size)
-    {
+        .is_none_or(|surface| surface.size != size);
+    if let Some(area) = pixel_count(size).filter(|_| needs_surface) {
         window.paint.surface = Some(Surface {
             size,
             pixels: vec![0x203040; area],
@@ -279,7 +291,8 @@ fn allocate_dc(window: &mut Window, clip: Rect, paint: bool) -> usize {
         });
     }
     let hdc = NEXT_HDC.fetch_add(1, Ordering::Relaxed);
-    gdi().lock()
+    gdi()
+        .lock()
         .unwrap()
         .dcs
         .insert(hdc, Dc::new(window.hwnd, clip, paint));
@@ -324,7 +337,7 @@ pub(super) fn get_dc(hwnd: usize) -> Option<usize> {
     let mut windows = WINDOWS.lock().unwrap();
     let window = windows
         .iter_mut()
-        .find(|window| window.hwnd == hwnd && !window.destroying && window.parent.is_none())?;
+        .find(|window| window.hwnd == hwnd && !window.destroying)?;
     Some(allocate_dc(window, client_rect(window), false))
 }
 
@@ -339,9 +352,7 @@ pub(super) fn release_dc(hwnd: usize, hdc: usize, paint: bool) -> bool {
         return false;
     }
     gdi.dcs.remove(&hdc);
-    if let Some(window) = windows.iter_mut().find(|window| window.hwnd == hwnd) {
-        window.ui.dirty = true;
-    }
+    super::linux_ui::invalidate(&mut windows, hwnd);
     true
 }
 
@@ -361,21 +372,139 @@ pub(super) fn create_brush(color: u32) -> usize {
     create_object(Object::Brush(Some(to_rgb(color))))
 }
 
-pub(super) fn create_font(height: i32, weight: i32, italic: bool, family: String) -> usize {
+pub(super) fn font_fields(metrics: [i32; 5], options: [u8; 8]) -> [u8; 28] {
+    let mut fields = [0; 28];
+    for (field, value) in fields[..20].chunks_exact_mut(4).zip(metrics) {
+        field.copy_from_slice(&value.to_le_bytes());
+    }
+    fields[20..].copy_from_slice(&options);
+    fields
+}
+
+pub(super) fn create_font(logical: [u8; 28], mut face: String) -> usize {
+    let height = i32::from_le_bytes(logical[..4].try_into().unwrap());
+    let weight = i32::from_le_bytes(logical[16..20].try_into().unwrap());
+    let mut length = 0;
+    let end = face.char_indices().find_map(|(offset, ch)| {
+        length += ch.len_utf16();
+        (length >= 32).then_some(offset)
+    });
+    if let Some(end) = end {
+        face.truncate(end);
+    }
     create_object(Object::Font(Font {
-        family: if family.is_empty() {
+        family: if face.is_empty() {
             "sans-serif".into()
         } else {
-            family
+            face.clone()
         },
+        logical,
+        face,
         height: if height == 0 {
             14
         } else {
             height.saturating_abs().min(512)
         },
         bold: weight >= 700,
-        italic,
+        italic: logical[20] != 0,
     }))
+}
+
+pub(crate) unsafe extern "win64" fn GetObjectA(handle: usize, count: i32, buffer: *mut u8) -> i32 {
+    let gdi = gdi().lock().unwrap();
+    let Some(Object::Font(font)) = gdi.objects.get(&handle) else {
+        return 0;
+    };
+    const SIZE: usize = 60; // LOGFONTA
+    if buffer.is_null() {
+        return SIZE as i32;
+    }
+    if count <= 0 {
+        return 0;
+    }
+    let count = (count as usize).min(SIZE);
+    let mut data = [0; SIZE];
+    data[..28].copy_from_slice(&font.logical);
+    let mut bytes = font.face.len().min(31);
+    while !font.face.is_char_boundary(bytes) {
+        bytes -= 1;
+    }
+    data[28..28 + bytes].copy_from_slice(&font.face.as_bytes()[..bytes]);
+    unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), buffer, count) };
+    count as i32
+}
+
+pub(crate) unsafe extern "win64" fn GetObjectW(handle: usize, count: i32, buffer: *mut u8) -> i32 {
+    let gdi = gdi().lock().unwrap();
+    let Some(Object::Font(font)) = gdi.objects.get(&handle) else {
+        return 0;
+    };
+    const SIZE: usize = 92; // LOGFONTW
+    if buffer.is_null() {
+        return SIZE as i32;
+    }
+    if count <= 0 {
+        return 0;
+    }
+    let mut data = [0; SIZE];
+    data[..28].copy_from_slice(&font.logical);
+    for (unit, slot) in font
+        .face
+        .encode_utf16()
+        .take(31)
+        .zip(data[28..].chunks_exact_mut(2))
+    {
+        slot.copy_from_slice(&unit.to_le_bytes());
+    }
+    let count = (count as usize).min(SIZE);
+    unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), buffer, count) };
+    count as i32
+}
+
+pub(crate) unsafe extern "win64" fn GetTextExtentExPointW(
+    dc: usize,
+    text: *const u16,
+    count: i32,
+    maximum: i32,
+    fit: *mut i32,
+    advances: *mut i32,
+    size: *mut i32,
+) -> i32 {
+    if count < 0 || maximum < -1 || size.is_null() || (count != 0 && text.is_null()) {
+        return 0;
+    }
+    let units = (0..count as usize).map(|index| unsafe { text.add(index).read_unaligned() });
+    let Some(()) = with_measurement(dc, |canvas| {
+        let mut width = 0i32;
+        let mut offset = 0;
+        let mut fitted = 0;
+        for scalar in char::decode_utf16(units) {
+            let ch = scalar.unwrap_or(char::REPLACEMENT_CHARACTER);
+            let mut buf = [0; 4];
+            width = width.saturating_add(canvas.text_width(ch.encode_utf8(&mut buf)));
+            let end = offset + ch.len_utf16();
+            if fit.is_null() || maximum == -1 || (fitted == offset && width <= maximum) {
+                fitted = end;
+                if !advances.is_null() {
+                    for index in offset..end {
+                        unsafe { advances.add(index).write_unaligned(width) };
+                    }
+                }
+            }
+            offset = end;
+        }
+        unsafe {
+            size.write_unaligned(width);
+            size.add(1)
+                .write_unaligned(if count == 0 { 0 } else { canvas.line_height() });
+            if !fit.is_null() {
+                fit.write_unaligned(fitted as i32);
+            }
+        }
+    }) else {
+        return 0;
+    };
+    1
 }
 
 pub(super) fn stock_object(index: i32) -> usize {
@@ -434,7 +563,8 @@ pub(super) fn create_compatible_dc(hdc: usize) -> usize {
         return 0;
     }
     let handle = NEXT_HDC.fetch_add(1, Ordering::Relaxed);
-    gdi.dcs.insert(handle, Dc::new(0, [0; 4], false));
+    gdi.dcs
+        .insert(handle, Dc::new(0, [0, 0, i32::MAX, i32::MAX], false));
     handle
 }
 
@@ -495,11 +625,50 @@ pub(super) unsafe fn create_dib_section(
     handle
 }
 
+pub(super) fn load_bitmap(image: super::linux_toolbar_bitmap::Image) -> usize {
+    let bitmap = Bitmap {
+        width: image.width as u32,
+        height: image.height as u32,
+        top_down: true,
+        pixels: image.pixels.into_iter().map(UnsafeCell::new).collect(),
+    };
+    create_object(Object::Bitmap(bitmap))
+}
+
+pub(super) fn bitmap_image(handle: usize) -> Option<super::linux_toolbar_bitmap::Image> {
+    let gdi = gdi().lock().unwrap();
+    let Object::Bitmap(bitmap) = gdi.objects.get(&handle)? else {
+        return None;
+    };
+    let mut pixels = Vec::with_capacity(bitmap.pixels.len());
+    for y in 0..bitmap.height as usize {
+        pixels.extend(
+            bitmap
+                .row(y)
+                .iter()
+                .map(|pixel| unsafe { pixel.get().read() }),
+        );
+    }
+    if pixels.iter().all(|pixel| pixel >> 24 == 0) {
+        for pixel in &mut pixels {
+            *pixel |= 0xff00_0000;
+        }
+    }
+    Some(super::linux_toolbar_bitmap::Image {
+        width: bitmap.width as usize,
+        height: bitmap.height as usize,
+        pixels,
+    })
+}
+
 pub(super) fn create_compatible_bitmap(hdc: usize, width: i32, height: i32) -> usize {
     if !gdi().lock().unwrap().dcs.contains_key(&hdc) {
         return 0;
     }
-    Bitmap::new(width, height).map_or(0, |bitmap| create_object(Object::Bitmap(bitmap)))
+    if height <= 0 {
+        return 0;
+    }
+    Bitmap::new(width, -height).map_or(0, |bitmap| create_object(Object::Bitmap(bitmap)))
 }
 
 pub(super) unsafe fn get_dibits(
@@ -585,6 +754,38 @@ pub(super) fn bit_blt(
     if rop != 0x00cc_0020 || width < 0 || height < 0 {
         return None;
     }
+    if dest.hwnd == 0 {
+        let Object::Bitmap(target) = gdi.objects.get(&dest.bitmap)? else {
+            return None;
+        };
+        let Some([left, top, right, bottom]) =
+            intersection(dest.clip, [0, 0, target.width as i32, target.height as i32])
+        else {
+            return Some(());
+        };
+        let columns = blit_span(x, src_x, width, left, right, bitmap.width);
+        let rows = blit_span(y, src_y, height, top, bottom, bitmap.height);
+        let copy_row = |row| {
+            let input = bitmap.row((i64::from(src_y) + row) as usize);
+            let output = target.row((i64::from(y) + row) as usize);
+            let source_start = (i64::from(src_x) + columns.start) as usize;
+            let target_start = (i64::from(x) + columns.start) as usize;
+            let count = (columns.end - columns.start) as usize;
+            // ptr::copy also preserves overlapping scan lines in the same bitmap.
+            unsafe {
+                std::ptr::copy(input[source_start].get(), output[target_start].get(), count);
+            }
+        };
+        if columns.is_empty() {
+            return Some(());
+        }
+        if dest.bitmap == src.bitmap && y > src_y {
+            rows.rev().for_each(copy_row);
+        } else {
+            rows.for_each(copy_row);
+        }
+        return Some(());
+    }
     let window = windows.iter_mut().find(|window| window.hwnd == dest.hwnd)?;
     let surface = window.paint.surface.as_mut()?;
     let clip = intersection(
@@ -611,7 +812,8 @@ pub(super) fn bit_blt(
     }
     surface.drawn = true;
     if !dest.paint {
-        window.ui.dirty = true;
+        let hwnd = window.hwnd;
+        super::linux_ui::invalidate(&mut windows, hwnd);
     }
     Some(())
 }
@@ -635,7 +837,8 @@ pub(super) fn set_bk_mode(hdc: usize, mode: i32) -> i32 {
     if !matches!(mode, 1 | 2) {
         return 0;
     }
-    gdi().lock()
+    gdi()
+        .lock()
         .unwrap()
         .dcs
         .get_mut(&hdc)
@@ -647,7 +850,8 @@ fn to_rgb(color: u32) -> u32 {
 }
 
 pub(super) fn set_color(hdc: usize, color: u32, background: bool) -> u32 {
-    gdi().lock()
+    gdi()
+        .lock()
         .unwrap()
         .dcs
         .get_mut(&hdc)
@@ -669,6 +873,48 @@ fn with_canvas<T>(
     let mut windows = WINDOWS.lock().unwrap();
     let gdi = gdi().lock().unwrap();
     let dc = gdi.dcs.get(&hdc)?;
+    if dc.hwnd == 0 {
+        let Some(Object::Bitmap(bitmap)) = gdi.objects.get(&dc.bitmap) else {
+            return None;
+        };
+        let clip = intersection(dc.clip, [0, 0, bitmap.width as i32, bitmap.height as i32])
+            .unwrap_or([0; 4]);
+        if bitmap.top_down {
+            // The GDI lock serializes host drawing into selected bitmaps.
+            let pixels = unsafe {
+                std::slice::from_raw_parts_mut(
+                    bitmap.pixels.as_ptr().cast::<u32>().cast_mut(),
+                    bitmap.pixels.len(),
+                )
+            };
+            let canvas = Canvas::new(pixels, bitmap.width, bitmap.height)?;
+            canvas.clip(clip);
+            return draw(&canvas, dc, &gdi);
+        }
+
+        // Cairo uses top-down rows. Preserve the exposed layout of bottom-up DIBs.
+        let mut pixels = Vec::with_capacity(bitmap.pixels.len());
+        for y in 0..bitmap.height as usize {
+            pixels.extend(
+                bitmap
+                    .row(y)
+                    .iter()
+                    .map(|pixel| unsafe { pixel.get().read() }),
+            );
+        }
+        let canvas = Canvas::new(&mut pixels, bitmap.width, bitmap.height)?;
+        canvas.clip(clip);
+        let result = draw(&canvas, dc, &gdi);
+        drop(canvas);
+        if drawing && result.is_some() {
+            for (y, row) in pixels.chunks_exact(bitmap.width as usize).enumerate() {
+                for (value, dest) in row.iter().zip(bitmap.row(y)) {
+                    unsafe { dest.get().write(*value) };
+                }
+            }
+        }
+        return result;
+    }
     let window = windows.iter_mut().find(|window| window.hwnd == dc.hwnd)?;
     let surface = window.paint.surface.as_mut()?;
     let canvas = Canvas::new(&mut surface.pixels, surface.size.0, surface.size.1)?;
@@ -678,7 +924,8 @@ fn with_canvas<T>(
     if drawing && result.is_some() {
         surface.drawn = true;
         if !dc.paint {
-            window.ui.dirty = true;
+            let hwnd = window.hwnd;
+            super::linux_ui::invalidate(&mut windows, hwnd);
         }
     }
     result
@@ -720,49 +967,91 @@ unsafe fn read_text(text: *const u16, count: i32) -> Option<String> {
 
 pub(super) fn apply_font(canvas: &Canvas<'_>, handle: usize) {
     if let Some(Object::Font(font)) = gdi().lock().unwrap().objects.get(&handle) {
-        let family = if font.family.eq_ignore_ascii_case("Consolas") {
-            "monospace"
-        } else {
-            &font.family
+        font.apply(canvas);
+    }
+}
+
+impl Font {
+    fn apply(&self, canvas: &Canvas<'_>) {
+        let family = match self.family.to_ascii_lowercase().as_str() {
+            "ms shell dlg" | "microsoft sans serif" => "MS Sans Serif",
+            "ms shell dlg 2" => "Tahoma",
+            "courier new" => "Courier",
+            "terminal" => "Fixedsys",
+            "consolas" => "monospace",
+            _ => &self.family,
         };
-        canvas.set_font(family, font.height, font.bold, font.italic);
+        canvas.set_font(family, self.height, self.bold, self.italic);
     }
 }
 
 fn select_font(canvas: &Canvas<'_>, dc: &Dc, gdi: &Gdi) {
     if let Some(Object::Font(font)) = gdi.objects.get(&dc.font) {
-        let family = if matches!(font.family.to_ascii_lowercase().as_str(), "consolas" | "courier new" | "terminal") { "monospace" } else { &font.family };
-        canvas.set_font(family, font.height, font.bold, font.italic);
+        font.apply(canvas);
     }
+}
+
+pub(super) fn with_measurement<T>(hdc: usize, measure: impl FnOnce(&Canvas<'_>) -> T) -> Option<T> {
+    let gdi = gdi().lock().unwrap();
+    let dc = gdi.dcs.get(&hdc)?;
+    let mut pixel = [0];
+    let canvas = Canvas::new(&mut pixel, 1, 1)?;
+    select_font(&canvas, dc, &gdi);
+    Some(measure(&canvas))
 }
 
 pub(super) fn font_metrics(hdc: usize) -> (i32, i32, i32) {
     let gdi = gdi().lock().unwrap();
     let mut pixel = [0];
-    let Some(canvas) = Canvas::new(&mut pixel, 1, 1) else { return (16, 12, 8); };
-    if let Some(dc) = gdi.dcs.get(&hdc) { select_font(&canvas, dc, &gdi); }
-    (canvas.line_height().max(1), canvas.ascent().max(1), canvas.text_width("M").max(1))
+    let Some(canvas) = Canvas::new(&mut pixel, 1, 1) else {
+        return (16, 12, 8);
+    };
+    if let Some(dc) = gdi.dcs.get(&hdc) {
+        select_font(&canvas, dc, &gdi);
+    }
+    (
+        canvas.line_height().max(1),
+        canvas.ascent().max(1),
+        canvas.text_width("M").max(1),
+    )
 }
 
 pub(crate) extern "win64" fn SetTextAlign(hdc: usize, align: u32) -> u32 {
-    gdi().lock().unwrap().dcs.get_mut(&hdc).map_or(u32::MAX, |dc| {
-        std::mem::replace(&mut dc.text_align, align)
-    })
+    gdi()
+        .lock()
+        .unwrap()
+        .dcs
+        .get_mut(&hdc)
+        .map_or(u32::MAX, |dc| std::mem::replace(&mut dc.text_align, align))
 }
 
 pub(super) unsafe fn ext_text_out(
-    hdc: usize, x: i32, y: i32, options: u32, rect: *const u8,
-    text: *const u16, count: u32, advances: *const i32,
+    hdc: usize,
+    x: i32,
+    y: i32,
+    options: u32,
+    rect: *const u8,
+    text: *const u16,
+    count: u32,
+    advances: *const i32,
 ) -> bool {
-    let Some(text) = (unsafe { read_text(text, i32::try_from(count).unwrap_or(-2)) }) else { return false; };
+    let Some(text) = (unsafe { read_text(text, i32::try_from(count).unwrap_or(-2)) }) else {
+        return false;
+    };
     if std::env::var_os("MEAD_TRACE_WINDOW").is_some() && !text.trim().is_empty() {
-        super::rt::log(format_args!("ExtTextOut hdc={hdc:x} ({x},{y}) options={options:x} text={text:?}"));
+        super::rt::log(format_args!(
+            "ExtTextOut hdc={hdc:x} ({x},{y}) options={options:x} text={text:?}"
+        ));
     }
     with_canvas(hdc, true, |canvas, dc, gdi| {
         select_font(canvas, dc, gdi);
         if let Some(rect) = unsafe { read_rect(rect) } {
-            if options & 4 != 0 { canvas.clip(rect); }
-            if options & 2 != 0 { canvas.fill(rect, to_rgb(dc.bk_color)); }
+            if options & 4 != 0 {
+                canvas.clip(rect);
+            }
+            if options & 2 != 0 {
+                canvas.fill(rect, to_rgb(dc.bk_color));
+            }
         }
         let y = match dc.text_align & 24 {
             24 => y.saturating_sub(canvas.ascent()),
@@ -787,7 +1076,8 @@ pub(super) unsafe fn ext_text_out(
             }
         }
         Some(())
-    }).is_some()
+    })
+    .is_some()
 }
 
 fn paint_text(canvas: &Canvas<'_>, dc: &Dc, text: &str, x: i32, y: i32, width: i32, height: i32) {
@@ -909,6 +1199,39 @@ mod bitmap_tests {
     };
 
     #[test]
+    fn compatible_dc_draws_into_the_selected_bitmap() {
+        use crate::user32::{CreateCompatibleBitmap, CreateSolidBrush, FillRect, GetDIBits};
+
+        let dc = CreateCompatibleDC(0);
+        let bitmap = CreateCompatibleBitmap(dc, 2, 2);
+        let previous = SelectObject(dc, bitmap);
+        let brush = CreateSolidBrush(0x0000ff);
+        let rectangle = [0i32, 0, 1, 1];
+        assert_ne!(unsafe { FillRect(dc, rectangle.as_ptr().cast(), brush) }, 0);
+        assert_eq!(SelectObject(dc, previous), bitmap);
+        let mut info = [40u32, 2, (-2i32) as u32, (32 << 16) | 1, 0, 0, 0, 0, 0, 0];
+        let mut pixels = [0u32; 4];
+        assert_eq!(
+            unsafe {
+                GetDIBits(
+                    dc,
+                    bitmap,
+                    0,
+                    2,
+                    pixels.as_mut_ptr().cast(),
+                    info.as_mut_ptr().cast(),
+                    0,
+                )
+            },
+            2
+        );
+        assert_eq!(pixels.map(|pixel| pixel & 0xffffff), [0xff0000, 0, 0, 0]);
+        assert_eq!(DeleteObject(brush), 1);
+        assert_eq!(DeleteObject(bitmap), 1);
+        assert_eq!(DeleteDC(dc), 1);
+    }
+
+    #[test]
     fn dibits_queries_compatible_bitmap_and_reads_scan_lines() {
         use crate::user32::{CreateCompatibleBitmap, GetDIBits};
 
@@ -964,6 +1287,25 @@ mod bitmap_tests {
             bar: None,
             window_longs: Default::default(),
         });
+    }
+
+    #[test]
+    fn zero_sized_window_can_query_dc_properties() {
+        let hwnd = usize::MAX - 2;
+        add_test_window(hwnd);
+        {
+            let mut windows = WINDOWS.lock().unwrap();
+            let window = windows.iter_mut().find(|window| window.hwnd == hwnd).unwrap();
+            window.bounds = [0; 4];
+        }
+
+        let hdc = GetDC(hwnd);
+        assert_ne!(hdc, 0);
+        assert_eq!(dc_window(hdc), Some(hwnd));
+        assert_eq!(crate::user32::GetDeviceCaps(hdc, 88), 96);
+        assert_eq!(ReleaseDC(hwnd, hdc), 1);
+        assert_eq!(dc_window(hdc), None);
+        WINDOWS.lock().unwrap().retain(|window| window.hwnd != hwnd);
     }
 
     #[test]
@@ -1040,4 +1382,235 @@ mod bitmap_tests {
         assert_eq!(ReleaseDC(hwnd, dest), 1);
         WINDOWS.lock().unwrap().retain(|window| window.hwnd != hwnd);
     }
+}
+
+pub(crate) extern "win64" fn SaveDC(handle: usize) -> i32 {
+    let mut gdi = gdi().lock().unwrap();
+    let Some(dc) = gdi.dcs.get_mut(&handle) else {
+        return 0;
+    };
+    let mut saved = std::mem::take(&mut dc.saved);
+    saved.push(dc.clone());
+    dc.saved = saved;
+    dc.saved.len() as i32
+}
+
+pub(crate) extern "win64" fn RestoreDC(handle: usize, level: i32) -> i32 {
+    let mut gdi = gdi().lock().unwrap();
+    let Some(dc) = gdi.dcs.get_mut(&handle) else {
+        return 0;
+    };
+    let index = if level > 0 {
+        Some(level as usize - 1)
+    } else if level < 0 {
+        dc.saved.len().checked_sub(level.unsigned_abs() as usize)
+    } else {
+        None
+    };
+    let Some(index) = index.filter(|&index| index < dc.saved.len()) else {
+        return 0;
+    };
+    let mut saved = std::mem::take(&mut dc.saved);
+    let state = saved.swap_remove(index);
+    saved.truncate(index);
+    *dc = state;
+    dc.saved = saved;
+    1
+}
+
+pub(crate) extern "win64" fn IntersectClipRect(
+    handle: usize,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+) -> i32 {
+    let mut gdi = gdi().lock().unwrap();
+    let Some(dc) = gdi.dcs.get_mut(&handle) else {
+        return 0;
+    };
+    let clip = intersection(dc.clip, [left, top, right, bottom]);
+    dc.clip = clip.unwrap_or_default();
+    if clip.is_some() {
+        2
+    } else {
+        1
+    }
+}
+
+pub(crate) unsafe extern "win64" fn CreateRectRgnIndirect(rect: *const u8) -> usize {
+    let Some(rect) = (unsafe { read_rect(rect) }) else {
+        return 0;
+    };
+    let [x1, y1, x2, y2] = rect;
+    let bounds = (x1 != x2 && y1 != y2).then_some([x1.min(x2), y1.min(y2), x1.max(x2), y1.max(y2)]);
+    create_object(Object::Region(bounds))
+}
+
+pub(crate) extern "win64" fn GetUpdateRgn(window: usize, region: usize, erase: i32) -> i32 {
+    let mut rect = [0i32; 4];
+    let damage = unsafe { get_update_rect(window, rect.as_mut_ptr().cast(), erase != 0) };
+    if super::IsWindow(window) == 0 {
+        return 0;
+    }
+    let mut gdi = gdi().lock().unwrap();
+    let Some(Object::Region(output)) = gdi.objects.get_mut(&region) else {
+        return 0;
+    };
+    *output = damage.then_some(rect);
+    if damage {
+        2
+    } else {
+        1
+    }
+}
+
+pub(crate) unsafe extern "win64" fn CreateBitmap(
+    width: i32,
+    height: i32,
+    planes: u32,
+    depth: u32,
+    bits: *const u8,
+) -> usize {
+    if width < 0 || height < 0 || planes != 1 || !matches!(depth, 1 | 32) {
+        return 0;
+    }
+    let (width, height) = if width == 0 || height == 0 {
+        (1, 1)
+    } else {
+        (width, height)
+    };
+    let Some(bitmap) = Bitmap::new(width, -height) else {
+        return 0;
+    };
+    if !bits.is_null() {
+        let stride = (width as usize * depth as usize).div_ceil(16) * 2;
+        for y in 0..height as usize {
+            let row = unsafe { bits.add(y * stride) };
+            for (x, pixel) in bitmap.row(y).iter().enumerate() {
+                let color = if depth == 32 {
+                    unsafe { row.add(x * 4).cast::<u32>().read_unaligned() }
+                } else if unsafe { row.add(x / 8).read() } & (128 >> (x % 8)) != 0 {
+                    0xffffff
+                } else {
+                    0
+                };
+                unsafe { pixel.get().write(color) };
+            }
+        }
+    }
+    create_object(Object::Bitmap(bitmap))
+}
+
+pub(crate) extern "win64" fn GdiAlphaBlend(
+    dest: usize,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    src: usize,
+    sx: i32,
+    sy: i32,
+    sw: i32,
+    sh: i32,
+    blend: u32,
+) -> i32 {
+    let [operation, flags, opacity, alpha] = blend.to_le_bytes();
+    if operation != 0 || flags != 0 || alpha > 1 || width <= 0 || height <= 0 || sw <= 0 || sh <= 0
+    {
+        return 0;
+    }
+    let mut windows = WINDOWS.lock().unwrap();
+    let gdi = gdi().lock().unwrap();
+    let (Some(dest), Some(src)) = (gdi.dcs.get(&dest), gdi.dcs.get(&src)) else {
+        return 0;
+    };
+    let Some(Object::Bitmap(source)) = gdi.objects.get(&src.bitmap) else {
+        return 0;
+    };
+    if sx < 0
+        || sy < 0
+        || sx.saturating_add(sw) > source.width as i32
+        || sy.saturating_add(sh) > source.height as i32
+        || (dest.hwnd == 0 && src.bitmap == dest.bitmap)
+    {
+        return 0;
+    }
+
+    let blend_pixel = |column: i32, row: i32, old: u32| {
+        let source_x = i64::from(sx) + i64::from(column) * i64::from(sw) / i64::from(width);
+        let source_y = i64::from(sy) + i64::from(row) * i64::from(sh) / i64::from(height);
+        let pixel = unsafe {
+            source.row(source_y as usize)[source_x as usize]
+                .get()
+                .read()
+        };
+        let opacity = u32::from(opacity);
+        let effective = if alpha == 1 {
+            ((pixel >> 24) * opacity + 127) / 255
+        } else {
+            opacity
+        };
+        let channel = |shift: u32| -> u32 {
+            let foreground = (pixel >> shift) & 255u32;
+            let background = (old >> shift) & 255u32;
+            ((foreground * opacity + background * (255 - effective) + 127) / 255).min(255) << shift
+        };
+        channel(0) | channel(8) | channel(16)
+    };
+
+    let bounds = [x, y, x.saturating_add(width), y.saturating_add(height)];
+    let Some(clipped) = intersection(bounds, dest.clip) else {
+        return 1;
+    };
+    if dest.hwnd == 0 {
+        let Some(Object::Bitmap(target)) = gdi.objects.get(&dest.bitmap) else {
+            return 0;
+        };
+        if let Some([l, t, r, b]) =
+            intersection(clipped, [0, 0, target.width as i32, target.height as i32])
+        {
+            for row in t..b {
+                for column in l..r {
+                    let pixel = target.row(row as usize)[column as usize].get();
+                    unsafe { pixel.write(blend_pixel(column - x, row - y, pixel.read())) };
+                }
+            }
+        }
+    } else {
+        let Some(window) = windows.iter_mut().find(|window| window.hwnd == dest.hwnd) else {
+            return 0;
+        };
+        let Some(target) = window.paint.surface.as_mut() else {
+            return 0;
+        };
+        if let Some([l, t, r, b]) =
+            intersection(clipped, [0, 0, target.size.0 as i32, target.size.1 as i32])
+        {
+            for row in t..b {
+                for column in l..r {
+                    let index = row as usize * target.size.0 as usize + column as usize;
+                    target.pixels[index] = blend_pixel(column - x, row - y, target.pixels[index]);
+                }
+            }
+            target.drawn = true;
+            if !dest.paint {
+                super::linux_ui::invalidate(&mut windows, dest.hwnd);
+            }
+        }
+    }
+    1
+}
+
+pub(super) fn draw_image(
+    dc: usize,
+    image: &super::linux_toolbar_bitmap::Image,
+    bounds: Rect,
+    size: (i32, i32),
+) -> bool {
+    with_canvas(dc, true, |canvas, dc, _| {
+        image.draw(canvas, bounds, size, to_rgb(dc.bk_color), true);
+        Some(())
+    })
+    .is_some()
 }

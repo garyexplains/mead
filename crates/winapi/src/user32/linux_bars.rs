@@ -1,5 +1,6 @@
 //! Toolbar, path display, and status bar controls.
 
+use super::linux_toolbar_bitmap::{self, Image};
 use super::{linux_ui, post_queued, Window, WINDOWS};
 use mead_host::linux_canvas::Canvas;
 use std::cmp::Ordering::{Equal, Less};
@@ -11,12 +12,34 @@ pub(super) const REBAR: u32 = 0x8099;
 
 #[derive(Default)]
 pub(super) struct Bar {
-    buttons: Vec<(i32, String, bool)>,
+    buttons: Vec<Button>,
+    images: Vec<Image>,
+    bitmap_size: Option<(i32, i32)>,
+    button_size: Option<(i32, i32)>,
+    extended_style: isize,
     parts: Vec<i32>,
     labels: Vec<String>,
     path: String,
     bands: Vec<(usize, i32)>,
     needs_labels: bool,
+}
+
+struct Button {
+    command: i32,
+    text: String,
+    state: u8,
+    style: u8,
+    image: i32,
+}
+
+impl Button {
+    fn separator(&self) -> bool {
+        self.style & 1 != 0
+    }
+
+    fn enabled(&self) -> bool {
+        self.state & 4 != 0
+    }
 }
 
 pub(super) fn height(class: u32) -> Option<i32> {
@@ -45,12 +68,39 @@ fn insert_buttons(bar: &mut Bar, count: usize, pointer: isize) {
     for index in 0..count {
         let button = unsafe { (pointer as *const u8).add(index * 32) };
         unsafe {
-            let command = button.add(4).cast::<i32>().read_unaligned();
-            let state = button.add(8).read();
-            let label = wide(button.add(24).cast::<usize>().read_unaligned());
-            bar.buttons.push((command, label, state & 4 != 0));
+            bar.buttons.push(Button {
+                image: button.cast::<i32>().read_unaligned(),
+                command: button.add(4).cast::<i32>().read_unaligned(),
+                state: button.add(8).read(),
+                style: button.add(9).read(),
+                text: wide(button.add(24).cast::<usize>().read_unaligned()),
+            });
         }
     }
+}
+
+fn dimensions(value: isize) -> (i32, i32) {
+    ((value & 0xffff) as i32, ((value >> 16) & 0xffff) as i32)
+}
+
+fn add_bitmap(bar: &mut Bar, count: usize, pointer: isize) -> isize {
+    if pointer == 0 || !(1..=1024).contains(&count) {
+        return -1;
+    }
+    let args = unsafe { (pointer as *const [usize; 2]).read_unaligned() };
+    let image = if args[0] == 0 {
+        super::linux_gdi::bitmap_image(args[1])
+    } else if args[1] <= 0xffff {
+        unsafe { linux_toolbar_bitmap::resource(args[1] as *const u16) }
+    } else {
+        None
+    };
+    let Some(images) = image.and_then(|image| image.tiles(count)) else {
+        return -1;
+    };
+    let index = bar.images.len();
+    bar.images.extend(images);
+    index as isize
 }
 
 pub(super) fn message(hwnd: usize, msg: u32, wp: usize, lp: isize) -> Option<isize> {
@@ -67,7 +117,46 @@ pub(super) fn message(hwnd: usize, msg: u32, wp: usize, lp: isize) -> Option<isi
             insert_buttons(bar, wp, lp);
             1
         }
-        (TOOLBAR, 0x41e | 0x430 | 0x435) => 1,
+        (TOOLBAR, 0x413) => add_bitmap(bar, wp, lp),
+        (TOOLBAR, 0x41e) => 1,
+        (TOOLBAR, 0x41f) => {
+            bar.button_size = Some(dimensions(lp));
+            1
+        }
+        (TOOLBAR, 0x420) => {
+            let (width, height) = dimensions(lp);
+            bar.bitmap_size = Some((
+                if width == 0 { 16 } else { width },
+                if height == 0 { 16 } else { height },
+            ));
+            1
+        }
+        (TOOLBAR, 0x43a) => {
+            let (width, height) = button_size(bar);
+            (width | height << 16) as isize
+        }
+        (TOOLBAR, 0x454) => std::mem::replace(&mut bar.extended_style, lp),
+        (TOOLBAR, 0x455) => bar.extended_style,
+        (TOOLBAR, 0x456) => 7 | 6 << 16,
+        (TOOLBAR, 0x435) => 0,
+        (TOOLBAR, 0x41d | 0x433) if lp != 0 => {
+            let index = if msg == 0x433 {
+                bar.buttons
+                    .iter()
+                    .position(|button| button.command == wp as i32)
+            } else {
+                Some(wp)
+            };
+            if let Some((_, left, right, _)) =
+                button_positions(bar).find(|&(i, ..)| Some(i) == index)
+            {
+                let (_, height) = button_size(bar);
+                unsafe { (lp as *mut [i32; 4]).write_unaligned([left, 0, right, height]) };
+                1
+            } else {
+                0
+            }
+        }
         (TOOLBAR, 0x421) => {
             if let Some([_, _, width, _]) = parent_size {
                 window.bounds[2] = window.bounds[0].saturating_add(width);
@@ -75,15 +164,29 @@ pub(super) fn message(hwnd: usize, msg: u32, wp: usize, lp: isize) -> Option<isi
             0
         }
         (TOOLBAR, 0x418) => bar.buttons.len() as isize,
-        (TOOLBAR, 0x401) => {
-            if let Some(button) = bar.buttons.iter_mut().find(|button| button.0 == wp as i32) {
-                button.2 = lp & 0xffff != 0;
+        (TOOLBAR, 0x401..=0x405) => {
+            if let Some(button) = bar
+                .buttons
+                .iter_mut()
+                .find(|button| button.command == wp as i32)
+            {
+                let bit = [4, 1, 2, 8, 16][(msg - 0x401) as usize];
+                button.state = if lp & 0xffff != 0 {
+                    button.state | bit
+                } else {
+                    button.state & !bit
+                };
+                1
+            } else {
+                0
             }
-            1
         }
         (TOOLBAR, 0x453) if lp != 0 => {
             unsafe {
-                (lp as *mut [i32; 2]).write([button_width(bar) * bar.buttons.len() as i32, 30]);
+                let width = button_positions(bar)
+                    .last()
+                    .map_or(0, |(_, _, right, _)| right);
+                (lp as *mut [i32; 2]).write_unaligned([width, button_size(bar).1]);
             }
             1
         }
@@ -150,8 +253,10 @@ pub(super) fn refresh_labels() {
                     let commands = bar
                         .buttons
                         .iter()
-                        .filter(|(_, text, _)| text.is_empty())
-                        .map(|(command, _, _)| *command)
+                        .filter(|button| {
+                            !button.separator() && button.text.is_empty() && !has_image(bar, button)
+                        })
+                        .map(|button| button.command)
                         .collect::<Vec<_>>();
                     (window.hwnd, parent, commands)
                 })
@@ -195,9 +300,13 @@ pub(super) fn refresh_labels() {
                 .iter_mut()
                 .find(|window| window.hwnd == hwnd)
                 .and_then(|window| window.bar.as_mut())
-                .and_then(|bar| bar.buttons.iter_mut().find(|button| button.0 == command))
+                .and_then(|bar| {
+                    bar.buttons
+                        .iter_mut()
+                        .find(|button| button.command == command)
+                })
             {
-                button.1 = label;
+                button.text = label;
                 linux_ui::invalidate(&mut windows, hwnd);
             }
         }
@@ -242,26 +351,58 @@ impl Bar {
         match window.class {
             TOOLBAR => {
                 canvas.fill(bounds, 0xefefef);
-                let button_width = button_width(self);
-                for (index, (id, text, enabled)) in self.buttons.iter().enumerate() {
-                    let x = left + index as i32 * button_width;
+                let (_, height) = button_size(self);
+                let top = top + ((bottom - top - height) / 2).max(0);
+                let bottom = (top + height).min(bottom);
+                for (_, start, end, button) in button_positions(self) {
+                    let x = left + start;
                     if x >= right {
                         break;
                     }
-                    let end = (x + button_width).min(right);
-                    let label = if text.is_empty() && *id != 0 && self.buttons.len() == 1 {
-                        "↑"
+                    let end = (left + end).min(right);
+                    if button.separator() {
+                        let line = x + (end - x) / 2;
+                        canvas.fill([line, top + 4, line + 1, bottom - 4], 0xbcbcbc);
+                        continue;
+                    }
+                    let image = usize::try_from(button.image)
+                        .ok()
+                        .and_then(|index| self.images.get(index));
+                    let face = if button.state & 3 != 0 {
+                        0xd4e3f5
+                    } else if image.is_some() {
+                        0xefefef
                     } else {
-                        text
+                        0xf8f8f8
                     };
-                    canvas.fill([x + 1, top + 2, end - 1, bottom - 2], 0xc3c3c3);
-                    canvas.fill([x + 2, top + 3, end - 2, bottom - 3], 0xf8f8f8);
-                    canvas.text(
-                        [x + 3, top, end - 3, bottom],
-                        label,
-                        Equal,
-                        if *enabled { 0x111111 } else { 0x767676 },
-                    );
+                    if image.is_none() || button.state & 3 != 0 {
+                        canvas.fill([x + 1, top + 1, end - 1, bottom - 1], 0xc3c3c3);
+                        canvas.fill([x + 2, top + 2, end - 2, bottom - 2], face);
+                    }
+                    if let Some(image) = image {
+                        image.draw(
+                            canvas,
+                            [x, top, end, bottom],
+                            self.bitmap_size.unwrap_or((16, 16)),
+                            face,
+                            button.enabled(),
+                        );
+                    } else {
+                        let label = if button.text.is_empty()
+                            && button.command != 0
+                            && self.buttons.len() == 1
+                        {
+                            "↑"
+                        } else {
+                            &button.text
+                        };
+                        canvas.text(
+                            [x + 3, top, end - 3, bottom],
+                            label,
+                            Equal,
+                            if button.enabled() { 0x111111 } else { 0x767676 },
+                        );
+                    }
                 }
             }
             STATUS => {
@@ -293,15 +434,61 @@ impl Bar {
     }
 }
 
-fn button_width(bar: &Bar) -> i32 {
-    if bar.buttons.len() == 1 && bar.buttons[0].1.is_empty() {
-        32
+fn has_image(bar: &Bar, button: &Button) -> bool {
+    usize::try_from(button.image).is_ok_and(|index| index < bar.images.len())
+}
+
+fn button_size(bar: &Bar) -> (i32, i32) {
+    let (image_width, image_height) = bar.bitmap_size.unwrap_or((16, 16));
+    let (width, height) = bar.button_size.unwrap_or((0, 0));
+    if !bar.images.is_empty() {
+        (width.max(image_width + 7), height.max(image_height + 6))
     } else {
-        84
+        let default = if bar.buttons.len() == 1 && bar.buttons[0].text.is_empty() {
+            32
+        } else {
+            84
+        };
+        (
+            if width == 0 { default } else { width },
+            if height == 0 { 30 } else { height },
+        )
     }
 }
 
-pub(super) fn click(root: usize, x: i32, y: i32) -> bool {
+fn button_positions(bar: &Bar) -> impl Iterator<Item = (usize, i32, i32, &Button)> {
+    let mut left = 0i32;
+    let (width, _) = button_size(bar);
+    bar.buttons
+        .iter()
+        .enumerate()
+        .filter(|(_, button)| button.state & 8 == 0)
+        .map(move |(index, button)| {
+            let start = left;
+            let extent = if button.separator() {
+                if button.image > 0 {
+                    button.image
+                } else {
+                    8
+                }
+            } else {
+                width
+            };
+            left = left.saturating_add(extent);
+            (index, start, left, button)
+        })
+}
+
+thread_local! {
+    static TOOLBAR_PRESS: std::cell::Cell<Option<(usize, usize, i32)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn pointer(root: usize, x: i32, y: i32, down: bool) -> bool {
+    let pressed = TOOLBAR_PRESS.take();
+    if !down && pressed.is_none() {
+        return false;
+    }
     let windows = WINDOWS.lock().unwrap();
     for window in windows
         .iter()
@@ -316,22 +503,30 @@ pub(super) fn click(root: usize, x: i32, y: i32) -> bool {
             continue;
         }
         let Some(bar) = &window.bar else { continue };
-        if let Some(&(command, _, enabled)) =
-            bar.buttons.get(((x - left) / button_width(bar)) as usize)
+        let (_, height) = button_size(bar);
+        let top = top + ((bottom - top - height) / 2).max(0);
+        if y < top || y >= top + height {
+            continue;
+        }
+        if let Some((_, _, _, button)) =
+            button_positions(bar).find(|&(_, start, end, _)| (start..end).contains(&(x - left)))
         {
-            if enabled {
+            let target = (root, window.hwnd, button.command);
+            if down {
+                TOOLBAR_PRESS.set(Some(target));
+            } else if pressed == Some(target) && button.enabled() && !button.separator() {
                 let parent = window.parent.unwrap_or(root);
                 let recipient = windows
                     .iter()
                     .find(|candidate| candidate.hwnd == parent && candidate.class == REBAR)
                     .and_then(|bar| bar.parent)
                     .unwrap_or(parent);
-                post_queued(recipient, 0x0111, command as usize, 0);
-                return true;
+                post_queued(recipient, 0x0111, button.command as usize, 0);
             }
+            return true;
         }
     }
-    false
+    pressed.is_some()
 }
 
 #[allow(clippy::too_many_arguments)]

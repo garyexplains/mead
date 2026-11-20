@@ -145,6 +145,15 @@ pub unsafe extern "win64" fn GetWindowTextA(hwnd: usize, dest: *mut u8, capacity
     size as i32
 }
 
+pub unsafe extern "win64" fn GetDlgItemTextA(
+    dialog: usize,
+    item: i32,
+    output: *mut u8,
+    capacity: i32,
+) -> u32 {
+    unsafe { GetWindowTextA(GetDlgItem(dialog, item), output, capacity) as u32 }
+}
+
 pub unsafe extern "win64" fn SendMessageA(
     hwnd: usize,
     message: u32,
@@ -303,21 +312,105 @@ pub unsafe extern "win64" fn TextOutA(
     }
 }
 
+pub unsafe extern "win64" fn CreateFontIndirectA(font: *const u8) -> usize {
+    if font.is_null() {
+        return 0;
+    }
+    let fields = unsafe { font.cast::<[u8; 28]>().read_unaligned() };
+    let face = unsafe { font.add(28).cast::<[u8; 32]>().read_unaligned() };
+    let end = face.iter().position(|&ch| ch == 0).unwrap_or(face.len());
+    linux_gdi::create_font(fields, String::from_utf8_lossy(&face[..end]).into_owned())
+}
+
+pub unsafe extern "win64" fn GetTextExtentExPointA(
+    hdc: usize,
+    text: *const u8,
+    count: i32,
+    max_extent: i32,
+    fit: *mut i32,
+    advances: *mut i32,
+    output: *mut i32,
+) -> i32 {
+    if count < 0 || max_extent < -1 || output.is_null() || (count != 0 && text.is_null()) {
+        return 0;
+    }
+    let input = if count == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(text, count as usize) }
+    };
+    let measurement = linux_gdi::with_measurement(hdc, |canvas| {
+        let max = if fit.is_null() || max_extent == -1 {
+            i32::MAX
+        } else {
+            max_extent
+        };
+        let mut offset = 0;
+        let mut width = 0i32;
+        let mut fitted = 0;
+        let mut within = true;
+        let mut advance = |ch: &str, byte_count: usize| {
+            width = width.saturating_add(canvas.text_width(ch));
+            within &= width <= max;
+            if within {
+                fitted = offset + byte_count;
+                if !advances.is_null() {
+                    for index in offset..fitted {
+                        unsafe { advances.add(index).write_unaligned(width) };
+                    }
+                }
+            }
+            offset += byte_count;
+        };
+        for chunk in input.utf8_chunks() {
+            for ch in chunk.valid().chars() {
+                let mut buffer = [0; 4];
+                advance(ch.encode_utf8(&mut buffer), ch.len_utf8());
+            }
+            if !chunk.invalid().is_empty() {
+                advance("�", chunk.invalid().len());
+            }
+        }
+        (
+            width,
+            if input.is_empty() {
+                0
+            } else {
+                canvas.line_height()
+            },
+            fitted,
+        )
+    });
+    let Some((width, height, count)) = measurement else {
+        return 0;
+    };
+    unsafe {
+        output.write_unaligned(width);
+        output.add(1).write_unaligned(height);
+        if !fit.is_null() {
+            fit.write_unaligned(count as i32);
+        }
+    }
+    1
+}
+
 pub unsafe extern "win64" fn GetTextExtentPoint32A(
     hdc: usize,
-    _text: *const u8,
+    text: *const u8,
     count: i32,
     output: *mut i32,
 ) -> i32 {
-    if output.is_null() {
-        return 0;
-    }
-    let (height, _, width) = linux_gdi::font_metrics(hdc);
     unsafe {
-        output.write(count.max(0).saturating_mul(width));
-        output.add(1).write(height);
+        GetTextExtentExPointA(
+            hdc,
+            text,
+            count,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            output,
+        )
     }
-    1
 }
 
 pub unsafe extern "win64" fn LoadCursorA(instance: usize, name: *const u8) -> usize {
@@ -332,4 +425,90 @@ pub unsafe extern "win64" fn LoadIconA(instance: usize, name: *const u8) -> usiz
         return unsafe { LoadIconW(instance, name.cast()) };
     }
     unsafe { LoadIconW(instance, wide(name).as_ptr()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn font_round_trips_and_advances_respect_byte_boundaries() {
+        let mut input = [0u8; 60];
+        input[..4].copy_from_slice(&(-19i32).to_le_bytes());
+        input[16..20].copy_from_slice(&700i32.to_le_bytes());
+        input[20] = 1;
+        input[28..37].copy_from_slice(b"monospace");
+        let font = unsafe { CreateFontIndirectA(input.as_ptr()) };
+        assert_ne!(font, 0);
+        assert_eq!(
+            unsafe { linux_gdi::GetObjectA(font, 0, std::ptr::null_mut()) },
+            60
+        );
+        let mut output = [0x55; 64];
+        assert_eq!(
+            unsafe { linux_gdi::GetObjectA(font, 64, output.as_mut_ptr()) },
+            60
+        );
+        assert_eq!(&output[..60], &input);
+        assert_eq!(&output[60..], &[0x55; 4]);
+
+        let dc = CreateCompatibleDC(0);
+        let previous = SelectObject(dc, font);
+        let text = "MéX";
+        let mut size = [0; 2];
+        let mut fit = -1;
+        let mut advances = [-1; 4];
+        assert_eq!(
+            unsafe {
+                GetTextExtentExPointA(
+                    dc,
+                    text.as_ptr(),
+                    4,
+                    -1,
+                    &mut fit,
+                    advances.as_mut_ptr(),
+                    size.as_mut_ptr(),
+                )
+            },
+            1
+        );
+        assert_eq!(fit, 4);
+        assert_eq!(advances[1], advances[2]);
+        assert_eq!(advances[3], size[0]);
+        let first_width = advances[0];
+        advances.fill(-1);
+        assert_eq!(
+            unsafe {
+                GetTextExtentExPointA(
+                    dc,
+                    text.as_ptr(),
+                    4,
+                    first_width,
+                    &mut fit,
+                    advances.as_mut_ptr(),
+                    size.as_mut_ptr(),
+                )
+            },
+            1
+        );
+        assert_eq!(fit, 1);
+        assert_eq!(advances, [first_width, -1, -1, -1]);
+        assert_eq!(
+            unsafe {
+                GetTextExtentExPointA(
+                    dc,
+                    text.as_ptr(),
+                    -1,
+                    0,
+                    &mut fit,
+                    advances.as_mut_ptr(),
+                    size.as_mut_ptr(),
+                )
+            },
+            0
+        );
+        SelectObject(dc, previous);
+        assert_eq!(DeleteObject(font), 1);
+        assert_eq!(DeleteDC(dc), 1);
+    }
 }

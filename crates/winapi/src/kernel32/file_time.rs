@@ -120,3 +120,43 @@ pub unsafe extern "win64" fn FileTimeToLocalFileTime(input: *const u64, output: 
 pub unsafe extern "win64" fn LocalFileTimeToFileTime(input: *const u64, output: *mut u64) -> i32 {
     unsafe { convert_zone(input, output, local_to_utc) }
 }
+
+pub unsafe extern "win64" fn SystemTimeToTzSpecificLocalTime(
+    zone: *const u8,
+    input: *const u16,
+    output: *mut u16,
+) -> i32 {
+    if input.is_null() || output.is_null() {
+        return invalid();
+    }
+    let [year, month, _, day, hour, minute, second, millis] =
+        unsafe { input.cast::<[u16; 8]>().read_unaligned() };
+    let Some(seconds) = utc_seconds(year, month, day, hour, minute, second) else {
+        return invalid();
+    };
+    let offset = if zone.is_null() {
+        local_offset(seconds)
+    } else {
+        // A fixed-bias TIME_ZONE_INFORMATION has zero transition months.
+        if unsafe { zone.add(70).cast::<u16>().read_unaligned() } != 0
+            || unsafe { zone.add(154).cast::<u16>().read_unaligned() } != 0
+        {
+            mead_rt::set_guest_last_error(50);
+            return 0;
+        }
+        Some(-60 * i64::from(unsafe { zone.cast::<i32>().read_unaligned() }))
+    };
+    let Some(fields) = offset
+        .and_then(|offset| seconds.checked_add(offset))
+        .and_then(utc_components)
+    else {
+        return invalid();
+    };
+    let [year, month, weekday, day, hour, minute, second] = fields;
+    unsafe {
+        output
+            .cast::<[u16; 8]>()
+            .write_unaligned([year, month, weekday, day, hour, minute, second, millis])
+    };
+    1
+}
