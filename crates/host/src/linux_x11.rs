@@ -50,6 +50,8 @@ impl HostLibrary {
 #[allow(non_snake_case)]
 struct Xlib {
     XInitThreads: unsafe extern "C" fn() -> i32,
+    XVisualIDFromVisual: unsafe extern "C" fn(usize) -> usize,
+    XFree: unsafe extern "C" fn(*mut std::ffi::c_void) -> i32,
     XDefaultVisual: unsafe extern "C" fn(usize, i32) -> usize,
     XDefaultDepth: unsafe extern "C" fn(usize, i32) -> i32,
     XDefaultGC: unsafe extern "C" fn(usize, i32) -> usize,
@@ -103,6 +105,8 @@ fn resolve() -> Option<Xlib> {
     let library = HostLibrary::load("libX11.so.6")?;
     Some(Xlib {
         XInitThreads: transmute_symbol(&library, "XInitThreads")?,
+        XVisualIDFromVisual: transmute_symbol(&library, "XVisualIDFromVisual")?,
+        XFree: transmute_symbol(&library, "XFree")?,
         XDefaultVisual: transmute_symbol(&library, "XDefaultVisual")?,
         XDefaultDepth: transmute_symbol(&library, "XDefaultDepth")?,
         XDefaultGC: transmute_symbol(&library, "XDefaultGC")?,
@@ -326,6 +330,20 @@ pub fn sync() {
     unsafe { (state.lib.XSync)(state.display, 0) };
 }
 
+/// The screen and visual used when creating the X11 window.
+pub fn default_visual_id() -> Option<(i32, usize)> {
+    let state = state()?;
+    let visual = unsafe { (state.lib.XDefaultVisual)(state.display, state.screen) };
+    Some((state.screen, unsafe { (state.lib.XVisualIDFromVisual)(visual) }))
+}
+
+/// Free a buffer allocated by Xlib or GLX.
+pub unsafe fn free_xlib(pointer: *mut std::ffi::c_void) {
+    if let Some(state) = state() {
+        unsafe { (state.lib.XFree)(pointer) };
+    }
+}
+
 /// The display pointer for GPU backends (Vulkan xlib surface).
 pub fn display_pointer() -> Option<usize> {
     state().map(|state| state.display)
@@ -437,7 +455,18 @@ fn keysym_to_virtual_key(keysym: u64) -> u32 {
         0xFF57 => 0x23,  // End
         0xFF63 => 0x2D,  // Insert
         0xFFFF => 0x2E,  // Delete
-        0xFFBE..=0xFFC7 => (keysym - 0xFFBE) as u32 + 0x70, // F1..F10
+        0xFFBE..=0xFFC9 => (keysym - 0xFFBE) as u32 + 0x70, // F1..F10
+        0x3B => 0xBA, // VK_OEM_1
+        0x3D => 0xBB, // VK_OEM_PLUS
+        0x2C => 0xBC, // VK_OEM_COMMA
+        0x2D => 0xBD, // VK_OEM_MINUS
+        0x2E => 0xBE, // VK_OEM_PERIOD
+        0x2F => 0xBF, // VK_OEM_2
+        0x60 => 0xC0, // VK_OEM_3
+        0x5B => 0xDB, // VK_OEM_4
+        0x5C => 0xDC, // VK_OEM_5
+        0x5D => 0xDD, // VK_OEM_6
+        0x27 => 0xDE, // VK_OEM_7
         0x0061..=0x007A => keysym as u32 - 0x20, // VK_A through VK_Z
         0x0020..=0x007E => keysym as u32,
         _ => 0,

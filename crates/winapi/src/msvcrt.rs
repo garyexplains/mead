@@ -253,13 +253,13 @@ pub unsafe extern "win64" fn malloc(size: usize) -> *mut u8 {
     // Cap runaway allocations; phase 1 never reclaims (leak pool).
     const MAX_ALLOC: usize = 256 * 1024 * 1024;
     if size == 0 {
-        return rt::arena().alloc_bytes_aligned(16, 16);
+        return rt::arena().alloc_tracked(16, 16);
     }
     if size > MAX_ALLOC {
         rt::log(format_args!("malloc({size:#X}) refuses oversized request"));
         return std::ptr::null_mut();
     }
-    rt::arena().alloc_bytes_aligned(size, 16)
+    rt::arena().alloc_tracked(size, 16)
 }
 
 pub extern "win64" fn free(_ptr: *mut u8) {}
@@ -276,12 +276,31 @@ pub extern "win64" fn _errno() -> usize {
 
 /// Parse a Windows long, which is 32 bits even in a 64-bit process.
 pub unsafe extern "win64" fn strtol(input: *const u8, end: *mut *const u8, base: i32) -> i32 {
+    let (value, negative) = unsafe { parse_long(input, end, base, 1 << 31) };
+    let limit = u64::from(i32::MAX as u32) + u64::from(negative);
+    if value > limit {
+        unsafe { (_errno() as *mut i32).write(34) }; // ERANGE
+        return if negative { i32::MIN } else { i32::MAX };
+    }
+    if negative { (value as i32).wrapping_neg() } else { value as i32 }
+}
+
+pub unsafe extern "win64" fn strtoul(input: *const u8, end: *mut *const u8, base: i32) -> u32 {
+    let (value, negative) = unsafe { parse_long(input, end, base, u64::from(u32::MAX)) };
+    if value > u64::from(u32::MAX) {
+        unsafe { (_errno() as *mut i32).write(34) }; // ERANGE
+        return u32::MAX;
+    }
+    if negative { (value as u32).wrapping_neg() } else { value as u32 }
+}
+
+unsafe fn parse_long(input: *const u8, end: *mut *const u8, base: i32, limit: u64) -> (u64, bool) {
     if !end.is_null() {
         unsafe { end.write_unaligned(input) };
     }
     if input.is_null() || (base != 0 && !(2..=36).contains(&base)) {
         unsafe { (_errno() as *mut i32).write(22) }; // EINVAL
-        return 0;
+        return (0, false);
     }
 
     let mut cursor = input;
@@ -311,27 +330,39 @@ pub unsafe extern "win64" fn strtol(input: *const u8, end: *mut *const u8, base:
     }
 
     let digits = cursor;
-    let limit = u64::from(i32::MAX as u32) + u64::from(negative);
     let mut value = 0_u64;
     while let Some(digit) = char::from(unsafe { cursor.read() }).to_digit(radix) {
         value = (value * u64::from(radix) + u64::from(digit)).min(limit + 1);
         cursor = unsafe { cursor.add(1) };
     }
     if cursor == digits {
-        return 0;
+        return (0, false);
     }
     if !end.is_null() {
         unsafe { end.write_unaligned(cursor) };
     }
-    if value > limit {
-        unsafe { (_errno() as *mut i32).write(34) }; // ERANGE
-        return if negative { i32::MIN } else { i32::MAX };
+    (value, negative)
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn strtof(input: *const u8, end: *mut *const u8) -> f32 {
+    unsafe extern "C" {
+        #[link_name = "strtof"]
+        fn host_strtof(input: *const u8, end: *mut *const u8) -> f32;
+        fn __errno_location() -> *mut i32;
     }
-    if negative {
-        (-(value as i64)) as i32
-    } else {
-        value as i32
+    if input.is_null() {
+        unsafe { (_errno() as *mut i32).write(22) };
+        return 0.0;
     }
+    let errno = unsafe { __errno_location() };
+    let old = unsafe { errno.replace(0) };
+    let result = unsafe { host_strtof(input, end) };
+    let error = unsafe { errno.replace(old) };
+    if error != 0 {
+        unsafe { (_errno() as *mut i32).write(error) };
+    }
+    result
 }
 
 /// The UCRT default abort path terminates the process with exit status 3.
@@ -738,18 +769,30 @@ pub extern "win64" fn realloc(ptr: usize, size: usize) -> usize {
 }
 
 pub extern "win64" fn feof(_file: usize) -> i32 {
+    #[cfg(target_os = "linux")]
+    return linux_stdio::eof(_file).unwrap_or(0);
+    #[cfg(not(target_os = "linux"))]
     1
 }
 
 pub extern "win64" fn ferror(_file: usize) -> i32 {
+    #[cfg(target_os = "linux")]
+    return linux_stdio::error(_file).unwrap_or(0);
+    #[cfg(not(target_os = "linux"))]
     0
 }
 
 pub extern "win64" fn fflush(_file: usize) -> i32 {
+    #[cfg(target_os = "linux")]
+    return linux_stdio::flush(_file).unwrap_or(0);
+    #[cfg(not(target_os = "linux"))]
     0
 }
 
 pub extern "win64" fn fgets(_buf: *mut u8, _max_count: i32, _file: usize) -> *mut u8 {
+    #[cfg(target_os = "linux")]
+    return linux_stdio::gets(_buf, _max_count, _file);
+    #[cfg(not(target_os = "linux"))]
     std::ptr::null_mut()
 }
 
@@ -826,6 +869,9 @@ pub extern "win64" fn towupper(c: i32) -> i32 {
     ch.to_uppercase().next().unwrap_or(ch) as i32
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) mod linux_stdio;
+
 // --- FILE machinery ------------------------------------------------------
 
 // Convention: FILE ids are arena-record addresses: the three standards live
@@ -861,13 +907,16 @@ pub unsafe extern "win64" fn _wfopen(path: *const u16, _mode: *const u16) -> usi
         rt::log(format_args!("_wfopen({path_text:?}) -> console output"));
         return std_files()[1];
     }
-    rt::log(format_args!(
-        "_wfopen({path_text:?}) -> NULL (storage milestone pending)"
-    ));
+    #[cfg(target_os = "linux")]
+    return linux_stdio::open(&path_text, &rt::wide_to_string(_mode).unwrap_or_default());
+    #[cfg(not(target_os = "linux"))]
     0
 }
 
 pub extern "win64" fn fclose(_file: usize) -> i32 {
+    #[cfg(target_os = "linux")]
+    return linux_stdio::close(_file).unwrap_or(0);
+    #[cfg(not(target_os = "linux"))]
     0
 }
 
@@ -917,13 +966,15 @@ pub unsafe extern "win64" fn swscanf(
     let text = wide_text(src);
     let fmt_text = wide_text(fmt);
     rt::log(format_args!("swscanf(src={text:?}, fmt={fmt_text:?})"));
-    convert_scan(&text, &fmt_text, &[a, b, c, d])
+    convert_scan(&text, &fmt_text, [a, b, c, d].into_iter(), true, false)
 }
 
 /// Tiny scanf: `%s` `%d` `%x` `%c`, literal chars; returns matches. The x64
 /// register ABI carries four conversion slots beyond `(src, fmt)`, which
 /// covers the practical patterns (Space + digits, `list disk`, …).
-unsafe fn convert_scan(text: &str, fmt: &str, slots: &[usize]) -> i32 {
+pub(crate) unsafe fn convert_scan(
+    text: &str, fmt: &str, mut args: impl Iterator<Item = usize>, wide: bool, secure: bool,
+) -> i32 {
     let mut matched = 0;
     let mut pos = 0usize; // byte cursor into `text` (always at a char boundary)
     let bytes = text.as_bytes();
@@ -933,7 +984,6 @@ unsafe fn convert_scan(text: &str, fmt: &str, slots: &[usize]) -> i32 {
         }
     };
 
-    let mut args = slots.iter().copied();
     let mut fmt_chars = fmt.chars().peekable();
     while let Some(c) = fmt_chars.next() {
         if c != '%' {
@@ -978,7 +1028,10 @@ unsafe fn convert_scan(text: &str, fmt: &str, slots: &[usize]) -> i32 {
             break; // '%' with no usable spec
         }
 
-        let Some(slot) = args.next() else { break };
+        if secure && matches!(spec, 's' | 'S' | 'c' | 'C') {
+            break;
+        }
+        let Some(slot) = args.next().filter(|&slot| slot != 0) else { break };
         skip_ws(&mut pos);
         match spec {
             's' | 'S' => {
@@ -1000,7 +1053,7 @@ unsafe fn convert_scan(text: &str, fmt: &str, slots: &[usize]) -> i32 {
                 }
                 matched += 1;
             }
-            'd' | 'i' => {
+            'd' | 'i' | 'u' => {
                 let start = pos;
                 if pos < bytes.len() && (bytes[pos] == b'-' || bytes[pos] == b'+') {
                     pos += 1;
@@ -1008,11 +1061,10 @@ unsafe fn convert_scan(text: &str, fmt: &str, slots: &[usize]) -> i32 {
                 while pos < bytes.len() && bytes[pos].is_ascii_digit() {
                     pos += 1;
                 }
-                if start == pos {
+                let Ok(value) = text[start..pos].parse::<i64>() else {
                     break;
-                }
-                let token = &text[start..pos];
-                (slot as *mut i32).write(token.parse::<i32>().unwrap_or(0));
+                };
+                (slot as *mut i32).write(value as i32);
                 matched += 1;
             }
             'x' | 'X' => {
@@ -1038,7 +1090,11 @@ unsafe fn convert_scan(text: &str, fmt: &str, slots: &[usize]) -> i32 {
                     break;
                 }
                 let ch = text[pos..].chars().next().unwrap_or('\u{FFFD}');
-                (slot as *mut u16).write(ch as u16);
+                if wide || saw_l || spec == 'C' {
+                    (slot as *mut u16).write(ch as u16);
+                } else {
+                    (slot as *mut u8).write(bytes[pos]);
+                }
                 pos += ch.len_utf8();
                 matched += 1;
             }
@@ -1123,6 +1179,9 @@ pub extern "win64" fn _callnewh(_size: usize) -> i32 {
     0
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) mod linux_eh;
+
 /// Frame handlers: "not our frame" so foreign frames keep unwinding.
 pub extern "win64" fn __CxxFrameHandler3(_a: usize, _b: usize, _c: usize, _d: usize) -> usize {
     0
@@ -1132,9 +1191,9 @@ pub extern "win64" fn __CxxFrameHandler4(_a: usize, _b: usize, _c: usize, _d: us
     0
 }
 
-pub extern "win64" fn _CxxThrowException(_object: *mut u8, _info: *const u8) -> i32 {
+pub extern "win64" fn _CxxThrowException(_object: *mut u8, _info: *const u8) -> ! {
     rt::log(format_args!(
-        "_CxxThrowException -> C++ throw is fatal in phase 1"
+        "_CxxThrowException -> unhandled or unsupported guest C++ exception"
     ));
     rt::set_guest_exit_code(3);
     std::process::exit(3);
@@ -1183,7 +1242,7 @@ pub unsafe extern "win64" fn _vsnwprintf(
     }
 }
 
-unsafe fn narrow_text(ptr: *const u8, max: usize) -> String {
+unsafe fn narrow_text(ptr: *const u8, max: usize, wide: bool) -> String {
     if ptr.is_null() {
         return String::new();
     }
@@ -1195,7 +1254,22 @@ unsafe fn narrow_text(ptr: *const u8, max: usize) -> String {
         }
         bytes.push(byte);
     }
-    String::from_utf8_lossy(&bytes).into_owned()
+    if wide {
+        String::from_utf8_lossy(&bytes).into_owned()
+    } else {
+        bytes.into_iter().map(char::from).collect()
+    }
+}
+
+/// Return guest narrow bytes without converting a DOS/OEM character to UTF-8.
+pub(crate) unsafe fn format_narrow_printf(fmt: *const u8, va: usize) -> Option<Vec<u8>> {
+    if fmt.is_null() {
+        return None;
+    }
+    let bytes = unsafe { std::ffi::CStr::from_ptr(fmt.cast()) }.to_bytes();
+    let format: String = bytes.iter().copied().map(char::from).collect();
+    let text = unsafe { format_printf(&format, va, false) }?;
+    Some(text.chars().map(|ch| u8::try_from(ch as u32).unwrap_or(b'?')).collect())
 }
 
 pub(crate) unsafe fn format_printf(fmt: &str, va: usize, wide: bool) -> Option<String> {
@@ -1286,7 +1360,7 @@ pub(crate) unsafe fn format_printf(fmt: &str, va: usize, wide: bool) -> Option<S
                         _ => wide_text(ptr),
                     }
                 } else {
-                    narrow_text(slot as *const u8, precision.unwrap_or(1024))
+                    narrow_text(slot as *const u8, precision.unwrap_or(1024), wide)
                 }
             }
             'd' | 'i' => {
@@ -1311,15 +1385,22 @@ pub(crate) unsafe fn format_printf(fmt: &str, va: usize, wide: bool) -> Option<S
                 }
             }
             'p' => format!("{slot:X}"),
-            'c' | 'C' => char::from_u32((slot & 0xffff) as u32)
-                .map(|ch| ch.to_string())
-                .unwrap_or_default(),
+            'c' | 'C' => {
+                let char_wide = match modifier {
+                    Some('h') => false,
+                    Some('l' | 'w') => true,
+                    _ => wide == (spec == 'c'),
+                };
+                let unit = if char_wide { (slot & 0xffff) as u32 } else { (slot & 0xff) as u32 };
+                char::from_u32(unit).map(|ch| ch.to_string()).unwrap_or_default()
+            }
             'f' | 'F' | 'e' | 'E' | 'g' | 'G' => {
                 printf_float(f64::from_bits(slot as u64), spec, precision.unwrap_or(6))
             }
             _ => return None,
         };
-        let padding = width.saturating_sub(formatted.len());
+        let length = if wide { formatted.encode_utf16().count() } else { formatted.chars().count() };
+        let padding = width.saturating_sub(length);
         if left_align {
             out.push_str(&formatted);
             out.extend(std::iter::repeat_n(' ', padding));
@@ -1472,6 +1553,75 @@ mod formatting_tests {
     }
 }
 
+pub extern "win64" fn isspace(value: i32) -> i32 {
+    i32::from(matches!(value, 9..=13 | 32))
+}
+
+pub extern "win64" fn isalpha(value: i32) -> i32 {
+    i32::from(u8::try_from(value).is_ok_and(|value| value.is_ascii_alphabetic()))
+}
+
+pub unsafe extern "win64" fn atoi(text: *const u8) -> i32 {
+    unsafe { strtol(text, std::ptr::null_mut(), 10) }
+}
+
+pub unsafe extern "win64" fn strnlen(text: *const u8, max: usize) -> usize {
+    (0..max).find(|&i| unsafe { text.add(i).read() == 0 }).unwrap_or(max)
+}
+
+pub unsafe extern "win64" fn strncat(dest: *mut u8, src: *const u8, max: usize) -> *mut u8 {
+    let tail = unsafe { dest.add(strlen(dest)) };
+    let count = unsafe { strnlen(src, max) };
+    unsafe {
+        if count != 0 {
+            std::ptr::copy_nonoverlapping(src, tail, count);
+        }
+        tail.add(count).write(0);
+    }
+    dest
+}
+
+pub extern "win64" fn isxdigit(value: i32) -> i32 {
+    i32::from(u8::try_from(value).is_ok_and(|value| value.is_ascii_hexdigit()))
+}
+
+pub unsafe extern "win64" fn _strnicmp(a: *const u8, b: *const u8, count: usize) -> i32 {
+    unsafe { compare_narrow(a, b, count, true) }
+}
+
+pub unsafe extern "win64" fn _strlwr(text: *mut u8) -> *mut u8 {
+    let len = unsafe { strlen(text) };
+    unsafe { std::slice::from_raw_parts_mut(text, len) }.make_ascii_lowercase();
+    text
+}
+
+pub unsafe extern "win64" fn strncpy(dest: *mut u8, src: *const u8, count: usize) -> *mut u8 {
+    if count != 0 {
+        let len = unsafe { strnlen(src, count) };
+        unsafe {
+            std::ptr::copy_nonoverlapping(src, dest, len);
+            dest.add(len).write_bytes(0, count - len);
+        }
+    }
+    dest
+}
+
+pub extern "win64" fn ispunct(value: i32) -> i32 {
+    i32::from(u8::try_from(value).is_ok_and(|value| value.is_ascii_punctuation()))
+}
+
+pub unsafe extern "win64" fn strcspn(text: *const u8, reject: *const u8) -> usize {
+    let reject = unsafe { std::ffi::CStr::from_ptr(reject.cast()) }.to_bytes();
+    let mut length = 0;
+    loop {
+        let byte = unsafe { text.add(length).read() };
+        if byte == 0 || reject.contains(&byte) {
+            return length;
+        }
+        length += 1;
+    }
+}
+
 pub unsafe extern "win64" fn strlen(mut text: *const u8) -> usize {
     let start = text;
     while unsafe { text.read() } != 0 {
@@ -1537,6 +1687,25 @@ pub extern "win64" fn toupper(value: i32) -> i32 {
 #[cfg(test)]
 mod startup_string_tests {
     use super::*;
+
+    #[test]
+    fn realloc_preserves_malloc_prefix() {
+        let original = unsafe { malloc(8) };
+        assert!(!original.is_null());
+        unsafe { original.copy_from_nonoverlapping(b"OPENGL32".as_ptr(), 8) };
+        let expanded = realloc(original as usize, 32) as *const u8;
+        assert!(!expanded.is_null());
+        assert_eq!(unsafe { std::slice::from_raw_parts(expanded, 8) }, b"OPENGL32");
+    }
+
+    #[test]
+    fn narrow_printf_preserves_oem_bytes() {
+        let format = b"[%3c] %.2s\0";
+        let src = [0xcd_u8, 0xbb];
+        let slots = [0xc9, src.as_ptr() as usize];
+        let text = unsafe { format_narrow_printf(format.as_ptr(), slots.as_ptr() as usize) };
+        assert_eq!(text.as_deref(), Some(&b"[  \xc9] \xcd\xbb"[..]));
+    }
 
     #[test]
     fn narrow_format_reads_narrow_arguments() {

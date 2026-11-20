@@ -22,6 +22,8 @@ pub mod user32;
 pub mod version;
 #[cfg(target_os = "linux")]
 pub mod vulkan;
+#[cfg(target_os = "linux")]
+mod winmm;
 
 pub mod advapi32;
 
@@ -34,6 +36,9 @@ macro_rules! fn_addr {
         $f as *const () as usize
     };
 }
+
+#[cfg(target_os = "linux")]
+mod opengl;
 
 /// Allocate an arena-backed NUL-terminated narrow string and return its
 /// pointer. Guest-visible allocations are stable for the process lifetime.
@@ -90,6 +95,10 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         }
     }
     match name {
+        #[cfg(target_os = "linux")]
+        "waveOutGetNumDevs" => Some(fn_addr!(winmm::waveOutGetNumDevs)),
+        #[cfg(target_os = "linux")]
+        "waveOutOpen" => Some(fn_addr!(winmm::waveOutOpen)),
         // --- kernel32 -----------------------------------------------------
         "GetCurrentProcess" => Some(fn_addr!(kernel32::GetCurrentProcess)),
         "GetCurrentProcessId" => Some(fn_addr!(kernel32::GetCurrentProcessId)),
@@ -110,6 +119,7 @@ pub fn resolve_function(name: &str) -> Option<usize> {
 
         // diskpart kernel32 surface
         "CloseHandle" => Some(fn_addr!(storage::CloseHandle)),
+        "CreateFileA" => Some(fn_addr!(storage::CreateFileA)),
         "CreateFileW" => Some(fn_addr!(storage::CreateFileW)),
         "DeviceIoControl" => Some(fn_addr!(kernel32::DeviceIoControl)),
         "ExitProcess" => Some(fn_addr!(kernel32::ExitProcess)),
@@ -126,7 +136,9 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "GetTempPathW" => Some(fn_addr!(kernel32::GetTempPathW)),
         "GetTempPath2W" => Some(fn_addr!(kernel32::GetTempPath2W)),
         "SetThreadDescription" => Some(fn_addr!(kernel32::SetThreadDescription)),
+        "GetFullPathNameA" => Some(fn_addr!(kernel32::GetFullPathNameA)),
         "GetFullPathNameW" => Some(fn_addr!(kernel32::GetFullPathNameW)),
+        "CreateDirectoryA" => Some(fn_addr!(kernel32::CreateDirectoryA)),
         "CreateDirectoryW" => Some(fn_addr!(kernel32::CreateDirectoryW)),
         "HeapAlloc" => Some(fn_addr!(kernel32::HeapAlloc)),
         "HeapReAlloc" => Some(fn_addr!(kernel32::HeapReAlloc)),
@@ -223,7 +235,21 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "GlobalSize" => Some(fn_addr!(kernel32::GlobalSize)),
         "GlobalFree" => Some(fn_addr!(kernel32::GlobalFree)),
         "lstrcpynW" => Some(fn_addr!(kernel32::lstrcpynW)),
+        #[cfg(target_os = "linux")]
+        "strtof" => Some(fn_addr!(msvcrt::strtof)),
+        "strtoul" => Some(fn_addr!(msvcrt::strtoul)),
         "strtol" => Some(fn_addr!(msvcrt::strtol)),
+        "isspace" => Some(fn_addr!(msvcrt::isspace)),
+        "isalpha" => Some(fn_addr!(msvcrt::isalpha)),
+        "atoi" | "atol" => Some(fn_addr!(msvcrt::atoi)),
+        "strnlen" => Some(fn_addr!(msvcrt::strnlen)),
+        "strncat" => Some(fn_addr!(msvcrt::strncat)),
+        "isxdigit" => Some(fn_addr!(msvcrt::isxdigit)),
+        "_strnicmp" => Some(fn_addr!(msvcrt::_strnicmp)),
+        "_strlwr" => Some(fn_addr!(msvcrt::_strlwr)),
+        "strncpy" => Some(fn_addr!(msvcrt::strncpy)),
+        "ispunct" => Some(fn_addr!(msvcrt::ispunct)),
+        "strcspn" => Some(fn_addr!(msvcrt::strcspn)),
         "strlen" => Some(fn_addr!(msvcrt::strlen)),
         "strcpy" => Some(fn_addr!(msvcrt::strcpy)),
         "strcat" => Some(fn_addr!(msvcrt::strcat)),
@@ -232,7 +258,7 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "wcslen" => Some(fn_addr!(msvcrt::wcslen)),
         "strcmp" => Some(fn_addr!(msvcrt::strcmp)),
         "strncmp" => Some(fn_addr!(msvcrt::strncmp)),
-        "_stricmp" => Some(fn_addr!(msvcrt::_stricmp)),
+        "_stricmp" | "_mbsicmp" => Some(fn_addr!(msvcrt::_stricmp)),
         "lstrlenW" => Some(fn_addr!(kernel32::lstrlenW)),
         "lstrcpyW" => Some(fn_addr!(kernel32::lstrcpyW)),
         "QueryPerformanceFrequency" => Some(fn_addr!(kernel32::QueryPerformanceFrequency)),
@@ -340,11 +366,13 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "WriteConsoleW" => Some(fn_addr!(kernel32::WriteConsoleW)),
         "WriteFile" => Some(fn_addr!(storage::WriteFile)),
         "ReadFile" => Some(fn_addr!(storage::ReadFile)),
+        "GetFileAttributesA" => Some(fn_addr!(storage::GetFileAttributesA)),
         "GetFileAttributesW" => Some(fn_addr!(storage::GetFileAttributesW)),
         "GetFileInformationByHandle" => Some(fn_addr!(storage::GetFileInformationByHandle)),
         "GetFileInformationByHandleEx" => Some(fn_addr!(storage::GetFileInformationByHandleEx)),
         "SetFileInformationByHandle" => Some(fn_addr!(storage::SetFileInformationByHandle)),
         "SetFileTime" => Some(fn_addr!(storage::SetFileTime)),
+        "DeleteFileA" => Some(fn_addr!(storage::DeleteFileA)),
         "DeleteFileW" => Some(fn_addr!(storage::DeleteFileW)),
         "MoveFileExW" => Some(fn_addr!(storage::MoveFileExW)),
         "FindFirstFileExW" => Some(fn_addr!(storage::FindFirstFileExW)),
@@ -354,8 +382,11 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "SetFilePointerEx" => Some(fn_addr!(storage::SetFilePointerEx)),
         "SetEndOfFile" => Some(fn_addr!(storage::SetEndOfFile)),
         "GetFileAttributesExW" => Some(fn_addr!(storage::GetFileAttributesExW)),
+        "FindFirstFileA" => Some(fn_addr!(storage::FindFirstFileA)),
+        "FindNextFileA" => Some(fn_addr!(storage::FindNextFileA)),
         "FindFirstFileW" => Some(fn_addr!(storage::FindFirstFileW)),
         "GetDiskFreeSpaceExW" => Some(fn_addr!(storage::GetDiskFreeSpaceExW)),
+        "SetCurrentDirectoryA" => Some(fn_addr!(storage::SetCurrentDirectoryA)),
         "SetCurrentDirectoryW" => Some(fn_addr!(storage::SetCurrentDirectoryW)),
         "CreateFileMappingW" => Some(fn_addr!(storage::CreateFileMappingW)),
         "MapViewOfFile" => Some(fn_addr!(storage::MapViewOfFile)),
@@ -364,6 +395,8 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "PathIsFileSpecW" => Some(fn_addr!(storage::PathIsFileSpecW)),
         "PathFindExtensionW" => Some(fn_addr!(storage::PathFindExtensionW)),
         "SHStrDupW" => Some(fn_addr!(storage::SHStrDupW)),
+        "GetLogicalDriveStringsW" => Some(fn_addr!(storage::GetLogicalDriveStringsW)),
+        "GetLogicalDrives" => Some(fn_addr!(storage::GetLogicalDrives)),
         "GetDriveTypeW" => Some(fn_addr!(storage::GetDriveTypeW)),
         "SetFileAttributesW" => Some(fn_addr!(storage::SetFileAttributesW)),
         "GetVolumeInformationW" => Some(fn_addr!(storage::GetVolumeInformationW)),
@@ -378,6 +411,15 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "SetEnvironmentVariableW" => Some(fn_addr!(storage::SetEnvironmentVariableW)),
         "SetEnvironmentStringsW" => Some(fn_addr!(storage::SetEnvironmentStringsW)),
         "SearchPathW" => Some(fn_addr!(storage::SearchPathW)),
+        #[cfg(target_os = "linux")]
+        "_getcwd" => Some(fn_addr!(msvcrt::linux_stdio::getcwd)),
+        #[cfg(target_os = "linux")]
+        "_stat64i32" => Some(fn_addr!(msvcrt::linux_stdio::stat64i32)),
+        #[cfg(target_os = "linux")]
+        "_wfullpath" => Some(fn_addr!(msvcrt::linux_stdio::wfullpath)),
+        #[cfg(target_os = "linux")]
+        "GetFinalPathNameByHandleW" => Some(fn_addr!(storage::GetFinalPathNameByHandleW)),
+        "GetCurrentDirectoryA" => Some(fn_addr!(storage::GetCurrentDirectoryA)),
         "GetCurrentDirectoryW" => Some(fn_addr!(storage::GetCurrentDirectoryW)),
         "GetSystemDirectoryW" => Some(fn_addr!(storage::GetSystemDirectoryW)),
         "GetEnvironmentStringsW" => Some(fn_addr!(storage::GetEnvironmentStringsW)),
@@ -431,6 +473,8 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "fmaf" => Some(fn_addr!(math::fmaf)),
         "fmod" => Some(fn_addr!(math::fmod)),
         "fmodf" => Some(fn_addr!(math::fmodf)),
+        "hypot" => Some(fn_addr!(math::hypot)),
+        "lroundf" => Some(fn_addr!(math::lroundf)),
         "_hypotf" => Some(fn_addr!(math::hypotf)),
         "log" => Some(fn_addr!(math::log)),
         "log10" => Some(fn_addr!(math::log10)),
@@ -488,6 +532,16 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "SetProcessDPIAware" => Some(fn_addr!(user32::SetProcessDPIAware)),
         "GetDC" => Some(fn_addr!(user32::GetDC)),
         "ReleaseDC" => Some(fn_addr!(user32::ReleaseDC)),
+        #[cfg(target_os = "linux")]
+        "ChoosePixelFormat" => Some(fn_addr!(opengl::choose_pixel_format)),
+        #[cfg(target_os = "linux")]
+        "DescribePixelFormat" => Some(fn_addr!(opengl::describe_pixel_format)),
+        #[cfg(target_os = "linux")]
+        "GetPixelFormat" => Some(fn_addr!(opengl::get_pixel_format)),
+        #[cfg(target_os = "linux")]
+        "SetPixelFormat" => Some(fn_addr!(opengl::set_pixel_format)),
+        #[cfg(target_os = "linux")]
+        "SwapBuffers" => Some(fn_addr!(opengl::swap_buffers)),
         "GetDeviceCaps" => Some(fn_addr!(user32::GetDeviceCaps)),
         "DeleteObject" => Some(fn_addr!(user32::DeleteObject)),
         "CreateRectRgn" => Some(fn_addr!(user32::CreateRectRgn)),
@@ -716,6 +770,8 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "__std_exception_destroy" => Some(fn_addr!(ucrt::std_exception_destroy)),
         "__stdio_common_vswprintf" => Some(fn_addr!(ucrt::stdio_common_vswprintf)),
         "__stdio_common_vswprintf_s" => Some(fn_addr!(ucrt::stdio_common_vswprintf_s)),
+        "__stdio_common_vsprintf_s" => Some(fn_addr!(ucrt::stdio_common_vsprintf_s)),
+        "__stdio_common_vsscanf" => Some(fn_addr!(ucrt::stdio_common_vsscanf)),
         "__stdio_common_vsprintf" => Some(fn_addr!(ucrt::stdio_common_vsprintf)),
         "__stdio_common_vfprintf" => Some(fn_addr!(ucrt::stdio_common_vfprintf)),
         "__stdio_common_vswscanf" => Some(fn_addr!(ucrt::stdio_common_vswscanf)),
@@ -773,6 +829,36 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "_time32" => Some(fn_addr!(msvcrt::_time32)),
         "_ultoa" => Some(fn_addr!(msvcrt::_ultoa)),
         "_ultoa_s" => Some(fn_addr!(msvcrt::_ultoa_s)),
+        #[cfg(target_os = "linux")]
+        "fopen" => Some(fn_addr!(msvcrt::linux_stdio::fopen)),
+        #[cfg(target_os = "linux")]
+        "fopen_s" => Some(fn_addr!(msvcrt::linux_stdio::fopen_s)),
+        #[cfg(target_os = "linux")]
+        "_fsopen" => Some(fn_addr!(msvcrt::linux_stdio::fsopen)),
+        #[cfg(target_os = "linux")]
+        "_wfsopen" => Some(fn_addr!(msvcrt::linux_stdio::wfsopen)),
+        #[cfg(target_os = "linux")]
+        "fgetc" => Some(fn_addr!(msvcrt::linux_stdio::fgetc)),
+        #[cfg(target_os = "linux")]
+        "fread" => Some(fn_addr!(msvcrt::linux_stdio::fread)),
+        #[cfg(target_os = "linux")]
+        "fwrite" => Some(fn_addr!(msvcrt::linux_stdio::fwrite)),
+        #[cfg(target_os = "linux")]
+        "fseek" => Some(fn_addr!(msvcrt::linux_stdio::fseek)),
+        #[cfg(target_os = "linux")]
+        "ftell" => Some(fn_addr!(msvcrt::linux_stdio::ftell)),
+        #[cfg(target_os = "linux")]
+        "_fseeki64" => Some(fn_addr!(msvcrt::linux_stdio::fseeki64)),
+        #[cfg(target_os = "linux")]
+        "_ftelli64" => Some(fn_addr!(msvcrt::linux_stdio::ftelli64)),
+        #[cfg(target_os = "linux")]
+        "fputc" => Some(fn_addr!(msvcrt::linux_stdio::fputc)),
+        #[cfg(target_os = "linux")]
+        "fputs" => Some(fn_addr!(msvcrt::linux_stdio::fputs)),
+        #[cfg(target_os = "linux")]
+        "ungetc" => Some(fn_addr!(msvcrt::linux_stdio::ungetc)),
+        #[cfg(target_os = "linux")]
+        "_get_stream_buffer_pointers" => Some(fn_addr!(msvcrt::linux_stdio::stream_buffer_pointers)),
         "feof" => Some(fn_addr!(msvcrt::feof)),
         "ferror" => Some(fn_addr!(msvcrt::ferror)),
         "fflush" => Some(fn_addr!(msvcrt::fflush)),
@@ -841,6 +927,9 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "?what@exception@@UEBAPEBDXZ" => Some(fn_addr!(msvcrt::exception_what)),
         "__CxxFrameHandler3" => Some(fn_addr!(msvcrt::__CxxFrameHandler3)),
         "__CxxFrameHandler4" => Some(fn_addr!(msvcrt::__CxxFrameHandler4)),
+        #[cfg(target_os = "linux")]
+        "_CxxThrowException" => Some(fn_addr!(msvcrt::linux_eh::throw)),
+        #[cfg(not(target_os = "linux"))]
         "_CxxThrowException" => Some(fn_addr!(msvcrt::_CxxThrowException)),
 
         // --- advapi32 ------------------------------------------------------
@@ -968,6 +1057,14 @@ pub fn resolve_ordinal(dll: &str, ordinal: u16) -> Option<usize> {
     }
 }
 
+fn resolve_named_import(dll: &str, name: &str) -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    if dll.eq_ignore_ascii_case("opengl32.dll") {
+        return opengl::resolve(name);
+    }
+    resolve_function(name).or_else(|| resolve_data(dll, name))
+}
+
 /// Report whether a symbol is currently resolvable for an import from `dll`.
 ///
 /// Runners use this after `bind_image` to decide which IAT slots need
@@ -976,8 +1073,7 @@ pub fn resolve_ordinal(dll: &str, ordinal: u16) -> Option<usize> {
 /// not trap candidates.
 pub fn is_import_resolved(dll: &str, symbol: &Symbol) -> bool {
     match symbol {
-        Symbol::Name { name, .. } => resolve_function(name)
-            .or_else(|| resolve_data(dll, name))
+        Symbol::Name { name, .. } => resolve_named_import(dll, name)
             .or_else(|| {
                 let module = kernel32::find_loaded_guest_dll(dll)?;
                 kernel32::resolve_guest_dll_export_by_name(module, name)
@@ -1002,8 +1098,7 @@ pub fn bind_image(img: &Image<'_>, mut put: impl FnMut(u32, u64)) -> BindStatus 
     for lib in img.imports() {
         for (i, symbol) in lib.imports.iter().enumerate() {
             let addr = match symbol {
-                Symbol::Name { name, .. } => resolve_function(name)
-                    .or_else(|| resolve_data(&lib.dll_name, name))
+                Symbol::Name { name, .. } => resolve_named_import(&lib.dll_name, name)
                     .or_else(|| {
                         let dll_mod = kernel32::load_guest_dll_for_import(&lib.dll_name)?;
                         kernel32::resolve_guest_dll_export_by_name(dll_mod, name)
@@ -1041,8 +1136,7 @@ pub fn bind_delay_imports(img: &Image<'_>, mut put: impl FnMut(u32, u64)) -> Bin
     for lib in img.delay_imports() {
         for (i, symbol) in lib.imports.iter().enumerate() {
             let addr = match symbol {
-                Symbol::Name { name, .. } => resolve_function(name)
-                    .or_else(|| resolve_data(&lib.dll_name, name))
+                Symbol::Name { name, .. } => resolve_named_import(&lib.dll_name, name)
                     .or_else(|| {
                         let dll_mod = kernel32::load_guest_dll_for_import(&lib.dll_name)?;
                         kernel32::resolve_guest_dll_export_by_name(dll_mod, name)

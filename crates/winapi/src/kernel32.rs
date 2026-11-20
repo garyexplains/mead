@@ -614,6 +614,7 @@ fn mead_module(name: &str) -> bool {
     ) || stem.starts_with("api-ms-win-core-")
         || stem.starts_with("api-ms-win-crt-")
         || file == "vulkan-1.dll"
+        || (stem == "opengl32" && crate::opengl::available())
 }
 
 #[cfg(windows)]
@@ -708,6 +709,15 @@ pub fn find_guest_dll_by_address(address: usize) -> Option<usize> {
     })
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn guest_dll_range(address: usize) -> Option<(usize, usize)> {
+    let modules = GUEST_DLL_MODULES.lock().unwrap();
+    modules.values().find_map(|module| {
+        (module.base..module.base.saturating_add(module.size))
+            .contains(&address).then_some((module.base, module.size))
+    })
+}
+
 pub fn get_guest_dll_path(module: usize) -> Option<String> {
     let modules = GUEST_DLL_MODULES.lock().unwrap();
     modules
@@ -732,19 +742,27 @@ fn resolve_guest_dll_path(name: &str) -> Option<std::path::PathBuf> {
         .file_name()
         .map(std::path::PathBuf::from)?;
 
-    let mut candidates = vec![
-        std::path::PathBuf::from(&clean),
-        std::path::PathBuf::from(&with_ext),
-    ];
-    if let Some(first_arg) = rt::guest_args().first() {
-        if let Some(parent) = std::path::Path::new(first_arg).parent() {
-            if !parent.as_os_str().is_empty() {
-                candidates.push(parent.join(&file_only));
+    let mut candidates: Vec<_> = [clean.as_str(), with_ext.as_str()].into_iter()
+        .filter_map(|name| crate::storage::host_path(name).ok())
+        .collect();
+    let qualified = clean.starts_with(['/', '\\']) || clean.as_bytes().get(1) == Some(&b':');
+    if !qualified {
+        if let Some(first) = rt::guest_args().first() {
+            if let Some((parent, _)) = first.rsplit_once(['/', '\\']) {
+                let candidate = format!("{parent}/{}", file_only.to_string_lossy());
+                if let Ok(path) = crate::storage::host_path(&candidate) {
+                    candidates.push(path);
+                }
             }
         }
     }
+    #[cfg(not(target_os = "linux"))]
     candidates.push(std::path::PathBuf::from("testapps").join(&file_only));
 
+    #[cfg(target_os = "linux")]
+    if crate::storage::drives::mask().is_some() {
+        return candidates.into_iter().find(|path| path.is_file());
+    }
     #[cfg(target_os = "linux")]
     {
         for candidate in candidates {
@@ -1305,6 +1323,9 @@ pub unsafe extern "win64" fn GetProcAddress(module: usize, procedure: *const u8)
     // resolver: their exports do not exist in the classic Win32 surface.
     #[cfg(target_os = "linux")]
     match module_dll_name(module) {
+        Some(dll) if normalize_dll_stem(&dll) == "opengl32" => {
+            return crate::opengl::resolve(&name).unwrap_or(0);
+        }
         Some(dll) if dll.eq_ignore_ascii_case("vulkan-1.dll") => {
             if let Some(address) = crate::vulkan::resolve(&name, 0) {
                 rt::log(format_args!("GetProcAddress(vulkan!{name}) -> translated"));
@@ -1779,6 +1800,20 @@ pub fn resolve_dos_full_path(raw: &str) -> String {
     }
 }
 
+pub(crate) fn guest_absolute_path(raw: &str) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    if let Some(result) = crate::storage::drives::absolute(raw) {
+        return match result {
+            Ok(path) => Some(path),
+            Err(error) => {
+                rt::set_guest_last_error(crate::storage::file_error(&error));
+                None
+            }
+        };
+    }
+    Some(resolve_dos_full_path(raw))
+}
+
 /// `GetFullPathNameW` — resolve `path` against the current directory and fill `*part`.
 pub unsafe extern "win64" fn GetFullPathNameW(
     path: *const u16,
@@ -1787,7 +1822,9 @@ pub unsafe extern "win64" fn GetFullPathNameW(
     part: *mut *mut u16,
 ) -> u32 {
     let raw = rt::wide_to_string(path).unwrap_or_default();
-    let full = resolve_dos_full_path(&raw);
+    let Some(full) = guest_absolute_path(&raw) else {
+        return 0;
+    };
     let units: Vec<u16> = full.encode_utf16().collect();
     let needed = units.len() as u32 + 1;
     if buffer.is_null() || size < needed {
@@ -1813,10 +1850,54 @@ pub unsafe extern "win64" fn GetFullPathNameW(
     units.len() as u32
 }
 
-/// `CreateDirectoryW` — the guest only needs the call to succeed.
-pub extern "win64" fn CreateDirectoryW(_path: *const u16, _security: *const u8) -> i32 {
-    rt::set_guest_last_error(183); // ERROR_ALREADY_EXISTS
-    0
+pub unsafe extern "win64" fn CreateDirectoryA(path: *const u8, security: *const u8) -> i32 {
+    let wide = unsafe { crate::storage::ansi_path(path) };
+    CreateDirectoryW(wide.as_ref().map_or(std::ptr::null(), |path| path.as_ptr()), security)
+}
+
+pub unsafe extern "win64" fn GetFullPathNameA(
+    path: *const u8, size: u32, output: *mut u8, part: *mut *mut u8,
+) -> u32 {
+    if path.is_null() {
+        rt::set_guest_last_error(123);
+        return 0;
+    }
+    let raw = unsafe { std::ffi::CStr::from_ptr(path.cast()) }.to_string_lossy();
+    let Some(full) = guest_absolute_path(&raw) else { return 0 };
+    let bytes = full.as_bytes();
+    if output.is_null() || (size as usize) <= bytes.len() {
+        return bytes.len() as u32 + 1;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len());
+        output.add(bytes.len()).write(0);
+        if !part.is_null() {
+            part.write(if full.ends_with('\\') { std::ptr::null_mut() } else {
+                output.add(full.rfind('\\').map_or(0, |index| index + 1))
+            });
+        }
+    }
+    bytes.len() as u32
+}
+
+/// `CreateDirectoryW` — create one directory.
+pub extern "win64" fn CreateDirectoryW(path: *const u16, _security: *const u8) -> i32 {
+    let Some(path) = (unsafe { rt::wide_to_string(path) }) else {
+        rt::set_guest_last_error(87);
+        return 0;
+    };
+    match crate::storage::writable_host_path(&path).and_then(std::fs::create_dir) {
+        Ok(()) => 1,
+        Err(error) => {
+            rt::set_guest_last_error(match error.kind() {
+                std::io::ErrorKind::AlreadyExists => 183,
+                std::io::ErrorKind::NotFound => 3,
+                std::io::ErrorKind::PermissionDenied => 5,
+                _ => 87,
+            });
+            0
+        }
+    }
 }
 
 /// `HeapAlloc(heap, flags, bytes)` — arena-backed allocation.
@@ -2018,17 +2099,26 @@ pub extern "win64" fn SetLastError(code: u32) -> i32 {
     0
 }
 
+fn guest_module_filename(module: usize) -> String {
+    if module != 0 {
+        if let Some(path) = get_guest_dll_path(module) {
+            #[cfg(target_os = "linux")]
+            if let Some(dos) = crate::storage::dos_path(std::path::Path::new(&path)) {
+                return dos;
+            }
+            #[cfg(not(target_os = "linux"))]
+            return path;
+        }
+    }
+    rt::guest_args().first().cloned().unwrap_or_default()
+}
+
 pub unsafe extern "win64" fn GetModuleFileNameW(
     module: usize,
     buffer: *mut u16,
     size: u32,
 ) -> u32 {
-    let path = if module != 0 {
-        get_guest_dll_path(module)
-            .unwrap_or_else(|| rt::guest_args().first().cloned().unwrap_or_default())
-    } else {
-        rt::guest_args().first().cloned().unwrap_or_default()
-    };
+    let path = guest_module_filename(module);
     let units: Vec<u16> = path.encode_utf16().collect();
     let result = units.len().min((size as usize).max(1) - 1) as u32;
     let _ = write_wide_zero_terminated(buffer, &units[..result as usize]);
@@ -2288,12 +2378,7 @@ pub unsafe extern "win64" fn FindResourceExW(
 }
 
 pub unsafe extern "win64" fn GetModuleFileNameA(module: usize, buffer: *mut u8, size: u32) -> u32 {
-    let path = if module != 0 {
-        get_guest_dll_path(module)
-            .unwrap_or_else(|| rt::guest_args().first().cloned().unwrap_or_default())
-    } else {
-        rt::guest_args().first().cloned().unwrap_or_default()
-    };
+    let path = guest_module_filename(module);
     let bytes = path.as_bytes();
     let result = bytes.len().min((size as usize).max(1) - 1);
     if !buffer.is_null() && size > 0 {
@@ -2629,12 +2714,23 @@ pub unsafe extern "win64" fn CreateProcessW(
         "CreateProcessW(target={target_exe:?}, args={child_args:?}) -> spawning recursive mead"
     ));
 
+    let target = match crate::storage::host_path(&target_exe) {
+        Ok(path) => path,
+        Err(error) => {
+            rt::set_guest_last_error(crate::storage::file_error(&error));
+            return 0;
+        }
+    };
     let mut command = std::process::Command::new(mead_exe);
-    command.arg("run").arg(&target_exe).args(child_args);
-    if !current_dir.is_null() {
-        if let Some(dir) = rt::wide_to_string(current_dir) {
-            if !dir.is_empty() {
-                command.current_dir(dir);
+    command.arg("run").arg(target).args(child_args);
+    let directory = rt::wide_to_string(current_dir).filter(|path| !path.is_empty())
+        .or_else(crate::storage::current_guest_directory);
+    if let Some(directory) = directory {
+        match crate::storage::host_path(&directory) {
+            Ok(dir) => { command.current_dir(dir); }
+            Err(error) => {
+                rt::set_guest_last_error(crate::storage::file_error(&error));
+                return 0;
             }
         }
     }

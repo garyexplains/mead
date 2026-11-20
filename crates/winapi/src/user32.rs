@@ -660,6 +660,12 @@ pub extern "win64" fn UnregisterClassW(_class: usize, _instance: usize) -> i32 {
 mod linux_edit;
 #[cfg(target_os = "linux")]
 mod linux_gdi;
+
+#[cfg(target_os = "linux")]
+pub(crate) fn dc_window(dc: usize) -> Option<usize> {
+    linux_gdi::dc_window(dc)
+}
+
 #[cfg(target_os = "linux")]
 mod linux_listbox;
 #[cfg(target_os = "linux")]
@@ -768,6 +774,42 @@ fn pack_mouse_lparam(x: i32, y: i32) -> isize {
     (((y as u16 as u32) << 16) | x as u16 as u32) as isize
 }
 
+/// Set 1 scan code with an E0 prefix for extended keys.
+#[cfg(target_os = "linux")]
+fn virtual_key_scan_code(key: u32) -> u32 {
+    match key {
+        0x41..=0x5a => [
+            0x1e, 0x30, 0x2e, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32,
+            0x31, 0x18, 0x19, 0x10, 0x13, 0x1f, 0x14, 0x16, 0x2f, 0x11, 0x2d, 0x15, 0x2c,
+        ][(key - 0x41) as usize],
+        0x31..=0x39 => key - 0x2f,
+        0x30 => 0x0b,
+        0x70..=0x79 => key - 0x35,
+        0x7a..=0x7b => key - 0x23,
+        0x1b => 0x01,
+        0x08 => 0x0e,
+        0x09 => 0x0f,
+        0x0d => 0x1c,
+        0x10 => 0x2a,
+        0x11 => 0x1d,
+        0x12 => 0x38,
+        0x20 => 0x39,
+        0x21..=0x28 => [0xe049, 0xe051, 0xe04f, 0xe047, 0xe04b, 0xe048, 0xe04d, 0xe050]
+            [(key - 0x21) as usize],
+        0x2d => 0xe052,
+        0x2e => 0xe053,
+        0xba..=0xc0 => [0x27, 0x0d, 0x33, 0x0c, 0x34, 0x35, 0x29][(key - 0xba) as usize],
+        0xdb..=0xde => [0x1a, 0x2b, 0x1b, 0x28][(key - 0xdb) as usize],
+        _ => 0,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn key_message_bits(key: u32) -> usize {
+    let code = virtual_key_scan_code(key);
+    1 | ((code & 0xff) << 16) as usize | (usize::from(code >> 8 == 0xe0) << 24)
+}
+
 /// Translate raw host X11 events into queued guest messages.
 #[cfg(target_os = "linux")]
 fn drain_host_events() {
@@ -800,10 +842,13 @@ fn drain_host_events() {
                     let data = (text.map_or(0, |ch| ch as usize) << 32)
                         | if shift { linux_edit::KEY_SHIFT } else { 0 }
                         | if control { linux_edit::KEY_CONTROL } else { 0 };
-                    post_queued(linux_edit::key_target(hwnd), WM_KEYDOWN, button_or_vk as usize, (data | 1) as isize);
+                    post_queued(linux_edit::key_target(hwnd), WM_KEYDOWN, button_or_vk as usize, (data | key_message_bits(button_or_vk)) as isize);
                 }
             }
-            HostEventKind::KeyUp => post_queued(linux_edit::key_target(hwnd), WM_KEYUP, button_or_vk as usize, 0),
+            HostEventKind::KeyUp => post_queued(
+                linux_edit::key_target(hwnd), WM_KEYUP, button_or_vk as usize,
+                (key_message_bits(button_or_vk) | 0xc000_0000) as u32 as i32 as isize,
+            ),
             HostEventKind::MouseMove => {
                 if !linux_ui::menu_motion(hwnd, x, y) && !linux_edit::mouse(hwnd, x, y, PointerAction::Move) {
                     post_queued(hwnd, WM_MOUSEMOVE, 0, pack_mouse_lparam(x, y));
@@ -1448,6 +1493,7 @@ pub extern "win64" fn DestroyWindow(window: usize) -> i32 {
     {
         linux_edit::forget(window);
         linux_gdi::destroy_window(window);
+        crate::opengl::forget_window(window);
         mead_host::linux_x11::unregister_guest_window(window);
     }
     #[cfg(windows)]
@@ -3440,7 +3486,15 @@ pub extern "win64" fn MapVirtualKeyW(code: u32, map_type: u32) -> u32 {
         refresh_guest_tls_after_host_call();
         return result;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    return match map_type {
+        0 => virtual_key_scan_code(code) & 0xff,
+        4 => virtual_key_scan_code(code),
+        1 | 3 if code != 0 => (1..=0xfe).find(|&key| virtual_key_scan_code(key) == code).unwrap_or(0),
+        2 if matches!(code, 0x30..=0x39 | 0x41..=0x5a | 0x20) => code,
+        _ => 0,
+    };
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (code, map_type);
         0
@@ -3456,8 +3510,8 @@ pub extern "win64" fn MapVirtualKeyExW(code: u32, map_type: u32, layout: usize) 
     }
     #[cfg(not(windows))]
     {
-        let _ = (code, map_type, layout);
-        0
+        let _ = layout;
+        MapVirtualKeyW(code, map_type)
     }
 }
 
@@ -4335,15 +4389,16 @@ unsafe fn pick_file(ofn: *mut u8, save: bool) -> i32 {
     if title.is_empty() {
         title = if save { "Save As" } else { "Open" }.into();
     }
-    let mut initial = std::path::PathBuf::from(string(0x30));
+    let name = string(0x30);
     let directory = string(0x50);
-    if !directory.is_empty() && !initial.is_absolute() {
-        if initial.as_os_str().is_empty() {
-            initial = std::path::PathBuf::from(directory).join("");
-        } else {
-            initial = std::path::Path::new(&directory).join(initial);
-        }
-    }
+    let rooted = name.starts_with(['/', '\\']) || name.as_bytes().get(1) == Some(&b':');
+    let initial = if directory.is_empty() || rooted {
+        name
+    } else {
+        format!("{}\\{name}", directory.trim_end_matches(['/', '\\']))
+    };
+    let initial = crate::storage::host_path(if initial.is_empty() { "." } else { &initial })
+        .unwrap_or_default();
     let mut filters = Vec::new();
     let filter = pointer(0x18);
     if !filter.is_null() {
@@ -4374,7 +4429,7 @@ unsafe fn pick_file(ofn: *mut u8, save: bool) -> i32 {
             return 0;
         }
     }
-    let path = path.to_string_lossy();
+    let Some(path) = dialog_guest_path(&path, save) else { return 0 };
     let capacity = unsafe { ofn.add(0x38).cast::<u32>().read_unaligned() } as usize;
     if path.is_empty() || path.encode_utf16().count() >= capacity {
         return 0;
@@ -4382,11 +4437,36 @@ unsafe fn pick_file(ofn: *mut u8, save: bool) -> i32 {
     unsafe { populate_openfilename_path(ofn, &path) }
 }
 
+#[cfg(target_os = "linux")]
+fn dialog_guest_path(path: &std::path::Path, save: bool) -> Option<String> {
+    let full = std::path::absolute(path).ok()?;
+    let full = full.canonicalize().ok().or_else(|| {
+        Some(full.parent()?.canonicalize().ok()?.join(full.file_name()?))
+    })?;
+    let Some(guest) = crate::storage::drives::guest_path(&full) else {
+        return Some(full.to_string_lossy().into_owned());
+    };
+    let guest = guest?;
+    if save {
+        crate::storage::writable_host_path(&guest).ok()?;
+    }
+    Some(guest)
+}
+
 pub unsafe extern "win64" fn GetOpenFileNameW(ofn: *mut u8) -> i32 {
     if let Ok(path) = std::env::var("MEAD_FILE_DIALOG_PATH") {
         rt::log(format_args!(
             "GetOpenFileNameW -> synthetic path {path:?} (from MEAD_FILE_DIALOG_PATH)"
         ));
+        #[cfg(target_os = "linux")]
+        let path = if path.starts_with('/') {
+            let Some(guest) = dialog_guest_path(std::path::Path::new(&path), false) else {
+                return 0;
+            };
+            guest
+        } else {
+            path
+        };
         return unsafe { populate_openfilename_path(ofn, &path) };
     }
     #[cfg(windows)]
@@ -4408,6 +4488,15 @@ pub unsafe extern "win64" fn GetSaveFileNameW(ofn: *mut u8) -> i32 {
         rt::log(format_args!(
             "GetSaveFileNameW -> synthetic path {path:?} (from MEAD_FILE_DIALOG_PATH)"
         ));
+        #[cfg(target_os = "linux")]
+        let path = if path.starts_with('/') {
+            let Some(guest) = dialog_guest_path(std::path::Path::new(&path), true) else {
+                return 0;
+            };
+            guest
+        } else {
+            path
+        };
         return unsafe { populate_openfilename_path(ofn, &path) };
     }
     #[cfg(windows)]

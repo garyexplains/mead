@@ -95,3 +95,40 @@ Notice the split in Section 1:
 12. **Rung 12 — Win32 Notepad Clone (`testapps\win32-notepad-clone\main.cpp` + `win32-notepad-clone.exe`):**
     - A single-binary Notepad-like editor written against the standard `USER32`/`GDI32`/`COMDLG32` surface, used to exercise the mead sample ladder without Windows' own `notepad.exe`: menu bar (`File`/`Edit`/`Format`/`Help` via `CreateMenu`/`CreatePopupMenu`/`AppendMenuW`/`SetMenu`/`DrawMenuBar`), a multi-line `EDIT` control with `WM_CUT`/`WM_COPY`/`WM_PASTE`/`WM_CLEAR`/`EM_UNDO`/`EM_SETSEL`, a `STATIC` status bar (`Ln %d, Col %d | Sel %d chars | Wrap`), `GetOpenFileNameW`/`GetSaveFileNameW` + `CreateFileW`/`ReadFile`/`WriteFile` UTF-8 file I/O, `Word Wrap` toggling via `CheckMenuItem` + `SetWindowLongPtrW(GWL_STYLE)`, and `MessageBoxW` About.
     - Pinned binding test: `win32_notepad_clone_binds_completely` (≥ 90 imports, zero misses).
+
+## Linux drive mappings
+
+On its first Linux run, Mead creates `~/.mead/drives.conf` and the default
+`~/.mead/C/` drive root. Edit the file to move C: or add other drive letters:
+
+```ini
+C = /mnt/mead/windows
+D = ~/mead-data
+```
+
+Relative roots are resolved from the config directory. Mead creates missing
+roots and reads the mappings on each launch. Set `MEAD_CONFIG_DIR` to an
+absolute directory to use a separate config and drive set.
+
+Guest DOS paths, including rooted and drive-relative paths, resolve through
+the configured roots. The guest starts in the mapped equivalent of the launch
+directory when available, or at `C:\\` otherwise. A host executable outside
+the mappings is visible to the guest through a read-only drive using the last
+available letter, starting at Z:. This gives its app-local DLLs and resources
+a DOS path. The CLI also accepts installed executable paths such as
+`mead run 'D:\\Apps\\Setup.exe'`.
+
+### Drive sample
+
+Build the sample on Linux with GCC, GNU binutils, and the Rust toolchain:
+
+```bash
+sh testapps/win32-drive-sample/build-linux.sh
+./target/debug/mead run ./testapps/win32-drive-sample.exe
+```
+
+On Windows, build it by running
+`testapps/win32-drive-sample/build.ps1` from an x64 Visual Studio Developer
+PowerShell. The program creates `C:\\MeadDriveSample\\hello.txt` and returns
+status 0 when the write and close succeed. Under the default Linux mapping,
+the file appears at `~/.mead/C/MeadDriveSample/hello.txt`.

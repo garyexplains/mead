@@ -8,7 +8,7 @@
 
 use core::fmt;
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 
 /// Exit code recorded by guest `exit`-family traps when the guest does not
 /// return from its entry point. Defaults to 0.
@@ -68,9 +68,14 @@ pub fn guest_last_error() -> u32 {
     GUEST_LAST_ERROR.load(Ordering::SeqCst)
 }
 
-/// Log a line from the guest-side API layer (`[guest]` prefix, stderr).
+static QUIET: LazyLock<bool> =
+    LazyLock::new(|| std::env::var_os("MEAD_QUIET").is_some_and(|value| value == "1"));
+
+/// Log a guest API trace to stderr unless `MEAD_QUIET=1` is set.
 pub fn log(args: fmt::Arguments<'_>) {
-    eprintln!("[guest] {args}");
+    if !*QUIET {
+        eprintln!("[guest] {args}");
+    }
 }
 
 /// Guest command line (`argv`) as provided by the runner, in program order.

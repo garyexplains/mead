@@ -177,8 +177,7 @@ pub unsafe extern "win64" fn stdio_common_vsprintf(
     if fmt.is_null() || (dst.is_null() && count != 0) {
         return -1;
     }
-    let fmt = unsafe { crate::kernel32::ms_string(fmt) };
-    let Some(text) = (unsafe { crate::msvcrt::format_printf(&fmt, va, false) }) else {
+    let Some(text) = (unsafe { crate::msvcrt::format_narrow_printf(fmt, va) }) else {
         return -1;
     };
     let Ok(length) = i32::try_from(text.len()) else { return -1 };
@@ -200,6 +199,19 @@ pub unsafe extern "win64" fn stdio_common_vsprintf(
     }
 }
 
+pub unsafe extern "win64" fn stdio_common_vsprintf_s(
+    options: u64, dst: *mut u8, count: usize, fmt: *const u8, locale: usize, va: usize,
+) -> i32 {
+    if dst.is_null() || count == 0 {
+        return -1;
+    }
+    let result = unsafe { stdio_common_vsprintf(options & !3, dst, count, fmt, locale, va) };
+    if result < 0 {
+        unsafe { dst.write(0) };
+    }
+    result
+}
+
 pub unsafe extern "win64" fn stdio_common_vfprintf(
     _options: u64,
     _stream: usize,
@@ -207,12 +219,33 @@ pub unsafe extern "win64" fn stdio_common_vfprintf(
     _locale: usize,
     va: usize,
 ) -> i32 {
-    let fmt = unsafe { crate::kernel32::ms_string(fmt) };
-    let Some(text) = (unsafe { crate::msvcrt::format_printf(&fmt, va, false) }) else {
+    let Some(text) = (unsafe { crate::msvcrt::format_narrow_printf(fmt, va) }) else {
         return -1;
     };
-    mead_console::write_text_stdout(&text);
+    #[cfg(target_os = "linux")]
+    if let Some(result) = crate::msvcrt::linux_stdio::write_text(_stream, &text) {
+        return result;
+    }
+    mead_console::write_text_stdout(&String::from_utf8_lossy(&text));
     text.len() as i32
+}
+
+pub unsafe extern "win64" fn stdio_common_vsscanf(
+    options: u64, src: *const u8, count: usize, fmt: *const u8, _locale: usize, va: usize,
+) -> i32 {
+    if src.is_null() || fmt.is_null() || va == 0 {
+        return -1;
+    }
+    let bytes = if count == usize::MAX {
+        unsafe { std::ffi::CStr::from_ptr(src.cast()) }.to_bytes()
+    } else {
+        let len = unsafe { crate::msvcrt::strnlen(src, count) };
+        unsafe { std::slice::from_raw_parts(src, len) }
+    };
+    let text = String::from_utf8_lossy(bytes);
+    let fmt = unsafe { std::ffi::CStr::from_ptr(fmt.cast()) }.to_string_lossy();
+    let slots = (0..64).map(|i| unsafe { (va as *const usize).add(i).read_unaligned() });
+    unsafe { crate::msvcrt::convert_scan(&text, &fmt, slots, false, options & 1 != 0) }
 }
 
 pub unsafe extern "win64" fn stdio_common_vswscanf(
@@ -547,6 +580,17 @@ mod locale_tests {
 #[cfg(test)]
 mod narrow_format_tests {
     use super::*;
+
+    #[test]
+    fn narrow_scan_parses_gl_version_with_trailing_driver_text() {
+        let (mut major, mut minor) = (0_i32, 0_i32);
+        let args = [&mut major as *mut i32 as usize, &mut minor as *mut i32 as usize];
+        assert_eq!(unsafe {
+            stdio_common_vsscanf(1, c"4.5 Mesa".as_ptr().cast(), usize::MAX,
+                c"%d.%d".as_ptr().cast(), 0, args.as_ptr() as usize)
+        }, 2);
+        assert_eq!((major, minor), (4, 5));
+    }
 
     #[test]
     fn standard_snprintf_reports_the_untruncated_size() {

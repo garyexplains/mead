@@ -433,13 +433,12 @@ pub unsafe extern "win64" fn RtlDosPathNameToNtPathName_U(
         return 0;
     }
     let raw = rt::wide_to_string(dos_name).unwrap_or_default();
-    let nt_text = if raw.starts_with(r"\??\") {
-        raw.clone()
-    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+    let Some(full) = crate::kernel32::guest_absolute_path(&raw) else {
+        return 0;
+    };
+    let nt_text = if full.starts_with(r"\??\") { full } else {
+        let stripped = full.strip_prefix(r"\\?\").unwrap_or(&full);
         format!(r"\??\{stripped}")
-    } else {
-        let full = crate::kernel32::resolve_dos_full_path(&raw);
-        format!(r"\??\{full}")
     };
     let mut units: Vec<u16> = nt_text.encode_utf16().collect();
     let byte_len = (units.len() * 2) as u16;

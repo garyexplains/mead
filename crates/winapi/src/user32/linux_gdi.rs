@@ -4,7 +4,7 @@ use super::{Window, NEXT_HDC, WINDOWS};
 use mead_host::linux_canvas::Canvas;
 use std::cell::UnsafeCell;
 use std::collections::HashMap;
-use std::sync::{atomic::Ordering, LazyLock, Mutex};
+use std::sync::{atomic::Ordering, Mutex, OnceLock};
 
 type Rect = [i32; 4];
 const WHITE_BRUSH: usize = 0x1100_0000;
@@ -223,37 +223,40 @@ struct Gdi {
     dcs: HashMap<usize, Dc>,
 }
 
-static GDI: LazyLock<Mutex<Gdi>> = LazyLock::new(|| {
-    let mut objects = HashMap::new();
-    for (index, color) in [0xffffff, 0xc0c0c0, 0x808080, 0x404040, 0]
-        .into_iter()
-        .enumerate()
-    {
-        objects.insert(WHITE_BRUSH + index, Object::Brush(Some(color)));
-    }
-    objects.insert(WHITE_BRUSH + 5, Object::Brush(None));
-    for index in [10, 11, 12, 13, 14, 16, 17] {
-        objects.insert(
-            WHITE_BRUSH + index,
-            Object::Font(Font {
-                family: if matches!(index, 10 | 11 | 16) {
-                    "monospace"
-                } else {
-                    "sans-serif"
-                }
-                .into(),
-                height: 14,
-                bold: false,
-                italic: false,
-            }),
-        );
-    }
-    Mutex::new(Gdi {
-        next_object: 0x1101_0000,
-        objects,
-        dcs: HashMap::new(),
+fn gdi() -> &'static Mutex<Gdi> {
+    static GDI: OnceLock<Mutex<Gdi>> = OnceLock::new();
+    GDI.get_or_init(|| {
+        let mut objects = HashMap::new();
+        for (index, color) in [0xffffff, 0xc0c0c0, 0x808080, 0x404040, 0]
+            .into_iter()
+            .enumerate()
+        {
+            objects.insert(WHITE_BRUSH + index, Object::Brush(Some(color)));
+        }
+        objects.insert(WHITE_BRUSH + 5, Object::Brush(None));
+        for index in [10, 11, 12, 13, 14, 16, 17] {
+            objects.insert(
+                WHITE_BRUSH + index,
+                Object::Font(Font {
+                    family: if matches!(index, 10 | 11 | 16) {
+                        "monospace"
+                    } else {
+                        "sans-serif"
+                    }
+                    .into(),
+                    height: 14,
+                    bold: false,
+                    italic: false,
+                }),
+            );
+        }
+        Mutex::new(Gdi {
+            next_object: 0x1101_0000,
+            objects,
+            dcs: HashMap::new(),
+        })
     })
-});
+}
 
 fn allocate_dc(window: &mut Window, clip: Rect, paint: bool) -> usize {
     let [_, _, w, h] = client_rect(window);
@@ -274,7 +277,7 @@ fn allocate_dc(window: &mut Window, clip: Rect, paint: bool) -> usize {
         });
     }
     let hdc = NEXT_HDC.fetch_add(1, Ordering::Relaxed);
-    GDI.lock()
+    gdi().lock()
         .unwrap()
         .dcs
         .insert(hdc, Dc::new(window.hwnd, clip, paint));
@@ -310,6 +313,11 @@ pub(super) unsafe fn begin_paint(hwnd: usize, paint: *mut u8) -> usize {
     hdc
 }
 
+pub(super) fn dc_window(hdc: usize) -> Option<usize> {
+    let hwnd = gdi().lock().unwrap().dcs.get(&hdc)?.hwnd;
+    (hwnd != 0).then_some(hwnd)
+}
+
 pub(super) fn get_dc(hwnd: usize) -> Option<usize> {
     let mut windows = WINDOWS.lock().unwrap();
     let window = windows
@@ -320,7 +328,7 @@ pub(super) fn get_dc(hwnd: usize) -> Option<usize> {
 
 pub(super) fn release_dc(hwnd: usize, hdc: usize, paint: bool) -> bool {
     let mut windows = WINDOWS.lock().unwrap();
-    let mut gdi = GDI.lock().unwrap();
+    let mut gdi = gdi().lock().unwrap();
     if !gdi
         .dcs
         .get(&hdc)
@@ -336,11 +344,11 @@ pub(super) fn release_dc(hwnd: usize, hdc: usize, paint: bool) -> bool {
 }
 
 pub(super) fn destroy_window(hwnd: usize) {
-    GDI.lock().unwrap().dcs.retain(|_, dc| dc.hwnd != hwnd);
+    gdi().lock().unwrap().dcs.retain(|_, dc| dc.hwnd != hwnd);
 }
 
 fn create_object(object: Object) -> usize {
-    let mut gdi = GDI.lock().unwrap();
+    let mut gdi = gdi().lock().unwrap();
     let handle = gdi.next_object;
     gdi.next_object += 1;
     gdi.objects.insert(handle, object);
@@ -370,7 +378,7 @@ pub(super) fn create_font(height: i32, weight: i32, italic: bool, family: String
 
 pub(super) fn stock_object(index: i32) -> usize {
     let handle = WHITE_BRUSH.wrapping_add(index as usize);
-    if GDI.lock().unwrap().objects.contains_key(&handle) && (0..=17).contains(&index) {
+    if gdi().lock().unwrap().objects.contains_key(&handle) && (0..=17).contains(&index) {
         handle
     } else {
         0
@@ -378,7 +386,7 @@ pub(super) fn stock_object(index: i32) -> usize {
 }
 
 pub(super) fn delete_object(handle: usize) -> Option<bool> {
-    let mut gdi = GDI.lock().unwrap();
+    let mut gdi = gdi().lock().unwrap();
     if !gdi.objects.contains_key(&handle) {
         // Other GDI stubs share DeleteObject and still return synthetic handles.
         return (handle >= 0x1100_0000).then_some(false);
@@ -397,7 +405,7 @@ pub(super) fn delete_object(handle: usize) -> Option<bool> {
 }
 
 pub(super) fn select_object(hdc: usize, handle: usize) -> Option<usize> {
-    let mut gdi = GDI.lock().unwrap();
+    let mut gdi = gdi().lock().unwrap();
     let Gdi { objects, dcs, .. } = &mut *gdi;
     let object = objects.get(&handle);
     if matches!(object, Some(Object::Bitmap(_)))
@@ -419,7 +427,7 @@ pub(super) fn select_object(hdc: usize, handle: usize) -> Option<usize> {
 }
 
 pub(super) fn create_compatible_dc(hdc: usize) -> usize {
-    let mut gdi = GDI.lock().unwrap();
+    let mut gdi = gdi().lock().unwrap();
     if hdc != 0 && !gdi.dcs.contains_key(&hdc) {
         return 0;
     }
@@ -429,7 +437,7 @@ pub(super) fn create_compatible_dc(hdc: usize) -> usize {
 }
 
 pub(super) fn delete_dc(hdc: usize) -> bool {
-    let mut gdi = GDI.lock().unwrap();
+    let mut gdi = gdi().lock().unwrap();
     if gdi.dcs.get(&hdc).is_some_and(|dc| dc.hwnd == 0) {
         gdi.dcs.remove(&hdc);
         true
@@ -486,7 +494,7 @@ pub(super) unsafe fn create_dib_section(
 }
 
 pub(super) fn create_compatible_bitmap(hdc: usize, width: i32, height: i32) -> usize {
-    if !GDI.lock().unwrap().dcs.contains_key(&hdc) {
+    if !gdi().lock().unwrap().dcs.contains_key(&hdc) {
         return 0;
     }
     Bitmap::new(width, height).map_or(0, |bitmap| create_object(Object::Bitmap(bitmap)))
@@ -504,7 +512,7 @@ pub(super) unsafe fn get_dibits(
     if info.is_null() || usage != 0 || unsafe { info.cast::<u32>().read_unaligned() } < 40 {
         return 0;
     }
-    let gdi = GDI.lock().unwrap();
+    let gdi = gdi().lock().unwrap();
     if !gdi.dcs.contains_key(&hdc) || gdi.dcs.values().any(|dc| dc.bitmap == handle) {
         return 0;
     }
@@ -566,7 +574,7 @@ pub(super) fn bit_blt(
     rop: u32,
 ) -> Option<()> {
     let mut windows = WINDOWS.lock().unwrap();
-    let gdi = GDI.lock().unwrap();
+    let gdi = gdi().lock().unwrap();
     let dest = gdi.dcs.get(&dest)?;
     let src = gdi.dcs.get(&src)?;
     let Object::Bitmap(bitmap) = gdi.objects.get(&src.bitmap)? else {
@@ -625,7 +633,7 @@ pub(super) fn set_bk_mode(hdc: usize, mode: i32) -> i32 {
     if !matches!(mode, 1 | 2) {
         return 0;
     }
-    GDI.lock()
+    gdi().lock()
         .unwrap()
         .dcs
         .get_mut(&hdc)
@@ -637,7 +645,7 @@ fn to_rgb(color: u32) -> u32 {
 }
 
 pub(super) fn set_color(hdc: usize, color: u32, background: bool) -> u32 {
-    GDI.lock()
+    gdi().lock()
         .unwrap()
         .dcs
         .get_mut(&hdc)
@@ -657,7 +665,7 @@ fn with_canvas<T>(
     draw: impl FnOnce(&Canvas<'_>, &Dc, &Gdi) -> Option<T>,
 ) -> Option<T> {
     let mut windows = WINDOWS.lock().unwrap();
-    let gdi = GDI.lock().unwrap();
+    let gdi = gdi().lock().unwrap();
     let dc = gdi.dcs.get(&hdc)?;
     let window = windows.iter_mut().find(|window| window.hwnd == dc.hwnd)?;
     let surface = window.paint.surface.as_mut()?;
@@ -709,7 +717,7 @@ unsafe fn read_text(text: *const u16, count: i32) -> Option<String> {
 }
 
 pub(super) fn apply_font(canvas: &Canvas<'_>, handle: usize) {
-    if let Some(Object::Font(font)) = GDI.lock().unwrap().objects.get(&handle) {
+    if let Some(Object::Font(font)) = gdi().lock().unwrap().objects.get(&handle) {
         let family = if font.family.eq_ignore_ascii_case("Consolas") {
             "monospace"
         } else {

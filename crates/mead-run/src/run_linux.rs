@@ -16,6 +16,15 @@ use mead_winapi::kernel32::{
 use mead_host::linux::{ExecutableMapping, GuestThreadEnvironment};
 
 pub fn run(image_path: &Path, guest_args: &[String]) -> i32 {
+    let (host_image_path, guest_image_path) = match mead_winapi::storage::initialize_drives(image_path) {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("error: cannot initialize Mead drives: {error}");
+            return 1;
+        }
+    };
+
+    let image_path = host_image_path.as_path();
     let bytes = match std::fs::read(image_path) {
         Ok(bytes) => bytes,
         Err(err) => {
@@ -95,7 +104,7 @@ pub fn run(image_path: &Path, guest_args: &[String]) -> i32 {
         }
     }
     rt::set_guest_args(
-        std::iter::once(image_path.display().to_string())
+        std::iter::once(guest_image_path)
             .chain(guest_args.iter().cloned())
             .collect(),
     );

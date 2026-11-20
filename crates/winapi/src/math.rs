@@ -228,3 +228,17 @@ mod tests {
         assert!((atan2(1.0, 0.0) - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
     }
 }
+
+pub extern "win64" fn hypot(x: f64, y: f64) -> f64 {
+    x.hypot(y)
+}
+
+/// Win64 long has 32 bits.
+pub extern "win64" fn lroundf(value: f32) -> i32 {
+    let rounded = f64::from(value).round();
+    if (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&rounded) {
+        rounded as i32
+    } else {
+        i32::MIN
+    }
+}
