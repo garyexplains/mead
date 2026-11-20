@@ -19,3 +19,5 @@
 /testapps/SoftOxideCalculator
 debug.txt
 objdump.txt
+*.md
+!README.md
