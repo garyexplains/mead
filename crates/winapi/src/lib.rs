@@ -4,6 +4,8 @@
 
 pub mod host;
 pub mod kernel32;
+#[cfg(target_os = "linux")]
+mod linux_named_objects;
 pub mod math;
 pub mod msvcrt;
 pub mod ntdll;
@@ -24,6 +26,8 @@ pub mod version;
 pub mod vulkan;
 #[cfg(target_os = "linux")]
 mod winmm;
+#[cfg(target_os = "linux")]
+mod winsock;
 
 pub mod advapi32;
 
@@ -190,6 +194,8 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         }
         "SetThreadStackGuarantee" => Some(fn_addr!(kernel32::SetThreadStackGuarantee)),
         "InitializeSListHead" => Some(fn_addr!(kernel32::InitializeSListHead)),
+        #[cfg(target_os = "linux")]
+        "OpenEventW" => Some(fn_addr!(sync::OpenEventW)),
         "CreateEventW" => Some(fn_addr!(sync::CreateEventW)),
         "CreateEventA" => Some(fn_addr!(sync::CreateEventA)),
         "SetEvent" => Some(fn_addr!(sync::SetEvent)),
@@ -397,6 +403,8 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "GetDiskFreeSpaceExW" => Some(fn_addr!(storage::GetDiskFreeSpaceExW)),
         "SetCurrentDirectoryA" => Some(fn_addr!(storage::SetCurrentDirectoryA)),
         "SetCurrentDirectoryW" => Some(fn_addr!(storage::SetCurrentDirectoryW)),
+        #[cfg(target_os = "linux")]
+        "OpenFileMappingW" => Some(fn_addr!(storage::named_mapping::OpenFileMappingW)),
         "CreateFileMappingW" => Some(fn_addr!(storage::CreateFileMappingW)),
         "MapViewOfFile" => Some(fn_addr!(storage::MapViewOfFile)),
         "UnmapViewOfFile" => Some(fn_addr!(storage::UnmapViewOfFile)),
@@ -430,6 +438,8 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "GetFinalPathNameByHandleW" => Some(fn_addr!(storage::GetFinalPathNameByHandleW)),
         "GetCurrentDirectoryA" => Some(fn_addr!(storage::GetCurrentDirectoryA)),
         "GetCurrentDirectoryW" => Some(fn_addr!(storage::GetCurrentDirectoryW)),
+        #[cfg(target_os = "linux")]
+        "GetSystemDirectoryA" => Some(fn_addr!(storage::GetSystemDirectoryA)),
         "GetSystemDirectoryW" => Some(fn_addr!(storage::GetSystemDirectoryW)),
         "GetEnvironmentStringsW" => Some(fn_addr!(storage::GetEnvironmentStringsW)),
         "FreeEnvironmentStringsW" => Some(fn_addr!(storage::FreeEnvironmentStringsW)),
@@ -513,6 +523,48 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "RegisterClassExW" => Some(fn_addr!(user32::RegisterClassExW)),
         "RegisterClassW" => Some(fn_addr!(user32::RegisterClassW)),
         "UnregisterClassW" => Some(fn_addr!(user32::UnregisterClassW)),
+        #[cfg(target_os = "linux")]
+        "RegisterClassA" => Some(fn_addr!(user32::linux_ansi::RegisterClassA)),
+        #[cfg(target_os = "linux")]
+        "CreateWindowExA" => Some(fn_addr!(user32::linux_ansi::CreateWindowExA)),
+        #[cfg(target_os = "linux")]
+        "DialogBoxParamA" => Some(fn_addr!(user32::linux_ansi::DialogBoxParamA)),
+        #[cfg(target_os = "linux")]
+        "CreateDialogParamA" => Some(fn_addr!(user32::linux_ansi::CreateDialogParamA)),
+        #[cfg(target_os = "linux")]
+        "MessageBoxA" => Some(fn_addr!(user32::linux_ansi::MessageBoxA)),
+        #[cfg(target_os = "linux")]
+        "SetWindowTextA" => Some(fn_addr!(user32::linux_ansi::SetWindowTextA)),
+        #[cfg(target_os = "linux")]
+        "SetDlgItemTextA" => Some(fn_addr!(user32::linux_ansi::SetDlgItemTextA)),
+        #[cfg(target_os = "linux")]
+        "GetWindowTextA" => Some(fn_addr!(user32::linux_ansi::GetWindowTextA)),
+        #[cfg(target_os = "linux")]
+        "GetWindowTextLengthA" => Some(fn_addr!(user32::linux_ansi::GetWindowTextLengthA)),
+        #[cfg(target_os = "linux")]
+        "SendMessageA" => Some(fn_addr!(user32::linux_ansi::SendMessageA)),
+        #[cfg(target_os = "linux")]
+        "SendDlgItemMessageA" => Some(fn_addr!(user32::linux_ansi::SendDlgItemMessageA)),
+        #[cfg(target_os = "linux")]
+        "InsertMenuA" => Some(fn_addr!(user32::linux_ansi::InsertMenuA)),
+        #[cfg(target_os = "linux")]
+        "GetMessageA" => Some(fn_addr!(user32::GetMessageW)),
+        #[cfg(target_os = "linux")]
+        "DispatchMessageA" => Some(fn_addr!(user32::DispatchMessageW)),
+        #[cfg(target_os = "linux")]
+        "DefWindowProcA" => Some(fn_addr!(user32::DefWindowProcW)),
+        #[cfg(target_os = "linux")]
+        "DefDlgProcA" => Some(fn_addr!(user32::linux_dialog_template::DefDlgProcA)),
+        #[cfg(target_os = "linux")]
+        "GetWindowLongPtrA" => Some(fn_addr!(user32::GetWindowLongPtrW)),
+        #[cfg(target_os = "linux")]
+        "SetWindowLongPtrA" => Some(fn_addr!(user32::SetWindowLongPtrW)),
+        #[cfg(target_os = "linux")]
+        "PeekMessageA" => Some(fn_addr!(user32::PeekMessageW)),
+        #[cfg(target_os = "linux")]
+        "PostMessageA" => Some(fn_addr!(user32::PostMessageW)),
+        #[cfg(target_os = "linux")]
+        "IsDialogMessageA" => Some(fn_addr!(user32::IsDialogMessageW)),
         "CreateWindowExW" => Some(fn_addr!(user32::CreateWindowExW)),
         "DestroyWindow" => Some(fn_addr!(user32::DestroyWindow)),
         "IsWindow" => Some(fn_addr!(user32::IsWindow)),
@@ -569,6 +621,24 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "SetTextColor" => Some(fn_addr!(user32::SetTextColor)),
         "SetBkColor" => Some(fn_addr!(user32::SetBkColor)),
         "TextOutW" => Some(fn_addr!(user32::TextOutW)),
+        #[cfg(target_os = "linux")]
+        "CreateFontA" => Some(fn_addr!(user32::linux_ansi::CreateFontA)),
+        #[cfg(target_os = "linux")]
+        "GetTextMetricsA" => Some(fn_addr!(user32::linux_ansi::GetTextMetricsA)),
+        #[cfg(target_os = "linux")]
+        "ExtTextOutA" => Some(fn_addr!(user32::linux_ansi::ExtTextOutA)),
+        #[cfg(target_os = "linux")]
+        "TextOutA" => Some(fn_addr!(user32::linux_ansi::TextOutA)),
+        #[cfg(target_os = "linux")]
+        "GetTextExtentPoint32A" => Some(fn_addr!(user32::linux_ansi::GetTextExtentPoint32A)),
+        #[cfg(target_os = "linux")]
+        "LoadCursorA" => Some(fn_addr!(user32::linux_ansi::LoadCursorA)),
+        #[cfg(target_os = "linux")]
+        "LoadIconA" => Some(fn_addr!(user32::linux_ansi::LoadIconA)),
+        #[cfg(target_os = "linux")]
+        "GetTextExtentPointA" => Some(fn_addr!(user32::linux_ansi::GetTextExtentPoint32A)),
+        #[cfg(target_os = "linux")]
+        "SetTextAlign" => Some(fn_addr!(user32::linux_gdi::SetTextAlign)),
         "ExtTextOutW" => Some(fn_addr!(user32::ExtTextOutW)),
         "Rectangle" => Some(fn_addr!(user32::Rectangle)),
         "CreateFontW" => Some(fn_addr!(user32::CreateFontW)),
@@ -705,6 +775,8 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "UpdateWindow" => Some(fn_addr!(user32::UpdateWindow)),
         "TranslateMessage" => Some(fn_addr!(user32::TranslateMessage)),
         "DispatchMessageW" => Some(fn_addr!(user32::DispatchMessageW)),
+        #[cfg(target_os = "linux")]
+        "MsgWaitForMultipleObjects" => Some(fn_addr!(user32::MsgWaitForMultipleObjects)),
         "MsgWaitForMultipleObjectsEx" => Some(fn_addr!(sync::MsgWaitForMultipleObjectsEx)),
         "GetForegroundWindow" => Some(fn_addr!(user32::GetForegroundWindow)),
         "SetForegroundWindow" => Some(fn_addr!(user32::SetForegroundWindow)),
@@ -740,6 +812,10 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "SetCursor" => Some(fn_addr!(user32::SetCursor)),
         "GetKeyState" => Some(fn_addr!(user32::GetKeyState)),
         "GetAsyncKeyState" => Some(fn_addr!(user32::GetAsyncKeyState)),
+        #[cfg(target_os = "linux")]
+        "SetKeyboardState" => Some(fn_addr!(user32::linux_keyboard::SetKeyboardState)),
+        #[cfg(target_os = "linux")]
+        "ToAsciiEx" => Some(fn_addr!(user32::linux_keyboard::ToAsciiEx)),
         "GetKeyboardState" => Some(fn_addr!(user32::GetKeyboardState)),
         "GetKeyboardLayout" => Some(fn_addr!(user32::GetKeyboardLayout)),
         "MapVirtualKeyW" => Some(fn_addr!(user32::MapVirtualKeyW)),
@@ -964,6 +1040,20 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "EventRegister" => Some(fn_addr!(advapi32::EventRegister)),
         "EventSetInformation" => Some(fn_addr!(advapi32::EventSetInformation)),
         "EventWriteTransfer" => Some(fn_addr!(advapi32::EventWriteTransfer)),
+        #[cfg(target_os = "linux")]
+        "RegOpenKeyExA" => Some(fn_addr!(advapi32::linux_ansi::RegOpenKeyExA)),
+        #[cfg(target_os = "linux")]
+        "RegCreateKeyExA" => Some(fn_addr!(advapi32::linux_ansi::RegCreateKeyExA)),
+        #[cfg(target_os = "linux")]
+        "RegDeleteKeyA" => Some(fn_addr!(advapi32::linux_ansi::RegDeleteKeyA)),
+        #[cfg(target_os = "linux")]
+        "RegEnumKeyA" => Some(fn_addr!(advapi32::linux_ansi::RegEnumKeyA)),
+        #[cfg(target_os = "linux")]
+        "RegSetValueExA" => Some(fn_addr!(advapi32::linux_ansi::RegSetValueExA)),
+        #[cfg(target_os = "linux")]
+        "RegQueryValueExA" => Some(fn_addr!(advapi32::linux_ansi::RegQueryValueExA)),
+        #[cfg(target_os = "linux")]
+        "GetUserNameA" => Some(fn_addr!(advapi32::linux_ansi::GetUserNameA)),
         "RegOpenKeyW" => Some(fn_addr!(advapi32::RegOpenKeyW)),
         "RegOpenKeyExW" => Some(fn_addr!(advapi32::RegOpenKeyExW)),
         "RegCreateKeyW" => Some(fn_addr!(advapi32::RegCreateKeyW)),
@@ -1106,6 +1196,10 @@ pub fn resolve_ordinal(dll: &str, ordinal: u16) -> Option<usize> {
 }
 
 fn resolve_named_import(dll: &str, name: &str) -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    if dll.eq_ignore_ascii_case("ws2_32.dll") || dll.eq_ignore_ascii_case("wsock32.dll") {
+        return winsock::resolve(name);
+    }
     #[cfg(target_os = "linux")]
     if dll.eq_ignore_ascii_case("opengl32.dll") {
         return opengl::resolve(name);

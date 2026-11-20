@@ -9,6 +9,9 @@ use std::time::{Duration, Instant};
 
 use mead_rt as rt;
 
+#[cfg(target_os = "linux")]
+mod named_event;
+
 /// `WAIT_OBJECT_0`
 pub const WAIT_OBJECT_0: u32 = 0;
 /// `WAIT_TIMEOUT`
@@ -302,10 +305,11 @@ pub unsafe extern "win64" fn WakeByAddressAll(address: *mut u8) {
 
 /// The waitable kernel objects mead tracks.
 #[cfg(not(windows))]
-#[derive(Debug, Clone)]
 enum KernelObject {
     /// An event with a signaled flag and manual/auto reset mode.
     Event { manual_reset: bool, signaled: bool },
+    #[cfg(target_os = "linux")]
+    NamedEvent(named_event::Event),
     Semaphore { count: i32, maximum: i32 },
     /// A mutex; phase 1 treats the guest thread as the only owner.
     Mutex {
@@ -359,6 +363,10 @@ pub unsafe extern "win64" fn CreateEventW(
     }
     #[cfg(not(windows))]
     {
+        #[cfg(target_os = "linux")]
+        if let Some(name) = (unsafe { rt::wide_to_string(name) }).filter(|name| !name.is_empty()) {
+            return named_event_handle(&name, Some((manual_reset != 0, initial_state != 0)));
+        }
         let handle = next_handle();
         OBJECTS.lock().unwrap().insert(
             handle,
@@ -390,6 +398,13 @@ pub unsafe extern "win64" fn CreateEventA(
     }
     #[cfg(not(windows))]
     {
+        #[cfg(target_os = "linux")]
+        if !name.is_null() {
+            let name = unsafe { crate::kernel32::ms_string(name) };
+            if !name.is_empty() {
+                return named_event_handle(&name, Some((manual_reset != 0, initial_state != 0)));
+            }
+        }
         let handle = next_handle();
         OBJECTS.lock().unwrap().insert(
             handle,
@@ -406,6 +421,31 @@ pub unsafe extern "win64" fn CreateEventA(
     }
 }
 
+#[cfg(target_os = "linux")]
+fn named_event_handle(name: &str, initial: Option<(bool, bool)>) -> usize {
+    match named_event::Event::open(name, initial) {
+        Ok((event, created)) => {
+            let handle = next_handle();
+            OBJECTS.lock().unwrap().insert(handle, KernelObject::NamedEvent(event));
+            rt::set_guest_last_error(if initial.is_some() && !created { 183 } else { 0 });
+            handle
+        }
+        Err(error) => {
+            rt::set_guest_last_error(crate::storage::file_error(&error));
+            0
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn OpenEventW(_access: u32, _inherit: i32, name: *const u16) -> usize {
+    let Some(name) = (unsafe { rt::wide_to_string(name) }) else {
+        rt::set_guest_last_error(87);
+        return 0;
+    };
+    named_event_handle(&name, None)
+}
+
 /// `SetEvent` — signal an event.
 pub extern "win64" fn SetEvent(handle: usize) -> i32 {
     #[cfg(windows)]
@@ -418,6 +458,8 @@ pub extern "win64" fn SetEvent(handle: usize) -> i32 {
             *signaled = true;
             1
         }
+        #[cfg(target_os = "linux")]
+        KernelObject::NamedEvent(event) => i32::from(event.set(true)),
         _ => 0,
     }) {
         Some(1) => {
@@ -444,6 +486,8 @@ pub extern "win64" fn ResetEvent(handle: usize) -> i32 {
             *signaled = false;
             1
         }
+        #[cfg(target_os = "linux")]
+        KernelObject::NamedEvent(event) => i32::from(event.set(false)),
         _ => 0,
     }) {
         Some(result) => result,
@@ -686,6 +730,8 @@ pub extern "win64" fn CancelWaitableTimer(handle: usize) -> i32 {
 fn signaled(object: &KernelObject) -> bool {
     match object {
         KernelObject::Event { signaled, .. } => *signaled,
+        #[cfg(target_os = "linux")]
+        KernelObject::NamedEvent(event) => event.signaled(false),
         KernelObject::Semaphore { count, .. } => *count > 0,
         // Phase 1: the guest thread always owns mutexes, so waiting succeeds.
         KernelObject::Mutex { .. } => true,
@@ -722,6 +768,8 @@ fn consume_signal(object: &mut KernelObject) -> bool {
             }
             was_signaled
         }
+        #[cfg(target_os = "linux")]
+        KernelObject::NamedEvent(event) => event.signaled(true),
         KernelObject::Semaphore { count, .. } if *count > 0 => {
             *count -= 1;
             true
@@ -766,6 +814,12 @@ fn wait_objects(handles: &[usize], wait_all: bool, timeout_ms: u32) -> u32 {
                 timer_remaining(object)
             }
         }).min();
+        #[cfg(target_os = "linux")]
+        let timer = if handles.iter().any(|handle| matches!(objects[handle], KernelObject::NamedEvent(_))) {
+            Some(timer.map_or(MAX_UNSIGNALED_SLEEP, |delay| delay.min(MAX_UNSIGNALED_SLEEP)))
+        } else {
+            timer
+        };
         let delay = remaining.into_iter().chain(timer).min();
         objects = match delay {
             Some(delay) => OBJECT_CHANGED.wait_timeout(objects, delay).unwrap().0,

@@ -168,6 +168,10 @@ impl<'a> Canvas<'a> {
         extents
     }
 
+    pub fn ascent(&self) -> i32 {
+        self.font_extents().ascent.ceil() as i32
+    }
+
     pub fn line_height(&self) -> i32 {
         let extents = self.font_extents();
         extents.height.max(extents.ascent + extents.descent).ceil() as i32

@@ -199,6 +199,7 @@ struct Dc {
     text_color: u32,
     bk_color: u32,
     bk_mode: i32,
+    text_align: u32,
 }
 
 impl Dc {
@@ -213,6 +214,7 @@ impl Dc {
             text_color: 0,
             bk_color: 0xffffff,
             bk_mode: 2,
+            text_align: 0,
         }
     }
 }
@@ -729,8 +731,63 @@ pub(super) fn apply_font(canvas: &Canvas<'_>, handle: usize) {
 
 fn select_font(canvas: &Canvas<'_>, dc: &Dc, gdi: &Gdi) {
     if let Some(Object::Font(font)) = gdi.objects.get(&dc.font) {
-        canvas.set_font(&font.family, font.height, font.bold, font.italic);
+        let family = if matches!(font.family.to_ascii_lowercase().as_str(), "consolas" | "courier new" | "terminal") { "monospace" } else { &font.family };
+        canvas.set_font(family, font.height, font.bold, font.italic);
     }
+}
+
+pub(super) fn font_metrics(hdc: usize) -> (i32, i32, i32) {
+    let gdi = gdi().lock().unwrap();
+    let mut pixel = [0];
+    let Some(canvas) = Canvas::new(&mut pixel, 1, 1) else { return (16, 12, 8); };
+    if let Some(dc) = gdi.dcs.get(&hdc) { select_font(&canvas, dc, &gdi); }
+    (canvas.line_height().max(1), canvas.ascent().max(1), canvas.text_width("M").max(1))
+}
+
+pub(crate) extern "win64" fn SetTextAlign(hdc: usize, align: u32) -> u32 {
+    gdi().lock().unwrap().dcs.get_mut(&hdc).map_or(u32::MAX, |dc| {
+        std::mem::replace(&mut dc.text_align, align)
+    })
+}
+
+pub(super) unsafe fn ext_text_out(
+    hdc: usize, x: i32, y: i32, options: u32, rect: *const u8,
+    text: *const u16, count: u32, advances: *const i32,
+) -> bool {
+    let Some(text) = (unsafe { read_text(text, i32::try_from(count).unwrap_or(-2)) }) else { return false; };
+    if std::env::var_os("MEAD_TRACE_WINDOW").is_some() && !text.trim().is_empty() {
+        super::rt::log(format_args!("ExtTextOut hdc={hdc:x} ({x},{y}) options={options:x} text={text:?}"));
+    }
+    with_canvas(hdc, true, |canvas, dc, gdi| {
+        select_font(canvas, dc, gdi);
+        if let Some(rect) = unsafe { read_rect(rect) } {
+            if options & 4 != 0 { canvas.clip(rect); }
+            if options & 2 != 0 { canvas.fill(rect, to_rgb(dc.bk_color)); }
+        }
+        let y = match dc.text_align & 24 {
+            24 => y.saturating_sub(canvas.ascent()),
+            8 => y.saturating_sub(canvas.line_height()),
+            _ => y,
+        };
+        let color = to_rgb(dc.text_color);
+        if advances.is_null() || options & 0x2000 != 0 {
+            canvas.text_at(x, y, &text, color);
+        } else {
+            let mut x = x;
+            let mut offset = 0;
+            for ch in text.chars() {
+                let mut glyph = [0; 4];
+                canvas.text_at(x, y, ch.encode_utf8(&mut glyph), color);
+                for _ in 0..ch.len_utf16() {
+                    if offset < count as usize {
+                        x = x.saturating_add(unsafe { advances.add(offset).read_unaligned() });
+                    }
+                    offset += 1;
+                }
+            }
+        }
+        Some(())
+    }).is_some()
 }
 
 fn paint_text(canvas: &Canvas<'_>, dc: &Dc, text: &str, x: i32, y: i32, width: i32, height: i32) {

@@ -12,6 +12,8 @@ use mead_rt as rt;
 
 #[cfg(target_os = "linux")]
 pub(crate) mod drives;
+#[cfg(target_os = "linux")]
+pub(crate) mod named_mapping;
 
 #[cfg(target_os = "linux")]
 pub(crate) fn config_dir() -> std::io::Result<std::path::PathBuf> {
@@ -32,6 +34,14 @@ pub(crate) fn config_dir() -> std::io::Result<std::path::PathBuf> {
 #[cfg(target_os = "linux")]
 pub fn initialize_drives(image: &std::path::Path) -> std::io::Result<(std::path::PathBuf, String)> {
     drives::initialize(image)
+}
+
+#[cfg(target_os = "linux")]
+pub fn installer_destination(path: &str) -> std::io::Result<std::path::PathBuf> {
+    if !path.get(..3).is_some_and(|prefix| prefix.eq_ignore_ascii_case("C:\\")) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "installer destination must be on guest C:"));
+    }
+    writable_host_path(path)
 }
 
 pub(crate) fn host_path(path: &str) -> std::io::Result<std::path::PathBuf> {
@@ -402,6 +412,8 @@ pub unsafe extern "win64" fn WriteFile(
 
 /// `CloseHandle` — close a guest file handle.
 pub extern "win64" fn CloseHandle(handle: usize) -> i32 {
+    #[cfg(target_os = "linux")]
+    if named_mapping::close(handle) { return 1; }
     if let Some(result) = crate::sync::close_sync_handle(handle) {
         #[cfg(not(windows))]
         if result != 0 {
@@ -1039,6 +1051,14 @@ pub unsafe extern "win64" fn CreateFileMappingW(
     _name: *const u16,
 ) -> usize {
     let requested = ((max_size_high as usize) << 32) | (max_size_low as usize);
+    #[cfg(target_os = "linux")]
+    if let Some(name) = (unsafe { rt::wide_to_string(_name) }).filter(|name| !name.is_empty()) {
+        if file_handle != usize::MAX {
+            rt::set_guest_last_error(50); // ERROR_NOT_SUPPORTED
+            return 0;
+        }
+        return named_mapping::create(&name, requested);
+    }
     let mut contents = Vec::new();
     let _ = with_file(file_handle, |host| {
         if let HostFile::Disk { file, .. } = host {
@@ -1067,6 +1087,11 @@ pub extern "win64" fn MapViewOfFile(
     offset_low: u32,
     _bytes_to_map: usize,
 ) -> usize {
+    #[cfg(target_os = "linux")]
+    if let Some(result) = named_mapping::view(mapping_handle, _desired_access,
+        (u64::from(_offset_high) << 32) | u64::from(offset_low), _bytes_to_map) {
+        return result;
+    }
     FILE_MAPPINGS
         .lock()
         .unwrap()
@@ -1077,6 +1102,8 @@ pub extern "win64" fn MapViewOfFile(
 }
 
 pub extern "win64" fn UnmapViewOfFile(_base_address: usize) -> i32 {
+    #[cfg(target_os = "linux")]
+    if let Some(result) = named_mapping::unmap(_base_address) { return result; }
     1
 }
 
@@ -1434,6 +1461,14 @@ pub unsafe extern "win64" fn GetWindowsDirectoryW(buffer: *mut u16, size: u32) -
     buffer.add(units.len()).write(0);
     rt::set_guest_last_error(0);
     units.len() as u32
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn GetSystemDirectoryA(buffer: *mut u8, size: u32) -> u32 {
+    let path = b"C:\\Windows\\System32\0";
+    if buffer.is_null() || size < path.len() as u32 { return path.len() as u32; }
+    unsafe { std::ptr::copy_nonoverlapping(path.as_ptr(), buffer, path.len()) };
+    (path.len() - 1) as u32
 }
 
 /// `GetSystemDirectoryW` — a Windows-shaped system path.

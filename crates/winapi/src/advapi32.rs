@@ -69,6 +69,40 @@ fn create_key(store: &mut Registry, path: &str) -> bool {
     existed
 }
 
+#[cfg(target_os = "linux")]
+fn installer_key(path: &str) -> String {
+    path.split_once('\\').map_or_else(|| path.to_owned(), |(hive, subkey)| {
+        format!("{hive}\\{}", subkey.to_ascii_lowercase())
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub fn installer_registry_string(path: &str, name: &str) -> std::io::Result<Option<String>> {
+    with_registry(false, |store| {
+        let value = store.get(&installer_key(path))
+            .and_then(|values| values.get(&name.to_ascii_lowercase()));
+        Ok(value.filter(|value| matches!(value.kind, 1 | 2)).map(|value| {
+            let units: Vec<_> = value.bytes.chunks_exact(2)
+                .map(|word| u16::from_le_bytes([word[0], word[1]]))
+                .take_while(|&unit| unit != 0).collect();
+            String::from_utf16_lossy(&units)
+        }))
+    }).map_err(|status| std::io::Error::other(format!("Mead registry read failed ({status})")))
+}
+
+#[cfg(target_os = "linux")]
+pub fn installer_registry_write_strings(entries: Vec<(String, String, String)>) -> std::io::Result<()> {
+    with_registry(true, |store| {
+        for (path, name, text) in entries {
+            let path = installer_key(&path);
+            create_key(store, &path);
+            let bytes = text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+            store.get_mut(&path).unwrap().insert(name.to_ascii_lowercase(), RegValue { kind: 1, bytes });
+        }
+        Ok(())
+    }).map_err(|status| std::io::Error::other(format!("Mead registry write failed ({status})")))
+}
+
 static NEXT_HKEY: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(REG_KEY_BASE);
 
@@ -450,3 +484,6 @@ pub unsafe extern "win64" fn GetSecurityDescriptorOwner(
 pub extern "win64" fn RevertToSelf() -> i32 {
     1
 }
+
+#[cfg(target_os = "linux")]
+pub(crate) mod linux_ansi;

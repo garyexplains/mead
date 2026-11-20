@@ -11,6 +11,8 @@
 
 #[cfg(target_os = "linux")]
 mod run_linux;
+#[cfg(target_os = "linux")]
+mod install_msi;
 #[cfg(windows)]
 mod run_windows;
 
@@ -34,6 +36,8 @@ fn main() {
             eprintln!("  mead verify <image>        loader dry-run: map + relocations");
             eprintln!("  mead summary <image>...    one line per image");
             eprintln!("  mead run <image> [args..]  execute the image (native x64 host)");
+            #[cfg(target_os = "linux")]
+            eprintln!("  mead run <package.msi> /qn  silent PuTTY 0.85 x64 installation");
             2
         }
     };
@@ -47,6 +51,12 @@ fn cmd_run(path: &Path, args: &[String]) -> i32 {
     }
     #[cfg(target_os = "linux")]
     {
+        if path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("msi")) {
+            return match install_msi::run(path, args) {
+                Ok(()) => 0,
+                Err(error) => { eprintln!("error: {}: {error}", path.display()); 1 }
+            };
+        }
         run_linux::run(path, args)
     }
     #[cfg(not(any(windows, target_os = "linux")))]

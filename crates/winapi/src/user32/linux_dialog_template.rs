@@ -236,6 +236,33 @@ pub(super) unsafe fn show_modal(
     result
 }
 
+static CUSTOM_DIALOG_PROCS: std::sync::Mutex<Vec<(usize, usize)>> =
+    std::sync::Mutex::new(Vec::new());
+
+pub(super) fn forget(hwnd: usize) {
+    CUSTOM_DIALOG_PROCS
+        .lock()
+        .unwrap()
+        .retain(|(window, _)| *window != hwnd);
+}
+
+pub(crate) extern "win64" fn DefDlgProcA(hwnd: usize, msg: u32, wp: usize, lp: isize) -> isize {
+    let procedure = CUSTOM_DIALOG_PROCS
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(window, _)| *window == hwnd)
+        .map(|(_, procedure)| *procedure);
+    if let Some(procedure) = procedure {
+        let handled =
+            unsafe { super::call_guest_win64(procedure, hwnd, msg as usize, wp, lp as usize) };
+        if handled != 0 {
+            return handled as isize;
+        }
+    }
+    super::DefWindowProcW(hwnd, msg, wp, lp)
+}
+
 pub(super) unsafe fn create(
     template: &[u8],
     instance: usize,
@@ -298,11 +325,18 @@ pub(super) unsafe fn create(
         MODALS.lock().unwrap().push(Modal { hwnd, result: None });
     }
     if procedure != 0 {
-        GUEST_WINDOW_PROCS.lock().unwrap().push((hwnd, procedure));
+        if super::wndproc_for(hwnd).is_some() {
+            CUSTOM_DIALOG_PROCS.lock().unwrap().push((hwnd, procedure));
+        } else {
+            GUEST_WINDOW_PROCS.lock().unwrap().push((hwnd, procedure));
+        }
         let focus = dispatch_to_wndproc(hwnd, 0x0110, first_tab, parameter); // WM_INITDIALOG
         if focus != 0 && first_tab != 0 {
             super::SetFocus(first_tab);
         }
+    }
+    if modal && MODALS.lock().unwrap().iter().any(|entry| entry.hwnd == hwnd && entry.result.is_none()) {
+        super::ShowWindow(hwnd, 1);
     }
     hwnd
 }

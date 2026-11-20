@@ -78,6 +78,7 @@ struct Xlib {
     ) -> usize,
     XStoreName: unsafe extern "C" fn(display: usize, window: usize, name: *const u8) -> i32,
     XMapWindow: unsafe extern "C" fn(display: usize, window: usize) -> i32,
+    XUnmapWindow: unsafe extern "C" fn(display: usize, window: usize) -> i32,
     XFlush: unsafe extern "C" fn(display: usize) -> i32,
     XSync: unsafe extern "C" fn(display: usize, discard: i32) -> i32,
     XDestroyWindow: unsafe extern "C" fn(display: usize, window: usize) -> i32,
@@ -122,6 +123,7 @@ fn resolve() -> Option<Xlib> {
         XCreateSimpleWindow: transmute_symbol(&library, "XCreateSimpleWindow")?,
         XStoreName: transmute_symbol(&library, "XStoreName")?,
         XMapWindow: transmute_symbol(&library, "XMapWindow")?,
+        XUnmapWindow: transmute_symbol(&library, "XUnmapWindow")?,
         XFlush: transmute_symbol(&library, "XFlush")?,
         XSync: transmute_symbol(&library, "XSync")?,
         XDestroyWindow: transmute_symbol(&library, "XDestroyWindow")?,
@@ -195,7 +197,7 @@ pub struct HostWindow {
 /// Create a visible host window: title, size, position.
 ///
 /// `None` when the host has no X11 display (headless or Wayland-only).
-pub fn create_window(title: &str, width: u32, height: u32) -> Option<HostWindow> {
+pub fn create_window(title: &str, width: u32, height: u32, visible: bool) -> Option<HostWindow> {
     let state = state()?;
     let mut title_bytes = title.as_bytes().to_vec();
     title_bytes.push(0);
@@ -216,7 +218,7 @@ pub fn create_window(title: &str, width: u32, height: u32) -> Option<HostWindow>
         return None;
     }
     unsafe { (state.lib.XStoreName)(state.display, xid, title_bytes.as_ptr()) };
-    unsafe { (state.lib.XMapWindow)(state.display, xid) };
+
     // Keyboard, mouse, and close-button events are routed into the guest's
     // message queue by `poll_events`.
     const KEY_PRESS_MASK: i64 = 0x0000_0001;
@@ -243,6 +245,9 @@ pub fn create_window(title: &str, width: u32, height: u32) -> Option<HostWindow>
         unsafe {
             (state.lib.XSetWMProtocols)(state.display, xid, &state.wm_delete_window, 1);
         }
+    }
+    if visible {
+        unsafe { (state.lib.XMapWindow)(state.display, xid) };
     }
     unsafe { (state.lib.XFlush)(state.display) };
     Some(HostWindow { xid })
@@ -298,6 +303,19 @@ pub fn present_rgb(window: HostWindow, width: u32, height: u32, pixels: &[u32]) 
         }
         (*image).data = std::ptr::null_mut();
         (lib.XDestroyImage)(image);
+    }
+}
+
+pub fn show_window(window: HostWindow, visible: bool) {
+    if let Some(state) = state() {
+        unsafe {
+            if visible {
+                (state.lib.XMapWindow)(state.display, window.xid);
+            } else {
+                (state.lib.XUnmapWindow)(state.display, window.xid);
+            }
+            (state.lib.XFlush)(state.display);
+        }
     }
 }
 

@@ -29,6 +29,10 @@ pub(super) struct WindowUi {
     pub(super) font: usize,
     pub(super) size: (u32, u32),
     pub(super) dirty: bool,
+    pub(super) check: u32,
+    pub(super) tree: super::linux_treeview::Tree,
+    combo_items: Vec<(Vec<u16>, isize)>,
+    combo_selection: Option<usize>,
     painted: bool,
     pressed: Option<usize>,
     menu_headers: Vec<MenuHeader>,
@@ -667,8 +671,10 @@ fn drawable(window: &Window) -> bool {
             || window.listbox.is_some()
             || window.progress.is_some()
             || window.edit.is_some()
+            || window.class == super::linux_treeview::CLASS
+            || window.class == super::COMBOBOX_CLASS
             || window.class == STATIC_CLASS && matches!(window.style & 0x1f, 0..=2 | 11 | 12)
-            || window.class == BUTTON_CLASS && window.style & 0xf <= 1)
+            || window.class == BUTTON_CLASS && matches!(window.style & 0xf, 0..=9))
 }
 
 fn control_bounds(window: &Window, has_menu: bool) -> [i32; 4] {
@@ -815,6 +821,113 @@ impl Menus {
     }
 }
 
+pub(super) fn combo_message(hwnd: usize, message: u32, wp: usize, lp: isize) -> Option<isize> {
+    if !matches!(message, 0x143 | 0x146..=0x14e | 0x150 | 0x151) {
+        return None;
+    }
+    let mut windows = WINDOWS.lock().unwrap();
+    let control = windows
+        .iter_mut()
+        .find(|window| window.hwnd == hwnd && window.class == super::COMBOBOX_CLASS)?;
+    let items = &mut control.ui.combo_items;
+    let selection = &mut control.ui.combo_selection;
+    let result = match message {
+        0x143 if lp != 0 => {
+            let text = unsafe { super::rt::wide_to_string(lp as *const u16) }.unwrap_or_default();
+            items.push((text.encode_utf16().collect(), 0));
+            items.len() as isize - 1
+        }
+        0x146 => items.len() as isize,
+        0x147 => selection.map_or(-1, |index| index as isize),
+        0x148 | 0x149 => {
+            let Some((text, _)) = items.get(wp) else {
+                return Some(-1);
+            };
+            if message == 0x148 {
+                if lp == 0 {
+                    return Some(-1);
+                }
+                unsafe {
+                    let dest = lp as *mut u16;
+                    std::ptr::copy_nonoverlapping(text.as_ptr(), dest, text.len());
+                    dest.add(text.len()).write(0);
+                }
+            }
+            text.len() as isize
+        }
+        0x14b => {
+            items.clear();
+            *selection = None;
+            control.text.clear();
+            linux_edit::reset(control);
+            0
+        }
+        0x14e => {
+            *selection = items.get(wp).map(|(text, _)| {
+                control.text.clone_from(text);
+                wp
+            });
+            if selection.is_none() {
+                control.text.clear();
+            }
+            linux_edit::reset(control);
+            control
+                .ui
+                .combo_selection
+                .map_or(-1, |index| index as isize)
+        }
+        0x150 => items.get(wp).map_or(-1, |(_, data)| *data),
+        0x151 => {
+            let Some((_, data)) = items.get_mut(wp) else {
+                return Some(-1);
+            };
+            *data = lp;
+            0
+        }
+        _ => return None,
+    };
+    invalidate(&mut windows, hwnd);
+    Some(result)
+}
+
+pub(super) fn clear_combo_selection(control: &mut Window) {
+    if control.class == super::COMBOBOX_CLASS {
+        control.ui.combo_selection = None;
+    }
+}
+
+pub(super) fn set_button_check(hwnd: usize, check: u32) -> i32 {
+    let mut windows = WINDOWS.lock().unwrap();
+    let Some(button) = windows
+        .iter_mut()
+        .find(|window| window.hwnd == hwnd && window.class == BUTTON_CLASS)
+    else {
+        return 0;
+    };
+    button.ui.check = check.min(2);
+    invalidate(&mut windows, hwnd);
+    1
+}
+
+pub(super) fn button_message(hwnd: usize, message: u32, value: usize) -> Option<isize> {
+    if !matches!(message, 0xf0 | 0xf1) {
+        return None;
+    }
+    let current = WINDOWS
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|window| window.hwnd == hwnd && window.class == BUTTON_CLASS)?
+        .ui
+        .check;
+    if message == 0xf0 {
+        Some(current as isize)
+    } else {
+        set_button_check(hwnd, value as u32);
+        Some(0)
+    }
+}
+
 fn draw_control(canvas: &Canvas<'_>, window: &Window, has_menu: bool, pressed: bool) {
     let [l, t, r, b] = control_bounds(window, has_menu);
     if r.saturating_sub(l) < 3 || b.saturating_sub(t) < 3 {
@@ -826,7 +939,52 @@ fn draw_control(canvas: &Canvas<'_>, window: &Window, has_menu: bool, pressed: b
     } else {
         0x777777
     };
+    if window.class == super::linux_treeview::CLASS {
+        window.ui.tree.draw(canvas, [l, t, r, b]);
+        return;
+    }
+    if window.class == super::COMBOBOX_CLASS {
+        canvas.fill([l, t, r, b], 0xa0a0a0);
+        canvas.fill([l + 1, t + 1, r - 1, b - 1], 0xffffff);
+        canvas.text([l + 5, t, r - 2, b], &text, Less, color);
+        return;
+    }
     if window.class == BUTTON_CLASS {
+        if window.style & 0xf == 7 {
+            canvas.fill([l, t + 8, r, t + 9], 0xa0a0a0);
+            canvas.fill([l, t + 8, l + 1, b], 0xa0a0a0);
+            canvas.fill([r - 1, t + 8, r, b], 0xa0a0a0);
+            canvas.fill([l, b - 1, r, b], 0xa0a0a0);
+            if !text.is_empty() {
+                let title = menu_label(&text);
+                let edge = (l + 10 + canvas.text_width(&title)).min(r - 1);
+                canvas.fill([l + 5, t, edge, t + 16], FACE);
+                canvas.text([l + 7, t, edge, t + 16], &title, Less, color);
+            }
+            return;
+        }
+        if matches!(window.style & 0xf, 4 | 9) {
+            let glyph = if window.ui.check == 0 { "○" } else { "◉" };
+            canvas.text([l, t, l + 16, b], glyph, Equal, color);
+            canvas.text([l + 18, t, r, b], &menu_label(&text), Less, color);
+            return;
+        }
+        if matches!(window.style & 0xf, 2 | 3 | 5 | 6) {
+            let size = 15.min(b - t - 2).min(r - l - 2);
+            let top = t + (b - t - size) / 2;
+            canvas.fill([l + 1, top, l + 1 + size, top + size], 0x777777);
+            canvas.fill([l + 2, top + 1, l + size, top + size - 1], 0xffffff);
+            if window.ui.check != 0 {
+                canvas.text(
+                    [l + 1, top, l + size + 1, top + size],
+                    if window.ui.check == 1 { "✓" } else { "−" },
+                    Equal,
+                    color,
+                );
+            }
+            canvas.text([l + size + 6, t, r, b], &menu_label(&text), Less, color);
+            return;
+        }
         canvas.fill([l, t, r, b], 0x777777);
         canvas.fill(
             [l + 1, t + 1, r - 1, b - 1],
@@ -1176,13 +1334,18 @@ pub(super) fn mouse_button(hwnd: usize, x: i32, y: i32, down: bool) -> bool {
         .iter()
         .rev()
         .find(|child| {
-            if child.parent != Some(hwnd) || !drawable(child) {
+            if child.parent != Some(hwnd)
+                || !drawable(child)
+                || child.class == BUTTON_CLASS && child.style & 0xf == 7
+            {
                 return false;
             }
             let [l, t, r, b] = control_bounds(child, has_menu);
             x >= l && x < r && y >= t && y < b
         })
-        .filter(|child| child.class == BUTTON_CLASS && child.style & WS_DISABLED == 0)
+        .filter(|child| {
+            child.class == BUTTON_CLASS && child.style & WS_DISABLED == 0 && child.style & 0xf != 7
+        })
         .map(|child| (child.hwnd, child.control_id));
     let ui = &mut windows[index].ui;
     let previous = ui.pressed;
@@ -1192,6 +1355,39 @@ pub(super) fn mouse_button(hwnd: usize, x: i32, y: i32, down: bool) -> bool {
         None
     };
     ui.dirty |= previous != ui.pressed;
+    if !down {
+        if let Some((child, _)) = hovered.filter(|(child, _)| Some(*child) == previous) {
+            if let Some(index) = windows.iter().position(|window| window.hwnd == child) {
+                match windows[index].style & 0xf {
+                    3 => windows[index].ui.check = u32::from(windows[index].ui.check == 0),
+                    6 => windows[index].ui.check = (windows[index].ui.check + 1) % 3,
+                    9 => {
+                        let group = 0x0002_0000;
+                        let start = (0..=index)
+                            .rev()
+                            .find(|&i| {
+                                windows[i].parent == Some(hwnd) && windows[i].style & group != 0
+                            })
+                            .unwrap_or(0);
+                        let end = (index + 1..windows.len())
+                            .find(|&i| {
+                                windows[i].parent == Some(hwnd) && windows[i].style & group != 0
+                            })
+                            .unwrap_or(windows.len());
+                        for radio in &mut windows[start..end] {
+                            if radio.parent == Some(hwnd)
+                                && radio.class == BUTTON_CLASS
+                                && radio.style & 0xf == 9
+                            {
+                                radio.ui.check = u32::from(radio.hwnd == child);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
     drop(windows);
     if !down {
         if let Some((child, id)) = hovered.filter(|(child, _)| Some(*child) == previous) {

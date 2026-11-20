@@ -611,6 +611,8 @@ fn mead_module(name: &str) -> bool {
             | "rpcrt4"
             | "msvcrt"
             | "ucrtbase"
+            | "ws2_32"
+            | "wsock32"
     ) || stem.starts_with("api-ms-win-core-")
         || stem.starts_with("api-ms-win-crt-")
         || file == "vulkan-1.dll"
@@ -1332,6 +1334,9 @@ pub unsafe extern "win64" fn GetProcAddress(module: usize, procedure: *const u8)
     // resolver: their exports do not exist in the classic Win32 surface.
     #[cfg(target_os = "linux")]
     match module_dll_name(module) {
+        Some(dll) if matches!(normalize_dll_stem(&dll).as_str(), "ws2_32" | "wsock32") => {
+            return crate::winsock::resolve(&name).unwrap_or(0);
+        }
         Some(dll) if normalize_dll_stem(&dll) == "opengl32" => {
             return crate::opengl::resolve(&name).unwrap_or(0);
         }
@@ -2732,6 +2737,8 @@ pub unsafe extern "win64" fn CreateProcessW(
     };
     let mut command = std::process::Command::new(mead_exe);
     command.arg("run").arg(target).args(child_args);
+    #[cfg(target_os = "linux")]
+    crate::linux_named_objects::inherit(&mut command);
     let directory = rt::wide_to_string(current_dir).filter(|path| !path.is_empty())
         .or_else(crate::storage::current_guest_directory);
     if let Some(directory) = directory {
