@@ -8,6 +8,7 @@
 /testapps/en-US/
 /testapps/npp/
 /testapps/dosbox/
+/DOSBox/
 *.obj
 *.pdb
 /0
