@@ -128,7 +128,7 @@ sh testapps/win32-drive-sample/build-linux.sh
 ```
 
 On Windows, build it by running
-`testapps/win32-drive-sample/build.ps1` from an x64 Visual Studio Developer
-PowerShell. The program creates `C:\\MeadDriveSample\\hello.txt` and returns
+`testapps/win32-drive-sample/build.ps1` from PowerShell. The script uses the same Visual Studio and Windows SDK paths
+as `win32-sample/build.ps1`. The program creates `C:\\MeadDriveSample\\hello.txt` and returns
 status 0 when the write and close succeed. Under the default Linux mapping,
 the file appears at `~/.mead/C/MeadDriveSample/hello.txt`.

@@ -1,13 +1,20 @@
 $ErrorActionPreference = 'Stop'
 
+$cl = 'C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.44.35207\bin\Hostx64\x64\cl.exe'
+$msvcInc = 'C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.44.35207\include'
+$msvcLib = 'C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.44.35207\lib\x64'
+$sdkInc = 'C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0'
+$sdkLib = 'C:\Program Files (x86)\Windows Kits\10\Lib\10.0.26100.0'
+
+$env:INCLUDE = "$msvcInc;$sdkInc\ucrt;$sdkInc\um;$sdkInc\shared"
+$env:LIB = "$msvcLib;$sdkLib\ucrt\x64;$sdkLib\um\x64"
+
 $src = Join-Path $PSScriptRoot 'main.cpp'
 $obj = Join-Path $PSScriptRoot 'main.obj'
 $exe = Join-Path (Split-Path $PSScriptRoot -Parent) 'win32-drive-sample.exe'
 
-# Run from an x64 Native Tools Command Prompt or Developer PowerShell.
-& cl.exe /nologo /c /O2 /GS- /Fo"$obj" "$src"
-if ($LASTEXITCODE -ne 0) { throw "Compilation failed with exit code $LASTEXITCODE" }
-
-& link.exe /nologo /machine:x64 /subsystem:console /entry:entry /nodefaultlib /out:"$exe" "$obj" kernel32.lib
-if ($LASTEXITCODE -ne 0) { throw "Linking failed with exit code $LASTEXITCODE" }
+& $cl /nologo /O2 /GS- "$src" /Fo"$obj" /Fe"$exe" kernel32.lib /link /SUBSYSTEM:CONSOLE /ENTRY:entry /NODEFAULTLIB
+if ($LASTEXITCODE -ne 0) {
+    throw "Compilation failed with exit code $LASTEXITCODE"
+}
 Write-Output "Built $exe"
