@@ -393,6 +393,7 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "FindFirstFileA" => Some(fn_addr!(storage::FindFirstFileA)),
         "FindNextFileA" => Some(fn_addr!(storage::FindNextFileA)),
         "FindFirstFileW" => Some(fn_addr!(storage::FindFirstFileW)),
+        "GetDiskFreeSpaceW" => Some(fn_addr!(storage::GetDiskFreeSpaceW)),
         "GetDiskFreeSpaceExW" => Some(fn_addr!(storage::GetDiskFreeSpaceExW)),
         "SetCurrentDirectoryA" => Some(fn_addr!(storage::SetCurrentDirectoryA)),
         "SetCurrentDirectoryW" => Some(fn_addr!(storage::SetCurrentDirectoryW)),
@@ -587,6 +588,16 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "InsertMenuW" => Some(fn_addr!(user32::InsertMenuW)),
         "SetMenu" => Some(fn_addr!(user32::SetMenu)),
         "GetMenu" => Some(fn_addr!(user32::GetMenu)),
+        #[cfg(target_os = "linux")]
+        "GetMenuItemCount" => Some(fn_addr!(user32::linux_ui::GetMenuItemCount)),
+        #[cfg(target_os = "linux")]
+        "GetMenuItemInfoW" => Some(fn_addr!(user32::linux_ui::GetMenuItemInfoW)),
+        #[cfg(target_os = "linux")]
+        "InsertMenuItemW" => Some(fn_addr!(user32::linux_ui::InsertMenuItemW)),
+        #[cfg(target_os = "linux")]
+        "SetMenuItemInfoW" => Some(fn_addr!(user32::linux_ui::SetMenuItemInfoW)),
+        #[cfg(target_os = "linux")]
+        "GetParent" => Some(fn_addr!(user32::GetParent)),
         "GetSubMenu" => Some(fn_addr!(user32::GetSubMenu)),
         "GetSystemMenu" => Some(fn_addr!(user32::GetSystemMenu)),
         "DrawMenuBar" => Some(fn_addr!(user32::DrawMenuBar)),
@@ -612,6 +623,10 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "DialogBoxIndirectParamW" => Some(fn_addr!(user32::DialogBoxIndirectParamW)),
         "CreateDialogParamW" => Some(fn_addr!(user32::CreateDialogParamW)),
         "CreateDialogIndirectParamW" => Some(fn_addr!(user32::CreateDialogIndirectParamW)),
+        #[cfg(target_os = "linux")]
+        "GetDialogBaseUnits" => Some(fn_addr!(user32::GetDialogBaseUnits)),
+        #[cfg(target_os = "linux")]
+        "MapDialogRect" => Some(fn_addr!(user32::MapDialogRect)),
         "EndDialog" => Some(fn_addr!(user32::EndDialog)),
         "IsDialogMessageW" => Some(fn_addr!(user32::IsDialogMessageW)),
         "InitCommonControls" => Some(fn_addr!(user32::InitCommonControls)),
@@ -638,6 +653,8 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "CreatePen" => Some(fn_addr!(user32::CreatePen)),
         "MoveToEx" => Some(fn_addr!(user32::MoveToEx)),
         "LineTo" => Some(fn_addr!(user32::LineTo)),
+        #[cfg(target_os = "linux")]
+        "CreateToolbarEx" => Some(fn_addr!(user32::linux_bars::CreateToolbarEx)),
         "CharPrevExA" => Some(fn_addr!(user32::CharPrevExA)),
         "CharNextW" => Some(fn_addr!(user32::CharNextW)),
         "CharUpperW" => Some(fn_addr!(user32::CharUpperW)),

@@ -903,6 +903,9 @@ mod bitmap_tests {
             edit: None,
             progress: None,
             listbox: None,
+            listview: None,
+            bar: None,
+            window_longs: Default::default(),
         });
     }
 

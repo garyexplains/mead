@@ -58,6 +58,7 @@ struct PopupLayout {
 
 struct MenuItem {
     flags: u32,
+    popup_id: u32,
     id: usize,
     text: String,
 }
@@ -98,6 +99,120 @@ pub(super) fn create_menu() -> usize {
     menus.next += 1;
     menus.entries.insert(handle, Vec::new());
     handle
+}
+
+/// Decode a standard or extended RT_MENU before publishing menu handles.
+pub(super) fn load_menu(resource: &[u8]) -> Option<usize> {
+    struct Entry {
+        flags: u32,
+        id: usize,
+        text: String,
+        children: Vec<Entry>,
+    }
+
+    fn word(data: &mut &[u8]) -> Option<u16> {
+        Some(u16::from_le_bytes(data.split_off(..2)?.try_into().ok()?))
+    }
+
+    fn dword(data: &mut &[u8]) -> Option<u32> {
+        Some(u32::from_le_bytes(data.split_off(..4)?.try_into().ok()?))
+    }
+
+    fn parse(data: &mut &[u8], depth: usize, extended: bool) -> Option<Vec<Entry>> {
+        if depth > 32 {
+            return None;
+        }
+        let mut entries = Vec::new();
+        loop {
+            let (flags, id, popup, last) = if extended {
+                let kind = dword(data)?;
+                let state = dword(data)?;
+                let id = dword(data)? as usize;
+                let options = word(data)?;
+                let popup = options & 1 != 0;
+                (
+                    kind | state | if popup { MF_POPUP } else { 0 },
+                    id,
+                    popup,
+                    options & 0x80 != 0,
+                )
+            } else {
+                let flags = u32::from(word(data)?);
+                let popup = flags & MF_POPUP != 0;
+                let id = if popup { 0 } else { word(data)? as usize };
+                (flags & !0x80, id, popup, flags & 0x80 != 0)
+            };
+            let mut text = Vec::new();
+            loop {
+                let unit = word(data)?;
+                if unit == 0 {
+                    break;
+                }
+                text.push(unit);
+            }
+            if extended {
+                // Each MENUEX entry starts on a DWORD boundary; popup text is
+                // followed by a DWORD context-help ID before the child list.
+                if text.len() % 2 == 1 {
+                    word(data)?;
+                }
+                if popup {
+                    dword(data)?;
+                }
+            }
+            let mut item_flags = flags;
+            if !popup && id == 0 && text.is_empty() {
+                item_flags |= MF_SEPARATOR;
+            }
+            entries.push(Entry {
+                flags: item_flags,
+                id,
+                text: String::from_utf16_lossy(&text),
+                children: if popup {
+                    parse(data, depth + 1, extended)?
+                } else {
+                    Vec::new()
+                },
+            });
+            if last {
+                return Some(entries);
+            }
+        }
+    }
+
+    fn publish(menus: &mut Menus, entries: Vec<Entry>) -> usize {
+        let handle = menus.next;
+        menus.next += 1;
+        let items = entries
+            .into_iter()
+            .map(|entry| MenuItem {
+                flags: entry.flags,
+                popup_id: if entry.flags & MF_POPUP != 0 {
+                    entry.id as u32
+                } else {
+                    0
+                },
+                id: if entry.flags & MF_POPUP != 0 {
+                    publish(menus, entry.children)
+                } else {
+                    entry.id
+                },
+                text: entry.text,
+            })
+            .collect();
+        menus.entries.insert(handle, items);
+        handle
+    }
+
+    let mut data = resource;
+    let extended = match word(&mut data)? {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
+    let offset = word(&mut data)? as usize;
+    let entries = parse(&mut data.get(offset..)?, 0, extended)?;
+    Some(publish(&mut MENUS.lock().unwrap(), entries))
 }
 
 pub(super) fn destroy_menu(handle: usize) -> i32 {
@@ -164,7 +279,15 @@ pub(super) unsafe fn add_menu_item(
             index
         }
     };
-    items.insert(index, MenuItem { flags, id, text });
+    items.insert(
+        index,
+        MenuItem {
+            flags,
+            id,
+            text,
+            popup_id: 0,
+        },
+    );
     drop(menus);
     for window in WINDOWS
         .lock()
@@ -189,6 +312,200 @@ pub(super) fn submenu(menu: usize, index: i32) -> usize {
         .and_then(|items| items.get(index as usize))
         .filter(|item| item.flags & MF_POPUP != 0)
         .map_or(0, |item| item.id)
+}
+
+#[repr(C)]
+pub(crate) struct MenuItemInfo {
+    size: u32,
+    mask: u32,
+    kind: u32,
+    state: u32,
+    id: u32,
+    submenu: usize,
+    checked: usize,
+    unchecked: usize,
+    data: usize,
+    text: *mut u16,
+    text_len: u32,
+}
+
+pub(crate) extern "win64" fn GetMenuItemCount(menu: usize) -> i32 {
+    MENUS
+        .lock()
+        .unwrap()
+        .entries
+        .get(&menu)
+        .map_or(-1, |items| items.len() as i32)
+}
+
+fn menu_item_index(items: &[MenuItem], value: u32, position: i32) -> Option<usize> {
+    if position != 0 {
+        (value < items.len() as u32).then_some(value as usize)
+    } else {
+        items
+            .iter()
+            .position(|item| item.flags & MF_POPUP == 0 && item.id == value as usize)
+    }
+}
+
+pub(crate) unsafe extern "win64" fn GetMenuItemInfoW(
+    menu: usize,
+    value: u32,
+    position: i32,
+    info: *mut MenuItemInfo,
+) -> i32 {
+    let Some(info) = (unsafe { info.as_mut() }) else {
+        return 0;
+    };
+    if info.size < std::mem::size_of::<MenuItemInfo>() as u32 {
+        return 0;
+    }
+    let menus = MENUS.lock().unwrap();
+    let Some(items) = menus.entries.get(&menu) else {
+        return 0;
+    };
+    let Some(index) = menu_item_index(items, value, position) else {
+        return 0;
+    };
+    let item = &items[index];
+    if info.mask & 0x110 != 0 {
+        info.kind = item.flags & !0x1b;
+    }
+    if info.mask & 1 != 0 {
+        info.state = item.flags & 0xb;
+    }
+    if info.mask & 2 != 0 {
+        info.id = if item.flags & MF_POPUP != 0 {
+            item.popup_id
+        } else {
+            item.id as u32
+        };
+    }
+    if info.mask & 4 != 0 {
+        info.submenu = if item.flags & MF_POPUP != 0 {
+            item.id
+        } else {
+            0
+        };
+    }
+    if info.mask & 8 != 0 {
+        info.checked = 0;
+        info.unchecked = 0;
+    }
+    if info.mask & 0x20 != 0 {
+        info.data = 0;
+    }
+    if info.mask & 0x50 != 0 {
+        let units: Vec<u16> = item.text.encode_utf16().collect();
+        if !info.text.is_null() && info.text_len > 0 {
+            let take = units.len().min(info.text_len as usize - 1);
+            unsafe {
+                std::ptr::copy_nonoverlapping(units.as_ptr(), info.text, take);
+                info.text.add(take).write(0);
+            }
+            info.text_len = take as u32;
+        } else {
+            info.text_len = units.len() as u32;
+        }
+    }
+    1
+}
+
+fn apply_menu_info(item: &mut MenuItem, info: &MenuItemInfo) {
+    if info.mask & 0x110 != 0 {
+        item.flags = (item.flags & 0x1b) | (info.kind & !0x1b);
+    }
+    if info.mask & 1 != 0 {
+        item.flags = (item.flags & !0xb) | (info.state & 0xb);
+    }
+    if info.mask & 4 != 0 {
+        item.flags = (item.flags & !MF_POPUP) | if info.submenu != 0 { MF_POPUP } else { 0 };
+        if info.submenu != 0 {
+            item.id = info.submenu;
+        }
+    }
+    if info.mask & 2 != 0 {
+        if item.flags & MF_POPUP != 0 {
+            item.popup_id = info.id;
+        } else {
+            item.id = info.id as usize;
+        }
+    }
+    if info.mask & 0x50 != 0 && item.is_text() {
+        item.text = unsafe { super::rt::wide_to_string(info.text) }.unwrap_or_default();
+    }
+}
+
+fn refresh_menus() {
+    for window in WINDOWS
+        .lock()
+        .unwrap()
+        .iter_mut()
+        .filter(|window| window.ui.menu != 0)
+    {
+        window.ui.dirty = true;
+    }
+}
+
+pub(crate) unsafe extern "win64" fn InsertMenuItemW(
+    menu: usize,
+    value: u32,
+    position: i32,
+    info: *const MenuItemInfo,
+) -> i32 {
+    let Some(info) = (unsafe { info.as_ref() }) else {
+        return 0;
+    };
+    if info.size < std::mem::size_of::<MenuItemInfo>() as u32 {
+        return 0;
+    }
+    let mut menus = MENUS.lock().unwrap();
+    let Some(items) = menus.entries.get_mut(&menu) else {
+        return 0;
+    };
+    let index = if position != 0 || value == u32::MAX {
+        (value as usize).min(items.len())
+    } else if let Some(index) = menu_item_index(items, value, 0) {
+        index
+    } else {
+        return 0;
+    };
+    let mut item = MenuItem {
+        flags: 0,
+        id: 0,
+        text: String::new(),
+        popup_id: 0,
+    };
+    apply_menu_info(&mut item, info);
+    items.insert(index, item);
+    drop(menus);
+    refresh_menus();
+    1
+}
+
+pub(crate) unsafe extern "win64" fn SetMenuItemInfoW(
+    menu: usize,
+    value: u32,
+    position: i32,
+    info: *const MenuItemInfo,
+) -> i32 {
+    let Some(info) = (unsafe { info.as_ref() }) else {
+        return 0;
+    };
+    if info.size < std::mem::size_of::<MenuItemInfo>() as u32 {
+        return 0;
+    }
+    let mut menus = MENUS.lock().unwrap();
+    let Some(items) = menus.entries.get_mut(&menu) else {
+        return 0;
+    };
+    let Some(index) = menu_item_index(items, value, position) else {
+        return 0;
+    };
+    apply_menu_info(&mut items[index], info);
+    drop(menus);
+    refresh_menus();
+    1
 }
 
 pub(super) fn set_menu(hwnd: usize, menu: usize) -> i32 {
@@ -296,13 +613,61 @@ impl ScrollBar {
     }
 }
 
+pub(super) fn window_rect(windows: &[Window], window: &Window) -> [i32; 4] {
+    let mut bounds = window.bounds;
+    if window.parent.is_none() {
+        return [0, 0, window.ui.size.0 as i32, window.ui.size.1 as i32];
+    }
+    let mut parent = window.parent;
+    for _ in 0..windows.len() {
+        let Some(next) = parent.and_then(|hwnd| windows.iter().find(|item| item.hwnd == hwnd))
+        else {
+            break;
+        };
+        let (x, y) = if next.parent.is_some() {
+            (next.bounds[0], next.bounds[1])
+        } else {
+            (0, next.ui.menu_height())
+        };
+        bounds = [
+            bounds[0].saturating_add(x),
+            bounds[1].saturating_add(y),
+            bounds[2].saturating_add(x),
+            bounds[3].saturating_add(y),
+        ];
+        parent = next.parent;
+    }
+    bounds
+}
+
+pub(super) fn descendant_bounds(
+    windows: &[Window],
+    root: usize,
+    window: &Window,
+) -> Option<[i32; 4]> {
+    let mut parent = window.parent;
+    for _ in 0..windows.len() {
+        let next = windows.iter().find(|item| Some(item.hwnd) == parent)?;
+        if next.hwnd == root {
+            return drawable(window).then(|| window_rect(windows, window));
+        }
+        if next.destroying || next.style & WS_VISIBLE == 0 {
+            return None;
+        }
+        parent = next.parent;
+    }
+    None
+}
+
 fn drawable(window: &Window) -> bool {
     window.style & WS_VISIBLE != 0
         && !window.destroying
-        && (window.listbox.is_some()
+        && (window.bar.is_some()
+            || window.listview.is_some()
+            || window.listbox.is_some()
             || window.progress.is_some()
             || window.edit.is_some()
-            || window.class == STATIC_CLASS && window.style & 0x1f <= 2
+            || window.class == STATIC_CLASS && matches!(window.style & 0x1f, 0..=2 | 11 | 12)
             || window.class == BUTTON_CLASS && window.style & 0xf <= 1)
 }
 
@@ -499,6 +864,17 @@ pub(super) fn present_dirty() {
         if !std::mem::take(&mut windows[index].ui.dirty) {
             continue;
         }
+        let root = windows[index].hwnd;
+        let nested = windows
+            .iter()
+            .filter_map(|child| {
+                if child.listview.is_some() || child.bar.is_some() {
+                    descendant_bounds(&windows, root, child).map(|bounds| (child.hwnd, bounds))
+                } else {
+                    None
+                }
+            })
+            .collect::<std::collections::HashMap<_, _>>();
         let (before, tail) = windows.split_at_mut(index);
         let (window, after) = tail.split_first_mut().unwrap();
         if window.destroying || window.parent.is_some() {
@@ -506,7 +882,9 @@ pub(super) fn present_dirty() {
         }
         let hwnd = window.hwnd;
         let menu = menus.entries.get(&window.ui.menu);
-        let is_control = |child: &Window| child.parent == Some(hwnd) && drawable(child);
+        let is_control = |child: &Window| {
+            nested.contains_key(&child.hwnd) || child.parent == Some(hwnd) && drawable(child)
+        };
         let has_ui = menu.is_some() || before.iter().chain(after.iter()).any(is_control);
         let surface = window
             .paint
@@ -555,7 +933,15 @@ pub(super) fn present_dirty() {
             .chain(after.iter_mut())
             .filter(|child| is_control(child))
         {
-            if child.edit.is_some() {
+            if let Some(list) = &child.listview {
+                if let Some(bounds) = nested.get(&child.hwnd) {
+                    list.draw(&canvas, *bounds, linux_edit::focus() == child.hwnd);
+                }
+            } else if let Some(bar) = &child.bar {
+                if let Some(bounds) = nested.get(&child.hwnd) {
+                    bar.draw(&canvas, *bounds, child);
+                }
+            } else if child.edit.is_some() {
                 let bounds = control_bounds(child, menu.is_some());
                 linux_edit::draw(&canvas, child, bounds);
             } else if child.listbox.is_some() {

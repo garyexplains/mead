@@ -1,4 +1,4 @@
-//! Create modeless dialogs from bounded RT_DIALOG resources.
+//! Create dialogs from bounded RT_DIALOG resources.
 
 use super::{dispatch_to_wndproc, CreateWindowExW, DestroyWindow, GUEST_WINDOW_PROCS, WS_CHILD};
 
@@ -169,12 +169,80 @@ fn parse(template: &[u8]) -> Option<Dialog> {
     })
 }
 
+#[derive(Clone, Copy)]
+struct Modal {
+    hwnd: usize,
+    result: Option<isize>,
+}
+
+static MODALS: std::sync::Mutex<Vec<Modal>> = std::sync::Mutex::new(Vec::new());
+
+pub(super) fn active() -> Option<usize> {
+    MODALS.lock().unwrap().last().map(|modal| modal.hwnd)
+}
+
+pub(super) fn end(hwnd: usize, result: isize) -> bool {
+    let mut modals = MODALS.lock().unwrap();
+    let Some(modal) = modals.iter_mut().find(|modal| modal.hwnd == hwnd) else {
+        return false;
+    };
+    modal.result = Some(result);
+    true
+}
+
+pub(super) unsafe fn show_modal(
+    template: &[u8],
+    instance: usize,
+    parent: usize,
+    procedure: usize,
+    parameter: isize,
+) -> isize {
+    let focus = super::linux_edit::focus();
+    let hwnd = unsafe { create(template, instance, parent, procedure, parameter, true) };
+    if hwnd == 0 {
+        return -1;
+    }
+    let result = loop {
+        let result = MODALS
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|modal| modal.hwnd == hwnd)
+            .and_then(|modal| modal.result);
+        if let Some(result) = result {
+            break result;
+        }
+        if super::IsWindow(hwnd) == 0 {
+            break 2;
+        }
+        let mut msg = [0usize; 6];
+        let msg = msg.as_mut_ptr().cast::<u8>();
+        if unsafe { super::PeekMessageW(msg, 0, 0, 0, 1) } != 0 {
+            if unsafe { msg.add(8).cast::<u32>().read() } == super::WM_QUIT {
+                super::PostQuitMessage(unsafe { msg.add(16).cast::<i32>().read() });
+                break 2;
+            }
+            unsafe {
+                super::TranslateMessage(msg);
+                super::DispatchMessageW(msg);
+            }
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+    MODALS.lock().unwrap().retain(|modal| modal.hwnd != hwnd);
+    DestroyWindow(hwnd);
+    super::SetFocus(focus);
+    result
+}
+
 pub(super) unsafe fn create(
     template: &[u8],
     instance: usize,
     parent: usize,
     procedure: usize,
     parameter: isize,
+    modal: bool,
 ) -> usize {
     let Some(dialog) = parse(template) else {
         return 0;
@@ -225,6 +293,9 @@ pub(super) unsafe fn create(
         if first_tab == 0 && control.style & 0x10000 != 0 {
             first_tab = child;
         }
+    }
+    if modal {
+        MODALS.lock().unwrap().push(Modal { hwnd, result: None });
     }
     if procedure != 0 {
         GUEST_WINDOW_PROCS.lock().unwrap().push((hwnd, procedure));

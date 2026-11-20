@@ -984,6 +984,24 @@ pub unsafe extern "win64" fn GetDiskFreeSpaceExW(
     1
 }
 
+pub unsafe extern "win64" fn GetDiskFreeSpaceW(
+    directory: *const u16, sectors_per_cluster: *mut u32, bytes_per_sector: *mut u32,
+    free_clusters: *mut u32, total_clusters: *mut u32,
+) -> i32 {
+    let mut total = 0;
+    let mut free = 0;
+    let result = unsafe { GetDiskFreeSpaceExW(directory, std::ptr::null_mut(), &mut total, &mut free) };
+    if result == 0 { return 0; }
+    for (output, value) in [
+        (sectors_per_cluster, 8), (bytes_per_sector, 512),
+        (free_clusters, (free / 4096).min(u64::from(u32::MAX)) as u32),
+        (total_clusters, (total / 4096).min(u64::from(u32::MAX)) as u32),
+    ] {
+        if !output.is_null() { unsafe { output.write(value) }; }
+    }
+    1
+}
+
 pub unsafe extern "win64" fn SetCurrentDirectoryW(path: *const u16) -> i32 {
     let dir = rt::wide_to_string(path).unwrap_or_default();
     if dir.is_empty() {

@@ -671,14 +671,19 @@ pub(crate) fn dc_window(dc: usize) -> Option<usize> {
 #[cfg(target_os = "linux")]
 mod linux_listbox;
 #[cfg(target_os = "linux")]
+mod linux_listview;
+#[cfg(target_os = "linux")]
+pub(crate) mod linux_bars;
+#[cfg(target_os = "linux")]
 mod linux_progress;
 #[cfg(target_os = "linux")]
-mod linux_ui;
+pub(crate) mod linux_ui;
 
 const DIALOG_CLASS: u32 = 0x8002;
 const BUTTON_CLASS: u32 = 0x8080;
 const STATIC_CLASS: u32 = 0x8082;
 const LISTBOX_CLASS: u32 = 0x8083;
+const COMBOBOX_CLASS: u32 = 0x8085;
 const PROGRESS_CLASS: u32 = 0x8091;
 const WS_CHILD: u32 = 0x4000_0000;
 #[cfg(target_os = "linux")]
@@ -706,6 +711,12 @@ struct Window {
     progress: Option<linux_progress::Progress>,
     #[cfg(target_os = "linux")]
     listbox: Option<linux_listbox::ListBox>,
+    #[cfg(target_os = "linux")]
+    listview: Option<linux_listview::ListView>,
+    #[cfg(target_os = "linux")]
+    bar: Option<linux_bars::Bar>,
+    #[cfg(target_os = "linux")]
+    window_longs: std::collections::HashMap<i32, isize>,
 }
 
 /// Live windows, keyed by handle.
@@ -818,6 +829,8 @@ fn key_message_bits(key: u32) -> usize {
 fn drain_host_events() {
     use linux_edit::PointerAction;
     use mead_host::linux_x11::{HostEvent, HostEventKind};
+    linux_listview::refresh_visible_text();
+    linux_bars::refresh_labels();
     linux_ui::present_dirty();
     for event in mead_host::linux_x11::poll_events() {
         let Some(hwnd) = mead_host::linux_x11::hwnd_for_xid(event.xid) else {
@@ -831,6 +844,10 @@ fn drain_host_events() {
             modifiers,
             ..
         } = event;
+        if linux_dialog_template::active().is_some_and(|active| active != hwnd)
+            && !matches!(kind, HostEventKind::Expose | HostEventKind::Resize { .. }) {
+            continue;
+        }
         match kind {
             HostEventKind::Expose => {
                 if let Some(window) = WINDOWS.lock().unwrap().iter_mut().find(|window| window.hwnd == hwnd) {
@@ -860,11 +877,13 @@ fn drain_host_events() {
             HostEventKind::MouseDown => {
                 if button_or_vk == 1 && (linux_ui::mouse_button(hwnd, x, y, true)
                     || linux_edit::mouse(hwnd, x, y, PointerAction::Press { extend_selection: modifiers & 1 != 0 })
-                    || linux_listbox::pointer(hwnd, x, y, None)) {
+                    || linux_listbox::pointer(hwnd, x, y, None)
+                    || linux_listview::pointer(hwnd, x, y, None)) {
                     continue;
                 }
                 if matches!(button_or_vk, 4 | 5) && (linux_edit::mouse(hwnd, x, y, PointerAction::Scroll { up: button_or_vk == 4 })
-                    || linux_listbox::pointer(hwnd, x, y, Some(button_or_vk == 4))) {
+                    || linux_listbox::pointer(hwnd, x, y, Some(button_or_vk == 4))
+                    || linux_listview::pointer(hwnd, x, y, Some(button_or_vk == 4))) {
                     continue;
                 }
                 let message = match button_or_vk {
@@ -881,7 +900,8 @@ fn drain_host_events() {
             }
             HostEventKind::MouseUp => {
                 if button_or_vk == 1 && (linux_ui::mouse_button(hwnd, x, y, false)
-                    || linux_edit::mouse(hwnd, x, y, PointerAction::Release)) {
+                    || linux_edit::mouse(hwnd, x, y, PointerAction::Release)
+                    || linux_bars::click(hwnd, x, y)) {
                     continue;
                 }
                 if matches!(button_or_vk, 4 | 5) {
@@ -901,6 +921,8 @@ fn drain_host_events() {
             }
         }
     }
+    linux_listview::refresh_visible_text();
+    linux_bars::refresh_labels();
     linux_ui::present_dirty();
 }
 
@@ -954,6 +976,14 @@ fn dispatch_to_wndproc(hwnd: usize, message: u32, wp: usize, lp: isize) -> isize
     }
     #[cfg(target_os = "linux")]
     if let Some(result) = linux_listbox::message(hwnd, message, wp, lp) {
+        return result;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(result) = linux_listview::message(hwnd, message, wp, lp) {
+        return result;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(result) = linux_bars::message(hwnd, message, wp, lp) {
         return result;
     }
     #[cfg(target_os = "linux")]
@@ -1174,7 +1204,7 @@ unsafe fn find_class(id_or_name: *const u16) -> Option<WindowClass> {
         "STATIC" => Some(STATIC_CLASS),
         "LISTBOX" => Some(LISTBOX_CLASS),
         "SCROLLBAR" => Some(0x8084),
-        "COMBOBOX" => Some(0x8085),
+        "COMBOBOX" => Some(COMBOBOX_CLASS),
         "MDICLIENT" => Some(0x8086),
         "MSCTLS_STATUSBAR32" => Some(0x8090),
         "MSCTLS_PROGRESS32" => Some(PROGRESS_CLASS),
@@ -1184,6 +1214,8 @@ unsafe fn find_class(id_or_name: *const u16) -> Option<WindowClass> {
         "SYSTREEVIEW32" => Some(0x8095),
         "SYSTABCONTROL32" => Some(0x8096),
         "TOOLBARWINDOW32" => Some(0x8097),
+        "COMBOBOXEX32" => Some(0x8098),
+        "REBARWINDOW32" => Some(0x8099),
         "TOOLTIPS_CLASS32" => Some(0x8098),
         _ => None,
     };
@@ -1302,6 +1334,15 @@ pub unsafe extern "win64" fn CreateWindowExW(
         ));
     }
 
+    #[cfg(target_os = "linux")]
+    let height_pixels = if class.atom == COMBOBOX_CLASS && style & 3 == 2 {
+        26
+    } else if height <= 0 || class.atom == linux_bars::COMBO {
+        linux_bars::height(class.atom).unwrap_or(height)
+    } else { height };
+    #[cfg(not(target_os = "linux"))]
+    let height_pixels = height;
+
     // WM_CREATE can create controls and look up their parent synchronously.
     #[cfg(not(windows))]
     WINDOWS.lock().unwrap().push(Window {
@@ -1310,7 +1351,7 @@ pub unsafe extern "win64" fn CreateWindowExW(
         parent: (style & WS_CHILD != 0).then_some(parent),
         control_id: if style & WS_CHILD != 0 { menu as i32 } else { 0 },
         style,
-        bounds: [x, y, x.saturating_add(width), y.saturating_add(height)],
+        bounds: [x, y, x.saturating_add(width), y.saturating_add(height_pixels)],
         text: title.encode_utf16().collect(),
         destroying: false,
         #[cfg(target_os = "linux")]
@@ -1318,11 +1359,17 @@ pub unsafe extern "win64" fn CreateWindowExW(
         #[cfg(target_os = "linux")]
         paint: linux_gdi::PaintState::default(),
         #[cfg(target_os = "linux")]
-        edit: (class.atom == linux_edit::EDIT_CLASS).then(linux_edit::Edit::default),
+        edit: (class.atom == linux_edit::EDIT_CLASS || class.atom == COMBOBOX_CLASS && style & 3 == 2).then(linux_edit::Edit::default),
         #[cfg(target_os = "linux")]
         progress: (class.atom == PROGRESS_CLASS).then(linux_progress::Progress::default),
         #[cfg(target_os = "linux")]
         listbox: if class.atom == LISTBOX_CLASS { linux_listbox::ListBox::new(style) } else { None },
+        #[cfg(target_os = "linux")]
+        listview: (class.atom == linux_listview::CLASS).then(linux_listview::ListView::default),
+        #[cfg(target_os = "linux")]
+        bar: linux_bars::height(class.atom).map(|_| linux_bars::Bar::default()),
+        #[cfg(target_os = "linux")]
+        window_longs: [(-20, ex_style as i32 as isize), (-6, instance as isize)].into(),
     });
 
     #[cfg(target_os = "linux")]
@@ -1355,7 +1402,7 @@ pub unsafe extern "win64" fn CreateWindowExW(
     let mut create_struct = CreateStruct {
         create_params: param,
         instance,
-        menu,
+        menu: effective_menu,
         parent,
         height,
         width,
@@ -1382,14 +1429,9 @@ pub unsafe extern "win64" fn CreateWindowExW(
                 create_struct,
             )
         };
+        let mut client = [x, y, x.saturating_add(width), y.saturating_add(height)];
         let _ = unsafe {
-            call_guest_win64(
-                class.window_proc,
-                window,
-                WM_NCCALCSIZE as usize,
-                0,
-                create_struct,
-            )
+            call_guest_win64(class.window_proc, window, WM_NCCALCSIZE as usize, 0, client.as_mut_ptr() as usize)
         };
         let _ = unsafe {
             call_guest_win64(
@@ -1582,10 +1624,28 @@ pub extern "win64" fn MoveWindow(
     }
     #[cfg(target_os = "linux")]
     {
-        let mut windows = WINDOWS.lock().unwrap();
-        if let Some(window) = windows.iter_mut().find(|window| window.hwnd == _window && window.parent.is_some()) {
-            window.bounds = [_x, _y, _x.saturating_add(_width.max(0)), _y.saturating_add(_height.max(0))];
-            linux_ui::invalidate(&mut windows, _window);
+        let resized = {
+            let mut windows = WINDOWS.lock().unwrap();
+            if let Some(window) = windows.iter_mut().find(|window| window.hwnd == _window && window.parent.is_some()) {
+                let height = if window.class == COMBOBOX_CLASS && window.style & 3 == 2 {
+                    26
+                } else if _height == 0 {
+                    linux_bars::height(window.class).unwrap_or(0)
+                } else { _height.max(0) };
+                let width = _width.max(0);
+                let [l, t, r, b] = window.bounds;
+                window.bounds = [_x, _y, _x.saturating_add(width), _y.saturating_add(height)];
+                if let Some(list) = window.listview.as_mut() { list.resized(); }
+                linux_bars::layout_bands(&mut windows, _window);
+                linux_ui::invalidate(&mut windows, _window);
+                (r.saturating_sub(l) != width || b.saturating_sub(t) != height)
+                    .then_some((width, height))
+            } else { None }
+        };
+        if let Some((width, height)) = resized {
+            if wndproc_for(_window).is_some() {
+                dispatch_to_wndproc(_window, 0x0005, 0, pack_mouse_lparam(width, height));
+            }
         }
     }
     #[allow(unreachable_code)]
@@ -1620,6 +1680,17 @@ pub unsafe extern "win64" fn GetWindowRect(_window: usize, rect: *mut u8) -> i32
         let result = unsafe { host_get_window_rect(_window, rect) };
         refresh_guest_tls_after_host_call();
         return result;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let windows = WINDOWS.lock().unwrap();
+        if let Some(window) = windows.iter().find(|window| window.hwnd == _window) {
+            let [l, t, r, b] = linux_ui::window_rect(&windows, window);
+            fill_rect(rect, l, t, r, b);
+            return 1;
+        }
+        fill_rect(rect, 0, 0, 0, 0);
+        return 0;
     }
     #[allow(unreachable_code)]
     fill_rect(rect, 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT);
@@ -1791,13 +1862,28 @@ pub unsafe extern "win64" fn AdjustWindowRectEx(
     1
 }
 
-/// `GetWindowLongPtrW`/`SetWindowLongPtrW` — no per-window state yet.
+/// Read per-window data or a built-in window attribute.
 pub extern "win64" fn GetWindowLongPtrW(_window: usize, _index: i32) -> isize {
     #[cfg(windows)]
     {
         let result = unsafe { host_get_window_long_ptr_w(_window, _index) };
         refresh_guest_tls_after_host_call();
         return result;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if _index == -4 {
+            return wndproc_for(_window).unwrap_or(DefWindowProcW as *const () as usize) as isize;
+        }
+        let windows = WINDOWS.lock().unwrap();
+        return windows.iter().find(|window| window.hwnd == _window).map_or(0, |window| {
+            match _index {
+                -16 => window.style as i32 as isize,
+                -12 => window.control_id as isize,
+                -8 => window.parent.unwrap_or(0) as isize,
+                index => window.window_longs.get(&index).copied().unwrap_or(0),
+            }
+        });
     }
     #[allow(unreachable_code)]
     0
@@ -1811,12 +1897,27 @@ pub extern "win64" fn SetWindowLongPtrW(_window: usize, _index: i32, _value: isi
         return result;
     }
     #[cfg(target_os = "linux")]
-    if _index == -16 { // GWL_STYLE
+    {
         let mut windows = WINDOWS.lock().unwrap();
         if let Some(window) = windows.iter_mut().find(|window| window.hwnd == _window) {
-            let previous = std::mem::replace(&mut window.style, _value as u32);
-            linux_ui::invalidate(&mut windows, _window);
-            return previous as i32 as isize;
+            return match _index {
+                -4 => {
+                    let mut procedures = GUEST_WINDOW_PROCS.lock().unwrap();
+                    if let Some((_, procedure)) = procedures.iter_mut().find(|(hwnd, _)| *hwnd == _window) {
+                        std::mem::replace(procedure, _value as usize) as isize
+                    } else {
+                        procedures.push((_window, _value as usize));
+                        DefWindowProcW as *const () as isize
+                    }
+                }
+                -16 => {
+                    let previous = std::mem::replace(&mut window.style, _value as u32);
+                    linux_ui::invalidate(&mut windows, _window);
+                    previous as i32 as isize
+                }
+                -12 => std::mem::replace(&mut window.control_id, _value as i32) as isize,
+                index => window.window_longs.insert(index, _value).unwrap_or(0),
+            };
         }
     }
     #[allow(unreachable_code)]
@@ -2448,6 +2549,12 @@ pub unsafe extern "win64" fn CreateFontW(
 }
 
 /// `GetDlgItem` — retrieve a handle to a child control in the specified parent window.
+#[cfg(target_os = "linux")]
+pub extern "win64" fn GetParent(window: usize) -> usize {
+    WINDOWS.lock().unwrap().iter().find(|entry| entry.hwnd == window)
+        .and_then(|entry| entry.parent).unwrap_or(0)
+}
+
 pub extern "win64" fn GetDlgItem(_dialog: usize, _item_id: i32) -> usize {
     #[cfg(windows)]
     {
@@ -2601,6 +2708,8 @@ pub extern "win64" fn DefWindowProcW(_window: usize, message: u32, wp: usize, _l
                 0
             }
             WM_CLOSE => {
+                #[cfg(target_os = "linux")]
+                if linux_dialog_template::end(_window, 2) { return 0; }
                 let _ = DestroyWindow(_window);
                 0
             }
@@ -3004,7 +3113,7 @@ pub extern "win64" fn SendMessageW(_window: usize, message: u32, wp: usize, _lp:
     }
 }
 
-/// `CallWindowProcW` — the previous window proc is unknown.
+/// Invoke the previous window procedure after subclassing.
 pub extern "win64" fn CallWindowProcW(
     _prev: usize,
     _window: usize,
@@ -3024,6 +3133,10 @@ pub extern "win64" fn CallWindowProcW(
             ));
         }
         return result;
+    }
+    #[cfg(target_os = "linux")]
+    if _prev != 0 {
+        return unsafe { call_guest_win64(_prev, _window, _message as usize, _wp, _lp as usize) } as isize;
     }
     #[allow(unreachable_code)]
     0
@@ -3995,6 +4108,9 @@ pub unsafe extern "win64" fn LoadMenuW(_instance: usize, menu_name: *const u16) 
     if let Some((ptr, _size)) =
         unsafe { crate::resources::find_resource_by_name_or_id(mead_pe::RT_MENU, menu_name) }
     {
+        #[cfg(target_os = "linux")]
+        let menu = linux_ui::load_menu(unsafe { std::slice::from_raw_parts(ptr, _size as usize) }).unwrap_or(0);
+        #[cfg(not(target_os = "linux"))]
         let menu = unsafe { LoadMenuIndirectW(ptr) };
         rt::log(format_args!(
             "LoadMenuW(0x{:X}) -> 0x{menu:X} (from guest RT_MENU)",
@@ -4242,6 +4358,12 @@ pub unsafe extern "win64" fn DialogBoxParamW(
             "DialogBoxParamW(0x{:X}) -> launching from guest RT_DIALOG",
             template_name as usize
         ));
+        #[cfg(target_os = "linux")]
+        return unsafe {
+            linux_dialog_template::show_modal(std::slice::from_raw_parts(ptr, _size as usize),
+                instance, parent, dialog_proc, init_param)
+        };
+        #[cfg(not(target_os = "linux"))]
         return unsafe { DialogBoxIndirectParamW(instance, ptr, parent, dialog_proc, init_param) };
     }
     rt::set_guest_last_error(1814); // ERROR_RESOURCE_NAME_NOT_FOUND
@@ -4308,7 +4430,7 @@ pub unsafe extern "win64" fn CreateDialogParamW(
         #[cfg(target_os = "linux")]
         return unsafe {
             let data = std::slice::from_raw_parts(ptr, _size);
-            linux_dialog_template::create(data, instance, parent, dialog_proc, init_param)
+            linux_dialog_template::create(data, instance, parent, dialog_proc, init_param, false)
         };
         #[cfg(not(target_os = "linux"))]
         return unsafe {
@@ -4319,6 +4441,21 @@ pub unsafe extern "win64" fn CreateDialogParamW(
     0
 }
 
+#[cfg(target_os = "linux")]
+pub extern "win64" fn GetDialogBaseUnits() -> u32 {
+    8 | (16 << 16)
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn MapDialogRect(dialog: usize, rect: *mut i32) -> i32 {
+    if IsWindow(dialog) == 0 || rect.is_null() { return 0; }
+    for offset in 0..4 {
+        let field = unsafe { rect.add(offset) };
+        unsafe { field.write_unaligned(field.read_unaligned().saturating_mul(2)) };
+    }
+    1
+}
+
 pub extern "win64" fn EndDialog(_dialog: usize, _result: isize) -> i32 {
     #[cfg(windows)]
     {
@@ -4326,7 +4463,9 @@ pub extern "win64" fn EndDialog(_dialog: usize, _result: isize) -> i32 {
         refresh_guest_tls_after_host_call();
         return res;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    return i32::from(linux_dialog_template::end(_dialog, _result));
+    #[cfg(not(any(windows, target_os = "linux")))]
     1
 }
 
@@ -4944,7 +5083,21 @@ pub unsafe extern "win64" fn GetWindowPlacement(_window: usize, _placement: *mut
         refresh_guest_tls_after_host_call();
         return res;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        if _placement.is_null() || unsafe { _placement.cast::<u32>().read_unaligned() } != 44 {
+            return 0;
+        }
+        let windows = WINDOWS.lock().unwrap();
+        let Some(window) = windows.iter().find(|entry| entry.hwnd == _window) else { return 0 };
+        unsafe {
+            _placement.add(4).write_bytes(0, 40);
+            _placement.add(8).cast::<u32>().write_unaligned(1);
+            _placement.add(28).cast::<[i32; 4]>().write_unaligned(linux_ui::window_rect(&windows, window));
+        }
+        return 1;
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     1
 }
 
