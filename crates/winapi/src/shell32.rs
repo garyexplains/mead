@@ -28,6 +28,43 @@ pub unsafe extern "win64" fn ShellExecuteW(
 /// DragAcceptFiles: "no files dropped, ever" — guest keeps running.
 pub extern "win64" fn DragAcceptFiles(_hwnd: usize) {}
 
+pub unsafe extern "win64" fn SHGetFolderPathW(
+    _window: usize,
+    folder: i32,
+    token: usize,
+    kind: u32,
+    output: *mut u16,
+) -> i32 {
+    const E_INVALIDARG: i32 = 0x8007_0057_u32 as i32;
+    if output.is_null() {
+        return E_INVALIDARG;
+    }
+    unsafe { output.write_unaligned(0) };
+    if token != 0 || kind > 1 {
+        return E_INVALIDARG;
+    }
+    let path = match folder & 0xff {
+        0x02 => r"C:\Users\Default\AppData\Roaming\Microsoft\Windows\Start Menu\Programs",
+        0x0b => r"C:\Users\Default\AppData\Roaming\Microsoft\Windows\Start Menu",
+        0x16 => r"C:\ProgramData\Microsoft\Windows\Start Menu",
+        0x17 => r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs",
+        0x23 => r"C:\ProgramData",
+        0x26 => crate::storage::PROGRAM_FILES,
+        0x2a => r"C:\Program Files (x86)",
+        _ => return E_INVALIDARG,
+    };
+    const CSIDL_FLAG_CREATE: i32 = 0x8000;
+    if folder & CSIDL_FLAG_CREATE != 0 {
+        if let Err(error) = crate::storage::writable_host_path(path).and_then(std::fs::create_dir_all) {
+            return (0x8007_0000 | crate::storage::file_error(&error)) as i32;
+        }
+    }
+    for (index, unit) in path.encode_utf16().chain([0]).enumerate() {
+        unsafe { output.add(index).write_unaligned(unit) };
+    }
+    0
+}
+
 pub unsafe extern "win64" fn SHGetKnownFolderPath(
     _rfid: *const u8,
     _flags: u32,

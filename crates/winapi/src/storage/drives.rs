@@ -216,10 +216,7 @@ fn config_mounts(dir: &Path, home: Option<&Path>) -> io::Result<BTreeMap<u8, Mou
 
 pub(crate) fn initialize(image: &Path) -> io::Result<(PathBuf, String)> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let config = std::env::var_os("MEAD_CONFIG_DIR")
-        .map(PathBuf::from)
-        .or_else(|| home.as_ref().map(|home| home.join(".mead")))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HOME is unset"))?;
+    let config = super::config_dir()?;
     let mut drives = Drives {
         mounts: config_mounts(&config, home.as_deref())?,
         active: b'C',

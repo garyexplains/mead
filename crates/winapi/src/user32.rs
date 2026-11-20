@@ -659,6 +659,8 @@ pub extern "win64" fn UnregisterClassW(_class: usize, _instance: usize) -> i32 {
 #[cfg(target_os = "linux")]
 mod linux_edit;
 #[cfg(target_os = "linux")]
+mod linux_dialog_template;
+#[cfg(target_os = "linux")]
 mod linux_gdi;
 
 #[cfg(target_os = "linux")]
@@ -673,6 +675,7 @@ mod linux_progress;
 #[cfg(target_os = "linux")]
 mod linux_ui;
 
+const DIALOG_CLASS: u32 = 0x8002;
 const BUTTON_CLASS: u32 = 0x8080;
 const STATIC_CLASS: u32 = 0x8082;
 const LISTBOX_CLASS: u32 = 0x8083;
@@ -966,6 +969,15 @@ fn dispatch_to_wndproc(hwnd: usize, message: u32, wp: usize, lp: isize) -> isize
         return 0;
     };
     let result = unsafe { call_guest_win64(wnd_proc, hwnd, message as usize, wp, lp as usize) };
+    #[cfg(target_os = "linux")]
+    if result == 0
+        && matches!(message, WM_PAINT | WM_CLOSE | 0x0014)
+        && WINDOWS.lock().unwrap().iter().any(|window| {
+            window.hwnd == hwnd && window.class == DIALOG_CLASS
+        })
+    {
+        return DefWindowProcW(hwnd, message, wp, lp);
+    }
     if message == WM_NCDESTROY {
         GUEST_WINDOW_PROCS
             .lock()
@@ -1156,6 +1168,7 @@ unsafe fn find_class(id_or_name: *const u16) -> Option<WindowClass> {
     // and `COMCTL32` common control classes (`msctls_statusbar32`, `msctls_progress32`, etc.)
     // are pre-registered by USER32/COMCTL32 and use native control WndProcs (`window_proc = 0`).
     let builtin_atom = match name.to_ascii_uppercase().as_str() {
+        "#32770" => Some(DIALOG_CLASS),
         "BUTTON" => Some(BUTTON_CLASS),
         "EDIT" => Some(0x8081),
         "STATIC" => Some(STATIC_CLASS),
@@ -4292,6 +4305,12 @@ pub unsafe extern "win64" fn CreateDialogParamW(
             "CreateDialogParamW(0x{:X}) -> creating from guest RT_DIALOG",
             template_name as usize
         ));
+        #[cfg(target_os = "linux")]
+        return unsafe {
+            let data = std::slice::from_raw_parts(ptr, _size);
+            linux_dialog_template::create(data, instance, parent, dialog_proc, init_param)
+        };
+        #[cfg(not(target_os = "linux"))]
         return unsafe {
             CreateDialogIndirectParamW(instance, ptr, parent, dialog_proc, init_param)
         };
@@ -4787,6 +4806,44 @@ pub extern "win64" fn LineTo(_hdc: usize, _x: i32, _y: i32) -> i32 {
 }
 
 // --- Notepad USER32 / GDI32 / COMCTL32 surface ------------------------------
+
+pub unsafe extern "win64" fn CharPrevExA(
+    code_page: u16,
+    start: *const u8,
+    current: *const u8,
+    _flags: u32,
+) -> *const u8 {
+    if start.is_null() || current <= start {
+        return start;
+    }
+    let code_page = match code_page {
+        0 => crate::kernel32::GetACP(),
+        1 => crate::kernel32::GetOEMCP(),
+        page => u32::from(page),
+    };
+    let mut previous = unsafe { current.sub(1) };
+    if code_page == 65001 {
+        while previous > start && unsafe { previous.read() } & 0xc0 == 0x80 {
+            previous = unsafe { previous.sub(1) };
+        }
+    } else if matches!(code_page, 932 | 936 | 949 | 950 | 1361) {
+        let mut cursor = start;
+        while cursor < current {
+            previous = cursor;
+            let byte = unsafe { cursor.read() };
+            let lead = match code_page {
+                932 => matches!(byte, 0x81..=0x9f | 0xe0..=0xfc),
+                1361 => matches!(byte, 0x84..=0xd3 | 0xd8..=0xde | 0xe0..=0xf9),
+                _ => matches!(byte, 0x81..=0xfe),
+            };
+            cursor = unsafe { cursor.add(1) };
+            if lead && cursor < current && unsafe { cursor.read() } != 0 {
+                cursor = unsafe { cursor.add(1) };
+            }
+        }
+    }
+    previous
+}
 
 pub unsafe extern "win64" fn CharNextW(lpsz: *const u16) -> *mut u16 {
     if lpsz.is_null() {

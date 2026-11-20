@@ -1,14 +1,5 @@
 //! Kernel wait objects: events, mutexes, waitable timers.
 //!
-//! Phase-1 semantics, documented honestly:
-//! - The guest is single-threaded, so a mutex is always owned by it and an
-//!   event's signaled state is only changed through `SetEvent`/`ResetEvent`.
-//! - Timer due times drive real host sleeps inside the wait, which gives
-//!   egui-style animation loops their pacing without a second thread.
-//! - Unsignaled waits sleep the *remaining* timeout (capped) and return
-//!   `WAIT_TIMEOUT`; nothing deadlocks the guest forever because nothing but
-//!   a timer can wake it.
-//!
 //! Windows cfg branches return directly through native host APIs, while the
 //! synthetic object paths compile only for non-Windows hosts.
 #![allow(clippy::needless_return)]
@@ -31,8 +22,7 @@ pub const WAIT_INFINITE: u32 = 0xFFFF_FFFF;
 #[cfg(not(windows))]
 const OBJECT_HANDLE_BASE: usize = 0x3_0000;
 
-/// Cap on how long an unsignaled wait sleeps before returning `WAIT_TIMEOUT`,
-/// so a single-threaded guest can never hang the host process forever.
+/// Poll interval for message and address waits without a native wake source.
 #[cfg(not(windows))]
 const MAX_UNSIGNALED_SLEEP: Duration = Duration::from_millis(15);
 
@@ -62,6 +52,23 @@ unsafe extern "system" {
         initial_state: i32,
         name: *const u8,
     ) -> *mut std::ffi::c_void;
+    #[link_name = "CreateSemaphoreExW"]
+    fn host_create_semaphore(
+        security: *const u8,
+        initial_count: i32,
+        maximum_count: i32,
+        name: *const u16,
+        flags: u32,
+        access: u32,
+    ) -> *mut std::ffi::c_void;
+    #[link_name = "OpenSemaphoreW"]
+    fn host_open_semaphore(
+        access: u32, inherit: i32, name: *const u16,
+    ) -> *mut std::ffi::c_void;
+    #[link_name = "ReleaseSemaphore"]
+    fn host_release_semaphore(
+        handle: *mut std::ffi::c_void, count: i32, previous: *mut i32,
+    ) -> i32;
     #[link_name = "CreateMutexW"]
     fn host_create_mutex_w(
         security: *const u8,
@@ -172,6 +179,7 @@ pub fn close_sync_handle(handle: usize) -> Option<i32> {
     }
     #[cfg(not(windows))]
     if OBJECTS.lock().unwrap().remove(&handle).is_some() {
+        OBJECT_CHANGED.notify_all();
         return Some(1);
     }
     let _ = handle;
@@ -298,6 +306,7 @@ pub unsafe extern "win64" fn WakeByAddressAll(address: *mut u8) {
 enum KernelObject {
     /// An event with a signaled flag and manual/auto reset mode.
     Event { manual_reset: bool, signaled: bool },
+    Semaphore { count: i32, maximum: i32 },
     /// A mutex; phase 1 treats the guest thread as the only owner.
     Mutex {
         #[allow(dead_code)] // owned is bookkeeping for the thread milestone
@@ -317,6 +326,9 @@ enum KernelObject {
 static OBJECTS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<usize, KernelObject>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(not(windows))]
+static OBJECT_CHANGED: std::sync::Condvar = std::sync::Condvar::new();
 
 #[cfg(not(windows))]
 fn next_handle() -> usize {
@@ -408,7 +420,11 @@ pub extern "win64" fn SetEvent(handle: usize) -> i32 {
         }
         _ => 0,
     }) {
-        Some(result) => result,
+        Some(1) => {
+            OBJECT_CHANGED.notify_all();
+            1
+        }
+        Some(_) => 0,
         None => {
             rt::set_guest_last_error(6); // ERROR_INVALID_HANDLE
             0
@@ -627,9 +643,10 @@ pub unsafe extern "win64" fn SetWaitableTimer(
         });
         match updated {
             Some(1) => {
+                OBJECT_CHANGED.notify_all();
                 rt::log(format_args!(
                 "SetWaitableTimer(handle 0x{handle:X}) due in {delay_ms:?} ms, period={period_ms}",
-                delay_ms = (due - Instant::now()).as_millis()
+                delay_ms = due.saturating_duration_since(Instant::now()).as_millis()
             ));
                 1
             }
@@ -669,6 +686,7 @@ pub extern "win64" fn CancelWaitableTimer(handle: usize) -> i32 {
 fn signaled(object: &KernelObject) -> bool {
     match object {
         KernelObject::Event { signaled, .. } => *signaled,
+        KernelObject::Semaphore { count, .. } => *count > 0,
         // Phase 1: the guest thread always owns mutexes, so waiting succeeds.
         KernelObject::Mutex { .. } => true,
         KernelObject::Timer { due, .. } => match due {
@@ -682,18 +700,8 @@ fn signaled(object: &KernelObject) -> bool {
 #[cfg(not(windows))]
 fn timer_remaining(object: &KernelObject) -> Option<Duration> {
     match object {
-        KernelObject::Timer { due, period_ms } => {
-            let due = (*due)?;
-            let remaining = due.saturating_duration_since(Instant::now());
-            if *period_ms == 0 {
-                Some(remaining)
-            } else {
-                // Repeating timers fire from `due` onward every period.
-                let period = Duration::from_millis(u64::from((*period_ms).max(1)));
-                Some(Duration::from_millis(
-                    remaining.as_millis() as u64 % period.as_millis() as u64,
-                ))
-            }
+        KernelObject::Timer { due, .. } => {
+            Some((*due)?.saturating_duration_since(Instant::now()))
         }
         _ => None,
     }
@@ -714,60 +722,61 @@ fn consume_signal(object: &mut KernelObject) -> bool {
             }
             was_signaled
         }
+        KernelObject::Semaphore { count, .. } if *count > 0 => {
+            *count -= 1;
+            true
+        }
         _ => signaled(object),
     }
 }
 
-/// Wait on one object: sleep only as long as the object requires.
-///
-/// Returns `WAIT_OBJECT_0` when signaled, `WAIT_TIMEOUT` after sleeping, or
-/// `WAIT_FAILED` for an unknown handle. An armed timer's own due time bounds
-/// the sleep (it *will* fire), so the safety cap only applies to objects that
-/// cannot self-wake — events and mutexes, where a single-threaded guest would
-/// otherwise hang forever.
 #[cfg(not(windows))]
-pub fn wait_single(handle: usize, timeout_ms: u32) -> u32 {
-    let probe = with_object(handle, |object| {
-        let is_signaled = consume_signal(object);
-        (is_signaled, timer_remaining(object))
-    });
-    let (is_signaled, timer_wake) = match probe {
-        Some(pair) => pair,
-        None => {
+fn wait_objects(handles: &[usize], wait_all: bool, timeout_ms: u32) -> u32 {
+    let start = Instant::now();
+    let timeout = (timeout_ms != WAIT_INFINITE)
+        .then(|| Duration::from_millis(u64::from(timeout_ms)));
+    let mut objects = OBJECTS.lock().unwrap();
+    loop {
+        if handles.iter().any(|handle| !objects.contains_key(handle)) {
             rt::set_guest_last_error(6); // ERROR_INVALID_HANDLE
             return WAIT_FAILED;
         }
-    };
-    if is_signaled {
-        return WAIT_OBJECT_0;
+        if wait_all {
+            if handles.iter().all(|handle| signaled(&objects[handle])) {
+                for handle in handles {
+                    consume_signal(objects.get_mut(handle).unwrap());
+                }
+                return WAIT_OBJECT_0;
+            }
+        } else if let Some(index) = handles.iter().position(|handle| {
+            consume_signal(objects.get_mut(handle).unwrap())
+        }) {
+            return WAIT_OBJECT_0 + index as u32;
+        }
+
+        let remaining = timeout.map(|timeout| timeout.saturating_sub(start.elapsed()));
+        if remaining == Some(Duration::ZERO) {
+            return WAIT_TIMEOUT;
+        }
+        let timer = handles.iter().filter_map(|handle| {
+            let object = &objects[handle];
+            if signaled(object) {
+                None
+            } else {
+                timer_remaining(object)
+            }
+        }).min();
+        let delay = remaining.into_iter().chain(timer).min();
+        objects = match delay {
+            Some(delay) => OBJECT_CHANGED.wait_timeout(objects, delay).unwrap().0,
+            None => OBJECT_CHANGED.wait(objects).unwrap(),
+        };
     }
-    let timeout = if timeout_ms == WAIT_INFINITE {
-        None
-    } else {
-        Some(Duration::from_millis(u64::from(timeout_ms)))
-    };
-    let sleep_for = match (timer_wake, timeout) {
-        // The timer fires on its own; respect the caller's timeout if finite.
-        (Some(remaining), Some(timeout)) => remaining.min(timeout),
-        (Some(remaining), None) => remaining,
-        // No self-wake: sleep the capped slice so the loop stays responsive.
-        (None, Some(timeout)) => timeout.min(MAX_UNSIGNALED_SLEEP),
-        (None, None) => MAX_UNSIGNALED_SLEEP,
-    };
-    if sleep_for > Duration::ZERO {
-        std::thread::sleep(sleep_for);
-    }
-    // The object may have been signaled or fired while sleeping; consume it.
-    let still = with_object(handle, |object| {
-        let fired = consume_signal(object);
-        (fired, timer_remaining(object))
-    })
-    .unwrap_or((false, None));
-    if still.0 {
-        WAIT_OBJECT_0
-    } else {
-        WAIT_TIMEOUT
-    }
+}
+
+#[cfg(not(windows))]
+pub fn wait_single(handle: usize, timeout_ms: u32) -> u32 {
+    wait_objects(&[handle], false, timeout_ms)
 }
 
 /// `WaitForSingleObject` — wait on one handle.
@@ -804,11 +813,7 @@ pub extern "win64" fn WaitForSingleObjectEx(
     }
 }
 
-/// `WaitForMultipleObjects` — the first signaled handle wins (phase 1).
-///
-/// `wait_all` is accepted but only "any" behavior is implemented: correct for
-/// the common single-object-with-timer pattern, a documented simplification
-/// otherwise.
+/// Wait for any one or all of the supplied handles.
 pub unsafe extern "win64" fn WaitForMultipleObjects(
     count: u32,
     handles: *const usize,
@@ -828,32 +833,12 @@ pub unsafe extern "win64" fn WaitForMultipleObjects(
     }
     #[cfg(not(windows))]
     {
-        if count == 0 || handles.is_null() {
+        if count == 0 || count > 64 || handles.is_null() {
             rt::set_guest_last_error(87);
             return WAIT_FAILED;
         }
-        let _ = wait_all;
         let list = unsafe { std::slice::from_raw_parts(handles, count as usize) };
-        for (index, &handle) in list.iter().enumerate() {
-            if wait_single(handle, 0) == WAIT_OBJECT_0 {
-                return WAIT_OBJECT_0 + index as u32;
-            }
-        }
-        // Nothing signaled: sleep the capped remainder like a single wait.
-        let limit = if timeout_ms == WAIT_INFINITE {
-            MAX_UNSIGNALED_SLEEP
-        } else {
-            Duration::from_millis(u64::from(timeout_ms)).min(MAX_UNSIGNALED_SLEEP)
-        };
-        if limit > Duration::ZERO {
-            std::thread::sleep(limit);
-        }
-        for (index, &handle) in list.iter().enumerate() {
-            if wait_single(handle, 0) == WAIT_OBJECT_0 {
-                return WAIT_OBJECT_0 + index as u32;
-            }
-        }
-        WAIT_TIMEOUT
+        wait_objects(list, wait_all != 0, timeout_ms)
     }
 }
 
@@ -883,15 +868,8 @@ pub unsafe extern "win64" fn MsgWaitForMultipleObjectsEx(
     }
     #[cfg(not(windows))]
     {
-        if count != 0 && !handles.is_null() {
-            let list = unsafe { std::slice::from_raw_parts(handles, count as usize) };
-            for (index, &handle) in list.iter().enumerate() {
-                let result = wait_single(handle, timeout_ms);
-                if result == WAIT_OBJECT_0 {
-                    return WAIT_OBJECT_0 + index as u32;
-                }
-            }
-            return WAIT_TIMEOUT;
+        if count != 0 {
+            return unsafe { WaitForMultipleObjects(count, handles, (_flags & 1) as i32, timeout_ms) };
         }
         // No handles: bounded sleep so a ControlFlow::Wait loop stays responsive.
         if timeout_ms != 0 {
@@ -981,35 +959,111 @@ pub unsafe extern "win64" fn CreateSemaphoreW(
     maximum_count: i32,
     name: *const u16,
 ) -> usize {
-    CreateSemaphoreExW(security, initial_count, maximum_count, name, 0, 0)
+    CreateSemaphoreExW(security, initial_count, maximum_count, name, 0, 0x001f_0003)
 }
 
 pub unsafe extern "win64" fn CreateSemaphoreExW(
-    security: *const u8,
+    _security: *const u8,
     initial_count: i32,
-    _maximum_count: i32,
-    name: *const u16,
+    maximum_count: i32,
+    _name: *const u16,
     _flags: u32,
     _desired_access: u32,
 ) -> usize {
-    CreateEventW(security, 1, (initial_count > 0) as i32, name)
+    #[cfg(windows)]
+    return track_native_handle(unsafe {
+        host_create_semaphore(_security, initial_count, maximum_count, _name, _flags, _desired_access)
+    });
+    #[cfg(not(windows))]
+    {
+        if initial_count < 0 || maximum_count <= 0 || initial_count > maximum_count {
+            rt::set_guest_last_error(87);
+            return 0;
+        }
+        let handle = next_handle();
+        OBJECTS.lock().unwrap().insert(handle, KernelObject::Semaphore {
+            count: initial_count,
+            maximum: maximum_count,
+        });
+        rt::set_guest_last_error(0);
+        handle
+    }
 }
 
 pub unsafe extern "win64" fn OpenSemaphoreW(
     _desired_access: u32,
     _inherit_handle: i32,
-    name: *const u16,
+    _name: *const u16,
 ) -> usize {
-    CreateEventW(std::ptr::null(), 1, 1, name)
+    #[cfg(windows)]
+    return track_native_handle(unsafe {
+        host_open_semaphore(_desired_access, _inherit_handle, _name)
+    });
+    #[cfg(not(windows))]
+    {
+        rt::set_guest_last_error(2);
+        0
+    }
 }
 
 pub unsafe extern "win64" fn ReleaseSemaphore(
     handle: usize,
-    _release_count: i32,
+    release_count: i32,
     previous_count: *mut i32,
 ) -> i32 {
-    if !previous_count.is_null() {
-        previous_count.write(0);
+    #[cfg(windows)]
+    return unsafe { host_release_semaphore(handle as *mut _, release_count, previous_count) };
+    #[cfg(not(windows))]
+    {
+        if release_count <= 0 {
+            rt::set_guest_last_error(87);
+            return 0;
+        }
+        match with_object(handle, |object| {
+            let KernelObject::Semaphore { count, maximum } = object else {
+                return Err(6);
+            };
+            if release_count > *maximum - *count {
+                return Err(298); // ERROR_TOO_MANY_POSTS
+            }
+            let previous = *count;
+            *count += release_count;
+            Ok(previous)
+        }).unwrap_or(Err(6)) {
+            Ok(previous) => {
+                if !previous_count.is_null() {
+                    unsafe { previous_count.write(previous) };
+                }
+                OBJECT_CHANGED.notify_all();
+                1
+            }
+            Err(error) => {
+                rt::set_guest_last_error(error);
+                0
+            }
+        }
     }
-    SetEvent(handle)
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semaphore_wait_consumes_one_count_and_wakes_after_release() {
+        let handle = unsafe { CreateSemaphoreW(std::ptr::null(), 1, 2, std::ptr::null()) };
+        assert_eq!(wait_single(handle, 0), WAIT_OBJECT_0);
+        assert_eq!(wait_single(handle, 0), WAIT_TIMEOUT);
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            let mut previous = -1;
+            assert_eq!(unsafe { ReleaseSemaphore(handle, 2, &mut previous) }, 1);
+            assert_eq!(previous, 0);
+        });
+        assert_eq!(wait_single(handle, 1_000), WAIT_OBJECT_0);
+        worker.join().unwrap();
+        assert_eq!(wait_single(handle, 0), WAIT_OBJECT_0);
+        assert_eq!(wait_single(handle, 0), WAIT_TIMEOUT);
+        assert_eq!(close_sync_handle(handle), Some(1));
+    }
 }

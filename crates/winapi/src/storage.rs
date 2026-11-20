@@ -14,6 +14,22 @@ use mead_rt as rt;
 pub(crate) mod drives;
 
 #[cfg(target_os = "linux")]
+pub(crate) fn config_dir() -> std::io::Result<std::path::PathBuf> {
+    use std::path::PathBuf;
+
+    static CONFIG: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    if let Some(path) = CONFIG.get() {
+        return Ok(path.clone());
+    }
+    let path = std::env::var_os("MEAD_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".mead")))
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "HOME is unset"))?;
+    let path = std::path::absolute(path)?;
+    Ok(CONFIG.get_or_init(|| path).clone())
+}
+
+#[cfg(target_os = "linux")]
 pub fn initialize_drives(image: &std::path::Path) -> std::io::Result<(std::path::PathBuf, String)> {
     drives::initialize(image)
 }
@@ -87,6 +103,8 @@ pub unsafe extern "win64" fn GetFinalPathNameByHandleW(
     unsafe { std::ptr::copy_nonoverlapping(units.as_ptr(), buffer, units.len()) };
     units.len() as u32 - 1
 }
+
+pub(crate) const PROGRAM_FILES: &str = r"C:\Program Files";
 
 /// Handle namespace for real files. Console pseudo-handles live below this.
 const FILE_HANDLE_BASE: usize = 0x4000;
@@ -218,7 +236,17 @@ pub unsafe extern "win64" fn CreateFileW(
 
     let writing = wants_write || matches!(creation_disposition, CREATE_NEW | CREATE_ALWAYS | OPEN_ALWAYS | TRUNCATE_EXISTING);
     let host = translated_path(&path, writing);
-    match host.and_then(|host| options.open(host)) {
+    match host.and_then(|host| {
+        #[cfg(target_os = "linux")]
+        if creation_disposition == OPEN_EXISTING
+            && _flags_and_attributes & 0x0200_0000 != 0 // FILE_FLAG_BACKUP_SEMANTICS
+            && host.is_dir()
+        {
+            // Linux opens directory descriptors read-only. They still support futimens.
+            return File::open(host);
+        }
+        options.open(host)
+    }) {
         Ok(file) => {
             let handle = push_file(HostFile::Disk {
                 file,
@@ -535,14 +563,52 @@ pub unsafe extern "win64" fn SetFileInformationByHandle(
     1
 }
 
-/// `SetFileTime` — timestamps are not persisted in phase 1.
+/// Set access and modification times on an open disk file.
 pub unsafe extern "win64" fn SetFileTime(
     _handle: usize,
     _creation: *const u8,
     _access: *const u8,
     _write: *const u8,
 ) -> i32 {
+    #[cfg(target_os = "linux")]
+    {
+        let mut times = std::fs::FileTimes::new();
+        for (pointer, modified) in [(_access, false), (_write, true)] {
+            if pointer.is_null() {
+                continue;
+            }
+            let ticks = unsafe { pointer.cast::<u64>().read_unaligned() };
+            if ticks == 0 || ticks == u64::MAX {
+                continue;
+            }
+            let Some(time) = crate::kernel32::file_time::system_time(ticks) else {
+                rt::set_guest_last_error(87);
+                return 0;
+            };
+            times = if modified { times.set_modified(time) } else { times.set_accessed(time) };
+        }
+        return disk_file_result(_handle, |file| file.set_times(times));
+    }
+    #[cfg(not(target_os = "linux"))]
     1
+}
+
+#[cfg(target_os = "linux")]
+fn disk_file_result(handle: usize, operation: impl FnOnce(&mut File) -> std::io::Result<()>) -> i32 {
+    match with_file(handle, |host| match host {
+        HostFile::Disk { file, .. } => Some(operation(file)),
+        _ => None,
+    }).flatten() {
+        Some(Ok(())) => 1,
+        Some(Err(error)) => {
+            rt::set_guest_last_error(file_error(&error));
+            0
+        }
+        None => {
+            rt::set_guest_last_error(6);
+            0
+        }
+    }
 }
 
 /// `DeleteFileW` — delete a host path.
@@ -812,6 +878,15 @@ pub unsafe extern "win64" fn SetFilePointerEx(
 }
 
 pub extern "win64" fn SetEndOfFile(_handle: usize) -> i32 {
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::Seek;
+        return disk_file_result(_handle, |file| {
+            let position = file.stream_position()?;
+            file.set_len(position)
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
     1
 }
 

@@ -1239,6 +1239,15 @@ pub unsafe extern "win64" fn lstrcpyW(out: *mut u16, input: *const u16) -> *mut 
     out
 }
 
+pub unsafe extern "win64" fn lstrcatW(out: *mut u16, input: *const u16) -> *mut u16 {
+    if out.is_null() || input.is_null() {
+        return std::ptr::null_mut();
+    }
+    let len = unsafe { lstrlenW(out) };
+    unsafe { lstrcpyW(out.add(len as usize), input) };
+    out
+}
+
 /// `QueryPerformanceFrequency` — the monotonic tick rate.
 pub unsafe extern "win64" fn QueryPerformanceFrequency(frequency: *mut i64) -> i32 {
     if frequency.is_null() {
@@ -3084,17 +3093,25 @@ pub unsafe extern "win64" fn SystemTimeToFileTime(_st: *const u16, ft: *mut u32)
     1
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) mod file_time;
+
+#[cfg(not(target_os = "linux"))]
 pub unsafe extern "win64" fn FileTimeToSystemTime(_ft: *const u32, st: *mut u16) -> i32 {
     GetLocalTime(st);
     1
 }
 
+#[cfg(not(target_os = "linux"))]
 pub unsafe extern "win64" fn FileTimeToLocalFileTime(in_ft: *const u64, out_ft: *mut u64) -> i32 {
     if !in_ft.is_null() && !out_ft.is_null() {
         out_ft.write(in_ft.read_unaligned());
     }
     1
 }
+
+#[cfg(target_os = "linux")]
+pub use file_time::{FileTimeToLocalFileTime, FileTimeToSystemTime};
 
 pub unsafe extern "win64" fn CompareFileTime(ft1: *const u64, ft2: *const u64) -> i32 {
     if ft1.is_null() || ft2.is_null() {
@@ -3346,9 +3363,54 @@ pub unsafe extern "win64" fn InitializeCriticalSectionEx(
     1
 }
 
-pub extern "win64" fn EnterCriticalSection(_cs: *mut u8) {}
+#[cfg(target_os = "linux")]
+type CriticalSectionOwners = std::collections::HashMap<usize, (std::thread::ThreadId, usize)>;
 
-pub extern "win64" fn LeaveCriticalSection(_cs: *mut u8) {}
+#[cfg(target_os = "linux")]
+static CRITICAL_SECTIONS: std::sync::LazyLock<(
+    std::sync::Mutex<CriticalSectionOwners>,
+    std::sync::Condvar,
+)> = std::sync::LazyLock::new(Default::default);
+
+pub extern "win64" fn EnterCriticalSection(_cs: *mut u8) {
+    #[cfg(target_os = "linux")]
+    {
+        let (owners, changed) = &*CRITICAL_SECTIONS;
+        let key = _cs as usize;
+        let thread = std::thread::current().id();
+        let mut owners = owners.lock().unwrap();
+        loop {
+            if let Some((owner, depth)) = owners.get_mut(&key) {
+                if *owner == thread {
+                    *depth += 1;
+                    return;
+                }
+            } else {
+                owners.insert(key, (thread, 1));
+                return;
+            }
+            owners = changed.wait(owners).unwrap();
+        }
+    }
+}
+
+pub extern "win64" fn LeaveCriticalSection(_cs: *mut u8) {
+    #[cfg(target_os = "linux")]
+    {
+        let (owners, changed) = &*CRITICAL_SECTIONS;
+        let key = _cs as usize;
+        let mut owners = owners.lock().unwrap();
+        if let Some((owner, depth)) = owners.get_mut(&key) {
+            if *owner == std::thread::current().id() {
+                *depth -= 1;
+                if *depth == 0 {
+                    owners.remove(&key);
+                    changed.notify_all();
+                }
+            }
+        }
+    }
+}
 
 pub extern "win64" fn DeleteCriticalSection(_cs: *mut u8) {}
 
@@ -3445,6 +3507,9 @@ pub extern "win64" fn GetCommandLineA() -> *const u8 {
 pub extern "win64" fn GetACP() -> u32 {
     65001 // CP_UTF8
 }
+
+/// Guest ANSI and OEM file paths both use UTF-8.
+pub extern "win64" fn SetFileApisToOEM() {}
 
 pub extern "win64" fn GetOEMCP() -> u32 {
     65001 // CP_UTF8

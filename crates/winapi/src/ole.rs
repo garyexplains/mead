@@ -3,8 +3,13 @@
 //! handling treats that as "feature unavailable".
 
 use mead_rt as rt;
+pub(crate) mod automation;
 
 static COM_STATE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub extern "win64" fn CoInitialize(reserved: *mut u8) -> i32 {
+    CoInitializeEx(reserved, 2) // COINIT_APARTMENTTHREADED
+}
 
 pub extern "win64" fn CoInitializeEx(_reserved: *mut u8, co_init: u32) -> i32 {
     use std::sync::atomic::Ordering;

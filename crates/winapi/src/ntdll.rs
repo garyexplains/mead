@@ -366,6 +366,21 @@ pub unsafe extern "win64" fn NtSetInformationFile(
     _length: u32,
     _file_info_class: u32,
 ) -> NtStatus {
+    #[cfg(target_os = "linux")]
+    if _file_info_class == 4 { // FileBasicInformation
+        let status = if _file_info.is_null() || _length < 40 {
+            STATUS_INVALID_PARAMETER
+        } else {
+            let result = unsafe {
+                crate::storage::SetFileTime(
+                    _file, _file_info, _file_info.add(8), _file_info.add(16),
+                )
+            };
+            if result != 0 { STATUS_SUCCESS } else { STATUS_UNSUCCESSFUL }
+        };
+        write_io_status(io_status, status, 0);
+        return status;
+    }
     write_io_status(io_status, STATUS_SUCCESS, 0);
     STATUS_SUCCESS
 }

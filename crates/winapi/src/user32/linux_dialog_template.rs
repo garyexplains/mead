@@ -1,0 +1,237 @@
+//! Create modeless dialogs from bounded RT_DIALOG resources.
+
+use super::{dispatch_to_wndproc, CreateWindowExW, DestroyWindow, GUEST_WINDOW_PROCS, WS_CHILD};
+
+struct Reader<'a>(&'a [u8], usize);
+
+impl Reader<'_> {
+    fn take<const N: usize>(&mut self) -> Option<[u8; N]> {
+        let end = self.1.checked_add(N)?;
+        let value = self.0.get(self.1..end)?.try_into().ok()?;
+        self.1 = end;
+        Some(value)
+    }
+
+    fn word(&mut self) -> Option<u16> {
+        Some(u16::from_le_bytes(self.take()?))
+    }
+
+    fn dword(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take()?))
+    }
+
+    fn value(&mut self) -> Option<Value> {
+        let first = self.word()?;
+        if first == 0xffff {
+            return Some(Value::Ordinal(self.word()?));
+        }
+        let mut text = Vec::new();
+        let mut unit = first;
+        while unit != 0 {
+            text.push(unit);
+            unit = self.word()?;
+        }
+        text.push(0);
+        Some(Value::Text(text))
+    }
+
+    fn bounds(&mut self) -> Option<[i32; 4]> {
+        let mut bounds = [0; 4];
+        for value in &mut bounds {
+            *value = i32::from(self.word()? as i16) * 2;
+        }
+        Some(bounds)
+    }
+}
+
+enum Value {
+    Text(Vec<u16>),
+    Ordinal(u16),
+}
+
+impl Value {
+    fn text(self) -> Option<Vec<u16>> {
+        match self {
+            Value::Text(text) => Some(text),
+            Value::Ordinal(_) => None,
+        }
+    }
+
+    fn class(self) -> Option<Vec<u16>> {
+        match self {
+            Value::Ordinal(ordinal) => {
+                let class = match ordinal {
+                    0x80 => "BUTTON",
+                    0x81 => "EDIT",
+                    0x82 => "STATIC",
+                    0x83 => "LISTBOX",
+                    0x84 => "SCROLLBAR",
+                    0x85 => "COMBOBOX",
+                    _ => return None,
+                };
+                Some(class.encode_utf16().chain([0]).collect())
+            }
+            Value::Text(text) => Some(text),
+        }
+    }
+}
+
+struct Control {
+    style: u32,
+    ex_style: u32,
+    bounds: [i32; 4],
+    id: usize,
+    class: Vec<u16>,
+    title: Vec<u16>,
+}
+
+struct Dialog {
+    style: u32,
+    ex_style: u32,
+    bounds: [i32; 4],
+    class: Vec<u16>,
+    title: Vec<u16>,
+    controls: Vec<Control>,
+}
+
+fn parse(template: &[u8]) -> Option<Dialog> {
+    let mut reader = Reader(template, 0);
+    let extended = template.starts_with(&[1, 0, 0xff, 0xff]);
+    let (style, ex_style) = if extended {
+        reader.1 = 8; // version, signature and help ID
+        let ex_style = reader.dword()?;
+        (reader.dword()?, ex_style)
+    } else {
+        (reader.dword()?, reader.dword()?)
+    };
+    let count = reader.word()?;
+    let bounds = reader.bounds()?;
+    reader.value()?; // menu
+    let class = reader.value()?.class()?;
+    let class = if class == [0] {
+        "#32770".encode_utf16().chain([0]).collect()
+    } else {
+        class
+    };
+    let title = reader.value()?.text()?;
+    if style & 0x40 != 0 {
+        // DS_SETFONT
+        reader.word()?; // point size
+        if extended {
+            reader.dword()?; // weight, italic and charset
+        }
+        reader.value()?; // font face
+    }
+    let mut controls = Vec::new();
+    for _ in 0..count {
+        reader.1 = (reader.1 + 3) & !3;
+        let (style, ex_style) = if extended {
+            reader.dword()?; // help ID
+            let ex_style = reader.dword()?;
+            (reader.dword()?, ex_style)
+        } else {
+            (reader.dword()?, reader.dword()?)
+        };
+        let bounds = reader.bounds()?;
+        let id = if extended {
+            reader.dword()? as usize
+        } else {
+            reader.word()? as usize
+        };
+        let class = reader.value()?.class()?;
+        let title = reader.value()?.text().unwrap_or_else(|| vec![0]);
+        let extra = usize::from(reader.word()?);
+        let skip = if extended {
+            extra
+        } else {
+            extra.saturating_sub(2)
+        };
+        reader.1 = reader.1.checked_add(skip)?;
+        if reader.1 > template.len() {
+            return None;
+        }
+        controls.push(Control {
+            style,
+            ex_style,
+            bounds,
+            id,
+            class,
+            title,
+        });
+    }
+    Some(Dialog {
+        style,
+        ex_style,
+        bounds,
+        class,
+        title,
+        controls,
+    })
+}
+
+pub(super) unsafe fn create(
+    template: &[u8],
+    instance: usize,
+    parent: usize,
+    procedure: usize,
+    parameter: isize,
+) -> usize {
+    let Some(dialog) = parse(template) else {
+        return 0;
+    };
+    let [x, y, width, height] = dialog.bounds;
+    let hwnd = unsafe {
+        CreateWindowExW(
+            dialog.ex_style,
+            dialog.class.as_ptr(),
+            dialog.title.as_ptr(),
+            dialog.style,
+            x,
+            y,
+            width,
+            height,
+            parent,
+            0,
+            instance,
+            0,
+        )
+    };
+    if hwnd == 0 {
+        return 0;
+    }
+    let mut first_tab = 0;
+    for control in dialog.controls {
+        let [x, y, width, height] = control.bounds;
+        let child = unsafe {
+            CreateWindowExW(
+                control.ex_style,
+                control.class.as_ptr(),
+                control.title.as_ptr(),
+                control.style | WS_CHILD,
+                x,
+                y,
+                width,
+                height,
+                hwnd,
+                control.id,
+                instance,
+                0,
+            )
+        };
+        if child == 0 {
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        if first_tab == 0 && control.style & 0x10000 != 0 {
+            first_tab = child;
+        }
+    }
+    if procedure != 0 {
+        GUEST_WINDOW_PROCS.lock().unwrap().push((hwnd, procedure));
+        let focus = dispatch_to_wndproc(hwnd, 0x0110, first_tab, parameter); // WM_INITDIALOG
+        if focus != 0 && first_tab != 0 {
+            super::SetFocus(first_tab);
+        }
+    }
+    hwnd
+}

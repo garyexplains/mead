@@ -39,6 +39,30 @@ pub fn _wcmdln_ptr(_dll: &str) -> usize {
     rt::arena().alloc_usize(line_ptr) as usize
 }
 
+/// The writable MSVCRT narrow command-line pointer global.
+pub fn _acmdln_ptr() -> usize {
+    static SLOT: OnceLock<usize> = OnceLock::new();
+    *SLOT.get_or_init(|| rt::arena().alloc_usize(crate::kernel32::GetCommandLineA() as usize) as usize)
+}
+
+pub unsafe extern "win64" fn __getmainargs(
+    argc: *mut i32,
+    argv: *mut *mut *mut std::ffi::c_char,
+    env: *mut *mut *mut std::ffi::c_char,
+    _expand_wildcards: i32,
+    _startup_info: *mut i32,
+) -> i32 {
+    if argc.is_null() || argv.is_null() || env.is_null() {
+        return 22;
+    }
+    unsafe {
+        argc.write(crate::ucrt::p_argc().read());
+        argv.write(crate::ucrt::p_argv().read());
+        env.write(crate::ucrt::get_initial_narrow_environment());
+    }
+    0
+}
+
 pub extern "win64" fn terminate_() {
     rt::log(format_args!("?terminate@@YAXXZ -> abort run"));
     rt::set_guest_exit_code(3);
@@ -878,17 +902,31 @@ pub(crate) mod linux_stdio;
 // at a stable trio; nothing else opens successfully until the storage
 // milestone. `fgetwc` drives the shared input queue fed by host stdin.
 
-/// Stable slots for the three std FILEs (ids 1/2/3 inside the trio).
+/// Guest-readable legacy FILE objects for stdin, stdout, and stderr.
 pub fn std_files() -> [usize; 3] {
     static FILES: std::sync::OnceLock<[usize; 3]> = std::sync::OnceLock::new();
     *FILES.get_or_init(|| {
-        let base = rt::arena().alloc_usize_array(3) as usize;
-        unsafe {
-            *(base as *mut usize) = 1;
-            *(base as *mut usize).add(1) = 2;
-            *(base as *mut usize).add(2) = 3;
-        }
-        [base, base + 8, base + 16]
+        const STRIDE: usize = 48; // x64 legacy MSVCRT _iobuf
+        let base = rt::arena().alloc_usize_array(3 * STRIDE / size_of::<usize>()) as usize;
+        std::array::from_fn(|index| {
+            let address = base + index * STRIDE;
+            unsafe {
+                (address as *mut u8).write_bytes(0, STRIDE);
+                ((address + 28) as *mut i32).write(index as i32); // _file
+            }
+            address
+        })
+    })
+}
+
+pub extern "win64" fn _isatty(fd: i32) -> i32 {
+    use std::io::IsTerminal;
+
+    i32::from(match fd {
+        0 => std::io::stdin().is_terminal(),
+        1 => std::io::stdout().is_terminal(),
+        2 => std::io::stderr().is_terminal(),
+        _ => false,
     })
 }
 

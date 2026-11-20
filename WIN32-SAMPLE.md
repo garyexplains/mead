@@ -132,3 +132,26 @@ On Windows, build it by running
 as `win32-sample/build.ps1`. The program creates `C:\\MeadDriveSample\\hello.txt` and returns
 status 0 when the write and close succeed. Under the default Linux mapping,
 the file appears at `~/.mead/C/MeadDriveSample/hello.txt`.
+
+### 64-bit 7-Zip installer
+
+The native x64 installer `7z2606-x64.exe` can install into a configured
+Linux guest drive. For a silent installation:
+
+```bash
+./target/debug/mead run "$HOME/Downloads/7z2606-x64.exe" /S
+```
+
+Omit `/S` to open the setup dialog on X11. The default destination is
+`C:\Program Files\7-Zip`. For a different destination in a silent install,
+place the quoted `/D=C:\path with spaces\7-Zip` argument last.
+
+Verification covered the installer payload in a disposable drive, including
+default and custom destinations and the X11 Install and Close buttons.
+The folder browser and shell shortcuts remain unsupported.
+
+### Linux guest registry
+
+Mead stores Linux guest registry changes in `~/.mead/registry.dat`. Set
+`MEAD_CONFIG_DIR` to use a separate registry and drive configuration. All
+Mead runs using the same directory share the registry across launches.

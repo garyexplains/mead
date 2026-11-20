@@ -7,6 +7,9 @@ use std::sync::Mutex;
 static STREAMS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
 unsafe extern "C" {
+    static stdin: *mut c_void;
+    static stdout: *mut c_void;
+    static stderr: *mut c_void;
     #[link_name = "fopen"]
     fn host_open(path: *const std::ffi::c_char, mode: *const std::ffi::c_char) -> *mut c_void;
     #[link_name = "fclose"]
@@ -132,6 +135,9 @@ pub unsafe extern "win64" fn wfsopen(path: *const u16, mode: *const u16, _share:
 }
 
 fn with_stream<T>(stream: usize, op: impl FnOnce(*mut c_void) -> T) -> Option<T> {
+    if let Some(index) = super::std_files().iter().position(|&file| file == stream) {
+        return Some(op(unsafe { [stdin, stdout, stderr][index] }));
+    }
     let streams = STREAMS.lock().unwrap();
     streams
         .iter()

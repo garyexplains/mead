@@ -53,6 +53,8 @@ pub struct Timeb64 {
 // Linux x86-64 uses a 64-bit time_t. The host tm has two fields after the
 // common nine integers, so never hand libc the smaller guest structure.
 unsafe extern "C" {
+    fn gmtime_r(time: *const i64, result: *mut HostTm) -> *mut HostTm;
+    fn timegm(time: *mut HostTm) -> i64;
     fn localtime_r(time: *const i64, result: *mut HostTm) -> *mut HostTm;
     fn mktime(time: *mut HostTm) -> i64;
 }
@@ -65,12 +67,63 @@ fn local_time(seconds: i64) -> Option<HostTm> {
     if !(0..=MAX_CRT_TIME).contains(&seconds) {
         return None;
     }
+    broken_down(seconds, localtime_r)
+}
+
+fn broken_down(
+    seconds: i64,
+    convert: unsafe extern "C" fn(*const i64, *mut HostTm) -> *mut HostTm,
+) -> Option<HostTm> {
     let mut result = std::mem::MaybeUninit::uninit();
-    if unsafe { localtime_r(&seconds, result.as_mut_ptr()) }.is_null() {
+    if unsafe { convert(&seconds, result.as_mut_ptr()) }.is_null() {
         None
     } else {
         Some(unsafe { result.assume_init() })
     }
+}
+
+pub(crate) fn utc_components(seconds: i64) -> Option<[u16; 7]> {
+    let tm = broken_down(seconds, gmtime_r)?.tm;
+    Some([
+        u16::try_from(tm.year.checked_add(1900)?).ok()?,
+        (tm.month + 1) as u16,
+        tm.weekday as u16,
+        tm.day as u16,
+        tm.hour as u16,
+        tm.minute as u16,
+        tm.second as u16,
+    ])
+}
+
+pub(crate) fn utc_seconds(year: u16, month: u16, day: u16, hour: u16, minute: u16, second: u16) -> Option<i64> {
+    let mut host = HostTm {
+        tm: CrtTm {
+            second: second.into(),
+            minute: minute.into(),
+            hour: hour.into(),
+            day: day.into(),
+            month: i32::from(month) - 1,
+            year: i32::from(year) - 1900,
+            weekday: 0,
+            yearday: 0,
+            is_dst: 0,
+        },
+        offset_east: 0,
+        zone: std::ptr::null(),
+    };
+    let seconds = unsafe { timegm(&mut host) };
+    let actual = utc_components(seconds)?;
+    (actual == [year, month, actual[2], day, hour, minute, second]).then_some(seconds)
+}
+
+pub(crate) fn local_offset(seconds: i64) -> Option<i64> {
+    Some(broken_down(seconds, localtime_r)?.offset_east)
+}
+
+pub(crate) fn local_to_utc(seconds: i64) -> Option<i64> {
+    let mut local = broken_down(seconds, gmtime_r)?;
+    local.tm.is_dst = -1;
+    Some(unsafe { mktime(&mut local) })
 }
 
 fn set_errno(code: i32) {

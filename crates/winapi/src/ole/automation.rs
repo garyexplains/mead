@@ -1,0 +1,116 @@
+//! OLE Automation strings and scalar variants.
+
+use std::alloc::{alloc_zeroed, dealloc, Layout};
+use std::ptr;
+
+fn bstr_layout(bytes: u32) -> Layout {
+    Layout::from_size_align(bytes as usize + 6, 4).unwrap()
+}
+
+pub unsafe extern "win64" fn SysAllocStringByteLen(src: *const u8, bytes: u32) -> *mut u16 {
+    let base = unsafe { alloc_zeroed(bstr_layout(bytes)) };
+    if base.is_null() {
+        return ptr::null_mut();
+    }
+    unsafe {
+        base.cast::<u32>().write(bytes);
+        let data = base.add(4);
+        if !src.is_null() {
+            ptr::copy_nonoverlapping(src, data, bytes as usize);
+        }
+        data.cast()
+    }
+}
+
+pub unsafe extern "win64" fn SysAllocStringLen(src: *const u16, units: u32) -> *mut u16 {
+    let Some(bytes) = units.checked_mul(2) else {
+        return ptr::null_mut();
+    };
+    unsafe { SysAllocStringByteLen(src.cast(), bytes) }
+}
+
+pub unsafe extern "win64" fn SysAllocString(src: *const u16) -> *mut u16 {
+    if src.is_null() {
+        return ptr::null_mut();
+    }
+    let units = unsafe { crate::kernel32::lstrlenW(src) };
+    unsafe { SysAllocStringLen(src, units as u32) }
+}
+
+pub unsafe extern "win64" fn SysStringByteLen(data: *const u16) -> u32 {
+    if data.is_null() {
+        return 0;
+    }
+    unsafe { data.cast::<u32>().sub(1).read() }
+}
+
+pub unsafe extern "win64" fn SysStringLen(data: *const u16) -> u32 {
+    unsafe { SysStringByteLen(data) / 2 }
+}
+
+pub unsafe extern "win64" fn SysFreeString(data: *mut u16) {
+    if !data.is_null() {
+        unsafe {
+            let bytes = SysStringByteLen(data);
+            dealloc(data.cast::<u8>().sub(4), bstr_layout(bytes));
+        }
+    }
+}
+
+#[repr(C)]
+pub struct Variant {
+    kind: u16,
+    reserved: [u16; 3],
+    value: [usize; 2],
+}
+
+fn is_scalar(kind: u16) -> bool {
+    matches!(kind, 0..=8 | 10..=11 | 14 | 16..=23) || kind & 0x4000 != 0 // VT_BYREF does not own its data.
+}
+
+pub unsafe extern "win64" fn VariantClear(variant: *mut Variant) -> i32 {
+    if variant.is_null() {
+        return 0x8007_0057u32 as i32; // E_INVALIDARG
+    }
+    let kind = unsafe { ptr::addr_of!((*variant).kind).read() };
+    if kind == 8 {
+        unsafe { SysFreeString(ptr::addr_of!((*variant).value[0]).read() as *mut u16) };
+    } else if !is_scalar(kind) {
+        return 0x8002_0008u32 as i32; // DISP_E_BADVARTYPE
+    }
+    unsafe { variant.write_bytes(0, 1) };
+    0
+}
+
+pub unsafe extern "win64" fn VariantCopy(dest: *mut Variant, src: *const Variant) -> i32 {
+    if dest.is_null() || src.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    if std::ptr::eq(dest, src) {
+        return 0;
+    }
+    let kind = unsafe { ptr::addr_of!((*src).kind).read() };
+    if !is_scalar(kind) {
+        return 0x8002_0008u32 as i32;
+    }
+    let result = unsafe { VariantClear(dest) };
+    if result != 0 {
+        return result;
+    }
+    if kind == 8 {
+        let string = unsafe { ptr::addr_of!((*src).value[0]).read() } as *const u16;
+        if !string.is_null() {
+            let copy = unsafe { SysAllocStringByteLen(string.cast(), SysStringByteLen(string)) };
+            if copy.is_null() {
+                return 0x8007_000Eu32 as i32; // E_OUTOFMEMORY
+            }
+            unsafe {
+                ptr::addr_of_mut!((*dest).kind).write(kind);
+                ptr::addr_of_mut!((*dest).value[0]).write(copy as usize);
+            }
+            return 0;
+        }
+    }
+    unsafe { ptr::copy_nonoverlapping(src, dest, 1) };
+    0
+}

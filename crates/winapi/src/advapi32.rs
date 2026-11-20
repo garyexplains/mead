@@ -1,9 +1,9 @@
 //! advapi32 — ETW stubs plus mead's self-contained Win32 Registry store.
 //!
-//! The registry store maps `(hive_and_subkey_path, value_name)` to typed
-//! `(dwType, Vec<u8>)` payloads in memory, so guests that persist settings in
-//! `HKCU\Software\...` or query system keys run without touching the host
-//! Windows registry.
+//! Linux guests share a host-backed registry. Open HKEY handles are process-local.
+
+#[cfg(target_os = "linux")]
+mod registry_file;
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
@@ -23,9 +23,51 @@ struct RegValue {
 static OPEN_KEYS: LazyLock<Mutex<HashMap<usize, String>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Normalized key path → `(lowercase_value_name → RegValue)`.
-static REGISTRY_STORE: LazyLock<Mutex<HashMap<String, HashMap<String, RegValue>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Normalized key path → (lowercase value name → typed value).
+type Registry = HashMap<String, HashMap<String, RegValue>>;
+
+fn with_registry<T>(
+    write: bool,
+    operation: impl FnOnce(&mut Registry) -> Result<T, i32>,
+) -> Result<T, i32> {
+    #[cfg(target_os = "linux")]
+    return registry_file::access(write, operation);
+    #[cfg(not(target_os = "linux"))]
+    {
+        static STORE: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registry::new()));
+        let _ = write;
+        operation(&mut STORE.lock().unwrap())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn initial_registry() -> Registry {
+    HashMap::from([(
+        r"HKLM\software\microsoft\windows\currentversion".into(),
+        HashMap::from([(
+            "programfilesdir".into(),
+            RegValue {
+                kind: 1, // REG_SZ
+                bytes: crate::storage::PROGRAM_FILES
+                    .encode_utf16()
+                    .chain([0])
+                    .flat_map(u16::to_le_bytes)
+                    .collect(),
+            },
+        )]),
+    )])
+}
+
+fn create_key(store: &mut Registry, path: &str) -> bool {
+    let existed = store.contains_key(path);
+    let mut prefix = path;
+    while let Some((parent, _)) = prefix.rsplit_once('\\') {
+        store.entry(prefix.to_owned()).or_default();
+        prefix = parent;
+    }
+    store.entry(prefix.to_owned()).or_default();
+    existed
+}
 
 static NEXT_HKEY: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(REG_KEY_BASE);
@@ -55,11 +97,6 @@ fn resolve_key_path(parent: usize, subkey: *const u16) -> String {
 }
 
 fn allocate_key_handle(path: String) -> usize {
-    REGISTRY_STORE
-        .lock()
-        .unwrap()
-        .entry(path.clone())
-        .or_default();
     let handle = NEXT_HKEY.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     OPEN_KEYS.lock().unwrap().insert(handle, path);
     handle
@@ -136,7 +173,10 @@ pub unsafe extern "win64" fn RegCreateKeyExW(
     disposition: *mut u32,
 ) -> i32 {
     let path = resolve_key_path(parent, subkey);
-    let existed = REGISTRY_STORE.lock().unwrap().contains_key(&path);
+    let existed = match with_registry(true, |store| Ok(create_key(store, &path))) {
+        Ok(existed) => existed,
+        Err(status) => return status,
+    };
     let handle = allocate_key_handle(path);
     if !result.is_null() {
         unsafe { *result = handle };
@@ -184,12 +224,16 @@ pub unsafe extern "win64" fn RegSetValueExW(
     } else {
         unsafe { std::slice::from_raw_parts(data, size as usize).to_vec() }
     };
-    REGISTRY_STORE
-        .lock()
-        .unwrap()
-        .entry(path)
-        .or_default()
-        .insert(name, RegValue { kind, bytes });
+    if let Err(status) = with_registry(true, |store| {
+        create_key(store, &path);
+        store
+            .get_mut(&path)
+            .unwrap()
+            .insert(name, RegValue { kind, bytes });
+        Ok(())
+    }) {
+        return status;
+    }
     rt::set_guest_last_error(0);
     0 // ERROR_SUCCESS
 }
@@ -206,9 +250,15 @@ pub unsafe extern "win64" fn RegQueryValueExW(
     let name = unsafe { rt::wide_to_string(value_name) }
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let store = REGISTRY_STORE.lock().unwrap();
-    let Some(val) = store.get(&path).and_then(|values| values.get(&name)) else {
-        return 2; // ERROR_FILE_NOT_FOUND
+    let val = match with_registry(false, |store| {
+        store
+            .get(&path)
+            .and_then(|values| values.get(&name))
+            .cloned()
+            .ok_or(2)
+    }) {
+        Ok(value) => value,
+        Err(status) => return status,
     };
     if !kind_out.is_null() {
         unsafe { *kind_out = val.kind };
@@ -259,13 +309,13 @@ pub unsafe extern "win64" fn RegDeleteValueW(key: usize, value_name: *const u16)
     let name = unsafe { rt::wide_to_string(value_name) }
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let mut store = REGISTRY_STORE.lock().unwrap();
-    if let Some(values) = store.get_mut(&path) {
-        if values.remove(&name).is_some() {
-            return 0;
-        }
-    }
-    2 // ERROR_FILE_NOT_FOUND
+    with_registry(true, |store| {
+        store
+            .get_mut(&path)
+            .and_then(|values| values.remove(&name))
+            .ok_or(2)
+    })
+    .map_or_else(|status| status, |_| 0)
 }
 
 pub extern "win64" fn RegCloseKey(handle: usize) -> i32 {
@@ -310,12 +360,23 @@ pub extern "win64" fn RegQueryInfoKeyW(
 }
 
 pub extern "win64" fn RegDeleteKeyExW(
-    _key: usize,
-    _subkey: *const u16,
+    key: usize,
+    subkey: *const u16,
     _sam_desired: u32,
     _reserved: u32,
 ) -> i32 {
-    0
+    let path = resolve_key_path(key, subkey);
+    if path == resolve_key_path(key, std::ptr::null()) {
+        return 87; // ERROR_INVALID_PARAMETER
+    }
+    let prefix = format!("{path}\\");
+    with_registry(true, |store| {
+        if store.keys().any(|child| child.starts_with(&prefix)) {
+            return Err(5); // ERROR_ACCESS_DENIED
+        }
+        store.remove(&path).ok_or(2)
+    })
+    .map_or_else(|status| status, |_| 0)
 }
 
 pub extern "win64" fn RegEnumValueW(

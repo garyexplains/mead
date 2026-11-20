@@ -113,7 +113,7 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "TerminateProcess" => Some(fn_addr!(kernel32::TerminateProcess)),
         "UnhandledExceptionFilter" => Some(fn_addr!(kernel32::UnhandledExceptionFilter)),
         "GetStdHandle" => Some(fn_addr!(kernel32::GetStdHandle)),
-        "GetStartupInfoW" => Some(fn_addr!(synonyms::GetStartupInfoW)),
+        "GetStartupInfoA" | "GetStartupInfoW" => Some(fn_addr!(synonyms::GetStartupInfoW)),
         "GetModuleHandleW" => Some(fn_addr!(synonyms::GetModuleHandleW)),
         "Sleep" => Some(fn_addr!(synonyms::Sleep)),
 
@@ -170,6 +170,7 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "GetCommandLineW" => Some(fn_addr!(kernel32::GetCommandLineW)),
         "GetCommandLineA" => Some(fn_addr!(kernel32::GetCommandLineA)),
         "GetACP" => Some(fn_addr!(kernel32::GetACP)),
+        "SetFileApisToOEM" => Some(fn_addr!(kernel32::SetFileApisToOEM)),
         "GetOEMCP" => Some(fn_addr!(kernel32::GetOEMCP)),
         "IsValidCodePage" => Some(fn_addr!(kernel32::IsValidCodePage)),
         "GetCPInfo" => Some(fn_addr!(kernel32::GetCPInfo)),
@@ -260,6 +261,7 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "strncmp" => Some(fn_addr!(msvcrt::strncmp)),
         "_stricmp" | "_mbsicmp" => Some(fn_addr!(msvcrt::_stricmp)),
         "lstrlenW" => Some(fn_addr!(kernel32::lstrlenW)),
+        "lstrcatW" => Some(fn_addr!(kernel32::lstrcatW)),
         "lstrcpyW" => Some(fn_addr!(kernel32::lstrcpyW)),
         "QueryPerformanceFrequency" => Some(fn_addr!(kernel32::QueryPerformanceFrequency)),
         "GetFileType" => Some(fn_addr!(storage::GetFileType)),
@@ -336,6 +338,12 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "SetLocalTime" => Some(fn_addr!(kernel32::SetLocalTime)),
         "SystemTimeToFileTime" => Some(fn_addr!(kernel32::SystemTimeToFileTime)),
         "FileTimeToSystemTime" => Some(fn_addr!(kernel32::FileTimeToSystemTime)),
+        #[cfg(target_os = "linux")]
+        "FileTimeToDosDateTime" => Some(fn_addr!(kernel32::file_time::FileTimeToDosDateTime)),
+        #[cfg(target_os = "linux")]
+        "DosDateTimeToFileTime" => Some(fn_addr!(kernel32::file_time::DosDateTimeToFileTime)),
+        #[cfg(target_os = "linux")]
+        "LocalFileTimeToFileTime" => Some(fn_addr!(kernel32::file_time::LocalFileTimeToFileTime)),
         "FileTimeToLocalFileTime" => Some(fn_addr!(kernel32::FileTimeToLocalFileTime)),
         "CompareFileTime" => Some(fn_addr!(kernel32::CompareFileTime)),
         "GetNumaHighestNodeNumber" => Some(fn_addr!(kernel32::GetNumaHighestNodeNumber)),
@@ -430,6 +438,7 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "__C_specific_handler" => Some(fn_addr!(msvcrt::__C_specific_handler)),
         "__set_app_type" => Some(fn_addr!(msvcrt::__set_app_type)),
         "__setusermatherr" => Some(fn_addr!(msvcrt::__setusermatherr)),
+        "__getmainargs" => Some(fn_addr!(msvcrt::__getmainargs)),
         "__wgetmainargs" => Some(fn_addr!(msvcrt::__wgetmainargs)),
         "_amsg_exit" => Some(fn_addr!(msvcrt::_amsg_exit)),
         "_cexit" => Some(fn_addr!(msvcrt::_cexit)),
@@ -629,6 +638,7 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "CreatePen" => Some(fn_addr!(user32::CreatePen)),
         "MoveToEx" => Some(fn_addr!(user32::MoveToEx)),
         "LineTo" => Some(fn_addr!(user32::LineTo)),
+        "CharPrevExA" => Some(fn_addr!(user32::CharPrevExA)),
         "CharNextW" => Some(fn_addr!(user32::CharNextW)),
         "CharUpperW" => Some(fn_addr!(user32::CharUpperW)),
         "SetThreadDpiAwarenessContext" => Some(fn_addr!(user32::SetThreadDpiAwarenessContext)),
@@ -789,6 +799,7 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "___lc_codepage_func" => Some(fn_addr!(ucrt::lc_codepage_func)),
         "_lock_locales" => Some(fn_addr!(ucrt::lock_locales)),
         "_unlock_locales" => Some(fn_addr!(ucrt::unlock_locales)),
+        "_isatty" => Some(fn_addr!(msvcrt::_isatty)),
         "_get_osfhandle" => Some(fn_addr!(ucrt::get_osfhandle)),
         "_open_osfhandle" => Some(fn_addr!(ucrt::open_osfhandle)),
         "_setmode" => Some(fn_addr!(ucrt::setmode)),
@@ -958,6 +969,7 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "RevertToSelf" => Some(fn_addr!(advapi32::RevertToSelf)),
 
         // --- COM (ole) -----------------------------------------------------
+        "CoInitialize" => Some(fn_addr!(ole::CoInitialize)),
         "CoInitializeEx" => Some(fn_addr!(ole::CoInitializeEx)),
         "CoUninitialize" => Some(fn_addr!(ole::CoUninitialize)),
         "RoInitialize" => Some(fn_addr!(ole::RoInitialize)),
@@ -969,6 +981,14 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "CoTaskMemAlloc" => Some(fn_addr!(ole::CoTaskMemAlloc)),
         "CoCreateFreeThreadedMarshaler" => Some(fn_addr!(ole::CoCreateFreeThreadedMarshaler)),
         "CoWaitForMultipleHandles" => Some(fn_addr!(ole::CoWaitForMultipleHandles)),
+        "SysAllocString" => Some(fn_addr!(ole::automation::SysAllocString)),
+        "SysAllocStringLen" => Some(fn_addr!(ole::automation::SysAllocStringLen)),
+        "SysFreeString" => Some(fn_addr!(ole::automation::SysFreeString)),
+        "SysStringLen" => Some(fn_addr!(ole::automation::SysStringLen)),
+        "VariantClear" => Some(fn_addr!(ole::automation::VariantClear)),
+        "VariantCopy" => Some(fn_addr!(ole::automation::VariantCopy)),
+        "SysStringByteLen" => Some(fn_addr!(ole::automation::SysStringByteLen)),
+        "SysAllocStringByteLen" => Some(fn_addr!(ole::automation::SysAllocStringByteLen)),
         "PropVariantClear" => Some(fn_addr!(ole::PropVariantClear)),
         "WindowsCreateString" => Some(fn_addr!(ole::WindowsCreateString)),
         "WindowsCreateStringReference" => Some(fn_addr!(ole::WindowsCreateStringReference)),
@@ -1004,6 +1024,7 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "ShellExecuteW" => Some(fn_addr!(shell32::ShellExecuteW)),
         "ShellExecuteExW" => Some(fn_addr!(shell32::ShellExecuteExW)),
         "DragAcceptFiles" => Some(fn_addr!(shell32::DragAcceptFiles)),
+        "SHGetFolderPathW" => Some(fn_addr!(shell32::SHGetFolderPathW)),
         "SHGetKnownFolderPath" => Some(fn_addr!(shell32::SHGetKnownFolderPath)),
         "SHCreateItemFromParsingName" => Some(fn_addr!(shell32::SHCreateItemFromParsingName)),
         "ShellAboutW" => Some(fn_addr!(shell32::ShellAboutW)),
@@ -1035,8 +1056,10 @@ pub fn resolve_data(dll: &str, name: &str) -> Option<usize> {
         // NOTE: these must CALL the accessors — the slot receives the
         // data pointer they return, not the address of the accessor itself
         // (a fn_addr! here would point the guest's store into our .text).
+        "_iob" if dll.eq_ignore_ascii_case("msvcrt.dll") => Some(msvcrt::__iob_func()),
         "_commode" => Some(msvcrt::_commode()),
         "_fmode" => Some(msvcrt::_fmode()),
+        "_acmdln" => Some(msvcrt::_acmdln_ptr()),
         "_wcmdln" => Some(msvcrt::_wcmdln_ptr(dll)),
         _ => None,
     }
@@ -1047,6 +1070,14 @@ pub fn resolve_ordinal(dll: &str, ordinal: u16) -> Option<usize> {
     let lower = dll.to_ascii_lowercase();
     let stem = lower.strip_suffix(".dll").unwrap_or(&lower);
     match (stem, ordinal) {
+        ("oleaut32", 2) => Some(fn_addr!(ole::automation::SysAllocString)),
+        ("oleaut32", 4) => Some(fn_addr!(ole::automation::SysAllocStringLen)),
+        ("oleaut32", 6) => Some(fn_addr!(ole::automation::SysFreeString)),
+        ("oleaut32", 7) => Some(fn_addr!(ole::automation::SysStringLen)),
+        ("oleaut32", 9) => Some(fn_addr!(ole::automation::VariantClear)),
+        ("oleaut32", 10) => Some(fn_addr!(ole::automation::VariantCopy)),
+        ("oleaut32", 149) => Some(fn_addr!(ole::automation::SysStringByteLen)),
+        ("oleaut32", 150) => Some(fn_addr!(ole::automation::SysAllocStringByteLen)),
         ("comctl32", 345) => Some(fn_addr!(user32::ComctlTaskDialogIndirect)),
         ("comctl32", 380 | 381) => Some(fn_addr!(user32::ComctlLoadIconMetric)),
         ("comctl32", 410) => Some(fn_addr!(user32::ComctlSetWindowSubclass)),

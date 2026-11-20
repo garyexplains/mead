@@ -22,15 +22,10 @@ fn signaled_event_waits_immediately() {
     }
 }
 
-/// ResetEvent clears and a bounded wait returns WAIT_TIMEOUT. The synthetic
-/// non-Windows backend caps otherwise-unsignaled waits; Windows uses the real
-/// kernel wait and honors its requested timeout.
+/// ResetEvent clears the event and an unsignaled wait honors its timeout.
 #[test]
-fn cleared_event_times_out_quickly() {
-    #[cfg(windows)]
+fn cleared_event_honors_requested_timeout() {
     const TEST_TIMEOUT_MS: u32 = 50;
-    #[cfg(not(windows))]
-    const TEST_TIMEOUT_MS: u32 = 5_000;
 
     unsafe {
         let handle = CreateEventW(std::ptr::null(), 1, 1, std::ptr::null());
@@ -38,20 +33,15 @@ fn cleared_event_times_out_quickly() {
         let started = Instant::now();
         assert_eq!(WaitForSingleObject(handle, TEST_TIMEOUT_MS), WAIT_TIMEOUT);
         assert!(
-            started.elapsed() < Duration::from_millis(1000),
-            "bounded unsignaled wait should complete promptly"
-        );
-        #[cfg(not(windows))]
-        assert!(
-            started.elapsed() < Duration::from_millis(TEST_TIMEOUT_MS as u64),
-            "synthetic backend should cap an unsignaled wait"
+            started.elapsed() >= Duration::from_millis(TEST_TIMEOUT_MS.into()),
+            "the wait should not time out before its deadline"
         );
         assert_eq!(SetEvent(handle), 1);
         assert_eq!(WaitForSingleObject(handle, 0), WAIT_OBJECT_0);
     }
 }
 
-/// A timer armed 20 ms in the future fires through the capped sleep.
+/// A timer armed 20 ms in the future wakes a wait.
 #[test]
 fn waitable_timer_fires_through_a_wait() {
     unsafe {
