@@ -685,7 +685,7 @@ pub(crate) mod linux_hooks;
 #[cfg(target_os = "linux")]
 mod linux_tabs;
 #[cfg(target_os = "linux")]
-pub(crate) mod linux_imagelist;
+pub mod linux_imagelist;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux_subclass;
 #[cfg(target_os = "linux")]
@@ -1089,6 +1089,10 @@ fn dispatch_window_message(hwnd: usize, message: u32, wp: usize, lp: isize) -> i
     let lp = if message == WM_KEYDOWN { lp as u32 as i32 as isize } else { lp };
     let Some(wnd_proc) = wndproc_for(hwnd) else {
         #[cfg(target_os = "linux")]
+        if message == 0x000c {
+            return unsafe { SetWindowTextW(hwnd, lp as *const u16) } as isize;
+        }
+        #[cfg(target_os = "linux")]
         if message == WM_PAINT {
             return DefWindowProcW(hwnd, message, wp, lp);
         }
@@ -1116,9 +1120,33 @@ fn dispatch_window_message(hwnd: usize, message: u32, wp: usize, lp: isize) -> i
     result as isize
 }
 
-/// Call the guest with the Win64 calling convention and its stack shadow space.
 #[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+thread_local! {
+    static X86_WINDOW_CALLBACK: std::cell::Cell<Option<(usize, unsafe fn(usize, u32, [usize; 4]) -> usize)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe fn with_x86_window_callback<T>(
+    context: usize, callback: unsafe fn(usize, u32, [usize; 4]) -> usize, run: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<(usize, unsafe fn(usize, u32, [usize; 4]) -> usize)>);
+    impl Drop for Restore {
+        fn drop(&mut self) { X86_WINDOW_CALLBACK.set(self.0); }
+    }
+    let _restore = Restore(X86_WINDOW_CALLBACK.replace(Some((context, callback))));
+    run()
+}
+
+/// Dispatch an architecture-appropriate guest window callback.
 pub(crate) unsafe fn call_guest_win64(callback: usize, a0: usize, a1: usize, a2: usize, a3: usize) -> usize {
+    #[cfg(target_os = "linux")]
+    if let Some((context, dispatch)) = X86_WINDOW_CALLBACK.get() {
+        if let Ok(address) = u32::try_from(callback) {
+            return unsafe { dispatch(context, address, [a0, a1, a2, a3]) };
+        }
+    }
     let callback: unsafe extern "win64" fn(usize, usize, usize, usize) -> usize =
         unsafe { std::mem::transmute(callback) };
     unsafe { callback(a0, a1, a2, a3) }
@@ -1458,7 +1486,7 @@ pub unsafe extern "win64" fn CreateWindowExW(
         #[cfg(target_os = "linux")]
         paint: linux_gdi::PaintState::default(),
         #[cfg(target_os = "linux")]
-        edit: (class.atom == linux_edit::EDIT_CLASS || class.atom == COMBOBOX_CLASS && style & 3 == 2).then(linux_edit::Edit::default),
+        edit: (class.atom == linux_edit::EDIT_CLASS || class.name.eq_ignore_ascii_case("RichEdit20W") || class.atom == COMBOBOX_CLASS && style & 3 == 2).then(linux_edit::Edit::default),
         #[cfg(target_os = "linux")]
         progress: (class.atom == PROGRESS_CLASS).then(linux_progress::Progress::default),
         #[cfg(target_os = "linux")]
@@ -2066,6 +2094,19 @@ pub extern "win64" fn GetWindowLongPtrW(_window: usize, _index: i32) -> isize {
     }
     #[allow(unreachable_code)]
     0
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn SetClassLongW(window: usize, index: i32, value: u32) -> u32 {
+    static VALUES: std::sync::LazyLock<Mutex<std::collections::HashMap<(u32, i32), u32>>> =
+        std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+    let class = WINDOWS.lock().unwrap().iter().find(|entry| entry.hwnd == window).map(|entry| entry.class);
+    if let Some(class) = class {
+        VALUES.lock().unwrap().insert((class, index), value).unwrap_or(0)
+    } else {
+        rt::set_guest_last_error(1400);
+        0
+    }
 }
 
 pub extern "win64" fn SetWindowLongPtrW(_window: usize, _index: i32, _value: isize) -> isize {
@@ -2993,7 +3034,21 @@ pub extern "win64" fn EnableWindow(_window: usize, _enable: i32) -> i32 {
         refresh_guest_tls_after_host_call();
         return result;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let mut windows = WINDOWS.lock().unwrap();
+        let Some(window) = windows.iter_mut().find(|entry| entry.hwnd == _window) else { return 0; };
+        let previous = window.style & 0x0800_0000 != 0;
+        let disabled = _enable == 0;
+        if previous != disabled {
+            window.style = (window.style & !0x0800_0000) | (u32::from(disabled) << 27);
+            linux_ui::invalidate(&mut windows, _window);
+            drop(windows);
+            SendMessageW(_window, 0x000a, usize::from(!disabled), 0); // WM_ENABLE
+        }
+        i32::from(previous)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     0
 }
 
@@ -3005,7 +3060,9 @@ pub extern "win64" fn IsWindowEnabled(_window: usize) -> i32 {
         refresh_guest_tls_after_host_call();
         return result;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    return i32::from(WINDOWS.lock().unwrap().iter().any(|entry| entry.hwnd == _window && entry.style & 0x0800_0000 == 0));
+    #[cfg(not(any(windows, target_os = "linux")))]
     1
 }
 
@@ -5067,6 +5124,13 @@ pub unsafe extern "win64" fn MapDialogRect(dialog: usize, rect: *mut i32) -> i32
     1
 }
 
+#[cfg(target_os = "linux")]
+pub fn abort_current_modal() {
+    if let Some(hwnd) = linux_dialog_template::active() {
+        linux_dialog_template::end(hwnd, -1);
+    }
+}
+
 pub extern "win64" fn EndDialog(_dialog: usize, _result: isize) -> i32 {
     #[cfg(windows)]
     {
@@ -6314,6 +6378,24 @@ fn window_class_name(hwnd: usize) -> Option<String> {
         0x8099 => "ReBarWindow32",
         _ => return None,
     }.into())
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn FindWindowExW(parent: usize, after: usize, class: *const u16, title: *const u16) -> usize {
+    let wanted = if class.is_null() { None } else { unsafe { find_class(class) }.map(|entry| entry.atom) };
+    if !class.is_null() && wanted.is_none() {
+        return 0;
+    }
+    let title = unsafe { rt::wide_to_string(title) };
+    let windows = WINDOWS.lock().unwrap();
+    let start = if after == 0 { 0 } else if let Some(position) = windows.iter().position(|window| window.hwnd == after) {
+        position + 1
+    } else { return 0 };
+    windows[start..].iter().find(|window| {
+        !window.destroying && window.parent.unwrap_or(0) == parent
+            && wanted.is_none_or(|atom| window.class == atom)
+            && title.as_ref().is_none_or(|title| String::from_utf16_lossy(&window.text).eq_ignore_ascii_case(title))
+    }).map_or(0, |window| window.hwnd)
 }
 
 #[cfg(target_os = "linux")]

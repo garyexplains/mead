@@ -78,6 +78,40 @@ pub extern "win64" fn ImageList_Create(
     handle
 }
 
+pub extern "win64" fn ImageList_AddMasked(handle: usize, bitmap: usize, mask: u32) -> i32 {
+    let Some(bitmap) = super::linux_gdi::bitmap_image(bitmap) else {
+        return -1;
+    };
+    let mut lists = LISTS.lock().unwrap();
+    let Some(list) = lists.get_mut(&handle) else {
+        return -1;
+    };
+    let (width, height) = (list.size.0 as usize, list.size.1 as usize);
+    if bitmap.width < width || bitmap.height < height {
+        return -1;
+    }
+    let match_color = ((mask & 255) << 16) | (mask & 0xff00) | ((mask >> 16) & 255);
+    let first = list.images.len() as i32;
+    for left in (0..bitmap.width / width).map(|i| i * width) {
+        let mut pixels = Vec::with_capacity(width * height);
+        for row in bitmap.pixels.chunks_exact(bitmap.width).take(height) {
+            pixels.extend(row[left..left + width].iter().map(|&pixel| {
+                if mask != u32::MAX && pixel & 0xffffff == match_color {
+                    0
+                } else {
+                    pixel | 0xff000000
+                }
+            }));
+        }
+        list.images.push(Image {
+            width,
+            height,
+            pixels,
+        });
+    }
+    first
+}
+
 pub extern "win64" fn ImageList_Destroy(handle: usize) -> i32 {
     i32::from(LISTS.lock().unwrap().remove(&handle).is_some())
 }

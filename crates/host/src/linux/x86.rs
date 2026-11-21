@@ -112,6 +112,9 @@ pub struct Gates {
     count: usize,
 }
 
+// Gate bytes are immutable after construction. Each caller supplies its own registers.
+unsafe impl Sync for Gates {}
+
 impl Gates {
     pub fn new(count: usize) -> io::Result<Self> {
         let start = std::ptr::addr_of!(mead_x86_gate);

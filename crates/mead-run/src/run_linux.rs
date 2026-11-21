@@ -41,6 +41,7 @@ pub fn run(image_path: &Path, guest_args: &[String]) -> i32 {
     };
 
     if matches!(image.coff.machine, mead_pe::Machine::X86) && !image.optional.is_pe32plus {
+        install_guest_string_resources(image_path, &image);
         return crate::run_x86::run(&image, guest_image_path, guest_args);
     }
     if !matches!(image.coff.machine, mead_pe::Machine::X64) || !image.optional.is_pe32plus {

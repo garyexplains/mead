@@ -29,6 +29,26 @@ pub fn choose_file(
     Some(PathBuf::from(path.strip_suffix('\n').unwrap_or(&path)))
 }
 
+pub fn choose_folder(title: &str, initial: &std::path::Path) -> Option<PathBuf> {
+    let output = Command::new("zenity")
+        .args([
+            "--file-selection",
+            "--directory",
+            "--modal",
+            "--title",
+            title,
+            "--filename",
+        ])
+        .arg(initial.join(""))
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    Some(PathBuf::from(text.strip_suffix('\n')?))
+}
+
 pub fn message(title: &str, body: &str, kind: u32) -> Option<i32> {
     let buttons = kind & 0xf;
     let mode = if matches!(buttons, 1 | 4) {
