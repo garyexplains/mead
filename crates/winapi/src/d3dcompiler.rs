@@ -148,6 +148,17 @@ pub(crate) unsafe extern "win64" fn D3DCompile(
         "D3DCompile(entry={entry:?}, profile={target:?}, bytes={size})"
     ));
     let bytes = unsafe { std::slice::from_raw_parts(source, size) };
+    if include.is_null()
+        && effect_flags == 0
+        && (defines.is_null() || unsafe { defines.read_unaligned() == 0 })
+    {
+        if let Some(shader) =
+            crate::d3d12::ui_shader::compile(entry.to_bytes(), target.to_bytes(), bytes)
+        {
+            unsafe { code.write(Blob::from_bytes(shader.to_vec())) };
+            return 0;
+        }
+    }
     if target.to_bytes() == b"cs_5_1"
         && entry.to_bytes() == b"main"
         && include.is_null()

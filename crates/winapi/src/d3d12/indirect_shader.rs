@@ -39,19 +39,19 @@ pub(super) fn recognized(bytes: &[u8]) -> Option<Validator> {
     }
 }
 
-struct Module {
-    words: Vec<u32>,
-    next_id: u32,
+pub(super) struct Module {
+    pub(super) words: Vec<u32>,
+    pub(super) next_id: u32,
 }
 
 impl Module {
-    fn emit(&mut self, opcode: u32, operands: &[u32]) {
+    pub(super) fn emit(&mut self, opcode: u32, operands: &[u32]) {
         self.words
             .push(((operands.len() as u32 + 1) << 16) | opcode);
         self.words.extend_from_slice(operands);
     }
 
-    fn result(&mut self, opcode: u32, ty: u32, operands: &[u32]) -> u32 {
+    pub(super) fn result(&mut self, opcode: u32, ty: u32, operands: &[u32]) -> u32 {
         let id = self.next_id;
         self.next_id += 1;
         self.words

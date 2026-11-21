@@ -1,8 +1,8 @@
 //! Windowed DXGI flip chains backed by Vulkan images. Presentation uses a
 //! coherent staging buffer and the same X11 pixel upload as the Linux UI.
 use super::{
-    host, output, query, resource, Guid, Object, State, DXGI_NOT_FOUND, DXGI_UNSUPPORTED,
-    E_INVALIDARG, E_POINTER,
+    DXGI_NOT_FOUND, DXGI_UNSUPPORTED, E_INVALIDARG, E_POINTER, Guid, Object, State, host, output,
+    query, resource,
 };
 use mead_host::linux_x11;
 use std::{
@@ -12,6 +12,8 @@ use std::{
 };
 
 const INVALID_CALL: i32 = 0x887a0001u32 as i32;
+const ALLOW_TEARING: u32 = 0x800;
+const PRESENT_ALLOW_TEARING: u32 = 0x200;
 const DEVICE_REMOVED: i32 = 0x887a0005u32 as i32;
 const SWAP: Guid = Guid(
     0x310d36a0,
@@ -55,7 +57,7 @@ pub(super) fn supports(iid: &Guid) -> bool {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct Desc {
     width: u32,
     height: u32,
@@ -177,7 +179,7 @@ impl Frames {
             || !matches!(desc.format, 28 | 87)
             || desc.scaling > 1
             || desc.alpha > 3
-            || desc.flags & !0x40 != 0
+            || desc.flags & !(0x40 | ALLOW_TEARING) != 0
             || desc.usage & 0x20 == 0
             || desc.usage & !0x30 != 0
         {
@@ -239,7 +241,14 @@ impl Frames {
             if result != 0 {
                 return Err(result);
             }
-            resources.push(unsafe { Arc::from_raw(buffer) });
+            let buffer = unsafe { Arc::from_raw(buffer) };
+            let State::Resource(resource) = &buffer.state else {
+                unreachable!();
+            };
+            resource
+                .guest_refs
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+            resources.push(buffer);
         }
         Ok(Self {
             staging,
@@ -306,6 +315,7 @@ pub(super) unsafe extern "win64" fn create_for_hwnd(
     restrict: *const Object,
     out: *mut *const Object,
 ) -> i32 {
+    super::trace(format_args!("DXGI CreateSwapChainForHwnd({hwnd:#x})"));
     if let Err(error) = unsafe { output(out) } {
         return error;
     }
@@ -323,6 +333,7 @@ pub(super) unsafe extern "win64" fn create_for_hwnd(
         return E_INVALIDARG;
     };
     let mut desc = unsafe { desc.read_unaligned() };
+    super::trace(format_args!("DXGI swap chain description {desc:?}"));
     if let Err(error) = size_for(hwnd, &mut desc) {
         return error;
     }
@@ -331,7 +342,10 @@ pub(super) unsafe extern "win64" fn create_for_hwnd(
     };
     let frames = match Frames::new(device, desc) {
         Ok(frames) => frames,
-        Err(error) => return error,
+        Err(error) => {
+            super::trace(format_args!("DXGI swap chain buffers failed: {error:#x}"));
+            return error;
+        }
     };
     let chain = Chain {
         frames: Mutex::new(FrameState {
@@ -483,12 +497,19 @@ pub(super) unsafe extern "win64" fn resize(
     let mut state = chain.frames.lock().unwrap();
     if linux_x11::window_xid(chain.window.0).is_none()
         || state.frames.desc.flags != flags
-        || state
-            .frames
-            .resources
-            .iter()
-            .any(|resource| Arc::strong_count(resource) != 1)
+        || state.frames.resources.iter().any(|object| {
+            let State::Resource(resource) = &object.state else {
+                unreachable!()
+            };
+            resource
+                .guest_refs
+                .load(std::sync::atomic::Ordering::Relaxed)
+                != 0
+        })
     {
+        super::trace(format_args!(
+            "DXGI ResizeBuffers rejected: width={width}, height={height}, flags={flags:#x}"
+        ));
         return INVALID_CALL;
     }
     let mut desc = state.frames.desc;
@@ -526,7 +547,7 @@ pub(super) unsafe extern "win64" fn present_count(this: *const Object, out: *mut
 }
 
 pub(super) unsafe extern "win64" fn present(this: *const Object, interval: u32, flags: u32) -> i32 {
-    if interval > 4 || flags & !1 != 0 {
+    if interval > 4 || flags & !(1 | PRESENT_ALLOW_TEARING) != 0 {
         return INVALID_CALL;
     }
     let chain = unsafe { chain(this) };
@@ -537,6 +558,11 @@ pub(super) unsafe extern "win64" fn present(this: *const Object, interval: u32, 
         return 0;
     }
     let mut state = chain.frames.lock().unwrap();
+    if flags & PRESENT_ALLOW_TEARING != 0
+        && (interval != 0 || state.frames.desc.flags & ALLOW_TEARING == 0)
+    {
+        return INVALID_CALL;
+    }
     let Some(pixels) = state.frames.pixels(&chain.device) else {
         return DEVICE_REMOVED;
     };
@@ -546,6 +572,7 @@ pub(super) unsafe extern "win64" fn present(this: *const Object, interval: u32, 
     }
     state.frames.current = (state.frames.current + 1) % desc.buffers;
     state.presents = state.presents.wrapping_add(1);
+    super::trace(format_args!("DXGI presented frame {}", state.presents));
     0
 }
 
@@ -652,17 +679,13 @@ pub(super) unsafe extern "win64" fn check_color_space(
 }
 
 pub(super) extern "win64" fn set_color_space(_: *const Object, space: u32) -> i32 {
-    if space == 0 {
-        0
-    } else {
-        DXGI_UNSUPPORTED
-    }
+    if space == 0 { 0 } else { DXGI_UNSUPPORTED }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::d3d12::{command, descriptors, release, D3D12CreateDevice, DEVICE, UNKNOWN};
+    use crate::d3d12::{D3D12CreateDevice, DEVICE, UNKNOWN, command, descriptors, release};
 
     #[test]
     fn window_lease_survives_a_duplicate_request() {
@@ -816,9 +839,9 @@ mod tests {
             let pixel = u32::from_le_bytes(shot.stdout[offset..offset + 4].try_into().unwrap());
             assert_eq!(pixel & 0x00ff_ffff, 0xff0000);
 
-            release(commands);
             release(held);
             assert_eq!(resize(swap, 2, 32, 32, 0, 0x40), 0);
+            release(commands);
             assert_eq!(current(swap), 0);
             for object in [heap, allocator, swap, queue, factory, device] {
                 assert_eq!(release(object), 0);

@@ -2,6 +2,7 @@
 mod command;
 mod descriptors;
 mod fence;
+mod graphics;
 mod host;
 pub(crate) mod indirect_shader;
 mod object;
@@ -10,6 +11,7 @@ mod resource;
 mod root;
 mod signature;
 mod swapchain;
+pub(crate) mod ui_shader;
 pub(crate) use root::D3D12SerializeRootSignature;
 
 use std::{
@@ -134,6 +136,7 @@ enum State {
     CommandAllocator(Arc<Object>, u32),
     CommandSignature(signature::Signature),
     ComputePipeline(pipeline::Pipeline),
+    GraphicsPipeline(graphics::Pipeline),
     CommandList(command::List, u32),
 }
 
@@ -207,7 +210,7 @@ impl Object {
                 State::Fence(_) => fence::supports(iid),
                 State::CommandAllocator(..) => command::supports_allocator(iid),
                 State::CommandSignature(_) => signature::supports(iid),
-                State::ComputePipeline(_) => pipeline::supports(iid),
+                State::ComputePipeline(_) | State::GraphicsPipeline(_) => pipeline::supports(iid),
                 State::CommandList(..) => command::supports_list(iid),
             }
     }
@@ -227,6 +230,7 @@ impl Object {
             State::CommandAllocator(..) => command_allocator_vtable(),
             State::CommandSignature(_) => command_signature_vtable(),
             State::ComputePipeline(_) => compute_pipeline_vtable(),
+            State::GraphicsPipeline(_) => graphics_pipeline_vtable(),
             State::CommandList(..) => command_list_vtable(),
         };
         Arc::into_raw(Arc::new(Self {
@@ -273,6 +277,9 @@ unsafe extern "win64" fn query(
 unsafe extern "win64" fn add_ref(this: *const Object) -> u32 {
     unsafe {
         Arc::increment_strong_count(this);
+        if let Some(count) = update_resource_refs(&*this, |count| count + 1) {
+            return count;
+        }
         let reference = std::mem::ManuallyDrop::new(Arc::from_raw(this));
         Arc::strong_count(&reference) as u32
     }
@@ -280,7 +287,32 @@ unsafe extern "win64" fn add_ref(this: *const Object) -> u32 {
 
 unsafe extern "win64" fn release(this: *const Object) -> u32 {
     let reference = unsafe { Arc::from_raw(this) };
+    if let Some(count) = update_resource_refs(&reference, |count| count.saturating_sub(1)) {
+        if count == 0 {
+            let State::Resource(resource) = &reference.state else {
+                unreachable!()
+            };
+            resource.retire_placement();
+        }
+        return count;
+    }
     Arc::strong_count(&reference).saturating_sub(1) as u32
+}
+
+fn update_resource_refs(object: &Object, update: impl Fn(u32) -> u32) -> Option<u32> {
+    let State::Resource(resource) = &object.state else {
+        return None;
+    };
+    // Command recordings retain native objects internally. Only COM references
+    // keep guest heap regions reserved or prevent DXGI from replacing its buffers.
+    use std::sync::atomic::Ordering::Relaxed;
+    resource
+        .guest_refs
+        .try_update(Relaxed, Relaxed, |count| {
+            (count != u32::MAX).then(|| update(count))
+        })
+        .ok()
+        .map(update)
 }
 
 extern "win64" fn unsupported() -> i32 {
@@ -370,7 +402,7 @@ fn device_vtable() -> &'static [usize] {
     TABLE.get_or_init(|| {
         d3d_vtable(slots!(
             7 => one, 8 => create_queue, 9 => command::create_allocator,
-            11 => pipeline::create, 12 => command::create_list, 13 => device_check_feature,
+            10 => graphics::create, 11 => pipeline::create, 12 => command::create_list, 13 => device_check_feature,
             14 => descriptors::create_heap, 15 => descriptors::increment, 16 => root::create,
             17 => descriptors::constant_buffer, 18 => descriptors::shader_resource,
             19 => descriptors::unordered_access, 20 => descriptors::render_target,
@@ -418,6 +450,11 @@ fn command_signature_vtable() -> &'static [usize] {
     TABLE.get_or_init(|| d3d_vtable(slots!(7 => signature::get_device)))
 }
 
+fn graphics_pipeline_vtable() -> &'static [usize] {
+    static TABLE: OnceLock<[usize; 9]> = OnceLock::new();
+    TABLE.get_or_init(|| d3d_vtable(slots!(7 => graphics::get_device)))
+}
+
 fn compute_pipeline_vtable() -> &'static [usize] {
     static TABLE: OnceLock<[usize; 9]> = OnceLock::new();
     TABLE.get_or_init(|| d3d_vtable(slots!(7 => pipeline::get_device)))
@@ -425,7 +462,8 @@ fn compute_pipeline_vtable() -> &'static [usize] {
 
 fn command_allocator_vtable() -> &'static [usize] {
     static TABLE: OnceLock<[usize; 9]> = OnceLock::new();
-    TABLE.get_or_init(|| d3d_vtable(slots!(7 => command::get_device)))
+    TABLE
+        .get_or_init(|| d3d_vtable(slots!(7 => command::get_device, 8 => command::reset_allocator)))
 }
 
 fn command_list_vtable() -> &'static [usize] {
@@ -433,12 +471,12 @@ fn command_list_vtable() -> &'static [usize] {
     TABLE.get_or_init(|| {
         let mut table = d3d_vtable(slots!(
             7 => command::get_device, 8 => command::get_type, 9 => command::close,
-            10 => command::reset, 14 => command::dispatch, 15 => command::copy_buffer, 16 => command::copy_texture, 25 => command::set_pipeline, 26 => command::resource_barriers, 28 => command::heaps, 29 => command::compute_root,
+            10 => command::reset, 13 => command::draw_indexed, 14 => command::dispatch, 15 => command::copy_buffer, 16 => command::copy_texture, 20 => command::set_topology, 21 => command::set_viewports, 22 => command::set_scissors, 25 => command::set_pipeline, 26 => command::resource_barriers, 28 => command::heaps, 29 => command::compute_root,
             30 => command::graphics_root, 31 => command::compute_table, 32 => command::graphics_table,
             33 => command::compute_constant, 34 => command::graphics_constant,
-            35 => command::compute_constants, 36 => command::graphics_constants, 48 => command::clear_render_target, 59 => command::execute_indirect,
+            35 => command::compute_constants, 36 => command::graphics_constants, 43 => command::set_indices, 44 => command::set_vertices, 46 => command::set_targets, 48 => command::clear_render_target, 59 => command::execute_indirect,
         ));
-        for slot in (11..14).chain(17..25).chain([27]).chain(37..48).chain(49..56) {
+        for slot in [11, 12, 17, 18, 19, 23, 24, 27, 45, 47].into_iter().chain(37..43).chain(49..56) {
             table[slot] = command::unsupported as *const () as usize;
         }
         table
@@ -543,8 +581,8 @@ unsafe extern "win64" fn factory_check_feature(
     if feature != 0 || size != 4 || data.is_null() {
         return E_INVALIDARG;
     }
-    // DXGI_FEATURE_PRESENT_ALLOW_TEARING. The presentation backend is unavailable.
-    unsafe { data.write_unaligned(0) };
+    // The X11 backend can present immediately without waiting for vblank.
+    unsafe { data.write_unaligned(1) };
     0
 }
 
@@ -795,6 +833,9 @@ unsafe extern "win64" fn device_check_feature(
             let format = unsafe { data.cast::<u32>().read_unaligned() };
             let (first, second) =
                 host::image::format_support(host::adapters()[device.index].physical, format);
+            trace(format_args!(
+                "D3D12 format {format}: {first:#x}, {second:#x}"
+            ));
             unsafe {
                 data.cast::<[u32; 3]>()
                     .write_unaligned([format, first, second])

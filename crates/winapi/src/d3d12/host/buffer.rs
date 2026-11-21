@@ -1,5 +1,5 @@
 //! Vulkan buffers and dedicated memory for committed D3D12 buffers.
-use super::{backend, Device, Handle, MemoryProperties};
+use super::{Device, Handle, MemoryProperties, backend};
 use mead_host::linux_x11::HostLibrary;
 use std::{
     ffi::c_void,
@@ -56,10 +56,10 @@ struct BufferInfo {
 
 #[repr(C)]
 #[derive(Default)]
-struct Requirements {
-    size: u64,
-    alignment: u64,
-    types: u32,
+pub(super) struct Requirements {
+    pub(super) size: u64,
+    pub(super) alignment: u64,
+    pub(super) types: u32,
 }
 
 #[repr(C)]
@@ -101,7 +101,7 @@ pub(in crate::d3d12) struct HeapMemory {
 }
 
 impl HeapMemory {
-    fn new(
+    pub(super) fn new(
         device: &Device,
         physical: Handle,
         requirements: &Requirements,
@@ -149,6 +149,13 @@ impl HeapMemory {
             unsafe { mapping.cast::<u8>().write_bytes(0, size as usize) };
         }
         Ok(Arc::new(memory))
+    }
+
+    pub(super) fn binding(&self, requirements: &Requirements, offset: u64) -> Option<Handle> {
+        (requirements.types & (1 << self.index) != 0
+            && offset % requirements.alignment == 0
+            && offset.checked_add(requirements.size)? <= self.size)
+            .then_some(self.handle)
     }
 
     pub(in crate::d3d12) fn for_buffers(
@@ -216,15 +223,8 @@ impl Buffer {
         memory: Arc<HeapMemory>,
         offset: u64,
     ) -> Result<Self, i32> {
-        if requirements.types & (1 << memory.index) == 0
-            || offset % requirements.alignment != 0
-            || offset
-                .checked_add(requirements.size)
-                .is_none_or(|end| end > memory.size)
-        {
-            return Err(INVALID);
-        }
-        check(unsafe { (self.api.bind)(self.device, self.handle, memory.handle, offset) })?;
+        let handle = memory.binding(&requirements, offset).ok_or(INVALID)?;
+        check(unsafe { (self.api.bind)(self.device, self.handle, handle, offset) })?;
         self.memory = Some(memory);
         self.offset = offset;
         Ok(self)

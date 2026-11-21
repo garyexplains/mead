@@ -1,7 +1,15 @@
 //! Vulkan two-dimensional textures and image views.
-use super::{backend, Device, Handle, MemoryProperties};
+use super::{
+    Device, Handle,
+    buffer::{HeapMemory, Requirements},
+};
+use crate::d3d12::resource::Desc;
 use mead_host::linux_x11::HostLibrary;
-use std::{ffi::c_void, ptr, sync::OnceLock};
+use std::{
+    ffi::c_void,
+    ptr,
+    sync::{Arc, OnceLock},
+};
 
 type Destroy = unsafe extern "C" fn(Handle, Handle, *const c_void);
 struct Api {
@@ -10,8 +18,6 @@ struct Api {
     create: unsafe extern "C" fn(Handle, *const ImageInfo, *const c_void, *mut Handle) -> i32,
     destroy: Destroy,
     requirements: unsafe extern "C" fn(Handle, Handle, *mut Requirements),
-    allocate: unsafe extern "C" fn(Handle, *const MemoryInfo, *const c_void, *mut Handle) -> i32,
-    free: Destroy,
     bind: unsafe extern "C" fn(Handle, Handle, Handle, u64) -> i32,
     create_view: unsafe extern "C" fn(Handle, *const ViewInfo, *const c_void, *mut Handle) -> i32,
     destroy_view: Destroy,
@@ -32,8 +38,6 @@ fn api() -> Option<&'static Api> {
             create: load!("vkCreateImage"),
             destroy: load!("vkDestroyImage"),
             requirements: load!("vkGetImageMemoryRequirements"),
-            allocate: load!("vkAllocateMemory"),
-            free: load!("vkFreeMemory"),
             bind: load!("vkBindImageMemory"),
             create_view: load!("vkCreateImageView"),
             destroy_view: load!("vkDestroyImageView"),
@@ -72,22 +76,6 @@ struct ImageInfo {
 }
 
 #[repr(C)]
-#[derive(Default)]
-struct Requirements {
-    size: u64,
-    alignment: u64,
-    types: u32,
-}
-
-#[repr(C)]
-struct MemoryInfo {
-    kind: u32,
-    next: *const c_void,
-    size: u64,
-    index: u32,
-}
-
-#[repr(C)]
 struct ViewInfo {
     kind: u32,
     next: *const c_void,
@@ -103,11 +91,11 @@ pub(in crate::d3d12) struct Image {
     api: &'static Api,
     device: Handle,
     pub handle: Handle,
-    memory: Handle,
+    memory: Option<Arc<HeapMemory>>,
     format: u32,
 }
 
-fn vk_format(dxgi: u32) -> Option<u32> {
+pub(in crate::d3d12) fn vk_format(dxgi: u32) -> Option<u32> {
     Some(match dxgi {
         10 => 97,  // R16G16B16A16_FLOAT
         28 => 37,  // R8G8B8A8_UNORM
@@ -163,11 +151,12 @@ pub(in crate::d3d12) fn pixel_size(dxgi: u32) -> Option<u32> {
 }
 
 impl Image {
-    pub(in crate::d3d12) fn new(
+    fn unbound(
         device: &Device,
         physical: Handle,
-        desc: &crate::d3d12::resource::Desc,
-    ) -> Option<Self> {
+        desc: &Desc,
+        alias: bool,
+    ) -> Option<(Self, Requirements)> {
         let api = api()?;
         let extent = [u32::try_from(desc.width).ok()?, desc.height, 1];
         let format = vk_format(desc.format)?;
@@ -176,8 +165,9 @@ impl Image {
             | if desc.flags & 8 == 0 { 0x4 } else { 0 }
             | if desc.flags & 4 != 0 { 0x8 } else { 0 }
             | if desc.flags & 1 != 0 { 0x10 } else { 0 };
+        let flags = if alias { 0x400 } else { 0 }; // VK_IMAGE_CREATE_ALIAS_BIT
         let mut props = FormatProperties::default();
-        if unsafe { (api.properties)(physical, format, 1, 0, usage, 0, &mut props) } != 0
+        if unsafe { (api.properties)(physical, format, 1, 0, usage, flags, &mut props) } != 0
             || extent
                 .into_iter()
                 .zip(props.extent)
@@ -190,7 +180,7 @@ impl Image {
         let info = ImageInfo {
             kind: 14,
             next: ptr::null(),
-            flags: 0,
+            flags,
             image_type: 1,
             format,
             extent,
@@ -208,7 +198,7 @@ impl Image {
             api,
             device: device.handle,
             handle: 0,
-            memory: 0,
+            memory: None,
             format,
         };
         if unsafe { (api.create)(device.handle, &info, ptr::null(), &mut image.handle) } != 0 {
@@ -216,27 +206,47 @@ impl Image {
         }
         let mut requirements = Requirements::default();
         unsafe { (api.requirements)(device.handle, image.handle, &mut requirements) };
-        let mut memory: MemoryProperties = unsafe { std::mem::zeroed() };
-        unsafe { (backend()?.vk.memory)(physical, &mut memory) };
-        let index = memory
-            .types
-            .iter()
-            .take(memory.type_count as usize)
-            .enumerate()
-            .find(|(index, ty)| requirements.types & (1 << index) != 0 && ty[0] & 1 != 0)?
-            .0 as u32;
-        let alloc = MemoryInfo {
-            kind: 5,
-            next: ptr::null(),
-            size: requirements.size,
-            index,
-        };
-        if unsafe { (api.allocate)(device.handle, &alloc, ptr::null(), &mut image.memory) } != 0
-            || unsafe { (api.bind)(device.handle, image.handle, image.memory, 0) } != 0
-        {
+        Some((image, requirements))
+    }
+
+    pub(in crate::d3d12) fn allocation_requirements(
+        device: &Device,
+        physical: Handle,
+        desc: &Desc,
+    ) -> Option<(u64, u64)> {
+        let (_, requirements) = Self::unbound(device, physical, desc, true)?;
+        Some((requirements.size, requirements.alignment))
+    }
+
+    fn bind(
+        mut self,
+        requirements: Requirements,
+        memory: Arc<HeapMemory>,
+        offset: u64,
+    ) -> Option<Self> {
+        let handle = memory.binding(&requirements, offset)?;
+        if unsafe { (self.api.bind)(self.device, self.handle, handle, offset) } != 0 {
             return None;
         }
-        Some(image)
+        self.memory = Some(memory);
+        Some(self)
+    }
+
+    pub(in crate::d3d12) fn new(device: &Device, physical: Handle, desc: &Desc) -> Option<Self> {
+        let (image, requirements) = Self::unbound(device, physical, desc, false)?;
+        let memory = HeapMemory::new(device, physical, &requirements, 1).ok()?;
+        image.bind(requirements, memory, 0)
+    }
+
+    pub(in crate::d3d12) fn placed(
+        device: &Device,
+        physical: Handle,
+        desc: &Desc,
+        memory: Arc<HeapMemory>,
+        offset: u64,
+    ) -> Option<Self> {
+        let (image, requirements) = Self::unbound(device, physical, desc, true)?;
+        image.bind(requirements, memory, offset)
     }
 
     pub(in crate::d3d12) fn view(
@@ -272,9 +282,6 @@ impl Drop for Image {
         unsafe {
             if self.handle != 0 {
                 (self.api.destroy)(self.device, self.handle, ptr::null());
-            }
-            if self.memory != 0 {
-                (self.api.free)(self.device, self.memory, ptr::null());
             }
         }
     }

@@ -1,6 +1,6 @@
 //! Root signature 1.0/1.1 descriptor table translation.
-use super::{host, output, Guid, Object, State, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER};
-use crate::d3dcompiler::{dxbc, Blob};
+use super::{E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER, Guid, Object, State, host, output};
+use crate::d3dcompiler::{Blob, dxbc};
 use std::{mem::size_of, ptr, sync::Arc};
 
 const ROOT: Guid = Guid(
@@ -321,6 +321,9 @@ unsafe fn read_parameters(desc: &RootDesc) -> Result<Vec<Table>, i32> {
         for &[kind, count, register, space, offset] in
             unsafe { std::slice::from_raw_parts(ranges, count as usize) }
         {
+            super::trace(format_args!(
+                "D3D12 range: kind={kind}, count={count}, register={register}, space={space}, offset={offset}"
+            ));
             if kind > 3 {
                 return Err(E_NOTIMPL);
             }
@@ -433,14 +436,21 @@ pub(super) unsafe extern "win64" fn create(
     let Some(chunk) = root_chunk(unsafe { std::slice::from_raw_parts(bytes, size) }) else {
         return E_INVALIDARG;
     };
+    super::trace(format_args!("D3D12 CreateRootSignature({size})"));
     let tables = match parse(chunk) {
         Ok(tables) => tables,
-        Err(error) => return error,
+        Err(error) => {
+            super::trace(format_args!(
+                "D3D12 root signature parse failed: {error:#x}"
+            ));
+            return error;
+        }
     };
     let State::Device(device) = (unsafe { &(*this).state }) else {
         unreachable!();
     };
     let Some(native) = host::layout::Layout::new(&device.native, &tables) else {
+        super::trace(format_args!("D3D12 Vulkan pipeline layout creation failed"));
         return E_NOTIMPL;
     };
     let device = unsafe {
@@ -473,7 +483,7 @@ const _: () = assert!(size_of::<Parameter>() == 32 && size_of::<RootDesc>() == 4
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::d3d12::{command, descriptors, release, D3D12CreateDevice, DEVICE, UNKNOWN};
+    use crate::d3d12::{D3D12CreateDevice, DEVICE, UNKNOWN, command, descriptors, release};
 
     #[test]
     fn parses_sampler_tables_and_rejects_damaged_signatures() {

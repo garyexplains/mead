@@ -57,6 +57,10 @@ struct Xlib {
     XDefaultGC: unsafe extern "C" fn(usize, i32) -> usize,
     XCreateImage: unsafe extern "C" fn(usize, usize, u32, i32, i32, *mut u8, u32, u32, i32, i32) -> *mut XImage,
     XDestroyImage: unsafe extern "C" fn(*mut XImage) -> i32,
+    XCreatePixmap: unsafe extern "C" fn(usize, usize, u32, u32, u32) -> usize,
+    XFreePixmap: unsafe extern "C" fn(usize, usize) -> i32,
+    XSetWindowBackgroundPixmap: unsafe extern "C" fn(usize, usize, usize) -> i32,
+    XClearWindow: unsafe extern "C" fn(usize, usize) -> i32,
     XPutImage: unsafe extern "C" fn(usize, usize, usize, *mut XImage, i32, i32, i32, i32, u32, u32) -> i32,
     XOpenDisplay: unsafe extern "C" fn(name: *const u8) -> usize,
     #[allow(dead_code)] // kept for the shutdown path
@@ -114,6 +118,10 @@ fn resolve() -> Option<Xlib> {
         XDefaultGC: transmute_symbol(&library, "XDefaultGC")?,
         XCreateImage: transmute_symbol(&library, "XCreateImage")?,
         XDestroyImage: transmute_symbol(&library, "XDestroyImage")?,
+        XCreatePixmap: transmute_symbol(&library, "XCreatePixmap")?,
+        XFreePixmap: transmute_symbol(&library, "XFreePixmap")?,
+        XSetWindowBackgroundPixmap: transmute_symbol(&library, "XSetWindowBackgroundPixmap")?,
+        XClearWindow: transmute_symbol(&library, "XClearWindow")?,
         XPutImage: transmute_symbol(&library, "XPutImage")?,
         XOpenDisplay: transmute_symbol(&library, "XOpenDisplay")?,
         XCloseDisplay: transmute_symbol(&library, "XCloseDisplay")?,
@@ -230,6 +238,7 @@ pub fn create_window(title: &str, width: u32, height: u32, visible: bool) -> Opt
     const POINTER_MOTION_MASK: i64 = 0x0000_0040;
     const EXPOSURE_MASK: i64 = 0x0000_8000;
     const STRUCTURE_NOTIFY_MASK: i64 = 0x0002_0000;
+    const FOCUS_CHANGE_MASK: i64 = 0x0020_0000;
     unsafe {
         (state.lib.XSelectInput)(
             state.display,
@@ -240,7 +249,8 @@ pub fn create_window(title: &str, width: u32, height: u32, visible: bool) -> Opt
                 | BUTTON_RELEASE_MASK
                 | POINTER_MOTION_MASK
                 | EXPOSURE_MASK
-                | STRUCTURE_NOTIFY_MASK,
+                | STRUCTURE_NOTIFY_MASK
+                | FOCUS_CHANGE_MASK,
         );
     }
     if state.wm_delete_window != 0 {
@@ -278,6 +288,14 @@ struct XImage {
 /// Upload tightly packed native-endian XRGB8888 pixels to a host window.
 pub fn present_rgb(window: HostWindow, width: u32, height: u32, pixels: &[u32]) -> bool {
     let Some(state) = state() else { return false };
+    let presented = upload_rgb(state, window.xid, width, height, pixels);
+    if presented {
+        unsafe { (state.lib.XFlush)(state.display) };
+    }
+    presented
+}
+
+fn upload_rgb(state: &X11State, drawable: usize, width: u32, height: u32, pixels: &[u32]) -> bool {
     let Some(stride) = width.checked_mul(4).and_then(|n| i32::try_from(n).ok()) else { return false };
     if width == 0 || height == 0 || pixels.len() != width as usize * height as usize {
         return false;
@@ -300,8 +318,7 @@ pub fn present_rgb(window: HostWindow, width: u32, height: u32, pixels: &[u32]) 
                 == (0xff0000, 0x00ff00, 0x0000ff);
         if compatible {
             let gc = (lib.XDefaultGC)(state.display, state.screen);
-            (lib.XPutImage)(state.display, window.xid, gc, image, 0, 0, 0, 0, width, height);
-            (lib.XFlush)(state.display);
+            (lib.XPutImage)(state.display, drawable, gc, image, 0, 0, 0, 0, width, height);
         }
         (*image).data = std::ptr::null_mut();
         (lib.XDestroyImage)(image);
@@ -400,10 +417,32 @@ pub fn window_xid(hwnd: usize) -> Option<usize> {
         .map(|window| window.xid)
 }
 
-/// Present to a registered guest window while keeping its X11 drawable alive.
+/// Present a retained frame to a registered guest window. The server can
+/// restore the pixels on exposure without another guest GPU submission.
 pub fn present_guest_rgb(hwnd: usize, width: u32, height: u32, pixels: &[u32]) -> bool {
     let windows = GUEST_WINDOWS.lock().unwrap();
-    windows.get(&hwnd).is_some_and(|&window| present_rgb(window, width, height, pixels))
+    let Some(window) = windows.get(&hwnd) else { return false };
+    let Some(state) = state() else { return false };
+    if width == 0 || height == 0 {
+        return false;
+    }
+    let lib = &state.lib;
+    unsafe {
+        let depth = (lib.XDefaultDepth)(state.display, state.screen);
+        let frame = (lib.XCreatePixmap)(state.display, window.xid, width, height, depth as u32);
+        if frame == 0 {
+            return false;
+        }
+        let uploaded = upload_rgb(state, frame, width, height, pixels);
+        if uploaded {
+            (lib.XSetWindowBackgroundPixmap)(state.display, window.xid, frame);
+            (lib.XClearWindow)(state.display, window.xid);
+        }
+        // The server retains its own reference while the window uses the pixmap.
+        (lib.XFreePixmap)(state.display, frame);
+        (lib.XFlush)(state.display);
+        uploaded
+    }
 }
 
 /// Forget a guest HWND token (window destroyed).
@@ -423,6 +462,7 @@ pub enum HostEventKind {
     MouseMove,
     KeyDown { text: Option<char>, shift: bool, control: bool },
     KeyUp,
+    Focus(bool),
     Expose,
     Resize { width: u32, height: u32 },
 }
@@ -449,6 +489,8 @@ const X_KEY_RELEASE: i32 = 3;
 const X_BUTTON_PRESS: i32 = 4;
 const X_BUTTON_RELEASE: i32 = 5;
 const X_MOTION_NOTIFY: i32 = 6;
+const X_FOCUS_IN: i32 = 9;
+const X_FOCUS_OUT: i32 = 10;
 const X_EXPOSE: i32 = 12;
 const X_CONFIGURE_NOTIFY: i32 = 22;
 const X_CLIENT_MESSAGE: i32 = 33;
@@ -475,7 +517,9 @@ fn little_usize(bytes: &[u8], offset: usize) -> usize {
 fn keysym_to_virtual_key(keysym: u64) -> u32 {
     match keysym {
         0xFF1B => 0x1B,  // Escape
-        0xFF0D => 0x0D,  // Return
+        0xFF0D | 0xFF8D => 0x0D, // Return / keypad Enter
+        0xFFAA..=0xFFAF => (keysym - 0xFFAA) as u32 + 0x6A,
+        0xFFB0..=0xFFB9 => (keysym - 0xFFB0) as u32 + 0x60,
         0xFF08 => 0x08,  // BackSpace
         0xFF09 => 0x09,  // Tab
         0xFFE1 | 0xFFE2 => 0x10, // Shift
@@ -536,6 +580,8 @@ pub fn poll_events() -> Vec<HostEvent> {
                             match symbol {
                                 0xff0d | 0xff8d => Some('\r'),
                                 0xff09 => Some('\t'),
+                                0xffaa..=0xffaf => Some(b"*+,-./"[(symbol - 0xffaa) as usize] as char),
+                                0xffb0..=0xffb9 => Some((b'0' + (symbol - 0xffb0) as u8) as char),
                                 0x20..=0x7e | 0xa0..=0xff => char::from_u32(symbol as u32),
                                 0x01000100..=0x0110ffff => char::from_u32(symbol as u32 & 0xffffff),
                                 _ => None,
@@ -555,6 +601,22 @@ pub fn poll_events() -> Vec<HostEvent> {
                         y: 0,
                         modifiers: 0,
                     });
+                }
+                X_FOCUS_IN | X_FOCUS_OUT => {
+                    // Ignore focus changes caused solely by grabs or movement
+                    // between a top-level window and one of its descendants.
+                    let mode = little_i32(&event, 40);
+                    let detail = little_i32(&event, 44);
+                    if matches!(mode, 0 | 3) && detail != 2 {
+                        events.push(HostEvent {
+                            kind: HostEventKind::Focus(event_type == X_FOCUS_IN),
+                            xid,
+                            param: 0,
+                            x: 0,
+                            y: 0,
+                            modifiers: 0,
+                        });
+                    }
                 }
                 X_BUTTON_PRESS | X_BUTTON_RELEASE => {
                     let kind = if event_type == X_BUTTON_PRESS {

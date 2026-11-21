@@ -1,6 +1,6 @@
 //! D3D12 indirect command signatures used by wgpu during device creation.
 use super::{
-    descriptors, output, query, Guid, Object, State, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL,
+    E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, Guid, Object, State, descriptors, output, query,
 };
 use std::sync::Arc;
 
@@ -29,6 +29,7 @@ pub(super) struct Signature {
     device: Arc<Object>,
     kind: u32,
     stride: u32,
+    constants: Option<(Arc<Object>, [u32; 3])>,
 }
 
 pub(super) fn supports(iid: &Guid) -> bool {
@@ -60,10 +61,40 @@ pub(super) unsafe extern "win64" fn create(
     if desc.count == 0 || desc.arguments.is_null() || desc.node > 1 {
         return E_INVALIDARG;
     }
-    if desc.count != 1 || !root.is_null() {
-        return E_NOTIMPL;
-    }
-    let kind = unsafe { (*desc.arguments).kind };
+    let constants = match desc.count {
+        1 if root.is_null() => None,
+        2 if !root.is_null() && unsafe { (*desc.arguments).kind } == 5 => {
+            if unsafe { (*root).vtable } != super::root_signature_vtable().as_ptr() as usize {
+                return E_INVALIDARG;
+            }
+            let State::RootSignature(layout) = (unsafe { &(*root).state }) else {
+                unreachable!();
+            };
+            let parameters = unsafe { (*desc.arguments).parameters.assume_init() };
+            let [index, offset, count] = parameters;
+            if !std::ptr::eq(Arc::as_ptr(&layout.device), this)
+                || count == 0
+                || layout
+                    .tables
+                    .get(index as usize)
+                    .and_then(|table| table.constants)
+                    .is_none_or(|[_, _, words]| {
+                        offset.checked_add(count).is_none_or(|end| end > words)
+                    })
+            {
+                return E_INVALIDARG;
+            }
+            Some((
+                unsafe {
+                    Arc::increment_strong_count(root);
+                    Arc::from_raw(root)
+                },
+                parameters,
+            ))
+        }
+        _ => return E_NOTIMPL,
+    };
+    let kind = unsafe { (*desc.arguments.add((desc.count - 1) as usize)).kind };
     let required = match kind {
         0 => 16,      // DRAW
         1 => 20,      // DRAW_INDEXED
@@ -74,6 +105,7 @@ pub(super) unsafe extern "win64" fn create(
         "D3D12 CreateCommandSignature(kind={kind}, stride={})",
         desc.stride
     ));
+    let required = required + constants.as_ref().map_or(0, |(_, args)| args[2] * 4);
     if desc.stride < required || desc.stride % 4 != 0 {
         return E_INVALIDARG;
     }
@@ -88,6 +120,7 @@ pub(super) unsafe extern "win64" fn create(
         device,
         kind,
         stride: desc.stride,
+        constants,
     };
     unsafe { out.write(Object::new_ptr(State::CommandSignature(signature))) };
     0
@@ -116,8 +149,10 @@ pub(super) unsafe fn trace_execution(signature: *const Object) {
     }
     if let State::CommandSignature(signature) = unsafe { &(*signature).state } {
         super::trace(format_args!(
-            "D3D12 ExecuteIndirect unsupported (kind={}, stride={})",
-            signature.kind, signature.stride
+            "D3D12 ExecuteIndirect unsupported (kind={}, stride={}, constants={:?})",
+            signature.kind,
+            signature.stride,
+            signature.constants.as_ref().map(|(_, args)| args)
         ));
     }
 }

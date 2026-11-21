@@ -740,6 +740,8 @@ struct Window {
     bar: Option<linux_bars::Bar>,
     #[cfg(target_os = "linux")]
     window_longs: std::collections::HashMap<i32, isize>,
+    #[cfg(target_os = "linux")]
+    properties: std::collections::HashMap<PropertyKey, usize>,
 }
 
 /// Live windows, keyed by handle.
@@ -857,6 +859,9 @@ fn virtual_key_scan_code(key: u32) -> u32 {
             [(key - 0x21) as usize],
         0x2d => 0xe052,
         0x2e => 0xe053,
+        0x60..=0x69 => [0x52, 0x4f, 0x50, 0x51, 0x4b, 0x4c, 0x4d, 0x47, 0x48, 0x49]
+            [(key - 0x60) as usize],
+        0x6a..=0x6f => [0x37, 0x4e, 0, 0x4a, 0x53, 0xe035][(key - 0x6a) as usize],
         0xba..=0xc0 => [0x27, 0x0d, 0x33, 0x0c, 0x34, 0x35, 0x29][(key - 0xba) as usize],
         0xdb..=0xde => [0x1a, 0x2b, 0x1b, 0x28][(key - 0xdb) as usize],
         _ => 0,
@@ -904,6 +909,21 @@ fn drain_host_events() {
             }
             HostEventKind::Resize { width, height } => linux_ui::resize(hwnd, (width, height)),
             HostEventKind::CloseRequested => post_queued(hwnd, WM_CLOSE, 0, 0),
+            HostEventKind::Focus(active) => {
+                post_queued(hwnd, 0x0086, usize::from(active), 0); // WM_NCACTIVATE
+                post_queued(hwnd, 0x0006, usize::from(active), 0); // WM_ACTIVATE
+                let target = linux_edit::key_target(hwnd);
+                if active {
+                    if linux_edit::focus() != target {
+                        let previous = linux_edit::set_focus(target);
+                        post_queued(target, 0x0007, previous, 0); // WM_SETFOCUS
+                    }
+                } else if linux_edit::focus() == target {
+                    linux_edit::set_focus(0);
+                    post_queued(target, 0x0008, 0, 0); // WM_KILLFOCUS
+                }
+            }
+
             HostEventKind::KeyDown { text, shift, control } => {
                 if button_or_vk != 0x1b || !linux_ui::dismiss_menu(hwnd) {
                     let data = (text.map_or(0, |ch| ch as usize) << 32)
@@ -1449,6 +1469,8 @@ pub unsafe extern "win64" fn CreateWindowExW(
         bar: linux_bars::height(class.atom).map(|_| linux_bars::Bar::default()),
         #[cfg(target_os = "linux")]
         window_longs: [(-20, ex_style as i32 as isize), (-6, instance as isize)].into(),
+        #[cfg(target_os = "linux")]
+        properties: Default::default(),
     });
 
     #[cfg(target_os = "linux")]
@@ -3078,7 +3100,7 @@ fn queued_message(hwnd: usize, min: u32, max: u32, remove: bool) -> Option<Queue
     if !matches_id(WM_PAINT) {
         return None;
     }
-    linux_gdi::pending_paint(hwnd).map(|hwnd| QueuedMessage { hwnd, message: WM_PAINT, wp: 0, lp: 0, time: message_ticks() })
+    linux_gdi::pending_paint(hwnd, remove).map(|hwnd| QueuedMessage { hwnd, message: WM_PAINT, wp: 0, lp: 0, time: message_ticks() })
 }
 
 #[cfg(target_os = "linux")]
@@ -3207,7 +3229,7 @@ pub extern "win64" fn UpdateWindow(_window: usize) -> i32 {
     }
     #[cfg(target_os = "linux")]
     {
-        if _window != 0 && linux_gdi::pending_paint(_window).is_some() {
+        if _window != 0 && linux_gdi::pending_paint(_window, true).is_some() {
             dispatch_to_wndproc(_window, WM_PAINT, 0, 0);
         }
         linux_ui::present_dirty();
@@ -3610,7 +3632,11 @@ pub extern "win64" fn InvalidateRgn(_window: usize, _region: usize, _erase: i32)
         refresh_guest_tls_after_host_call();
         return result;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        i32::from(linux_gdi::redraw(_window, None, _region, 1 | (u32::from(_erase != 0) << 2)))
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     1
 }
 
@@ -3626,7 +3652,19 @@ pub unsafe extern "win64" fn RedrawWindow(
         refresh_guest_tls_after_host_call();
         return result;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        if !linux_gdi::redraw(_window, unsafe { linux_gdi::read_rect(_rect) }, _region, _flags) {
+            return 0;
+        }
+        if _flags & 0x100 != 0 {
+            UpdateWindow(_window);
+        } else if _flags & 0x200 != 0 {
+            unsafe { linux_gdi::get_update_rect(_window, std::ptr::null_mut(), true) };
+        }
+        1
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     1
 }
 
@@ -3652,6 +3690,22 @@ pub unsafe extern "win64" fn InvalidateRect(window: usize, rect: *const u8, eras
     }
 }
 
+#[cfg(target_os = "linux")]
+#[derive(PartialEq, Eq, Hash)]
+enum PropertyKey {
+    Atom(u16),
+    Name(String),
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn window_property_key(key: *const u16) -> Option<PropertyKey> {
+    match key as usize {
+        0 => None,
+        atom @ 1..=0xffff => Some(PropertyKey::Atom(atom as u16)),
+        _ => unsafe { rt::wide_to_string(key) }.map(|name| PropertyKey::Name(name.to_lowercase())),
+    }
+}
+
 /// `GetPropW` — use native per-window property storage for host HWNDs.
 pub unsafe extern "win64" fn GetPropW(window: usize, key: *const u16) -> usize {
     #[cfg(windows)]
@@ -3670,7 +3724,20 @@ pub unsafe extern "win64" fn GetPropW(window: usize, key: *const u16) -> usize {
         }
         return value;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let Some(key) = (unsafe { window_property_key(key) }) else {
+            return 0;
+        };
+        WINDOWS
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|entry| entry.hwnd == window)
+            .and_then(|entry| entry.properties.get(&key).copied())
+            .unwrap_or(0)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (window, key);
         0
@@ -3695,7 +3762,19 @@ pub unsafe extern "win64" fn SetPropW(window: usize, key: *const u16, value: usi
         }
         return result;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let Some(key) = (unsafe { window_property_key(key) }) else {
+            return 0;
+        };
+        let mut windows = WINDOWS.lock().unwrap();
+        let Some(entry) = windows.iter_mut().find(|entry| entry.hwnd == window) else {
+            return 0;
+        };
+        entry.properties.insert(key, value);
+        1
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (window, key, value);
         1
@@ -3716,7 +3795,20 @@ pub unsafe extern "win64" fn RemovePropW(window: usize, key: *const u16) -> usiz
         }
         return value;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let Some(key) = (unsafe { window_property_key(key) }) else {
+            return 0;
+        };
+        WINDOWS
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|entry| entry.hwnd == window)
+            .and_then(|entry| entry.properties.remove(&key))
+            .unwrap_or(0)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (window, key);
         0

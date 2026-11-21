@@ -16,6 +16,7 @@ const INVALID_COLOR: u32 = u32::MAX;
 pub(super) struct PaintState {
     update: Option<Rect>,
     erase: bool,
+    internal: bool,
     pub(super) surface: Option<Surface>,
 }
 
@@ -88,21 +89,57 @@ pub(super) fn validate(window: &mut Window, rect: Option<Rect>) {
     }
 }
 
-pub(super) fn pending_paint(hwnd: usize) -> Option<usize> {
-    WINDOWS
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|window| {
-            (hwnd == 0 || window.hwnd == hwnd)
-                && !window.destroying
-                && window.paint.update.is_some()
-                && (window.ui.size != (0, 0)
-                    || window.parent.is_some()
-                        && window.style & 0x1000_0000 != 0
-                        && super::wndproc_for(window.hwnd).is_some())
-        })
-        .map(|window| window.hwnd)
+pub(super) fn pending_paint(hwnd: usize, remove: bool) -> Option<usize> {
+    let mut windows = WINDOWS.lock().unwrap();
+    let window = windows.iter_mut().find(|window| {
+        (hwnd == 0 || window.hwnd == hwnd)
+            && !window.destroying
+            && (window.paint.internal
+                || window.paint.update.is_some()
+                    && (window.ui.size != (0, 0)
+                        || window.parent.is_some()
+                            && window.style & 0x1000_0000 != 0
+                            && super::wndproc_for(window.hwnd).is_some()))
+    })?;
+    if remove {
+        window.paint.internal = false;
+    }
+    Some(window.hwnd)
+}
+
+pub(super) fn redraw(hwnd: usize, rect: Option<Rect>, region: usize, flags: u32) -> bool {
+    let rect = if region == 0 {
+        rect
+    } else {
+        let gdi = gdi().lock().unwrap();
+        match gdi.objects.get(&region) {
+            Some(Object::Region(bounds)) => Some(bounds.unwrap_or_default()),
+            _ => {
+                super::rt::set_guest_last_error(6);
+                return false;
+            }
+        }
+    };
+    let mut windows = WINDOWS.lock().unwrap();
+    let Some(window) = windows.iter_mut().find(|window| window.hwnd == hwnd) else {
+        super::rt::set_guest_last_error(1400);
+        return false;
+    };
+    if flags & 0x0008 != 0 { // RDW_VALIDATE
+        validate(window, rect);
+    }
+    if flags & 0x0001 != 0 { // RDW_INVALIDATE
+        invalidate(window, rect, flags & 0x0004 != 0);
+    }
+    if flags & 0x0010 != 0 { // RDW_NOINTERNALPAINT
+        window.paint.internal = false;
+    } else if flags & 0x0002 != 0 { // RDW_INTERNALPAINT
+        window.paint.internal = true;
+    }
+    if flags & 0x0020 != 0 { // RDW_NOERASE
+        window.paint.erase = false;
+    }
+    true
 }
 
 pub(super) unsafe fn get_update_rect(hwnd: usize, rect: *mut u8, erase: bool) -> bool {
@@ -1286,7 +1323,22 @@ mod bitmap_tests {
             listview: None,
             bar: None,
             window_longs: Default::default(),
+            properties: Default::default(),
         });
+    }
+
+    #[test]
+    fn internal_paint_is_delivered_once_without_client_damage() {
+        let hwnd = usize::MAX - 79;
+        add_test_window(hwnd);
+        unsafe {
+            assert_eq!(super::super::RedrawWindow(hwnd, std::ptr::null(), 0, 2), 1);
+            assert!(!get_update_rect(hwnd, std::ptr::null_mut(), false));
+        }
+        assert_eq!(pending_paint(hwnd, false), Some(hwnd));
+        assert_eq!(pending_paint(hwnd, true), Some(hwnd));
+        assert_eq!(pending_paint(hwnd, true), None);
+        WINDOWS.lock().unwrap().retain(|window| window.hwnd != hwnd);
     }
 
     #[test]

@@ -2,6 +2,7 @@
 pub(super) mod buffer;
 pub(super) mod command;
 pub(super) mod compute;
+pub(super) mod graphics;
 pub(super) mod image;
 mod indexing;
 pub(super) mod layout;
@@ -56,7 +57,9 @@ struct Properties {
     pipeline_cache_uuid: [u8; 16],
     // VkPhysicalDeviceLimits starts on an 8-byte boundary. Its x86-64 ABI
     // places timestampPeriod 424 bytes into the structure.
-    limits_prefix: [u64; 53],
+    limits_before_buffer_image_granularity: [u64; 6],
+    buffer_image_granularity: u64,
+    limits_before_timestamp_period: [u64; 46],
     timestamp_period: f32,
     remaining_limits_and_sparse_properties: [u8; 4096],
 }
@@ -117,6 +120,7 @@ pub(super) struct Adapter {
     pub local_memory: u64,
     pub nonlocal_memory: u64,
     pub family: u32,
+    pub buffer_image_granularity: u64,
     timestamp_frequency: Option<u64>,
     indexing: Option<indexing::Limits>,
 }
@@ -222,6 +226,7 @@ fn backend() -> Option<&'static Backend> {
                         local_memory,
                         nonlocal_memory,
                         family: family as u32,
+                        buffer_image_granularity: properties.buffer_image_granularity,
                         timestamp_frequency: (queues[family].timestamp_bits != 0
                             && properties.timestamp_period.is_finite()
                             && properties.timestamp_period > 0.0)

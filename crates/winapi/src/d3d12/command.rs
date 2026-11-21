@@ -56,6 +56,7 @@ pub(super) struct List {
 struct Recording {
     native: host::command::Recording,
     bindings: Vec<DescriptorBinding>,
+    graphics: GraphicsState,
     resources: Vec<Arc<Object>>,
     heaps: [Option<Arc<Object>>; 2],
     roots: [Option<Arc<Object>>; 2],
@@ -64,6 +65,32 @@ struct Recording {
     compute_constants: [u32; 64],
     closed: bool,
     invalid: bool,
+}
+
+struct GraphicsState {
+    target: Option<descriptors::TextureView>,
+    viewport: Option<[f32; 6]>,
+    scissor: Option<[i32; 4]>,
+    vertex: Option<VertexView>,
+    index: Option<IndexView>,
+    triangle_list: bool,
+    tables: [bool; 64],
+    framebuffers: std::collections::HashMap<(usize, usize, u32), host::graphics::Framebuffer>,
+}
+
+impl Default for GraphicsState {
+    fn default() -> Self {
+        Self {
+            target: None,
+            viewport: None,
+            scissor: None,
+            vertex: None,
+            index: None,
+            triangle_list: false,
+            tables: [false; 64],
+            framebuffers: Default::default(),
+        }
+    }
 }
 
 struct DescriptorBinding {
@@ -82,6 +109,7 @@ impl Recording {
         Some(Self {
             native: host::command::Recording::new(&device.native, family)?,
             bindings: Vec::new(),
+            graphics: GraphicsState::default(),
             resources: Vec::new(),
             heaps: [None, None],
             roots: [None, None],
@@ -273,6 +301,7 @@ pub(super) unsafe extern "win64" fn heaps(
         })
     {
         recording.compute_tables.fill(None);
+        recording.graphics.tables.fill(false);
     }
     recording.heaps = selected;
 }
@@ -287,9 +316,17 @@ fn set_root(this: *const Object, signature: *const Object, compute: bool) {
         recording.invalid = true;
         return;
     }
-    if compute && recording.roots[1].as_ref().map(Arc::as_ptr) != Some(signature) {
-        recording.compute_tables.fill(None);
-        recording.compute_constants.fill(0);
+    if recording.roots[usize::from(compute)]
+        .as_ref()
+        .map(Arc::as_ptr)
+        != Some(signature)
+    {
+        if compute {
+            recording.compute_tables.fill(None);
+            recording.compute_constants.fill(0);
+        } else {
+            recording.graphics.tables.fill(false);
+        }
     }
     if signature.is_null() {
         recording.roots[usize::from(compute)] = None;
@@ -360,6 +397,8 @@ fn set_table(this: *const Object, index: u32, handle: u64, compute: bool) {
     if let Some(binding) = bound {
         if compute {
             recording.compute_tables[index as usize] = Some(recording.bindings.len());
+        } else {
+            recording.graphics.tables[index as usize] = true;
         }
         recording.bindings.push(binding);
     } else {
@@ -528,24 +567,35 @@ pub(super) unsafe extern "win64" fn set_pipeline(this: *const Object, pipeline: 
     if recording.closed {
         return;
     }
-    if pipeline.is_null()
-        || unsafe { pipeline.cast::<usize>().read() }
-            != super::compute_pipeline_vtable().as_ptr() as usize
-    {
+    if pipeline.is_null() {
         recording.invalid = true;
         return;
     }
-    let State::ComputePipeline(state) = (unsafe { &(*pipeline).state }) else {
-        unreachable!();
+    let vtable = unsafe { (*pipeline).vtable };
+    let root = if vtable == super::compute_pipeline_vtable().as_ptr() as usize {
+        let State::ComputePipeline(state) = (unsafe { &(*pipeline).state }) else {
+            unreachable!();
+        };
+        &state.root
+    } else if vtable == super::graphics_pipeline_vtable().as_ptr() as usize {
+        let State::GraphicsPipeline(state) = (unsafe { &(*pipeline).state }) else {
+            unreachable!();
+        };
+        &state.root
+    } else {
+        recording.invalid = true;
+        return;
     };
-    let State::RootSignature(root) = &state.root.state else {
+    let State::RootSignature(root) = &root.state else {
         unreachable!();
     };
     if !Arc::ptr_eq(&root.device, &list.device) {
         recording.invalid = true;
         return;
     }
-    state.native.bind(recording.native.handle);
+    if let State::ComputePipeline(state) = unsafe { &(*pipeline).state } {
+        state.native.bind(recording.native.handle);
+    }
     let pipeline = unsafe { retain(pipeline) };
     recording.resources.push(Arc::clone(&pipeline));
     recording.pipeline = Some(pipeline);
@@ -963,4 +1013,248 @@ pub(super) unsafe extern "win64" fn execute_indirect(
         unsafe { super::signature::trace_execution(signature) };
         unsafe { unsupported(this) };
     }
+}
+
+pub(super) extern "win64" fn reset_allocator(_: *const Object) -> i32 {
+    // Every recording owns its Vulkan command pool and completes synchronously at submit.
+    0
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct VertexView {
+    address: u64,
+    size: u32,
+    stride: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct IndexView {
+    address: u64,
+    size: u32,
+    format: u32,
+}
+
+pub(super) unsafe extern "win64" fn set_topology(this: *const Object, topology: u32) {
+    let mut recording = unsafe { list(this).0 }.recording.lock().unwrap();
+    if !recording.closed {
+        recording.graphics.triangle_list = topology == 4;
+    }
+}
+
+pub(super) unsafe extern "win64" fn set_viewports(
+    this: *const Object,
+    count: u32,
+    viewports: *const [f32; 6],
+) {
+    let mut recording = unsafe { list(this).0 }.recording.lock().unwrap();
+    if !recording.closed {
+        recording.graphics.viewport =
+            (count == 1 && !viewports.is_null()).then(|| unsafe { viewports.read_unaligned() });
+    }
+}
+
+pub(super) unsafe extern "win64" fn set_scissors(
+    this: *const Object,
+    count: u32,
+    rects: *const [i32; 4],
+) {
+    let mut recording = unsafe { list(this).0 }.recording.lock().unwrap();
+    if !recording.closed {
+        recording.graphics.scissor =
+            (count == 1 && !rects.is_null()).then(|| unsafe { rects.read_unaligned() });
+    }
+}
+
+pub(super) unsafe extern "win64" fn set_vertices(
+    this: *const Object,
+    slot: u32,
+    count: u32,
+    views: *const VertexView,
+) {
+    let mut recording = unsafe { list(this).0 }.recording.lock().unwrap();
+    if !recording.closed && slot == 0 && count != 0 {
+        recording.graphics.vertex =
+            (count == 1 && !views.is_null()).then(|| unsafe { views.read_unaligned() });
+    }
+}
+
+pub(super) unsafe extern "win64" fn set_indices(this: *const Object, view: *const IndexView) {
+    let mut recording = unsafe { list(this).0 }.recording.lock().unwrap();
+    if !recording.closed {
+        recording.graphics.index = (!view.is_null()).then(|| unsafe { view.read_unaligned() });
+    }
+}
+
+pub(super) unsafe extern "win64" fn set_targets(
+    this: *const Object,
+    count: u32,
+    targets: *const u64,
+    _: i32,
+    depth: *const u64,
+) {
+    let list = unsafe { list(this).0 };
+    let mut recording = list.recording.lock().unwrap();
+    if !recording.closed {
+        recording.graphics.target = (count == 1 && !targets.is_null() && depth.is_null())
+            .then(|| {
+                descriptors::render_target_view(&list.device, unsafe { targets.read_unaligned() })
+            })
+            .flatten();
+    }
+}
+
+pub(super) unsafe extern "win64" fn draw_indexed(
+    this: *const Object,
+    count: u32,
+    instances: u32,
+    first: u32,
+    base: i32,
+    first_instance: u32,
+) {
+    if count == 0 || instances == 0 {
+        return;
+    }
+    let (list, kind) = unsafe { list(this) };
+    let mut recording = list.recording.lock().unwrap();
+    if recording.closed {
+        return;
+    }
+    if kind != 0
+        || record_indexed(
+            list,
+            &mut recording,
+            count,
+            instances,
+            first,
+            base,
+            first_instance,
+        )
+        .is_none()
+    {
+        super::trace(format_args!(
+            "D3D12 DrawIndexedInstanced rejected by graphics recording"
+        ));
+        recording.invalid = true;
+    }
+}
+
+fn record_indexed(
+    list: &List,
+    recording: &mut Recording,
+    count: u32,
+    instances: u32,
+    first: u32,
+    base: i32,
+    first_instance: u32,
+) -> Option<()> {
+    let pipeline_object = Arc::clone(recording.pipeline.as_ref()?);
+    let State::GraphicsPipeline(pipeline) = &pipeline_object.state else {
+        return None;
+    };
+    let graphics = &mut recording.graphics;
+    if !graphics.triangle_list
+        || !Arc::ptr_eq(&pipeline.root, recording.roots[0].as_ref()?)
+        || pipeline.tables.iter().any(|&index| !graphics.tables[index])
+    {
+        return None;
+    }
+    let target = graphics.target.as_ref()?;
+    let State::Resource(texture) = &target.resource.state else {
+        return None;
+    };
+    let super::resource::Native::Image(image) = &texture.native else {
+        return None;
+    };
+    if texture.desc.format != pipeline.format {
+        return None;
+    }
+    let size = [
+        (texture.desc.width as u32 >> target.first_mip).max(1),
+        (texture.desc.height >> target.first_mip).max(1),
+    ];
+    let viewport = graphics.viewport?;
+    if viewport.iter().any(|value| !value.is_finite())
+        || viewport[2] <= 0.0
+        || viewport[3] <= 0.0
+        || viewport[4] < 0.0
+        || viewport[5] > 1.0
+        || viewport[5] < viewport[4]
+    {
+        return None;
+    }
+    let [left, top, right, bottom] = graphics.scissor?;
+    let left = left.clamp(0, size[0] as i32);
+    let top = top.clamp(0, size[1] as i32);
+    let right = right.clamp(left, size[0] as i32);
+    let bottom = bottom.clamp(top, size[1] as i32);
+    if left == right || top == bottom {
+        return Some(());
+    }
+    let vertices = graphics.vertex?;
+    let indices = graphics.index?;
+    let (index_type, index_bytes) = match indices.format {
+        57 => (0, 2), // R16_UINT
+        42 => (1, 4), // R32_UINT
+        _ => return None,
+    };
+    if vertices.stride != pipeline.stride
+        || vertices.size < vertices.stride
+        || indices.address % u64::from(index_bytes) != 0
+        || first.checked_add(count)?.checked_mul(index_bytes)? > indices.size
+    {
+        return None;
+    }
+    let (vertex_object, vertex_offset) =
+        super::resource::resolve(&list.device, vertices.address, u64::from(vertices.size))?;
+    let (index_object, index_offset) =
+        super::resource::resolve(&list.device, indices.address, u64::from(indices.size))?;
+    let State::Resource(vertex_buffer) = &vertex_object.state else {
+        return None;
+    };
+    let State::Resource(index_buffer) = &index_object.state else {
+        return None;
+    };
+    let (
+        super::resource::Native::Buffer(vertex_buffer),
+        super::resource::Native::Buffer(index_buffer),
+    ) = (&vertex_buffer.native, &index_buffer.native)
+    else {
+        return None;
+    };
+    let key = (
+        Arc::as_ptr(&pipeline_object) as usize,
+        Arc::as_ptr(&target.resource) as usize,
+        target.first_mip,
+    );
+    let frame = match graphics.framebuffers.entry(key) {
+        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            let view = image.view(target.first_mip, 1, [0; 4])?;
+            entry.insert(pipeline.native.framebuffer(view, size)?)
+        }
+    };
+    pipeline.native.draw_indexed(
+        recording.native.handle,
+        frame,
+        &host::graphics::IndexedDraw {
+            viewport,
+            scissor: host::graphics::Rect {
+                offset: [left, top],
+                extent: [(right - left) as u32, (bottom - top) as u32],
+            },
+            vertices: (vertex_buffer.handle, vertex_offset),
+            indices: (index_buffer.handle, index_offset, index_type),
+            count,
+            instances,
+            first,
+            base,
+            first_instance,
+        },
+    );
+    recording
+        .resources
+        .extend([Arc::clone(&target.resource), vertex_object, index_object]);
+    Some(())
 }

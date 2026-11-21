@@ -73,7 +73,14 @@ pub(super) struct Resource {
     properties: HeapProperties,
     flags: u32,
     address: u64,
-    _placement: Option<Placement>,
+    placement: Mutex<Option<Placement>>,
+    pub(super) guest_refs: std::sync::atomic::AtomicU32,
+}
+
+impl Resource {
+    pub(super) fn retire_placement(&self) {
+        self.placement.lock().unwrap().take();
+    }
 }
 
 pub(super) fn supports(iid: &Guid) -> bool {
@@ -289,17 +296,60 @@ pub(super) unsafe extern "win64" fn committed(
         let Some(image) = host::image::Image::new(&device.native, adapter.physical, &desc) else {
             return E_NOTIMPL;
         };
-        let Some(recording) = host::command::Recording::new(&device.native, adapter.family) else {
-            return E_NOTIMPL;
-        };
-        recording.initialize_image(image.handle, u32::from(desc.mip_levels));
-        let _queue = device.queue_lock.lock().unwrap();
-        if !recording.close() || !recording.submit(device.native.queue) {
+        if !initialize_image(device, &image, desc.mip_levels, true) {
             return E_NOTIMPL;
         }
         Native::Image(image)
     };
     unsafe { register_resource(this, native, desc, properties, heap_flags, None, out) }
+}
+
+fn initialize_image(
+    device: &super::Device,
+    image: &host::image::Image,
+    mips: u16,
+    zero: bool,
+) -> bool {
+    let family = host::adapters()[device.index].family;
+    let Some(recording) = host::command::Recording::new(&device.native, family) else {
+        return false;
+    };
+    recording.initialize_image(image.handle, u32::from(mips));
+    if zero {
+        for mip in 0..u32::from(mips) {
+            recording.clear_color(image.handle, mip, &[0.0; 4]);
+        }
+    }
+    let _queue = device.queue_lock.lock().unwrap();
+    recording.close() && recording.submit(device.native.queue)
+}
+
+fn placed_image_desc(desc: &Desc) -> bool {
+    desc.dimension == 3
+        && desc.width != 0
+        && desc.height != 0
+        && desc.depth == 1
+        && desc.mip_levels != 0
+        && u32::from(desc.mip_levels) <= desc.width.max(u64::from(desc.height)).ilog2() + 1
+        && desc.samples == 1
+        && desc.sample_quality == 0
+        && desc.layout == 0
+        && desc.flags & !0xd == 0
+        && matches!(desc.alignment, 0 | 4096 | 65536)
+}
+
+fn image_allocation_requirements(device: &super::Device, desc: &Desc) -> Option<(u64, u64)> {
+    let adapter = &host::adapters()[device.index];
+    let (bytes, alignment) =
+        host::image::Image::allocation_requirements(&device.native, adapter.physical, desc)?;
+    let d3d_alignment = if desc.alignment == 4096 { 4096 } else { 65536 };
+    // An optimal image in a mixed heap cannot share a granularity page with a buffer.
+    Some((
+        bytes,
+        alignment
+            .max(d3d_alignment)
+            .max(adapter.buffer_image_granularity),
+    ))
 }
 
 unsafe fn register_resource(
@@ -334,7 +384,12 @@ unsafe fn register_resource(
         properties,
         flags,
         address,
-        _placement: placement,
+        guest_refs: std::sync::atomic::AtomicU32::new(if placement.is_some() {
+            1
+        } else {
+            u32::MAX
+        }),
+        placement: Mutex::new(placement),
     }));
     let reference = std::mem::ManuallyDrop::new(unsafe { Arc::from_raw(resource) });
     addresses(this)
@@ -517,24 +572,27 @@ pub(super) unsafe extern "win64" fn allocation_info(
             return None;
         }
         let mut total = 0u64;
-        let mut group_alignment = 65536;
+        let mut group_alignment = 1;
         for desc in unsafe { std::slice::from_raw_parts(descs, count as usize) } {
-            if desc.dimension != 1
-                || desc.width == 0
-                || !matches!(desc.alignment, 0 | 65536)
-                || desc.height != 1
-                || desc.depth != 1
-                || desc.mip_levels != 1
-                || desc.samples != 1
-                || desc.format != 0
-                || desc.layout != 1
-                || desc.flags & !4 != 0
+            let (bytes, alignment) = if placed_image_desc(desc) {
+                image_allocation_requirements(device, desc)?
+            } else if desc.dimension == 1
+                && desc.width != 0
+                && matches!(desc.alignment, 0 | 65536)
+                && desc.height == 1
+                && desc.depth == 1
+                && desc.mip_levels == 1
+                && desc.samples == 1
+                && desc.format == 0
+                && desc.layout == 1
+                && desc.flags & !4 == 0
             {
+                let (bytes, alignment) =
+                    host::buffer::allocation_requirements(&device.native, desc.width)?;
+                (bytes, alignment.max(65536))
+            } else {
                 return None;
-            }
-            let (bytes, alignment) =
-                host::buffer::allocation_requirements(&device.native, desc.width)?;
-            let alignment = alignment.max(65536);
+            };
             let bytes = bytes.checked_next_multiple_of(alignment)?;
             total = total
                 .checked_next_multiple_of(alignment)?
@@ -664,9 +722,9 @@ pub(super) unsafe extern "win64" fn create_heap(
     let Some(kind) = desc.properties.memory_kind() else {
         return E_INVALIDARG;
     };
-    if !matches!(desc.flags & !NOT_ZEROED, 0 | 0xc0) {
+    if !matches!(desc.flags & !NOT_ZEROED, 0 | 0xc0 | 0x44 | 0x84) {
         return E_NOTIMPL;
-    } // Unrestricted or buffer-only heap.
+    }
     if desc.alignment == 0 {
         desc.alignment = 65536;
     }
@@ -770,32 +828,47 @@ pub(super) unsafe extern "win64" fn placed(
         "D3D12 CreatePlacedResource(offset={offset}, width={}, state={initial:#x})",
         desc.width
     ));
-    if desc.dimension != 1 || desc.flags & !4 != 0 {
-        return E_NOTIMPL;
-    }
-    if desc.width == 0
-        || desc.height != 1
-        || desc.depth != 1
-        || desc.mip_levels != 1
-        || desc.samples != 1
-        || desc.sample_quality != 0
-        || desc.format != 0
-        || desc.layout != 1
-        || !matches!(desc.alignment, 0 | 65536)
-        || !clear.is_null()
-        || heap_type == 2 && initial != 0xac3
-        || heap_type == 3 && initial != 0x400
-    {
-        return E_INVALIDARG;
-    }
     let State::Device(device) = (unsafe { &(*this).state }) else {
         unreachable!();
     };
-    let Some((size, alignment)) = host::buffer::allocation_requirements(&device.native, desc.width)
-    else {
+    let physical = host::adapters()[device.index].physical;
+    let is_image = desc.dimension == 3;
+    let heap_flags = heap.desc.flags;
+    let requirements = if is_image {
+        let deny_texture = if desc.flags & 1 != 0 { 0x40 } else { 0x80 };
+        if !placed_image_desc(desc)
+            || heap.desc.properties.memory_kind() != Some(1)
+            || heap_flags & deny_texture != 0
+            || !clear.is_null()
+        {
+            return E_NOTIMPL;
+        }
+        image_allocation_requirements(device, desc)
+    } else {
+        if desc.dimension != 1 || desc.flags & !4 != 0 || heap_flags & 4 != 0 {
+            return E_NOTIMPL;
+        }
+        if desc.width == 0
+            || desc.height != 1
+            || desc.depth != 1
+            || desc.mip_levels != 1
+            || desc.samples != 1
+            || desc.sample_quality != 0
+            || desc.format != 0
+            || desc.layout != 1
+            || !matches!(desc.alignment, 0 | 65536)
+            || !clear.is_null()
+            || heap_type == 2 && initial != 0xac3
+            || heap_type == 3 && initial != 0x400
+        {
+            return E_INVALIDARG;
+        }
+        host::buffer::allocation_requirements(&device.native, desc.width)
+            .map(|(size, alignment)| (size, alignment.max(65536)))
+    };
+    let Some((size, alignment)) = requirements else {
         return E_NOTIMPL;
     };
-    let alignment = alignment.max(65536);
     let Some(end) = size
         .checked_next_multiple_of(alignment)
         .and_then(|size| offset.checked_add(size))
@@ -828,34 +901,56 @@ pub(super) unsafe extern "win64" fn placed(
         heap: parent,
         offset,
     };
-    let buffer = match host::buffer::Buffer::placed(
-        &device.native,
-        desc.width,
-        Arc::clone(&heap.native),
-        offset,
-    ) {
-        Ok(buffer) => buffer,
-        Err(error) => return error,
-    };
-    if heap.desc.flags & NOT_ZEROED == 0 {
-        if let Some(mapping) = buffer.mapping() {
-            unsafe { mapping.cast::<u8>().write_bytes(0, desc.width as usize) };
-        } else {
-            let family = host::adapters()[device.index].family;
-            let Some(commands) = host::command::Recording::new(&device.native, family) else {
-                return E_NOTIMPL;
-            };
-            commands.zero_buffer(buffer.handle);
-            let _guard = device.queue_lock.lock().unwrap();
-            if !commands.close() || !commands.submit(device.native.queue) {
-                return E_NOTIMPL;
+    let native = if is_image {
+        let Some(image) = host::image::Image::placed(
+            &device.native,
+            physical,
+            desc,
+            Arc::clone(&heap.native),
+            offset,
+        ) else {
+            return E_NOTIMPL;
+        };
+        if !initialize_image(
+            device,
+            &image,
+            desc.mip_levels,
+            heap_flags & NOT_ZEROED == 0,
+        ) {
+            return E_NOTIMPL;
+        }
+        Native::Image(image)
+    } else {
+        let buffer = match host::buffer::Buffer::placed(
+            &device.native,
+            desc.width,
+            Arc::clone(&heap.native),
+            offset,
+        ) {
+            Ok(buffer) => buffer,
+            Err(error) => return error,
+        };
+        if heap.desc.flags & NOT_ZEROED == 0 {
+            if let Some(mapping) = buffer.mapping() {
+                unsafe { mapping.cast::<u8>().write_bytes(0, desc.width as usize) };
+            } else {
+                let family = host::adapters()[device.index].family;
+                let Some(commands) = host::command::Recording::new(&device.native, family) else {
+                    return E_NOTIMPL;
+                };
+                commands.zero_buffer(buffer.handle);
+                let _guard = device.queue_lock.lock().unwrap();
+                if !commands.close() || !commands.submit(device.native.queue) {
+                    return E_NOTIMPL;
+                }
             }
         }
-    }
+        Native::Buffer(buffer)
+    };
     unsafe {
         register_resource(
             &*this,
-            Native::Buffer(buffer),
+            native,
             *desc,
             heap.desc.properties,
             heap.desc.flags,
@@ -941,8 +1036,14 @@ mod tests {
             assert_eq!(second_address as usize - first_address as usize, 65536);
             first_address.cast::<u32>().write(0xfeedface);
             second_address.cast::<u32>().write(0xcafebabe);
+            // An already submitted native recording can still hold this object.
+            Arc::increment_strong_count(first);
+            let recorded = Arc::from_raw(first);
             assert_eq!(super::super::release(first), 0);
             assert_eq!(create(0, &mut duplicate), 0);
+            drop(recorded);
+            let mut overlap = ptr::null();
+            assert_eq!(create(0, &mut overlap), E_NOTIMPL);
             let mut reused = ptr::null_mut();
             assert_eq!(map(duplicate, 0, ptr::null(), &mut reused), 0);
             assert_eq!(reused.cast::<u32>().read(), 0);
