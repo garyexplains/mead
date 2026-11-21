@@ -609,6 +609,8 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         #[cfg(target_os = "linux")]
         "OpenFileMappingW" => Some(fn_addr!(storage::named_mapping::OpenFileMappingW)),
         "CreateFileMappingW" => Some(fn_addr!(storage::CreateFileMappingW)),
+        #[cfg(target_os = "linux")]
+        "ImageNtHeader" => Some(fn_addr!(storage::ImageNtHeader)),
         "MapViewOfFile" => Some(fn_addr!(storage::MapViewOfFile)),
         "UnmapViewOfFile" => Some(fn_addr!(storage::UnmapViewOfFile)),
         "PathFileExistsW" => Some(fn_addr!(storage::PathFileExistsW)),

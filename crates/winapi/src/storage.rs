@@ -1041,7 +1041,7 @@ pub unsafe extern "win64" fn SetCurrentDirectoryW(path: *const u16) -> i32 {
 /// Memory-mapped file backing: maps `file_handle` into an arena buffer so
 /// `MapViewOfFile` returns a direct pointer to the file's contents.
 static FILE_MAPPINGS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<usize, usize>>,
+    std::sync::Mutex<std::collections::HashMap<usize, (usize, usize)>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 static NEXT_MAP_HANDLE: std::sync::atomic::AtomicUsize =
@@ -1081,7 +1081,7 @@ pub unsafe extern "win64" fn CreateFileMappingW(
     FILE_MAPPINGS
         .lock()
         .unwrap()
-        .insert(map_handle, ptr as usize);
+        .insert(map_handle, (ptr as usize, alloc_len));
     map_handle
 }
 
@@ -1102,8 +1102,32 @@ pub extern "win64" fn MapViewOfFile(
         .unwrap()
         .get(&mapping_handle)
         .copied()
-        .map(|base| base + offset_low as usize)
+        .map(|(base, _)| base + offset_low as usize)
         .unwrap_or(0)
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn ImageNtHeader(base: *const u8) -> *const u8 {
+    let base_addr = base as usize;
+    let length = if base_addr == rt::guest_image_base() as usize && !base.is_null() {
+        rt::guest_image_size() as usize
+    } else {
+        FILE_MAPPINGS.lock().unwrap().values()
+            .find_map(|&(start, length)| (start == base_addr).then_some(length))
+            .unwrap_or(0)
+    };
+    if length < 64 || unsafe { base.cast::<u16>().read_unaligned() } != 0x5a4d {
+        return std::ptr::null();
+    }
+    let offset = unsafe { base.add(0x3c).cast::<u32>().read_unaligned() } as usize;
+    if offset < 64 || offset.checked_add(24).is_none_or(|end| end > length) {
+        return std::ptr::null();
+    }
+    let header = unsafe { base.add(offset) };
+    if unsafe { header.cast::<u32>().read_unaligned() } != 0x0000_4550 {
+        return std::ptr::null();
+    }
+    header
 }
 
 pub extern "win64" fn UnmapViewOfFile(_base_address: usize) -> i32 {

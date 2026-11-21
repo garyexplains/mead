@@ -40,6 +40,14 @@ pub fn run(image_path: &Path, guest_args: &[String]) -> i32 {
         }
     };
 
+    if matches!(image.coff.machine, mead_pe::Machine::X86) && !image.optional.is_pe32plus {
+        return crate::run_x86::run(&image, guest_image_path, guest_args);
+    }
+    if !matches!(image.coff.machine, mead_pe::Machine::X64) || !image.optional.is_pe32plus {
+        eprintln!("error: unsupported Windows executable architecture");
+        return 3;
+    }
+
     mead_winapi::version::set_version_resource(
         image
             .resources()

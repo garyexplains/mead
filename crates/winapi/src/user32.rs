@@ -3523,6 +3523,15 @@ pub extern "win64" fn SendMessageW(_window: usize, message: u32, wp: usize, _lp:
     }
 }
 
+#[cfg(target_os = "linux")]
+pub fn broadcast_message(message: u32, wp: usize, lp: isize) -> isize {
+    let windows: Vec<_> = WINDOWS.lock().unwrap().iter()
+        .filter(|window| window.parent.is_none() && !window.destroying)
+        .map(|window| window.hwnd)
+        .collect();
+    windows.into_iter().map(|window| SendMessageW(window, message, wp, lp)).last().unwrap_or(0)
+}
+
 /// Invoke the previous window procedure after subclassing.
 pub extern "win64" fn CallWindowProcW(
     _prev: usize,

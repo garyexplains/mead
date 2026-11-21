@@ -132,8 +132,10 @@ pub unsafe extern "win64" fn SHGetFolderPathW(
     let path = match folder & 0xff {
         0x02 => r"C:\Users\Default\AppData\Roaming\Microsoft\Windows\Start Menu\Programs",
         0x0b => r"C:\Users\Default\AppData\Roaming\Microsoft\Windows\Start Menu",
+        0x10 => r"C:\Users\Default\Desktop",
         0x16 => r"C:\ProgramData\Microsoft\Windows\Start Menu",
         0x17 => r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs",
+        0x19 => r"C:\Users\Public\Desktop",
         0x1a => r"C:\Users\Default\AppData\Roaming",
         0x1c => r"C:\Users\Default\AppData\Local",
         0x28 => r"C:\Users\Default",

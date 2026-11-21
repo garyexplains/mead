@@ -11,6 +11,8 @@
 
 #[cfg(target_os = "linux")]
 mod run_linux;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod run_x86;
 #[cfg(target_os = "linux")]
 mod install_msi;
 #[cfg(target_os = "linux")]

@@ -1,5 +1,7 @@
 //! Linux x86-64 host primitives for the native PE execution path.
 
+pub mod x86;
+
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::io;
