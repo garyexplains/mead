@@ -446,7 +446,7 @@ pub(crate) unsafe extern "win64" fn GetMenuStringW(
     count as i32
 }
 
-pub(crate) extern "win64" fn GetMenuState(menu: usize, id: u32, flags: u32) -> u32 {
+pub extern "win64" fn GetMenuState(menu: usize, id: u32, flags: u32) -> u32 {
     let menus = MENUS.lock().unwrap();
     let Some((handle, index)) = menus.find_item(menu, id, flags) else {
         return u32::MAX;
@@ -537,11 +537,11 @@ fn remove_menu_item(menu: usize, id: u32, flags: u32, delete: bool) -> i32 {
     1
 }
 
-pub(crate) extern "win64" fn RemoveMenu(menu: usize, id: u32, flags: u32) -> i32 {
+pub extern "win64" fn RemoveMenu(menu: usize, id: u32, flags: u32) -> i32 {
     remove_menu_item(menu, id, flags, false)
 }
 
-pub(crate) extern "win64" fn DeleteMenu(menu: usize, id: u32, flags: u32) -> i32 {
+pub extern "win64" fn DeleteMenu(menu: usize, id: u32, flags: u32) -> i32 {
     remove_menu_item(menu, id, flags, true)
 }
 
@@ -894,13 +894,24 @@ pub(super) fn descendant_bounds(
     if window.destroying || window.style & WS_VISIBLE == 0 {
         return None;
     }
+    let mut bounds = window_rect(windows, window);
     let mut parent = window.parent;
     for _ in 0..windows.len() {
         let next = windows.iter().find(|item| Some(item.hwnd) == parent)?;
         if next.hwnd == root {
-            return Some(window_rect(windows, window));
+            return Some(bounds);
         }
         if next.destroying || next.style & WS_VISIBLE == 0 {
+            return None;
+        }
+        let [left, top, right, bottom] = window_rect(windows, next);
+        bounds = [
+            bounds[0].max(left),
+            bounds[1].max(top),
+            bounds[2].min(right),
+            bounds[3].min(bottom),
+        ];
+        if bounds[0] >= bounds[2] || bounds[1] >= bounds[3] {
             return None;
         }
         parent = next.parent;
@@ -918,9 +929,9 @@ fn drawable(window: &Window) -> bool {
             || window.progress.is_some()
             || window.edit.is_some()
             || window.class == super::linux_treeview::CLASS
-            || window.class == super::COMBOBOX_CLASS
-            || window.class == STATIC_CLASS && matches!(window.style & 0x1f, 0..=2 | 11 | 12)
-            || window.class == BUTTON_CLASS && matches!(window.style & 0xf, 0..=9))
+            || window.control_class == super::COMBOBOX_CLASS
+            || window.control_class == STATIC_CLASS && matches!(window.style & 0x1f, 0..=2 | 11 | 12)
+            || window.control_class == BUTTON_CLASS && matches!(window.style & 0xf, 0..=9))
 }
 
 fn menu_label(text: &str) -> String {
@@ -1110,7 +1121,7 @@ pub(super) fn combo_message(hwnd: usize, message: u32, wp: usize, lp: isize) -> 
     let mut windows = WINDOWS.lock().unwrap();
     let control = windows
         .iter_mut()
-        .find(|window| window.hwnd == hwnd && window.class == super::COMBOBOX_CLASS)?;
+        .find(|window| window.hwnd == hwnd && window.control_class == super::COMBOBOX_CLASS)?;
     let items = &mut control.ui.combo_items;
     let selection = &mut control.ui.combo_selection;
     let result = match message {
@@ -1182,7 +1193,7 @@ pub(super) fn set_button_check(hwnd: usize, check: u32) -> i32 {
     let mut windows = WINDOWS.lock().unwrap();
     let Some(button) = windows
         .iter_mut()
-        .find(|window| window.hwnd == hwnd && window.class == BUTTON_CLASS)
+        .find(|window| window.hwnd == hwnd && window.control_class == BUTTON_CLASS)
     else {
         return 0;
     };
@@ -1199,7 +1210,7 @@ pub(super) fn button_message(hwnd: usize, message: u32, value: usize) -> Option<
         .lock()
         .unwrap()
         .iter()
-        .find(|window| window.hwnd == hwnd && window.class == BUTTON_CLASS)?
+        .find(|window| window.hwnd == hwnd && window.control_class == BUTTON_CLASS)?
         .ui
         .check;
     if message == 0xf0 {
@@ -1224,13 +1235,13 @@ fn draw_control(canvas: &Canvas<'_>, window: &Window, [l, t, r, b]: Bounds, pres
         window.ui.tree.draw(canvas, [l, t, r, b]);
         return;
     }
-    if window.class == super::COMBOBOX_CLASS {
+    if window.control_class == super::COMBOBOX_CLASS {
         canvas.fill([l, t, r, b], 0xa0a0a0);
         canvas.fill([l + 1, t + 1, r - 1, b - 1], 0xffffff);
         canvas.text([l + 5, t, r - 2, b], &text, Less, color);
         return;
     }
-    if window.class == BUTTON_CLASS {
+    if window.control_class == BUTTON_CLASS {
         if window.style & 0xf == 7 {
             canvas.fill([l, t + 8, r, t + 9], 0xa0a0a0);
             canvas.fill([l, t + 8, l + 1, b], 0xa0a0a0);
@@ -1678,12 +1689,12 @@ pub(super) fn mouse_button(hwnd: usize, x: i32, y: i32, down: bool) -> bool {
         .iter()
         .rev()
         .find(|child| {
-            if !drawable(child) || child.class == BUTTON_CLASS && child.style & 0xf == 7 {
+            if !drawable(child) || child.control_class == BUTTON_CLASS && child.style & 0xf == 7 {
                 return false;
             }
             descendant_bounds(&windows, hwnd, child).is_some_and(|bounds| contains(bounds, x, y))
         })
-        .filter(|child| child.class == BUTTON_CLASS && child.style & WS_DISABLED == 0)
+        .filter(|child| child.control_class == BUTTON_CLASS && child.style & WS_DISABLED == 0)
         .map(|child| (child.hwnd, child.control_id, child.parent.unwrap_or(hwnd)));
     let ui = &mut windows[index].ui;
     let previous = ui.pressed;
@@ -1714,7 +1725,7 @@ pub(super) fn mouse_button(hwnd: usize, x: i32, y: i32, down: bool) -> bool {
                             .unwrap_or(windows.len());
                         for radio in &mut windows[start..end] {
                             if radio.parent == Some(parent)
-                                && radio.class == BUTTON_CLASS
+                                && radio.control_class == BUTTON_CLASS
                                 && radio.style & 0xf == 9
                             {
                                 radio.ui.check = u32::from(radio.hwnd == child);
@@ -1766,7 +1777,7 @@ mod menu_edit_tests {
     }
 }
 
-pub(crate) extern "win64" fn GetMenuItemID(menu: usize, index: i32) -> u32 {
+pub extern "win64" fn GetMenuItemID(menu: usize, index: i32) -> u32 {
     MENUS
         .lock()
         .unwrap()

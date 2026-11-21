@@ -5,6 +5,9 @@
 
 use mead_rt as rt;
 
+#[cfg(target_os = "linux")]
+pub(crate) mod item_id;
+
 /// `ShellExecuteW` — report that no mead shell handler is registered.
 pub unsafe extern "win64" fn ShellExecuteW(
     _hwnd: usize,

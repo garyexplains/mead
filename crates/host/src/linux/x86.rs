@@ -1,6 +1,10 @@
 //! Native transitions between Linux long mode and Windows x86 guest code.
 use super::*;
 
+const SYS_MODIFY_LDT: isize = 154;
+const MODIFY_LDT_WRITE: u32 = 0x11;
+const ARCH_GET_FS: usize = 0x1003;
+
 const EXIT: u32 = u32::MAX;
 const GATE_SIZE: usize = 16;
 
@@ -15,6 +19,7 @@ pub struct Registers {
     bp: u32,
     si: u32,
     di: u32,
+    pub fs_selector: u32,
 }
 
 std::arch::global_asm!(
@@ -25,8 +30,15 @@ std::arch::global_asm!(
     "push rbp",
     "push r14",
     "push r15",
+    // r15 points at the saved host FS in both the return gate and the crash
+    // shim. Guest compatibility-mode code cannot address r14 or r15.
+    "push rsi",
     "mov r14, rdi",
     "mov r15, rsp",
+    "test rsi, rsi",
+    "jz 2f",
+    "mov fs, word ptr [r14 + 32]",
+    "2:",
     "mov ax, 0x2b",
     "mov ds, ax",
     "mov es, ax",
@@ -53,7 +65,21 @@ std::arch::global_asm!(
     "mov [r14 + 28], edi",
     "cld",
     "mov rsp, r15",
-    "mov eax, ecx",
+    "mov r8d, ecx",
+    "mov rsi, [rsp]",
+    "test rsi, rsi",
+    "jz 4f",
+    "xor eax, eax",
+    "mov fs, ax",
+    "mov edi, 0x1002",
+    "mov eax, 158",
+    "syscall",
+    "test eax, eax",
+    "jz 4f",
+    "ud2",
+    "4:",
+    "mov eax, r8d",
+    "add rsp, 8",
     "pop r15",
     "pop r14",
     "pop rbp",
@@ -63,7 +89,7 @@ std::arch::global_asm!(
 );
 
 unsafe extern "C" {
-    fn mead_x86_resume(registers: *mut Registers) -> u32;
+    fn mead_x86_resume(registers: *mut Registers, host_fs: usize) -> u32;
     static mead_x86_gate: u8;
     static mead_x86_gate_end: u8;
 }
@@ -103,6 +129,58 @@ impl ExecutableMapping {
             }
         }
         Err(io::Error::other("cannot reserve low x86 guest memory"))
+    }
+}
+
+/// A compatibility-mode data segment for a guest thread's 32-bit TEB.
+pub struct TebSegment(u32);
+
+static TEB_SEGMENTS: std::sync::Mutex<[bool; 8192]> = std::sync::Mutex::new([false; 8192]);
+
+impl TebSegment {
+    pub fn new(base: u32) -> io::Result<Self> {
+        #[repr(C)]
+        struct UserDesc {
+            entry: u32,
+            base: u32,
+            limit: u32,
+            flags: u32,
+        }
+        let mut entries = TEB_SEGMENTS.lock().unwrap();
+        let index = entries
+            .iter()
+            .position(|&used| !used)
+            .ok_or_else(|| io::Error::other("no x86 TEB segments available"))?;
+        let descriptor = UserDesc {
+            entry: index as u32,
+            base,
+            limit: 0xfffff,
+            flags: 0x51, // 32-bit writable data, page limit, usable.
+        };
+        let status = unsafe {
+            syscall(
+                SYS_MODIFY_LDT,
+                MODIFY_LDT_WRITE,
+                &descriptor,
+                std::mem::size_of::<UserDesc>(),
+            )
+        };
+        if status != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        entries[index] = true;
+        Ok(Self(index as u32))
+    }
+
+    pub fn selector(&self) -> u32 {
+        (self.0 << 3) | 7 // LDT selector with user privilege level.
+    }
+}
+
+impl Drop for TebSegment {
+    fn drop(&mut self) {
+        // Every transition restores the host FS before dropping the segment.
+        TEB_SEGMENTS.lock().unwrap()[self.0 as usize] = false;
     }
 }
 
@@ -163,16 +241,57 @@ impl Gates {
 
     /// The instruction and stack pointers must address valid mapped guest data.
     /// Returns the import index, or None when the guest returns from its entry point.
-    pub unsafe fn resume(&self, registers: &mut Registers) -> Option<usize> {
+    pub unsafe fn resume(&self, registers: &mut Registers) -> io::Result<Option<usize>> {
         let _keep_mapped = &self.mapping;
-        let id = unsafe { mead_x86_resume(registers) };
-        (id != EXIT).then_some(id as usize)
+        let mut host_fs = 0usize;
+        if registers.fs_selector != 0
+            && unsafe { syscall(SYS_ARCH_PRCTL, ARCH_GET_FS, &mut host_fs) } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let id = unsafe { mead_x86_resume(registers, host_fs) };
+        Ok((id != EXIT).then_some(id as usize))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn x86_gate_switches_between_guest_teb_and_host_tls() {
+        thread_local! {
+            static HOST_VALUE: Cell<u32> = const { Cell::new(17) };
+        }
+        let gates = Gates::new(0).unwrap();
+        let mut memory = ExecutableMapping::allocate_x86(4096, 0).unwrap();
+        let base = memory.base() as u32;
+        let segment = TebSegment::new(base).unwrap();
+        // mov eax, fs:[0x2c]; mov eax, [eax]; mov eax, [eax]; ret
+        let code = [0x64, 0xa1, 0x2c, 0, 0, 0, 0x8b, 0, 0x8b, 0, 0xc3];
+        HOST_VALUE.set(23);
+        unsafe {
+            let words = memory.as_mut_ptr().cast::<u32>();
+            words.add(0x2c / 4).write(base + 0x100);
+            words.add(0x100 / 4).write(base + 0x200);
+            words.add(0x200 / 4).write(42);
+            std::ptr::copy_nonoverlapping(
+                code.as_ptr(),
+                memory.as_mut_ptr().add(0x300),
+                code.len(),
+            );
+            let mut registers = Registers {
+                ip: base + 0x300,
+                sp: base + 0xff0,
+                fs_selector: segment.selector(),
+                ..Default::default()
+            };
+            (registers.sp as *mut u32).write(gates.exit());
+            assert_eq!(gates.resume(&mut registers).unwrap(), None);
+            assert_eq!(registers.ax, 42);
+        }
+        assert_eq!(HOST_VALUE.get(), 23);
+    }
 
     #[test]
     fn x86_code_calls_a_host_gate_and_resumes() {
@@ -192,11 +311,11 @@ mod tests {
                 ..Default::default()
             };
             (registers.sp as *mut u32).write(gates.exit());
-            assert_eq!(gates.resume(&mut registers), Some(0));
+            assert_eq!(gates.resume(&mut registers).unwrap(), Some(0));
             registers.ip = (registers.sp as *const u32).read();
             registers.sp += 4;
             registers.ax = 41;
-            assert_eq!(gates.resume(&mut registers), None);
+            assert_eq!(gates.resume(&mut registers).unwrap(), None);
             assert_eq!(registers.ax, 42);
         }
     }

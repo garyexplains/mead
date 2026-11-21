@@ -32,6 +32,50 @@ fn invalid() -> i32 {
     0
 }
 
+pub unsafe extern "win64" fn GetSystemTime(output: *mut u16) {
+    if output.is_null() {
+        return;
+    }
+    let mut ticks = 0u64;
+    unsafe {
+        crate::host::GetSystemTimeAsFileTime(&mut ticks);
+        FileTimeToSystemTime((&ticks as *const u64).cast(), output);
+    }
+}
+
+pub unsafe extern "win64" fn GetLocalTime(output: *mut u16) {
+    if output.is_null() {
+        return;
+    }
+    let mut ticks = 0u64;
+    let mut local = 0u64;
+    unsafe {
+        crate::host::GetSystemTimeAsFileTime(&mut ticks);
+        if FileTimeToLocalFileTime(&ticks, &mut local) != 0 {
+            FileTimeToSystemTime((&local as *const u64).cast(), output);
+        }
+    }
+}
+
+pub unsafe extern "win64" fn SystemTimeToFileTime(input: *const u16, output: *mut u32) -> i32 {
+    if input.is_null() || output.is_null() {
+        return invalid();
+    }
+    let [year, month, _, day, hour, minute, second, millis] =
+        unsafe { input.cast::<[u16; 8]>().read_unaligned() };
+    if millis > 999 {
+        return invalid();
+    }
+    let Some(ticks) = utc_seconds(year, month, day, hour, minute, second)
+        .and_then(file_ticks)
+        .and_then(|ticks| ticks.checked_add(u64::from(millis) * 10_000))
+    else {
+        return invalid();
+    };
+    unsafe { output.cast::<u64>().write_unaligned(ticks) };
+    1
+}
+
 pub unsafe extern "win64" fn FileTimeToSystemTime(input: *const u32, output: *mut u16) -> i32 {
     if input.is_null() || output.is_null() {
         return invalid();
@@ -159,4 +203,27 @@ pub unsafe extern "win64" fn SystemTimeToTzSpecificLocalTime(
             .write_unaligned([year, month, weekday, day, hour, minute, second, millis])
     };
     1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_time_round_trips_fractional_seconds() {
+        let input = [2024, 2, 0, 29, 23, 59, 58, 975];
+        let mut ticks = 0u64;
+        let mut output = [0u16; 8];
+        unsafe {
+            assert_eq!(
+                SystemTimeToFileTime(input.as_ptr(), (&mut ticks as *mut u64).cast()),
+                1
+            );
+            assert_eq!(
+                FileTimeToSystemTime((&ticks as *const u64).cast(), output.as_mut_ptr()),
+                1
+            );
+        }
+        assert_eq!(output, [2024, 2, 4, 29, 23, 59, 58, 975]);
+    }
 }

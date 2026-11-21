@@ -1,7 +1,7 @@
 //! CPU drawing into an XRGB8888 buffer. Cairo supplies font rasterization.
 
 use super::linux_x11::HostLibrary;
-use std::ffi::{CString, c_void};
+use std::ffi::{c_void, CString};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -148,7 +148,11 @@ cairo! {
     save: Unary,
     restore: Unary,
     clip: Unary,
+    translate: unsafe extern "C" fn(Handle, f64, f64),
     move_to: unsafe extern "C" fn(Handle, f64, f64),
+    line_to: unsafe extern "C" fn(Handle, f64, f64),
+    set_line_width: unsafe extern "C" fn(Handle, f64),
+    stroke: unsafe extern "C" fn(Handle),
     select_font_face: unsafe extern "C" fn(Handle, *const u8, i32, i32),
     set_font_face: unsafe extern "C" fn(Handle, Handle),
     font_face_status: unsafe extern "C" fn(Handle) -> i32,
@@ -232,6 +236,28 @@ impl<'a> Canvas<'a> {
         unsafe { (self.cairo.fill)(self.context) };
     }
 
+    pub fn translate(&self, x: i32, y: i32) {
+        unsafe { (self.cairo.translate)(self.context, f64::from(x), f64::from(y)) };
+    }
+
+    pub fn line(&self, start: [i32; 2], end: [i32; 2], width: i32, rgb: u32) {
+        self.color(rgb);
+        unsafe {
+            (self.cairo.set_line_width)(self.context, f64::from(width.max(1)));
+            (self.cairo.move_to)(
+                self.context,
+                f64::from(start[0]) + 0.5,
+                f64::from(start[1]) + 0.5,
+            );
+            (self.cairo.line_to)(
+                self.context,
+                f64::from(end[0]) + 0.5,
+                f64::from(end[1]) + 0.5,
+            );
+            (self.cairo.stroke)(self.context);
+        }
+    }
+
     pub fn save(&self) {
         unsafe { (self.cairo.save)(self.context) };
     }
@@ -242,6 +268,13 @@ impl<'a> Canvas<'a> {
 
     pub fn clip(&self, bounds: [i32; 4]) {
         self.path(bounds);
+        unsafe { (self.cairo.clip)(self.context) };
+    }
+
+    pub fn clip_rectangles(&self, rectangles: &[[i32; 4]]) {
+        for &rectangle in rectangles {
+            self.path(rectangle);
+        }
         unsafe { (self.cairo.clip)(self.context) };
     }
 
@@ -341,4 +374,92 @@ impl Drop for Canvas<'_> {
             (self.cairo.surface_destroy)(self.surface);
         }
     }
+}
+
+/// Fontconfig metadata for one installed SFNT font.
+pub struct InstalledFont {
+    pub family: String,
+    pub full_name: String,
+    pub style: String,
+    pub bold: bool,
+    pub italic: bool,
+}
+
+pub fn installed_font(path: &std::path::Path) -> Option<InstalledFont> {
+    type Query = unsafe extern "C" fn(*const u8, u32, Handle, *mut i32) -> Handle;
+    type GetString = unsafe extern "C" fn(Handle, *const u8, i32, *mut *const u8) -> i32;
+    type GetInteger = unsafe extern "C" fn(Handle, *const u8, i32, *mut i32) -> i32;
+
+    let library = HostLibrary::load("libfontconfig.so.1")?;
+    let query: Query = unsafe { std::mem::transmute(library.symbol("FcFreeTypeQuery")?) };
+    let get_string: GetString = unsafe { std::mem::transmute(library.symbol("FcPatternGetString")?) };
+    let get_integer: GetInteger = unsafe { std::mem::transmute(library.symbol("FcPatternGetInteger")?) };
+    let destroy: Unary = unsafe { std::mem::transmute(library.symbol("FcPatternDestroy")?) };
+    let path = CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
+    let mut count = 0;
+    let pattern = unsafe { query(path.as_ptr().cast(), 0, std::ptr::null_mut(), &mut count) };
+    if pattern.is_null() {
+        return None;
+    }
+    let string = |name: &std::ffi::CStr| {
+        let mut value = std::ptr::null();
+        (unsafe { get_string(pattern, name.as_ptr().cast(), 0, &mut value) } == 0)
+            .then(|| unsafe { std::ffi::CStr::from_ptr(value.cast()) }.to_string_lossy().into_owned())
+    };
+    let int = |name: &std::ffi::CStr, default: i32| {
+        let mut value = default;
+        unsafe { get_integer(pattern, name.as_ptr().cast(), 0, &mut value) };
+        value
+    };
+    let font = string(c"family").map(|family| InstalledFont {
+        full_name: string(c"fullname").unwrap_or_else(|| family.clone()),
+        family,
+        style: string(c"style").unwrap_or_else(|| "Regular".into()),
+        bold: int(c"weight", 80) >= 180,
+        italic: int(c"slant", 0) != 0,
+    });
+    unsafe { destroy(pattern) };
+    font
+}
+
+/// Select the host's configured sans-serif font file.
+pub fn sans_serif_font_file() -> Option<PathBuf> {
+    type Parse = unsafe extern "C" fn(*const u8) -> Handle;
+    type Substitute = unsafe extern "C" fn(Handle, Handle, i32) -> i32;
+    type Match = unsafe extern "C" fn(Handle, Handle, *mut i32) -> Handle;
+    type GetString = unsafe extern "C" fn(Handle, *const u8, i32, *mut *const u8) -> i32;
+
+    let library = HostLibrary::load("libfontconfig.so.1")?;
+    let parse: Parse = unsafe { std::mem::transmute(library.symbol("FcNameParse")?) };
+    let substitute: Substitute = unsafe { std::mem::transmute(library.symbol("FcConfigSubstitute")?) };
+    let defaults: Unary = unsafe { std::mem::transmute(library.symbol("FcDefaultSubstitute")?) };
+    let select: Match = unsafe { std::mem::transmute(library.symbol("FcFontMatch")?) };
+    let get_string: GetString = unsafe { std::mem::transmute(library.symbol("FcPatternGetString")?) };
+    let destroy: Unary = unsafe { std::mem::transmute(library.symbol("FcPatternDestroy")?) };
+    let config = std::ptr::null_mut();
+    let request = unsafe { parse(c"sans-serif".as_ptr().cast()) };
+    if request.is_null() {
+        return None;
+    }
+    let mut result = 0;
+    let pattern = unsafe {
+        substitute(config, request, 0);
+        defaults(request);
+        let pattern = select(config, request, &mut result);
+        destroy(request);
+        pattern
+    };
+    if pattern.is_null() {
+        return None;
+    }
+    let mut file = std::ptr::null();
+    let path = unsafe {
+        (get_string(pattern, c"file".as_ptr().cast(), 0, &mut file) == 0 && !file.is_null())
+            .then(|| {
+                use std::os::unix::ffi::OsStrExt;
+                PathBuf::from(std::ffi::OsStr::from_bytes(std::ffi::CStr::from_ptr(file.cast()).to_bytes()))
+            })
+    };
+    unsafe { destroy(pattern) };
+    path
 }

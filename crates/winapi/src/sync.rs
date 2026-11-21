@@ -920,6 +920,10 @@ pub unsafe extern "win64" fn MsgWaitForMultipleObjectsEx(
             )
         };
     }
+    #[cfg(target_os = "linux")]
+    if _wake_mask != 0 && _flags & 1 == 0 {
+        return unsafe { crate::user32::MsgWaitForMultipleObjects(count, handles, 0, timeout_ms, _wake_mask) };
+    }
     #[cfg(not(windows))]
     {
         if count != 0 {

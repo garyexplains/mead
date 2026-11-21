@@ -14,6 +14,24 @@ const HMAC_FLAG: u32 = 8;
 const HASH_LENGTH: u32 = 32;
 const OBJECT_LENGTH: u32 = 256;
 
+/// Mead does not expose a Schannel cipher suite provider.
+pub unsafe extern "win64" fn BCryptEnumContextFunctions(
+    _table: u32,
+    _context: *const u16,
+    _interface: u32,
+    bytes: *mut u32,
+    functions: *mut usize,
+) -> i32 {
+    if bytes.is_null() || functions.is_null() {
+        return INVALID_PARAMETER;
+    }
+    unsafe {
+        bytes.write_unaligned(0);
+        functions.write_unaligned(0);
+    }
+    NOT_SUPPORTED
+}
+
 enum Hash {
     Plain(Sha256),
     Keyed(Hmac<Sha256>),

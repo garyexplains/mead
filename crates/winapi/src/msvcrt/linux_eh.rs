@@ -333,10 +333,18 @@ fn try_dispatch(object: *mut u8, info: *const u8, mut context: Context) -> Optio
     let stack = stack_mapping(context.regs[RSP])?;
     let mut pc: usize = stack_read(&stack, context.regs[RSP])?;
     context.regs[RSP] += 8;
+    let trace = std::env::var_os("MEAD_TRACE_EXCEPTIONS").is_some();
+    if trace {
+        let names: Vec<_> = types.iter().map(|name| String::from_utf8_lossy(name)).collect();
+        mead_rt::log(format_args!("C++ exception {names:?} (throw info at RVA {:#x})", info as usize - image.base));
+    }
     let mut cleanups = Vec::new();
     for _ in 0..128 {
         let lookup_pc = pc.checked_sub(1)?;
         let frame_image = Image::of(lookup_pc)?;
+        if trace {
+            mead_rt::log(format_args!("C++ exception frame {:#x}+{:#x}", frame_image.base, pc - frame_image.base));
+        }
         let mut caller = context.clone();
         if let Some(function) = frame_image.function(lookup_pc)? {
             let (frame, handler) = unwind(&frame_image, &stack, &mut caller, lookup_pc, function)?;

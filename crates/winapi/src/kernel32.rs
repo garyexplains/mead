@@ -306,6 +306,8 @@ pub extern "win64" fn UnhandledExceptionFilter(_info: *mut u8) -> i32 {
 pub extern "win64" fn TerminateProcess(_handle: usize, exit_code: u32) -> i32 {
     rt::log(format_args!("TerminateProcess(code={exit_code})"));
     rt::set_guest_exit_code(exit_code as i64);
+    #[cfg(target_os = "linux")]
+    notify_linux_exe_tls(0);
     std::process::exit(exit_code as i32);
 }
 // --- diskpart surface ---------------------------------------------------
@@ -2084,44 +2086,28 @@ pub unsafe extern "win64" fn GetModuleHandleExW(
     0
 }
 
-/// Fiber-local storage slots. The guest's `thread_local!` macros use FLS.
-static FLS_VALUES: std::sync::Mutex<Vec<Option<usize>>> = std::sync::Mutex::new(Vec::new());
+mod local_storage;
 
-/// `FlsAlloc` — reserve a fiber-local storage index.
+static FLS_VALUES: local_storage::Slots<true> = local_storage::Slots::new();
+
 pub extern "win64" fn FlsAlloc(_callback: usize) -> u32 {
-    let mut values = FLS_VALUES.lock().unwrap();
-    // Index 0 is reserved by Windows; start at 1.
-    values.push(None);
-    values.len() as u32
+    FLS_VALUES.allocate()
 }
 
-/// `FlsFree` — release a fiber-local storage index.
 pub extern "win64" fn FlsFree(index: u32) -> i32 {
-    let mut values = FLS_VALUES.lock().unwrap();
-    if index == 0 || index as usize > values.len() {
-        return 0;
-    }
-    values[index as usize - 1] = None;
-    1
+    FLS_VALUES.free(index)
 }
 
-/// `FlsSetValue` — store a value in a fiber-local slot.
 pub extern "win64" fn FlsSetValue(index: u32, value: usize) -> i32 {
-    let mut values = FLS_VALUES.lock().unwrap();
-    if index == 0 || index as usize > values.len() {
-        return 0;
-    }
-    values[index as usize - 1] = Some(value);
-    1
+    FLS_VALUES.set(index, value)
 }
 
-/// `FlsGetValue` — read a fiber-local slot.
 pub extern "win64" fn FlsGetValue(index: u32) -> usize {
-    let values = FLS_VALUES.lock().unwrap();
-    if index == 0 || index as usize > values.len() {
-        return 0;
-    }
-    values[index as usize - 1].unwrap_or(0)
+    FLS_VALUES.get(index, true)
+}
+
+pub extern "win64" fn FlsGetValue2(index: u32) -> usize {
+    FLS_VALUES.get(index, false)
 }
 
 /// `AddVectoredExceptionHandler` — mead does not install guest vectored
@@ -2229,6 +2215,72 @@ pub extern "win64" fn GetVersionExW(info: *mut u8) -> i32 {
                                        // szCSDVersion (128 UTF-16 units) stays zeroed.
     }
     1
+}
+
+pub unsafe extern "win64" fn VerifyVersionInfoW(info: *const u8, types: u32, mask: u64) -> i32 {
+    if info.is_null() || unsafe { info.cast::<u32>().read_unaligned() } != 284
+        || types == 0 || types & !0xff != 0 || mask == 0
+    {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    let dword = |offset| unsafe { info.add(offset).cast::<u32>().read_unaligned() };
+    let word = |offset| unsafe { info.add(offset).cast::<u16>().read_unaligned() as u32 };
+    let version = GetVersion();
+    let actual = [(version >> 8) & 255, version & 255, version >> 16, 2, 0, 0, 0, 1];
+    let expected = [
+        dword(8), dword(4), dword(12), dword(16), word(278), word(276),
+        word(280), unsafe { info.add(282).read() } as u32,
+    ];
+    let condition = |field: usize| (mask >> (field * 3)) & 7;
+    let compare = |field: usize, op| match op {
+        1 => actual[field] == expected[field],
+        2 => actual[field] > expected[field],
+        3 => actual[field] >= expected[field],
+        4 => actual[field] < expected[field],
+        5 => actual[field] <= expected[field],
+        6 if field == 6 => actual[field] & expected[field] == expected[field],
+        7 if field == 6 => expected[field] == 0 || actual[field] & expected[field] != 0,
+        _ => false,
+    };
+    let selected = |field| types & (1u32 << field) != 0;
+    let independent = [2, 3, 6, 7].into_iter()
+        .all(|field| !selected(field) || compare(field, condition(field)));
+    let mut hierarchy = true;
+    let mut previous = 0;
+    for field in [1, 0, 5, 4].into_iter().filter(|&field| selected(field)) {
+        let requested = condition(field);
+        let allowed = match previous {
+            2 | 3 => (1..=3).contains(&requested),
+            4 | 5 => matches!(requested, 1 | 4 | 5),
+            _ => (1..=5).contains(&requested),
+        };
+        if allowed && matches!(previous, 0 | 1) {
+            previous = requested;
+        }
+        let op = if allowed { requested } else { previous };
+        hierarchy = compare(field, op);
+        if actual[field] != expected[field] || !(1..=5).contains(&op) {
+            break;
+        }
+    }
+    if independent && hierarchy {
+        1
+    } else {
+        rt::set_guest_last_error(1150);
+        0
+    }
+}
+
+pub extern "win64" fn VerSetConditionMask(mask: u64, type_mask: u32, condition: u8) -> u64 {
+    // Each version field occupies three bits. If several fields are set,
+    // Windows applies the condition to the highest-priority field.
+    let fields = type_mask & 0xff;
+    if fields == 0 {
+        return mask;
+    }
+    let field = fields.ilog2();
+    mask | (u64::from(condition & 7) << (field * 3))
 }
 
 pub unsafe extern "win64" fn GetWindowsDirectoryW(buffer: *mut u16, size: u32) -> u32 {
@@ -2602,6 +2654,11 @@ pub unsafe extern "win64" fn FoldStringW(
     LCMapStringW(std::ptr::null(), 0, src, src_len, dest, dest_len)
 }
 
+pub unsafe extern "win64" fn OutputDebugStringA(msg: *const u8) {
+    let text = unsafe { ms_string(msg) };
+    rt::log(format_args!("OutputDebugStringA({text:?})"));
+}
+
 pub unsafe extern "win64" fn OutputDebugStringW(msg: *const u16) {
     let text = rt::wide_to_string(msg).unwrap_or_default();
     rt::log(format_args!("OutputDebugStringW({text:?})"));
@@ -2663,6 +2720,7 @@ pub extern "win64" fn FindNLSString(
     -1
 }
 
+#[cfg(not(target_os = "linux"))]
 pub unsafe extern "win64" fn GetLocalTime(st: *mut u16) {
     if st.is_null() {
         return;
@@ -2737,11 +2795,31 @@ pub unsafe extern "win64" fn OpenProcessToken(
 
 pub unsafe extern "win64" fn GetTokenInformation(
     _token: usize,
-    _class: u32,
+    class: u32,
     info: *mut u8,
     len: u32,
     return_len: *mut u32,
 ) -> i32 {
+    const TOKEN_INTEGRITY_LEVEL: u32 = 25;
+    if class == TOKEN_INTEGRITY_LEVEL {
+        const SIZE: u32 = 28; // TOKEN_MANDATORY_LABEL followed by one SID.
+        if !return_len.is_null() {
+            unsafe { return_len.write_unaligned(SIZE) };
+        }
+        if info.is_null() || len < SIZE {
+            rt::set_guest_last_error(122);
+            return 0;
+        }
+        let sid = unsafe { info.add(16) };
+        unsafe {
+            info.write_bytes(0, SIZE as usize);
+            info.cast::<usize>().write_unaligned(sid as usize);
+            info.add(8).cast::<u32>().write_unaligned(0x20); // SE_GROUP_INTEGRITY
+            std::ptr::copy_nonoverlapping([1, 1, 0, 0, 0, 0, 0, 16].as_ptr(), sid, 8);
+            sid.add(8).cast::<u32>().write_unaligned(0x2000); // Medium integrity
+        }
+        return 1;
+    }
     if !return_len.is_null() {
         return_len.write(4);
     }
@@ -2839,7 +2917,10 @@ pub unsafe extern "win64" fn CreateProcessW(
     let mut command = std::process::Command::new(mead_exe);
     command.arg("run").arg(target).args(child_args);
     #[cfg(target_os = "linux")]
-    crate::linux_named_objects::inherit(&mut command);
+    {
+        crate::linux_named_objects::inherit(&mut command);
+        crate::storage::drives::inherit(&mut command);
+    }
     let directory = rt::wide_to_string(current_dir).filter(|path| !path.is_empty())
         .or_else(crate::storage::current_guest_directory);
     if let Some(directory) = directory {
@@ -2885,24 +2966,39 @@ pub extern "win64" fn IsTextUnicode(_buffer: *const u8, _size: i32, _result: *mu
 
 // --- cmd.exe kernel32 / console / process / memory / environment surface ----
 
+#[cfg(target_os = "linux")]
+mod linux_virtual_memory;
+
 pub extern "win64" fn VirtualAlloc(
-    _address: usize,
+    address: usize,
     size: usize,
-    _alloc_type: u32,
-    _protect: u32,
+    alloc_type: u32,
+    protect: u32,
 ) -> usize {
-    if size == 0 {
-        return 0;
+    #[cfg(target_os = "linux")]
+    return linux_virtual_memory::allocate(address, size, alloc_type, protect);
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (address, alloc_type, protect);
+        if size == 0 {
+            return 0;
+        }
+        let ptr = rt::arena().alloc_tracked(size.max(4096), 4096);
+        unsafe { std::ptr::write_bytes(ptr, 0, size.max(4096)) };
+        ptr as usize
     }
-    let ptr = mead_rt::arena().alloc_tracked(size.max(4096), 4096);
-    unsafe {
-        std::ptr::write_bytes(ptr, 0, size.max(4096));
-    }
-    ptr as usize
 }
 
-pub extern "win64" fn VirtualFree(_address: usize, _size: usize, _free_type: u32) -> i32 {
-    1
+pub extern "win64" fn VirtualFree(address: usize, size: usize, free_type: u32) -> i32 {
+    #[cfg(target_os = "linux")]
+    return linux_virtual_memory::free(address, size, free_type);
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (address, size, free_type);
+        1
+    }
 }
 
 pub unsafe extern "win64" fn ReadProcessMemory(
@@ -2927,6 +3023,13 @@ static THREAD_EXIT_CODES: std::sync::LazyLock<
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 #[cfg(target_os = "linux")]
+type ThreadStart = std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>;
+
+#[cfg(target_os = "linux")]
+static SUSPENDED_THREADS: std::sync::Mutex<std::collections::BTreeMap<usize, ThreadStart>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(target_os = "linux")]
 static LINUX_TLS_TEMPLATE: std::sync::OnceLock<StaticTls> = std::sync::OnceLock::new();
 
 #[cfg(target_os = "linux")]
@@ -2934,9 +3037,25 @@ pub fn register_linux_tls_template(tls: StaticTls) {
     let _ = LINUX_TLS_TEMPLATE.set(tls);
 }
 
+#[cfg(target_os = "linux")]
+pub fn notify_linux_exe_tls(reason: u32) {
+    thread_local! {
+        static ATTACHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    let Some(tls) = LINUX_TLS_TEMPLATE.get() else {
+        return;
+    };
+    let attaching = matches!(reason, 1 | 2);
+    if ATTACHED.replace(attaching) != attaching {
+        unsafe { tls.run_callbacks(rt::guest_image_base() as usize, reason, 0) };
+    }
+}
+
 #[cfg(not(windows))]
 pub(crate) fn forget_thread_handle(handle: usize) {
     THREAD_EXIT_CODES.lock().unwrap().remove(&handle);
+    #[cfg(target_os = "linux")]
+    SUSPENDED_THREADS.lock().unwrap().remove(&handle);
 }
 
 /// `CreateThread` — spawn a real host thread that executes the guest's
@@ -2961,6 +3080,15 @@ pub unsafe extern "win64" fn CreateThread(
         return 0;
     }
     THREAD_EXIT_CODES.lock().unwrap().insert(h_thread, 259); // STILL_ACTIVE
+
+    #[cfg(target_os = "linux")]
+    let start_gate = if creation_flags & 4 != 0 { // CREATE_SUSPENDED
+        let gate = ThreadStart::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        SUSPENDED_THREADS.lock().unwrap().insert(h_thread, gate.clone());
+        Some(gate)
+    } else {
+        None
+    };
 
     let (tid_tx, tid_rx) = std::sync::mpsc::channel::<Result<u32, u32>>();
     let builder = std::thread::Builder::new()
@@ -2996,7 +3124,18 @@ pub unsafe extern "win64" fn CreateThread(
         let _ = tid_tx.send(Ok(tid));
 
         #[cfg(target_os = "linux")]
-        let code = unsafe { mead_host::linux::call_guest_worker(start_address, parameter) };
+        if let Some(gate) = start_gate {
+            let (ready, changed) = &*gate;
+            drop(changed.wait_while(ready.lock().unwrap(), |ready| !*ready).unwrap());
+        }
+
+        #[cfg(target_os = "linux")]
+        let code = {
+            notify_linux_exe_tls(2);
+            let code = unsafe { mead_host::linux::call_guest_worker(start_address, parameter) };
+            notify_linux_exe_tls(3);
+            code
+        };
         #[cfg(not(target_os = "linux"))]
         let code = {
             let start_fn: unsafe extern "win64" fn(usize) -> u32 =
@@ -3077,8 +3216,25 @@ pub extern "win64" fn OpenThread(
     CURRENT_THREAD
 }
 
-pub extern "win64" fn ResumeThread(_thread: usize) -> u32 {
-    1
+pub extern "win64" fn ResumeThread(thread: usize) -> u32 {
+    #[cfg(target_os = "linux")]
+    {
+        if !THREAD_EXIT_CODES.lock().unwrap().contains_key(&thread) {
+            rt::set_guest_last_error(6); // ERROR_INVALID_HANDLE
+            return u32::MAX;
+        }
+        let Some(gate) = SUSPENDED_THREADS.lock().unwrap().remove(&thread) else {
+            return 0;
+        };
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_one();
+        1
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = thread;
+        0
+    }
 }
 
 pub unsafe extern "win64" fn GetExitCodeProcess(process: usize, exit_code: *mut u32) -> i32 {
@@ -3180,11 +3336,16 @@ pub extern "win64" fn GetUserDefaultLCID() -> u32 {
     0x0409 // en-US
 }
 
+pub extern "win64" fn GetUserDefaultLangID() -> u16 {
+    GetUserDefaultLCID() as u16
+}
+
 pub extern "win64" fn GetVersion() -> u32 {
     // Major=10 (low byte), Minor=0, Build=26100 (high word)
     (26100u32 << 16) | 10u32
 }
 
+#[cfg(not(target_os = "linux"))]
 pub unsafe extern "win64" fn GetSystemTime(st: *mut u16) {
     GetLocalTime(st);
 }
@@ -3193,6 +3354,7 @@ pub extern "win64" fn SetLocalTime(_st: *const u16) -> i32 {
     1
 }
 
+#[cfg(not(target_os = "linux"))]
 pub unsafe extern "win64" fn SystemTimeToFileTime(_st: *const u16, ft: *mut u32) -> i32 {
     if !ft.is_null() {
         ft.write(0xD550_0000);
@@ -3203,6 +3365,8 @@ pub unsafe extern "win64" fn SystemTimeToFileTime(_st: *const u16, ft: *mut u32)
 
 #[cfg(target_os = "linux")]
 pub(crate) mod file_time;
+#[cfg(target_os = "linux")]
+pub use file_time::LocalFileTimeToFileTime;
 
 #[cfg(not(target_os = "linux"))]
 pub unsafe extern "win64" fn FileTimeToSystemTime(_ft: *const u32, st: *mut u16) -> i32 {
@@ -3219,7 +3383,7 @@ pub unsafe extern "win64" fn FileTimeToLocalFileTime(in_ft: *const u64, out_ft: 
 }
 
 #[cfg(target_os = "linux")]
-pub use file_time::{FileTimeToLocalFileTime, FileTimeToSystemTime};
+pub use file_time::{FileTimeToLocalFileTime, FileTimeToSystemTime, GetLocalTime, GetSystemTime, SystemTimeToFileTime};
 
 pub unsafe extern "win64" fn CompareFileTime(ft1: *const u64, ft2: *const u64) -> i32 {
     if ft1.is_null() || ft2.is_null() {
@@ -3407,40 +3571,22 @@ pub extern "win64" fn SetStdHandle(_which: i32, _handle: usize) -> i32 {
     1
 }
 
-/// Dynamic TLS slots (`TlsAlloc` / `TlsGetValue` / `TlsSetValue` / `TlsFree`).
-static TLS_VALUES: std::sync::Mutex<Vec<Option<usize>>> = std::sync::Mutex::new(Vec::new());
+static TLS_VALUES: local_storage::Slots<false> = local_storage::Slots::new();
 
 pub extern "win64" fn TlsAlloc() -> u32 {
-    let mut values = TLS_VALUES.lock().unwrap();
-    values.push(Some(0));
-    values.len() as u32
+    TLS_VALUES.allocate()
 }
 
 pub extern "win64" fn TlsFree(index: u32) -> i32 {
-    let mut values = TLS_VALUES.lock().unwrap();
-    if index == 0 || index as usize > values.len() {
-        return 0;
-    }
-    values[index as usize - 1] = None;
-    1
+    TLS_VALUES.free(index)
 }
 
 pub extern "win64" fn TlsSetValue(index: u32, value: usize) -> i32 {
-    let mut values = TLS_VALUES.lock().unwrap();
-    if index == 0 || index as usize > values.len() {
-        return 0;
-    }
-    values[index as usize - 1] = Some(value);
-    1
+    TLS_VALUES.set(index, value)
 }
 
 pub extern "win64" fn TlsGetValue(index: u32) -> usize {
-    rt::set_guest_last_error(0);
-    let values = TLS_VALUES.lock().unwrap();
-    if index == 0 || index as usize > values.len() {
-        return 0;
-    }
-    values[index as usize - 1].unwrap_or(0)
+    TLS_VALUES.get(index, true)
 }
 
 /// Critical section helpers used by MSVC CRT startup and locks.
@@ -3557,8 +3703,19 @@ fn build_command_line_string() -> String {
     } else {
         executable
     };
-    for arg in parameters {
+    if !parameters.is_empty() {
         line.push(' ');
+        line.push_str(&quote_command_line_arguments(parameters));
+    }
+    line
+}
+
+pub(crate) fn quote_command_line_arguments(parameters: &[String]) -> String {
+    let mut line = String::new();
+    for (index, arg) in parameters.iter().enumerate() {
+        if index != 0 {
+            line.push(' ');
+        }
         if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
             line.push_str(arg);
             continue;
@@ -3744,6 +3901,10 @@ pub unsafe extern "win64" fn VirtualProtect(
     _new_protect: u32,
     old_protect: *mut u32,
 ) -> i32 {
+    #[cfg(target_os = "linux")]
+    if let Some(result) = linux_virtual_memory::protect(_address, _size, _new_protect, old_protect) {
+        return result;
+    }
     if !old_protect.is_null() {
         old_protect.write(0x04); // PAGE_READWRITE
     }
@@ -3757,6 +3918,17 @@ pub unsafe extern "win64" fn VirtualQuery(address: usize, buffer: *mut u8, lengt
         return 0;
     }
     std::ptr::write_bytes(buffer, 0, MBI_SIZE);
+    #[cfg(target_os = "linux")]
+    if let Some((page, base, initial, size, flags)) = linux_virtual_memory::query(address) {
+        buffer.cast::<usize>().write_unaligned(page);
+        buffer.add(0x08).cast::<usize>().write_unaligned(base);
+        buffer.add(0x10).cast::<u32>().write_unaligned(initial);
+        buffer.add(0x18).cast::<usize>().write_unaligned(size);
+        buffer.add(0x20).cast::<u32>().write_unaligned(if flags == 0 { 0x2000 } else { 0x1000 });
+        buffer.add(0x24).cast::<u32>().write_unaligned(flags);
+        buffer.add(0x28).cast::<u32>().write_unaligned(0x20000); // MEM_PRIVATE
+        return MBI_SIZE;
+    }
     let page_base = address & !0xFFFusize;
     let alloc_base = (mead_rt::guest_image_base() as usize).max(page_base);
     buffer.cast::<usize>().write_unaligned(page_base); // BaseAddress

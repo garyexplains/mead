@@ -17,6 +17,24 @@ use mead_rt as rt;
 /// NTSTATUS: zero means success.
 pub type NtStatus = i32;
 
+pub unsafe extern "win64" fn RtlGetVersion(info: *mut u8) -> NtStatus {
+    if info.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let size = unsafe { info.cast::<u32>().read_unaligned() };
+    if !matches!(size, 276 | 284) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let previous = rt::guest_last_error();
+    let result = crate::kernel32::GetVersionExW(info);
+    rt::set_guest_last_error(previous);
+    if result != 0 {
+        STATUS_SUCCESS
+    } else {
+        STATUS_INVALID_PARAMETER
+    }
+}
+
 /// `STATUS_SUCCESS`
 pub const STATUS_SUCCESS: NtStatus = 0;
 /// `STATUS_UNSUCCESSFUL`

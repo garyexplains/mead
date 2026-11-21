@@ -146,6 +146,14 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "Sleep" => Some(fn_addr!(synonyms::Sleep)),
 
         // diskpart kernel32 surface
+        #[cfg(target_os = "linux")]
+        "LockFile" => Some(fn_addr!(storage::file_lock::LockFile)),
+        #[cfg(target_os = "linux")]
+        "LockFileEx" => Some(fn_addr!(storage::file_lock::LockFileEx)),
+        #[cfg(target_os = "linux")]
+        "UnlockFile" => Some(fn_addr!(storage::file_lock::UnlockFile)),
+        #[cfg(target_os = "linux")]
+        "UnlockFileEx" => Some(fn_addr!(storage::file_lock::UnlockFileEx)),
         "CloseHandle" => Some(fn_addr!(storage::CloseHandle)),
         "CreateFileA" => Some(fn_addr!(storage::CreateFileA)),
         "CreateFileW" => Some(fn_addr!(storage::CreateFileW)),
@@ -273,6 +281,8 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "strtol" => Some(fn_addr!(msvcrt::strtol)),
         "isspace" => Some(fn_addr!(msvcrt::isspace)),
         "isalpha" => Some(fn_addr!(msvcrt::isalpha)),
+        "isdigit" => Some(fn_addr!(msvcrt::isdigit)),
+        "isprint" => Some(fn_addr!(msvcrt::isprint)),
         "atoi" | "atol" => Some(fn_addr!(msvcrt::atoi)),
         "strnlen" => Some(fn_addr!(msvcrt::strnlen)),
         "strncat" => Some(fn_addr!(msvcrt::strncat)),
@@ -284,10 +294,12 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "strcspn" => Some(fn_addr!(msvcrt::strcspn)),
         "strlen" => Some(fn_addr!(msvcrt::strlen)),
         "strcpy" => Some(fn_addr!(msvcrt::strcpy)),
+        "strcpy_s" => Some(fn_addr!(msvcrt::strcpy_s)),
         "strcat" => Some(fn_addr!(msvcrt::strcat)),
         "tolower" => Some(fn_addr!(msvcrt::tolower)),
         "toupper" => Some(fn_addr!(msvcrt::toupper)),
         "wcslen" => Some(fn_addr!(msvcrt::wcslen)),
+        "wcscpy" => Some(fn_addr!(msvcrt::wcscpy)),
         "strcmp" => Some(fn_addr!(msvcrt::strcmp)),
         "strncmp" => Some(fn_addr!(msvcrt::strncmp)),
         "_stricmp" | "_mbsicmp" => Some(fn_addr!(msvcrt::_stricmp)),
@@ -310,6 +322,8 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "BCryptDestroyHash" => Some(fn_addr!(bcrypt::BCryptDestroyHash)),
         #[cfg(target_os = "linux")]
         "BCryptCloseAlgorithmProvider" => Some(fn_addr!(bcrypt::BCryptCloseAlgorithmProvider)),
+        #[cfg(target_os = "linux")]
+        "BCryptEnumContextFunctions" => Some(fn_addr!(bcrypt::BCryptEnumContextFunctions)),
         #[cfg(target_os = "linux")]
         "WinVerifyTrust" => Some(fn_addr!(wintrust::WinVerifyTrust)),
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -357,7 +371,7 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         #[cfg(target_os = "linux")]
         "OleUninitialize" => Some(fn_addr!(ole::OleUninitialize)),
         #[cfg(target_os = "linux")]
-        "FlsGetValue2" => Some(fn_addr!(kernel32::FlsGetValue)),
+        "FlsGetValue2" => Some(fn_addr!(kernel32::FlsGetValue2)),
         #[cfg(target_os = "linux")]
         "GetUserDefaultLocaleName" => Some(fn_addr!(kernel32::linux_nls::GetUserDefaultLocaleName)),
         #[cfg(target_os = "linux")]
@@ -476,6 +490,8 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         #[cfg(target_os = "linux")]
         "GetVersionExA" => Some(fn_addr!(kernel32::GetVersionExA)),
         "GetVersionExW" => Some(fn_addr!(kernel32::GetVersionExW)),
+        "VerifyVersionInfoW" => Some(fn_addr!(kernel32::VerifyVersionInfoW)),
+        "VerSetConditionMask" => Some(fn_addr!(kernel32::VerSetConditionMask)),
         "GetWindowsDirectoryW" => Some(fn_addr!(storage::GetWindowsDirectoryW)),
         "HeapSetInformation" => Some(fn_addr!(kernel32::HeapSetInformation)),
         "LoadStringW" => Some(fn_addr!(kernel32::LoadStringW)),
@@ -496,6 +512,7 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "CompareStringOrdinal" => Some(fn_addr!(kernel32::CompareStringOrdinal)),
         "lstrcmpiW" => Some(fn_addr!(kernel32::lstrcmpiW)),
         "FoldStringW" => Some(fn_addr!(kernel32::FoldStringW)),
+        "OutputDebugStringA" => Some(fn_addr!(kernel32::OutputDebugStringA)),
         "OutputDebugStringW" => Some(fn_addr!(kernel32::OutputDebugStringW)),
         "DebugBreak" => Some(fn_addr!(kernel32::DebugBreak)),
         "GetUserDefaultUILanguage" => Some(fn_addr!(kernel32::GetUserDefaultUILanguage)),
@@ -508,6 +525,8 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "GetTimeFormatW" => Some(fn_addr!(kernel32::GetTimeFormatW)),
         "GetProcessMitigationPolicy" => Some(fn_addr!(kernel32::GetProcessMitigationPolicy)),
         "OpenProcessToken" => Some(fn_addr!(kernel32::OpenProcessToken)),
+        "GetSidSubAuthorityCount" => Some(fn_addr!(advapi32::GetSidSubAuthorityCount)),
+        "GetSidSubAuthority" => Some(fn_addr!(advapi32::GetSidSubAuthority)),
         "GetTokenInformation" => Some(fn_addr!(kernel32::GetTokenInformation)),
         "CreateThreadpoolTimer" => Some(fn_addr!(kernel32::CreateThreadpoolTimer)),
         "SetThreadpoolTimer" => Some(fn_addr!(kernel32::SetThreadpoolTimer)),
@@ -542,6 +561,7 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "GetThreadLocale" => Some(fn_addr!(kernel32::GetThreadLocale)),
         "SetThreadLocale" => Some(fn_addr!(kernel32::SetThreadLocale)),
         "GetUserDefaultLCID" => Some(fn_addr!(kernel32::GetUserDefaultLCID)),
+        "GetUserDefaultLangID" => Some(fn_addr!(kernel32::GetUserDefaultLangID)),
         "GetVersion" => Some(fn_addr!(kernel32::GetVersion)),
         "GetSystemTime" => Some(fn_addr!(kernel32::GetSystemTime)),
         "SetLocalTime" => Some(fn_addr!(kernel32::SetLocalTime)),
@@ -594,6 +614,8 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "MoveFileExW" => Some(fn_addr!(storage::MoveFileExW)),
         "FindFirstFileExW" => Some(fn_addr!(storage::FindFirstFileExW)),
         "FindNextFileW" => Some(fn_addr!(storage::FindNextFileW)),
+        #[cfg(target_os = "linux")]
+        "FindFirstChangeNotificationW" => Some(fn_addr!(storage::FindFirstChangeNotificationW)),
         "FindClose" => Some(fn_addr!(storage::FindClose)),
         "FlushFileBuffers" => Some(fn_addr!(storage::FlushFileBuffers)),
         "SetFilePointerEx" => Some(fn_addr!(storage::SetFilePointerEx)),
@@ -637,6 +659,14 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "SetEnvironmentVariableW" => Some(fn_addr!(storage::SetEnvironmentVariableW)),
         "SetEnvironmentStringsW" => Some(fn_addr!(storage::SetEnvironmentStringsW)),
         "SearchPathW" => Some(fn_addr!(storage::SearchPathW)),
+        #[cfg(target_os = "linux")]
+        "_wunlink" => Some(fn_addr!(msvcrt::linux_stdio::wunlink)),
+        #[cfg(target_os = "linux")]
+        "_wmkdir" => Some(fn_addr!(msvcrt::linux_stdio::wmkdir)),
+        #[cfg(target_os = "linux")]
+        "_waccess" => Some(fn_addr!(msvcrt::linux_stdio::waccess)),
+        #[cfg(target_os = "linux")]
+        "_wchmod" => Some(fn_addr!(msvcrt::linux_stdio::wchmod)),
         #[cfg(target_os = "linux")]
         "_getcwd" => Some(fn_addr!(msvcrt::linux_stdio::getcwd)),
         #[cfg(target_os = "linux")]
@@ -800,6 +830,10 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "GetMonitorInfoW" => Some(fn_addr!(user32::GetMonitorInfoW)),
         "EnumDisplaySettingsW" => Some(fn_addr!(user32::EnumDisplaySettingsW)),
         "EnumDisplayMonitors" => Some(fn_addr!(user32::EnumDisplayMonitors)),
+        #[cfg(target_os = "linux")]
+        "GetDisplayConfigBufferSizes" => Some(fn_addr!(user32::GetDisplayConfigBufferSizes)),
+        #[cfg(target_os = "linux")]
+        "EnumDisplayDevicesW" => Some(fn_addr!(user32::EnumDisplayDevicesW)),
         "GetDpiForWindow" => Some(fn_addr!(user32::GetDpiForWindow)),
         "IsProcessDPIAware" => Some(fn_addr!(user32::IsProcessDPIAware)),
         "SetProcessDPIAware" => Some(fn_addr!(user32::SetProcessDPIAware)),
@@ -999,6 +1033,10 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "SetWindowExtEx" => Some(fn_addr!(user32::SetWindowExtEx)),
         "LPtoDP" => Some(fn_addr!(user32::LPtoDP)),
         "GetTextFaceW" => Some(fn_addr!(user32::GetTextFaceW)),
+        #[cfg(target_os = "linux")]
+        "EnumFontFamiliesExW" => Some(fn_addr!(user32::linux_fonts::EnumFontFamiliesExW)),
+        #[cfg(target_os = "linux")]
+        "GetFontData" => Some(fn_addr!(user32::linux_fonts::GetFontData)),
         "EnumFontsW" => Some(fn_addr!(user32::EnumFontsW)),
         "CreateDCW" => Some(fn_addr!(user32::CreateDCW)),
         "StartDocW" => Some(fn_addr!(user32::StartDocW)),
@@ -1052,6 +1090,10 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "GetForegroundWindow" => Some(fn_addr!(user32::GetForegroundWindow)),
         "SetForegroundWindow" => Some(fn_addr!(user32::SetForegroundWindow)),
         "GetActiveWindow" => Some(fn_addr!(user32::GetActiveWindow)),
+        #[cfg(target_os = "linux")]
+        "GetWindowThreadProcessId" => Some(fn_addr!(user32::GetWindowThreadProcessId)),
+        #[cfg(target_os = "linux")]
+        "PostThreadMessageW" => Some(fn_addr!(user32::PostThreadMessageW)),
         "PostMessageW" => Some(fn_addr!(user32::PostMessageW)),
         "MessageBoxW" => Some(fn_addr!(user32::MessageBoxW)),
         #[cfg(target_os = "linux")]
@@ -1072,6 +1114,10 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "GetRawInputData" => Some(fn_addr!(user32::GetRawInputData)),
         "RedrawWindow" => Some(fn_addr!(user32::RedrawWindow)),
         "ProcessPrng" => Some(fn_addr!(prng::ProcessPrng)),
+        #[cfg(target_os = "linux")]
+        "SystemFunction036" => Some(fn_addr!(prng::SystemFunction036)),
+        #[cfg(target_os = "linux")]
+        "rand_s" => Some(fn_addr!(msvcrt::rand_s)),
         "GetPropW" => Some(fn_addr!(user32::GetPropW)),
         "SetPropW" => Some(fn_addr!(user32::SetPropW)),
         "RemovePropW" => Some(fn_addr!(user32::RemovePropW)),
@@ -1104,6 +1150,7 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "NtOpenFile" => Some(fn_addr!(ntdll::NtOpenFile)),
         "NtWriteFile" => Some(fn_addr!(ntdll::NtWriteFile)),
         "NtReadFile" => Some(fn_addr!(ntdll::NtReadFile)),
+        "RtlGetVersion" => Some(fn_addr!(ntdll::RtlGetVersion)),
         "RtlNtStatusToDosError" => Some(fn_addr!(ntdll::RtlNtStatusToDosError)),
         "NtClose" => Some(fn_addr!(ntdll::NtClose)),
         "NtOpenProcessToken" => Some(fn_addr!(ntdll::NtOpenProcessToken)),
@@ -1137,6 +1184,11 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "_register_thread_local_exe_atexit_callback" => {
             Some(fn_addr!(ucrt::register_thread_local_exe_atexit_callback))
         }
+        "getenv_s" => Some(fn_addr!(ucrt::getenv_s)),
+        "_wgetenv" => Some(fn_addr!(ucrt::wgetenv)),
+        "_wgetenv_s" => Some(fn_addr!(ucrt::wgetenv_s)),
+        "_get_narrow_winmain_command_line" => Some(fn_addr!(ucrt::get_narrow_winmain_command_line)),
+        "getenv" => Some(fn_addr!(ucrt::getenv)),
         "_get_initial_narrow_environment" => Some(fn_addr!(ucrt::get_initial_narrow_environment)),
         "_initialize_narrow_environment" => Some(fn_addr!(ucrt::initialize_narrow_environment)),
         "_configure_narrow_argv" => Some(fn_addr!(ucrt::configure_narrow_argv)),
@@ -1151,6 +1203,7 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "__stdio_common_vswprintf" => Some(fn_addr!(ucrt::stdio_common_vswprintf)),
         "__stdio_common_vswprintf_s" => Some(fn_addr!(ucrt::stdio_common_vswprintf_s)),
         "__stdio_common_vsprintf_s" => Some(fn_addr!(ucrt::stdio_common_vsprintf_s)),
+        "__stdio_common_vsnprintf_s" => Some(fn_addr!(ucrt::stdio_common_vsnprintf_s)),
         "__stdio_common_vsscanf" => Some(fn_addr!(ucrt::stdio_common_vsscanf)),
         "__stdio_common_vsprintf" => Some(fn_addr!(ucrt::stdio_common_vsprintf)),
         "__stdio_common_vfprintf" => Some(fn_addr!(ucrt::stdio_common_vfprintf)),
@@ -1201,6 +1254,7 @@ pub fn resolve_function(name: &str) -> Option<usize> {
 
         // diskpart msvcrt surface — heap/errno/locale/lock bookkeeping
         "malloc" => Some(fn_addr!(msvcrt::malloc)),
+        "_msize" => Some(fn_addr!(msvcrt::_msize)),
         "calloc" => Some(fn_addr!(msvcrt::calloc)),
         "realloc" => Some(fn_addr!(msvcrt::realloc)),
         "free" => Some(fn_addr!(msvcrt::free)),
@@ -1219,7 +1273,7 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         #[cfg(target_os = "linux")]
         "_wfsopen" => Some(fn_addr!(msvcrt::linux_stdio::wfsopen)),
         #[cfg(target_os = "linux")]
-        "fgetc" => Some(fn_addr!(msvcrt::linux_stdio::fgetc)),
+        "fgetc" | "getc" => Some(fn_addr!(msvcrt::linux_stdio::fgetc)),
         #[cfg(target_os = "linux")]
         "fread" => Some(fn_addr!(msvcrt::linux_stdio::fread)),
         #[cfg(target_os = "linux")]
@@ -1414,6 +1468,12 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "ColorRGBToHLS" => Some(fn_addr!(shell32::ColorRGBToHLS)),
         "ColorHLSToRGB" => Some(fn_addr!(shell32::ColorHLSToRGB)),
         "SHGetFolderPathW" => Some(fn_addr!(shell32::SHGetFolderPathW)),
+        #[cfg(target_os = "linux")]
+        "SHGetSpecialFolderLocation" => Some(fn_addr!(shell32::item_id::SHGetSpecialFolderLocation)),
+        #[cfg(target_os = "linux")]
+        "SHGetPathFromIDListW" => Some(fn_addr!(shell32::item_id::SHGetPathFromIDListW)),
+        #[cfg(target_os = "linux")]
+        "SHGetMalloc" => Some(fn_addr!(shell32::item_id::SHGetMalloc)),
         "SHGetKnownFolderPath" => Some(fn_addr!(shell32::SHGetKnownFolderPath)),
         "SHCreateItemFromParsingName" => Some(fn_addr!(shell32::SHCreateItemFromParsingName)),
         "ShellAboutW" => Some(fn_addr!(shell32::ShellAboutW)),

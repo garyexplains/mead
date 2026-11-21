@@ -452,6 +452,23 @@ pub extern "win64" fn PropVariantClear(_pvar: *mut u8) -> i32 {
     0
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct HStringHeader {
+    flags: u32,
+    length: u32,
+    reserved: [u32; 2],
+    data: *const u16,
+}
+
+#[repr(C)]
+struct OwnedHString {
+    header: HStringHeader,
+    _data: Box<[u16]>,
+}
+
+const HSTRING_REFERENCE: u32 = 1;
+
 pub unsafe extern "win64" fn WindowsCreateString(
     source_string: *const u16,
     length: u32,
@@ -460,28 +477,61 @@ pub unsafe extern "win64" fn WindowsCreateString(
     if string.is_null() {
         return 0x8007_0057u32 as i32;
     }
-    if source_string.is_null() || length == 0 {
-        string.write(0);
+    unsafe { string.write_unaligned(0) };
+    if length == 0 {
         return 0;
     }
-    let slice = std::slice::from_raw_parts(source_string, length as usize);
-    let buf = mead_rt::arena().alloc_tracked((length as usize + 1) * 2, 8) as *mut u16;
-    std::ptr::copy_nonoverlapping(slice.as_ptr(), buf, length as usize);
-    buf.add(length as usize).write(0);
-    string.write(buf as usize);
+    if source_string.is_null() {
+        return 0x8000_4003u32 as i32; // E_POINTER
+    }
+    let units = unsafe { std::slice::from_raw_parts(source_string, length as usize) };
+    let data: Box<[u16]> = units.iter().copied().chain(std::iter::once(0)).collect();
+    let owned = Box::new(OwnedHString {
+        header: HStringHeader { flags: 0, length, reserved: [0; 2], data: data.as_ptr() },
+        _data: data,
+    });
+    unsafe { string.write_unaligned(Box::into_raw(owned) as usize) };
     0
 }
 
 pub unsafe extern "win64" fn WindowsCreateStringReference(
     source_string: *const u16,
     length: u32,
-    _hstring_header: *mut u8,
+    header: *mut u8,
     string: *mut usize,
 ) -> i32 {
-    WindowsCreateString(source_string, length, string)
+    if string.is_null() || header.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    unsafe { string.write_unaligned(0) };
+    if length == 0 {
+        return 0;
+    }
+    if source_string.is_null() {
+        return 0x8000_4003u32 as i32;
+    }
+    if unsafe { source_string.add(length as usize).read_unaligned() } != 0 {
+        return 0x8007_0057u32 as i32;
+    }
+    unsafe {
+        header.cast::<HStringHeader>().write_unaligned(HStringHeader {
+            flags: HSTRING_REFERENCE,
+            length,
+            reserved: [0; 2],
+            data: source_string,
+        });
+        string.write_unaligned(header as usize);
+    }
+    0
 }
 
-pub extern "win64" fn WindowsDeleteString(_string: usize) -> i32 {
+pub unsafe extern "win64" fn WindowsDeleteString(string: usize) -> i32 {
+    if string != 0 {
+        let header = unsafe { (string as *const HStringHeader).read_unaligned() };
+        if header.flags & HSTRING_REFERENCE == 0 {
+            drop(unsafe { Box::from_raw(string as *mut OwnedHString) });
+        }
+    }
     0
 }
 
@@ -489,29 +539,36 @@ pub unsafe extern "win64" fn WindowsGetStringRawBuffer(
     string: usize,
     length: *mut u32,
 ) -> *const u16 {
-    if string == 0 {
-        if !length.is_null() {
-            length.write(0);
-        }
-        static EMPTY: [u16; 1] = [0];
-        return EMPTY.as_ptr();
-    }
-    let ptr = string as *const u16;
-    let mut len = 0u32;
-    while ptr.add(len as usize).read_unaligned() != 0 {
-        len += 1;
-    }
+    static EMPTY: [u16; 1] = [0];
+    let (data, size) = if string == 0 {
+        (EMPTY.as_ptr(), 0)
+    } else {
+        let header = unsafe { (string as *const HStringHeader).read_unaligned() };
+        (header.data, header.length)
+    };
     if !length.is_null() {
-        length.write(len);
+        unsafe { length.write_unaligned(size) };
     }
-    ptr
+    data
 }
+
+#[cfg(target_os = "linux")]
+mod ui_settings;
 
 pub unsafe extern "win64" fn RoGetActivationFactory(
     _activatable_class_id: usize,
     _iid: *const u8,
     factory: *mut usize,
 ) -> i32 {
+    #[cfg(target_os = "linux")]
+    {
+        let mut length = 0;
+        let data = unsafe { WindowsGetStringRawBuffer(_activatable_class_id, &mut length) };
+        let name = unsafe { std::slice::from_raw_parts(data, length as usize) };
+        if ui_settings::is_class(name) {
+            return unsafe { ui_settings::get_factory(_iid, factory) };
+        }
+    }
     if !factory.is_null() {
         factory.write(0);
     }

@@ -4,7 +4,7 @@ use super::{find_loaded_guest_dll, resolve_guest_dll_path, GuestDllModule, GUEST
 use crate::{bind_delay_imports, bind_image, trap, BindStatus};
 use mead_host::linux::{ExecutableMapping, GuestThreadEnvironment};
 use mead_loader::MappedImage;
-use mead_pe::{Directory, Image, Machine};
+use mead_pe::{Image, Machine};
 use mead_rt as rt;
 use std::cell::{Cell, RefCell};
 use std::sync::{
@@ -54,10 +54,9 @@ impl StaticTls {
         base: usize,
         index: usize,
     ) -> Result<Option<Self>, String> {
-        let Some(directory) = image.data_directories.get(Directory::Tls) else {
+        let Some(tls) = image.tls() else {
             return Ok(None);
         };
-        let tls = mead_pe::TlsDirectory::parse(image, directory).map_err(|err| err.to_string())?;
         let rva = |va| {
             image
                 .va_to_rva(va)
@@ -102,8 +101,16 @@ impl StaticTls {
             index,
             template,
             zero_fill: tls.size_of_zero_fill as usize,
-            callbacks: tls.callback_rvas,
+            callbacks: tls.callback_rvas.clone(),
         }))
+    }
+
+    pub fn template(&self) -> (&[u8], usize) {
+        (&self.template, self.zero_fill)
+    }
+
+    pub fn callbacks(&self) -> &[u32] {
+        &self.callbacks
     }
 
     pub fn install(&self, environment: &GuestThreadEnvironment) -> std::io::Result<()> {
@@ -219,7 +226,7 @@ fn map(name: &str, imported: bool) -> Option<usize> {
     if entry_rva as usize >= size {
         return None;
     }
-    let tls = if image.data_directories.get(Directory::Tls).is_some() {
+    let tls = if image.tls().is_some() {
         let index = NEXT_TLS_INDEX.fetch_add(1, Ordering::Relaxed);
         match unsafe { StaticTls::prepare(&image, &mapped, base, index) } {
             Ok(tls) => tls,

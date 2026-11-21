@@ -355,6 +355,36 @@ struct SigAction {
     sa_restorer: usize,
 }
 
+// x86 compatibility mode uses FS for the guest TEB. Restore the saved
+// Linux FS base before entering the Rust crash reporter on a fatal signal.
+std::arch::global_asm!(
+    ".text",
+    "mead_crash_entry:",
+    "cmp word ptr [rdx + {cs}], 0x23",
+    "jne mead_crash_handler",
+    "mov rax, [rdx + {r15}]",
+    "mov rax, [rax]",
+    "test rax, rax",
+    "jz mead_crash_handler",
+    "push rdi",
+    "push rsi",
+    "mov rsi, rax",
+    "xor eax, eax",
+    "mov fs, ax",
+    "mov edi, 0x1002",
+    "mov eax, 158",
+    "syscall",
+    "pop rsi",
+    "pop rdi",
+    "jmp mead_crash_handler",
+    cs = const 40 + 18 * 8,
+    r15 = const 40 + 7 * 8,
+);
+
+unsafe extern "C" {
+    fn mead_crash_entry(signal: i32, info: *mut u8, context: *mut u8);
+}
+
 /// Install a SIGSEGV/SIGBUS handler that reports the faulting address.
 ///
 /// The guest shares the host address space, so the handler maps a faulting
@@ -363,7 +393,7 @@ struct SigAction {
 pub fn install_crash_reporter() {
     unsafe {
         let mut action: SigAction = std::mem::zeroed();
-        action.sa_sigaction = crash_handler as *const () as usize;
+        action.sa_sigaction = mead_crash_entry as *const () as usize;
         action.sa_flags = LIBC_SA_SIGINFO | LIBC_SA_NODEFER;
         sigaction(LIBC_SIGSEGV, &action, std::ptr::null_mut());
         sigaction(LIBC_SIGBUS, &action, std::ptr::null_mut());
@@ -371,7 +401,8 @@ pub fn install_crash_reporter() {
 }
 
 /// Signal handler: print the faulting RIP and the guest RVA, then die.
-extern "C" fn crash_handler(signal: i32, _info: *mut u8, context: *mut u8) {
+#[unsafe(no_mangle)]
+extern "C" fn mead_crash_handler(signal: i32, _info: *mut u8, context: *mut u8) {
     unsafe {
         let (rip, rsp) = if context.is_null() {
             (0, 0)
@@ -418,7 +449,18 @@ extern "C" fn crash_handler(signal: i32, _info: *mut u8, context: *mut u8) {
         }
         // Walk the stack for guest return addresses to reconstruct the call
         // chain that led here.
-        if rsp != 0 && size > 0 {
+        let compat_mode = !context.is_null()
+            && (*context.cast::<UContext>()).uc_mcontext.gregs[18] as u16 == 0x23;
+        if compat_mode && rsp != 0 {
+            let count = (0x1000 - (rsp as usize & 0xfff)) / 4;
+            for index in 0..count.min(32) {
+                let value = ((rsp as *const u32).add(index)).read_unaligned() as u64;
+                if value >= base && value < base + size {
+                    push(&format!("  guest stack [{index}] = rva 0x{:X}\n", value - base));
+                }
+            }
+        }
+        if rsp != 0 && size > 0 && !compat_mode {
             let mut printed = 0usize;
             for index in 0..0x800usize {
                 if printed >= 10 {

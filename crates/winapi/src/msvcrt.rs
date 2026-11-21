@@ -288,6 +288,14 @@ pub unsafe extern "win64" fn malloc(size: usize) -> *mut u8 {
 
 pub extern "win64" fn free(_ptr: *mut u8) {}
 
+pub extern "win64" fn _msize(pointer: usize) -> usize {
+    if let Some(size) = rt::arena().tracked_size(pointer) {
+        return size;
+    }
+    unsafe { (_errno() as *mut i32).write(22) }; // EINVAL
+    usize::MAX
+}
+
 /// `operator delete` — same leak-pool story.
 pub extern "win64" fn operator_delete(_ptr: *mut u8) {}
 
@@ -395,12 +403,16 @@ pub extern "win64" fn abort() -> ! {
     std::process::exit(3)
 }
 
-pub fn setlocale() -> usize {
-    static SLOT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *SLOT.get_or_init(|| {
-        let c: &[u8] = b"C\0";
-        rt::arena().alloc_bytes_aligned(c.len(), 1) as usize
-    })
+pub unsafe extern "win64" fn setlocale(category: i32, locale: *const u8) -> *const u8 {
+    if !(0..=5).contains(&category) {
+        return std::ptr::null();
+    }
+    if !locale.is_null()
+        && !matches!(unsafe { std::ffi::CStr::from_ptr(locale.cast()) }.to_bytes(), b"" | b"C" | b"POSIX")
+    {
+        return std::ptr::null();
+    }
+    c"C".as_ptr().cast()
 }
 
 pub extern "win64" fn setvbuf(_file: usize, _buffer: *mut u8, _mode: i32, _size: usize) -> i32 {
@@ -829,6 +841,18 @@ pub unsafe extern "win64" fn _time32(dest: *mut u32) -> u32 {
         dest.write(secs);
     }
     secs
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn rand_s(output: *mut u32) -> i32 {
+    if !output.is_null() {
+        unsafe { output.write_unaligned(0) };
+        if unsafe { crate::prng::system_random(output.cast(), size_of::<u32>()) } {
+            return 0;
+        }
+    }
+    unsafe { (_errno() as *mut i32).write(22) };
+    22
 }
 
 static RAND_SEED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
@@ -1331,10 +1355,16 @@ pub(crate) unsafe fn format_printf(fmt: &str, va: usize, wide: bool) -> Option<S
 
         let mut left_align = false;
         let mut zero_pad = false;
-        while let Some(&flag @ ('-' | '0')) = chars.peek() {
+        let mut alternate = false;
+        let mut sign = None;
+        while let Some(&flag @ ('-' | '0' | '#' | '+' | ' ')) = chars.peek() {
             chars.next();
             left_align |= flag == '-';
             zero_pad |= flag == '0';
+            alternate |= flag == '#';
+            if flag == '+' || flag == ' ' && sign.is_none() {
+                sign = Some(flag);
+            }
         }
         let width = if chars.peek() == Some(&'*') {
             chars.next();
@@ -1382,7 +1412,7 @@ pub(crate) unsafe fn format_printf(fmt: &str, va: usize, wide: bool) -> Option<S
         };
         let spec = chars.next()?;
         let slot = args.next()??;
-        let formatted = match spec {
+        let mut formatted = match spec {
             's' | 'S' => {
                 let string_wide = match modifier {
                     Some('h') => false,
@@ -1416,6 +1446,9 @@ pub(crate) unsafe fn format_printf(fmt: &str, va: usize, wide: bool) -> Option<S
                     u64::from(slot as u32)
                 };
                 match spec {
+                    'x' if alternate && value != 0 => format!("0x{value:x}"),
+                    'X' if alternate && value != 0 => format!("0X{value:X}"),
+                    'o' if alternate && value != 0 => format!("0{value:o}"),
                     'x' => format!("{value:x}"),
                     'X' => format!("{value:X}"),
                     'o' => format!("{value:o}"),
@@ -1433,24 +1466,36 @@ pub(crate) unsafe fn format_printf(fmt: &str, va: usize, wide: bool) -> Option<S
                 char::from_u32(unit).map(|ch| ch.to_string()).unwrap_or_default()
             }
             'f' | 'F' | 'e' | 'E' | 'g' | 'G' => {
-                printf_float(f64::from_bits(slot as u64), spec, precision.unwrap_or(6))
+                printf_float(f64::from_bits(slot as u64), spec, precision.unwrap_or(6), alternate)
             }
             _ => return None,
         };
+        if let Some(sign) = sign.filter(|_| {
+            matches!(spec, 'd' | 'i' | 'f' | 'F' | 'e' | 'E' | 'g' | 'G')
+                && !formatted.starts_with('-')
+        }) {
+            formatted.insert(0, sign);
+        }
         let length = if wide { formatted.encode_utf16().count() } else { formatted.chars().count() };
         let padding = width.saturating_sub(length);
         if left_align {
             out.push_str(&formatted);
             out.extend(std::iter::repeat_n(' ', padding));
-        } else if zero_pad && formatted.starts_with('-') {
-            out.push('-');
+        } else if zero_pad {
+            let prefix = if formatted.starts_with(['-', '+', ' ']) {
+                1
+            } else if alternate && matches!(spec, 'x' | 'X') && formatted.len() >= 2
+                && formatted.as_bytes()[1].eq_ignore_ascii_case(&b'x')
+            {
+                2
+            } else {
+                0
+            };
+            out.push_str(&formatted[..prefix]);
             out.extend(std::iter::repeat_n('0', padding));
-            out.push_str(&formatted[1..]);
+            out.push_str(&formatted[prefix..]);
         } else {
-            out.extend(std::iter::repeat_n(
-                if zero_pad { '0' } else { ' ' },
-                padding,
-            ));
+            out.extend(std::iter::repeat_n(' ', padding));
             out.push_str(&formatted);
         }
     }
@@ -1467,7 +1512,7 @@ fn printf_field(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<
     Some(field)
 }
 
-fn printf_float(value: f64, spec: char, precision: usize) -> String {
+fn printf_float(value: f64, spec: char, precision: usize, alternate: bool) -> String {
     let mut text = if !value.is_finite() {
         value.to_string().to_ascii_lowercase()
     } else if spec.eq_ignore_ascii_case(&'f') {
@@ -1485,9 +1530,13 @@ fn printf_float(value: f64, spec: char, precision: usize) -> String {
         if general && exponent >= -4 && exponent <= decimals as i32 {
             let decimals = (decimals as i32 - exponent) as usize;
             let fixed = format!("{value:.decimals$}");
-            trim_float_zeros(&fixed).to_owned()
+            if alternate {
+                fixed
+            } else {
+                trim_float_zeros(&fixed).to_owned()
+            }
         } else {
-            let mantissa = if general {
+            let mantissa = if general && !alternate {
                 trim_float_zeros(mantissa)
             } else {
                 mantissa
@@ -1495,6 +1544,10 @@ fn printf_float(value: f64, spec: char, precision: usize) -> String {
             format!("{mantissa}e{exponent:+03}")
         }
     };
+    if alternate && value.is_finite() && !text.contains('.') {
+        let decimal = text.find('e').unwrap_or(text.len());
+        text.insert(decimal, '.');
+    }
     if spec.is_ascii_uppercase() {
         text.make_ascii_uppercase();
     }
@@ -1599,6 +1652,14 @@ pub extern "win64" fn isalpha(value: i32) -> i32 {
     i32::from(u8::try_from(value).is_ok_and(|value| value.is_ascii_alphabetic()))
 }
 
+pub extern "win64" fn isdigit(value: i32) -> i32 {
+    i32::from(matches!(value, 48..=57))
+}
+
+pub extern "win64" fn isprint(value: i32) -> i32 {
+    i32::from(matches!(value, 32..=126))
+}
+
 pub unsafe extern "win64" fn atoi(text: *const u8) -> i32 {
     unsafe { strtol(text, std::ptr::null_mut(), 10) }
 }
@@ -1668,6 +1729,30 @@ pub unsafe extern "win64" fn strlen(mut text: *const u8) -> usize {
     unsafe { text.offset_from(start) as usize }
 }
 
+pub unsafe extern "win64" fn strcpy_s(dest: *mut u8, capacity: usize, src: *const u8) -> i32 {
+    if dest.is_null() || capacity == 0 {
+        unsafe { (_errno() as *mut i32).write(22) };
+        return 22;
+    }
+    let error = if src.is_null() {
+        22
+    } else {
+        for index in 0..capacity {
+            let byte = unsafe { src.add(index).read() };
+            unsafe { dest.add(index).write(byte) };
+            if byte == 0 {
+                return 0;
+            }
+        }
+        34
+    };
+    unsafe {
+        dest.write(0);
+        (_errno() as *mut i32).write(error);
+    }
+    error
+}
+
 pub unsafe extern "win64" fn strcpy(dest: *mut u8, src: *const u8) -> *mut u8 {
     let len = unsafe { strlen(src) };
     unsafe { std::ptr::copy_nonoverlapping(src, dest, len + 1) };
@@ -1686,6 +1771,12 @@ pub unsafe extern "win64" fn wcslen(mut text: *const u16) -> usize {
         text = unsafe { text.add(1) };
     }
     unsafe { text.offset_from(start) as usize }
+}
+
+pub unsafe extern "win64" fn wcscpy(dest: *mut u16, source: *const u16) -> *mut u16 {
+    let length = unsafe { wcslen(source) } + 1;
+    unsafe { dest.cast::<u8>().copy_from_nonoverlapping(source.cast(), length * 2) };
+    dest
 }
 
 unsafe fn compare_narrow(a: *const u8, b: *const u8, count: usize, fold_case: bool) -> i32 {
@@ -1746,6 +1837,22 @@ mod startup_string_tests {
     }
 
     #[test]
+    fn c_locale_query_uses_the_guest_calling_convention() {
+        let call: unsafe extern "win64" fn(i32, *const u8) -> *const u8 = setlocale;
+        let locale = unsafe { call(0, std::ptr::null()) };
+        assert_eq!(unsafe { std::ffi::CStr::from_ptr(locale.cast()) }, c"C");
+    }
+
+    #[test]
+    fn printf_formats_signed_alternate_general_float() {
+        let args = [3, 1.5_f64.to_bits() as usize];
+        assert_eq!(
+            unsafe { format_printf("%+#08.*g", args.as_ptr() as usize, false) }.as_deref(),
+            Some("+0001.50")
+        );
+    }
+
+    #[test]
     fn narrow_format_reads_narrow_arguments() {
         let args = [c"dosbox-staging".as_ptr() as usize, c"0.83.1".as_ptr() as usize];
         assert_eq!(
@@ -1770,8 +1877,8 @@ mod startup_string_tests {
             unsafe { format_printf(format, slots.as_ptr() as usize, false) }.as_deref(),
             Some("DISPLAY: VGA at 70.087 Hz, scaled to 1083x812 pixels with 1:1.35 (20:27)")
         );
-        assert_eq!(printf_float(0.000012345, 'G', 3), "1.23E-05");
-        assert_eq!(printf_float(9.999, 'g', 3), "10");
+        assert_eq!(printf_float(0.000012345, 'G', 3, false), "1.23E-05");
+        assert_eq!(printf_float(9.999, 'g', 3, false), "10");
     }
 
     #[test]

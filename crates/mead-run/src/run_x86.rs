@@ -1,17 +1,22 @@
 //! Linux PE32 execution with explicit Windows x86 ABI adapters.
+mod atoms;
 mod profile;
+mod rtf;
+mod security;
+mod shell_link;
 use mead_host::linux::{
-    x86::{Gates, Registers},
+    x86::{Gates, Registers, TebSegment},
     ExecutableMapping,
 };
 use mead_loader::MappedImage;
 use mead_pe::{Image, Symbol};
 use mead_winapi::{kernel32 as k, storage as f};
 use std::{
+    cell::Cell,
     collections::HashMap,
     ffi::CStr,
     io, ptr,
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex},
 };
 
 struct Import {
@@ -28,14 +33,31 @@ const MODULES: &[&str] = &[
     "user32.dll",
     "gdi32.dll",
     "ole32.dll",
+    "oleaut32.dll",
+    "ntdll.dll",
+    "msi.dll",
 ];
 const MODULE_TOKEN: u32 = 0x2000;
 const DYNAMIC: &[(&str, &str)] = &[
     ("shell32.dll", "SHGetFolderPathW"),
     ("shfolder.dll", "SHGetFolderPathW"),
     ("kernel32.dll", "IsWow64Process"),
+    ("kernel32.dll", "IsWow64Process2"),
+    ("kernel32.dll", "GetSystemWow64DirectoryW"),
+    ("kernel32.dll", "GetSystemWow64DirectoryA"),
+    ("advapi32.dll", "RegDeleteKeyExA"),
+    ("kernel32.dll", "Wow64DisableWow64FsRedirection"),
+    ("kernel32.dll", "Wow64RevertWow64FsRedirection"),
     ("kernel32.dll", "GetUserDefaultUILanguage"),
+    ("kernel32.dll", "GetThreadUILanguage"),
+    ("kernel32.dll", "GetThreadPreferredUILanguages"),
+    ("kernel32.dll", "SetThreadPreferredUILanguages"),
+    ("kernel32.dll", "GetNativeSystemInfo"),
+    ("kernel32.dll", "CompareStringOrdinal"),
+    ("kernel32.dll", "VerSetConditionMask"),
     ("user32.dll", "DefWindowProcW"),
+    ("msi.dll", "MsiQueryProductStateA"),
+    ("msi.dll", "MsiQueryProductStateW"),
 ];
 
 fn module_token(name: &str) -> u32 {
@@ -60,11 +82,6 @@ pub fn run(image: &Image<'_>, guest_path: String, args: &[String]) -> i32 {
 }
 
 fn execute(image: &Image<'_>, guest_path: String, args: &[String]) -> io::Result<u32> {
-    if image.tls().is_some() || !image.delay_imports().is_empty() {
-        return Err(io::Error::other(
-            "x86 static TLS and delay imports are unsupported",
-        ));
-    }
     std::fs::create_dir_all(f::installer_destination(r"C:\Windows\Temp")?)?;
     let mut memory = ExecutableMapping::allocate_x86(
         image.optional.size_of_image as usize,
@@ -77,22 +94,36 @@ fn execute(image: &Image<'_>, guest_path: String, args: &[String]) -> io::Result
         ));
     }
     let mapped = MappedImage::rebased(image, u64::from(base)).map_err(io::Error::other)?;
-    let imports = image.imports();
     let mut table = Vec::new();
-    let gates = Gates::new(image.imported_symbol_count() + DYNAMIC.len())?;
+    let gates = Gates::new(
+        image.imported_symbol_count()
+            + image.delay_imported_symbol_count()
+            + DYNAMIC.len()
+            + shell_link::METHODS.len(),
+    )?;
     unsafe {
         ptr::copy_nonoverlapping(mapped.bytes().as_ptr(), memory.as_mut_ptr(), mapped.size())
     };
-    for library in imports {
-        for (position, symbol) in library.imports.iter().enumerate() {
+    let imports = image
+        .imports()
+        .iter()
+        .map(|lib| (&lib.dll_name, lib.iat_rva, &lib.imports))
+        .chain(
+            image
+                .delay_imports()
+                .iter()
+                .map(|lib| (&lib.dll_name, lib.iat_rva, &lib.imports)),
+        );
+    for (dll_name, iat_rva, symbols) in imports {
+        for (position, symbol) in symbols.iter().enumerate() {
             let name = match symbol {
-                Symbol::Name { name, .. } => name.as_str(),
-                Symbol::Ordinal(17) if library.dll_name.eq_ignore_ascii_case("comctl32.dll") => {
-                    "InitCommonControls"
+                Symbol::Name { name, .. } => name.clone(),
+                Symbol::Ordinal(17) if dll_name.eq_ignore_ascii_case("comctl32.dll") => {
+                    "InitCommonControls".into()
                 }
-                Symbol::Ordinal(_) => "#ordinal",
+                Symbol::Ordinal(ordinal) => format!("#{ordinal}"),
             };
-            let offset = library.iat_rva as usize + position * 4;
+            let offset = iat_rva as usize + position * 4;
             if offset.checked_add(4).is_none_or(|end| end > mapped.size()) {
                 return Err(io::Error::other("import address is outside the PE32 image"));
             }
@@ -104,14 +135,21 @@ fn execute(image: &Image<'_>, guest_path: String, args: &[String]) -> io::Result
                     .write_unaligned(gates.import(table.len()))
             };
             table.push(Import {
-                dll: library.dll_name.clone(),
-                name: name.into(),
+                dll: dll_name.clone(),
+                name,
             });
         }
     }
+    let tls = unsafe { k::StaticTls::prepare(image, &mapped, base as usize, 0) }
+        .map_err(io::Error::other)?;
     let dynamic_offset = table.len();
     table.extend(DYNAMIC.iter().map(|&(dll, name)| Import {
         dll: dll.into(),
+        name: name.into(),
+    }));
+    let com_offset = table.len();
+    table.extend(shell_link::METHODS.iter().map(|&(name, _)| Import {
+        dll: "ShellLink".into(),
         name: name.into(),
     }));
     let stack = ExecutableMapping::allocate_x86(STACK_SIZE, 0)?;
@@ -145,11 +183,15 @@ fn execute(image: &Image<'_>, guest_path: String, args: &[String]) -> io::Result
         _image: Mutex::new(memory),
         _command_line: Mutex::new(command_line),
         gates,
+        tls,
         table,
         base,
         command_line: command_line_address,
         dynamic_offset,
+        com_offset,
+        shell_links: Default::default(),
         allocations: Default::default(),
+        suspended: Default::default(),
         folders: Default::default(),
         error: Default::default(),
         trace: std::env::var_os("MEAD_TRACE_X86").is_some(),
@@ -158,7 +200,7 @@ fn execute(image: &Image<'_>, guest_path: String, args: &[String]) -> io::Result
         mead_winapi::user32::with_x86_window_callback(
             (&runtime as *const Arc<Runtime>) as usize,
             window_callback,
-            || runtime.drive(&mut registers, start, end),
+            || runtime.run_thread(&mut registers, start, end, 1, 0),
         )
     }
 }
@@ -167,11 +209,15 @@ struct Runtime {
     _image: Mutex<ExecutableMapping>,
     _command_line: Mutex<ExecutableMapping>,
     gates: Gates,
+    tls: Option<k::StaticTls>,
     table: Vec<Import>,
     base: u32,
     command_line: u32,
     dynamic_offset: usize,
-    allocations: Mutex<HashMap<u32, ExecutableMapping>>,
+    com_offset: usize,
+    shell_links: Mutex<shell_link::Links>,
+    allocations: Mutex<Allocations>,
+    suspended: Mutex<HashMap<u32, Arc<ThreadStart>>>,
     folders: Mutex<HashMap<u32, (ExecutableMapping, Vec<u16>)>>,
     error: Mutex<Option<io::Error>>,
     trace: bool,
@@ -187,8 +233,42 @@ unsafe fn window_callback(context: usize, address: u32, arguments: [usize; 4]) -
         registers.ip = address;
         registers.sp = end - 128;
         let mut parameter = arguments[3] as u32;
-        if arguments[1] == 0x4e && arguments[3] > u32::MAX as usize {
-            parameter = unsafe { notify32(arguments[3], stack.as_mut_ptr().cast()) };
+        let scratch = stack.as_mut_ptr();
+        let mut copy_back = 0;
+        if arguments[3] > u32::MAX as usize {
+            let source = arguments[3] as *const u8;
+            match arguments[1] {
+                0x4e => parameter = unsafe { notify32(arguments[3], scratch.cast()) },
+                0x01 | 0x81 => {
+                    let pointer = |offset| unsafe {
+                        source.add(offset).cast::<usize>().read_unaligned() as u32
+                    };
+                    let word =
+                        |offset| unsafe { source.add(offset).cast::<u32>().read_unaligned() };
+                    let fields = [
+                        pointer(0),
+                        pointer(8),
+                        pointer(16),
+                        pointer(24),
+                        word(32),
+                        word(36),
+                        word(40),
+                        word(44),
+                        word(48),
+                        pointer(56),
+                        pointer(64),
+                        word(72),
+                    ];
+                    unsafe { scratch.cast::<[u32; 12]>().write_unaligned(fields) };
+                    parameter = start;
+                }
+                0x83 if arguments[2] == 0 => {
+                    copy_back = 16;
+                    unsafe { ptr::copy_nonoverlapping(source, scratch, copy_back) };
+                    parameter = start;
+                }
+                _ => {}
+            }
         }
         let words = [
             runtime.gates.exit(),
@@ -198,7 +278,11 @@ unsafe fn window_callback(context: usize, address: u32, arguments: [usize; 4]) -
             parameter,
         ];
         unsafe { (registers.sp as *mut [u32; 5]).write(words) };
-        runtime.drive(&mut registers, start, end)
+        let result = runtime.drive(&mut registers, start, end);
+        if copy_back != 0 {
+            unsafe { ptr::copy_nonoverlapping(scratch, arguments[3] as *mut u8, copy_back) };
+        }
+        result
     })();
     match result {
         Ok(value) => value as i32 as isize as usize,
@@ -209,11 +293,18 @@ unsafe fn window_callback(context: usize, address: u32, arguments: [usize; 4]) -
     }
 }
 
+#[derive(Default)]
+struct ThreadStart {
+    runnable: Mutex<bool>,
+    changed: Condvar,
+}
+
 struct Worker {
     runtime: Arc<Runtime>,
     address: u32,
     parameter: u32,
     stack_size: usize,
+    start: Option<Arc<ThreadStart>>,
 }
 
 unsafe extern "win64" fn worker_start(argument: usize) -> u32 {
@@ -222,7 +313,12 @@ unsafe extern "win64" fn worker_start(argument: usize) -> u32 {
         address,
         parameter,
         stack_size,
+        start,
     } = *unsafe { Box::from_raw(argument as *mut Worker) };
+    if let Some(start) = start {
+        let ready = start.runnable.lock().unwrap();
+        drop(start.changed.wait_while(ready, |ready| !*ready).unwrap());
+    }
     let result = (|| {
         let stack = ExecutableMapping::allocate_x86(stack_size, 0)?;
         let start = stack.base() as u32;
@@ -235,7 +331,7 @@ unsafe extern "win64" fn worker_start(argument: usize) -> u32 {
             mead_winapi::user32::with_x86_window_callback(
                 (&runtime as *const Arc<Runtime>) as usize,
                 window_callback,
-                || runtime.drive(&mut registers, start, end),
+                || runtime.run_thread(&mut registers, start, end, 2, 3),
             )
         }
     })();
@@ -248,7 +344,88 @@ unsafe extern "win64" fn worker_start(argument: usize) -> u32 {
     }
 }
 
+thread_local! {
+    static TEB32_SELECTOR: Cell<u32> = const { Cell::new(0) };
+}
+
 impl Runtime {
+    fn run_thread(
+        self: &Arc<Self>,
+        registers: &mut Registers,
+        start: u32,
+        end: u32,
+        attach: u32,
+        detach: u32,
+    ) -> io::Result<u32> {
+        let Some(tls) = &self.tls else {
+            return self.drive(registers, start, end);
+        };
+        let (template, zero_fill) = tls.template();
+        let tls_offset = 0x2000usize;
+        let size = tls_offset
+            .checked_add(template.len())
+            .and_then(|n| n.checked_add(zero_fill.max(1)))
+            .ok_or_else(|| io::Error::other("x86 TLS block size overflow"))?;
+        let mut environment = ExecutableMapping::allocate_x86(size, 0)?;
+        let teb = environment.base() as u32;
+        let vector = teb + 0x1000;
+        let peb = teb + 0x1100;
+        let block = teb + tls_offset as u32;
+        unsafe {
+            for (offset, value) in [
+                (0, u32::MAX),
+                (4, end),
+                (8, start),
+                (0x18, teb),
+                (0x20, std::process::id()),
+                (0x24, k::GetCurrentThreadId()),
+                (0x2c, vector),
+                (0x30, peb),
+                (0x1000, block),
+                (0x1108, self.base),
+            ] {
+                (teb as *mut u32).add(offset / 4).write(value);
+            }
+            ptr::copy_nonoverlapping(
+                template.as_ptr(),
+                environment.as_mut_ptr().add(tls_offset),
+                template.len(),
+            );
+        }
+        struct RestoreTeb(u32);
+        impl Drop for RestoreTeb {
+            fn drop(&mut self) {
+                TEB32_SELECTOR.set(self.0);
+            }
+        }
+        let segment = TebSegment::new(teb)?;
+        let _restore = RestoreTeb(TEB32_SELECTOR.replace(segment.selector()));
+        self.run_tls_callbacks(tls, start, end, attach)?;
+        let result = self.drive(registers, start, end)?;
+        self.run_tls_callbacks(tls, start, end, detach)?;
+        Ok(result)
+    }
+
+    fn run_tls_callbacks(
+        self: &Arc<Self>,
+        tls: &k::StaticTls,
+        start: u32,
+        end: u32,
+        reason: u32,
+    ) -> io::Result<()> {
+        for &rva in tls.callbacks() {
+            let mut callback = Registers::default();
+            callback.ip = self.base + rva;
+            // Leave the thread entry frame (including its arguments) intact.
+            callback.sp = end - 256;
+            unsafe {
+                (callback.sp as *mut [u32; 4]).write([self.gates.exit(), self.base, reason, 0]);
+            }
+            self.drive(&mut callback, start, end)?;
+        }
+        Ok(())
+    }
+
     unsafe fn browse_folder(&self, pointer: u32) -> u32 {
         if pointer == 0 {
             return 0;
@@ -296,15 +473,17 @@ impl Runtime {
     }
 
     unsafe fn create_thread(self: &Arc<Self>, arguments: &[u32]) -> u32 {
-        if arguments[0] != 0 || arguments[2] == 0 || arguments[4] != 0 {
+        if arguments[0] != 0 || arguments[2] == 0 || arguments[4] & !0x10004 != 0 {
             mead_rt::set_guest_last_error(87);
             return 0;
         }
+        let start = (arguments[4] & 4 != 0).then(|| Arc::new(ThreadStart::default()));
         let data = Box::into_raw(Box::new(Worker {
             runtime: Arc::clone(self),
             address: arguments[2],
             parameter: arguments[3],
             stack_size: (arguments[1] as usize).max(STACK_SIZE),
+            start: start.clone(),
         }));
         let handle = unsafe {
             k::CreateThread(
@@ -318,6 +497,8 @@ impl Runtime {
         };
         if handle == 0 {
             drop(unsafe { Box::from_raw(data) });
+        } else if let Some(start) = start {
+            self.suspended.lock().unwrap().insert(handle as u32, start);
         }
         handle as u32
     }
@@ -332,7 +513,7 @@ impl Runtime {
             return Ok(0);
         }
         let [cookie, _, procedure] = unsafe { (stream as *const [u32; 3]).read_unaligned() };
-        if procedure == 0 || format & 0xf != 1 {
+        if procedure == 0 || !matches!(format & 0xf, 1..=3) {
             return Ok(0);
         }
         let mut buffer = ExecutableMapping::allocate_x86(8192, 0)?;
@@ -365,7 +546,9 @@ impl Runtime {
             }
             bytes.extend_from_slice(unsafe { std::slice::from_raw_parts(address, length) });
         }
-        let mut text: Vec<u16> = if format & 0x10 != 0 {
+        let mut text: Vec<u16> = if matches!(format & 0xf, 2 | 3) {
+            rtf::plain_text(&bytes)
+        } else if format & 0x10 != 0 {
             bytes
                 .chunks_exact(2)
                 .map(|b| u16::from_le_bytes([b[0], b[1]]))
@@ -383,7 +566,8 @@ impl Runtime {
     }
 
     fn drive(self: &Arc<Self>, registers: &mut Registers, start: u32, end: u32) -> io::Result<u32> {
-        while let Some(id) = unsafe { self.gates.resume(registers) } {
+        registers.fs_selector = TEB32_SELECTOR.get();
+        while let Some(id) = unsafe { self.gates.resume(registers) }? {
             let import = self
                 .table
                 .get(id)
@@ -398,10 +582,51 @@ impl Runtime {
                 ))
             };
             let words = stack_words(registers.sp, start, end)?;
-            if import.dll.eq_ignore_ascii_case("kernel32.dll") && import.name == "ExitProcess" {
+            if import.dll.eq_ignore_ascii_case("kernel32.dll")
+                && matches!(import.name.as_str(), "ExitProcess" | "ExitThread")
+            {
                 return Ok(words[1]);
             }
-            let (count, value) = if import.dll.eq_ignore_ascii_case("kernel32.dll")
+            if self.trace && import.name == "RaiseException" {
+                let data = if words[3] <= 15 && words[4] != 0 {
+                    unsafe { std::slice::from_raw_parts(words[4] as *const u32, words[3] as usize) }
+                } else {
+                    &[]
+                };
+                mead_rt::log(format_args!(
+                    "x86 exception {:#x}, flags {:#x}, return {:#x}, parameters {data:x?}",
+                    words[1], words[2], words[0]
+                ));
+                if words[1] == 0x0eed_fade && data.len() >= 2 {
+                    let allocations = self.allocations.lock().unwrap();
+                    let object = data[1];
+                    if allocations.range_for(object, 8) {
+                        let text = unsafe { ((object + 4) as *const u32).read_unaligned() };
+                        if text >= 4 && allocations.range_for(text - 4, 4) {
+                            let size = unsafe { ((text - 4) as *const u32).read_unaligned() };
+                            if size <= 4096 && allocations.range_for(text, size * 2) {
+                                let text = unsafe {
+                                    std::slice::from_raw_parts(text as *const u16, size as usize)
+                                };
+                                mead_rt::log(format_args!(
+                                    "Delphi exception message: {}",
+                                    String::from_utf16_lossy(text)
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            let (count, value) = if id >= self.com_offset {
+                let (method, count) = shell_link::METHODS[id - self.com_offset];
+                (count, unsafe {
+                    shell_link::call(self, method, &words[1..])
+                })
+            } else if import.dll.eq_ignore_ascii_case("ole32.dll")
+                && import.name == "CoCreateInstance"
+            {
+                (5, unsafe { shell_link::create(self, &words[1..]) })
+            } else if import.dll.eq_ignore_ascii_case("kernel32.dll")
                 && import.name == "GetProcAddress"
             {
                 let target = if words[2] > 0xffff {
@@ -413,6 +638,13 @@ impl Runtime {
                     let index = DYNAMIC
                         .iter()
                         .position(|(dll, symbol)| module == Some(dll) && symbol.as_bytes() == name);
+                    if self.trace {
+                        mead_rt::log(format_args!(
+                            "x86 lookup {module:?}!{}: {}",
+                            String::from_utf8_lossy(name),
+                            index.is_some()
+                        ));
+                    }
                     index.map_or(0, |index| self.gates.import(self.dynamic_offset + index))
                 } else {
                     0
@@ -425,6 +657,154 @@ impl Runtime {
                 && import.name == "CreateThread"
             {
                 (6, unsafe { self.create_thread(&words[1..]) })
+            } else if import.dll.eq_ignore_ascii_case("kernel32.dll")
+                && import.name == "ResumeThread"
+            {
+                let previous = if let Some(start) = self.suspended.lock().unwrap().remove(&words[1])
+                {
+                    *start.runnable.lock().unwrap() = true;
+                    start.changed.notify_one();
+                    1
+                } else if unsafe { k::GetExitCodeThread(words[1] as usize, &mut 0) } != 0 {
+                    0
+                } else {
+                    u32::MAX
+                };
+                (1, previous)
+            } else if import.dll.eq_ignore_ascii_case("kernel32.dll")
+                && import.name == "VerSetConditionMask"
+            {
+                // stdcall passes the mask in two stack words and returns it in EDX:EAX.
+                let mask = u64::from(words[1]) | (u64::from(words[2]) << 32);
+                let result = k::VerSetConditionMask(mask, words[3], words[4] as u8);
+                registers.dx = (result >> 32) as u32;
+                (4, result as u32)
+            } else if import.dll.eq_ignore_ascii_case("kernel32.dll")
+                && import.name == "EnumCalendarInfoW"
+            {
+                let value = match words[4] & 0xffff {
+                    1 => Some("1"),
+                    2 => Some("Gregorian Calendar"),
+                    3 => Some("A.D."),
+                    4 => Some("1"),
+                    5 => Some("M/d/yyyy"),
+                    6 => Some("dddd, MMMM d, yyyy"),
+                    _ => None,
+                };
+                let success = if let Some(value) =
+                    value.filter(|_| words[1] != 0 && matches!(words[3], 1 | u32::MAX))
+                {
+                    let text: Vec<_> = value.encode_utf16().chain([0]).collect();
+                    let mut stack = ExecutableMapping::allocate_x86(128 * 1024, 0)?;
+                    let start = stack.base() as u32;
+                    let end = start + stack.size() as u32;
+                    let text_ptr = end - 64;
+                    let mut callback = Registers::default();
+                    callback.ip = words[1];
+                    callback.sp = end - 128;
+                    unsafe {
+                        ptr::copy_nonoverlapping(
+                            text.as_ptr(),
+                            stack.as_mut_ptr().add(stack.size() - 64).cast(),
+                            text.len(),
+                        );
+                        (callback.sp as *mut [u32; 2]).write([self.gates.exit(), text_ptr]);
+                    }
+                    self.drive(&mut callback, start, end)? != 0
+                } else {
+                    mead_rt::set_guest_last_error(87);
+                    false
+                };
+                (4, success.into())
+            } else if import.dll.eq_ignore_ascii_case("gdi32.dll")
+                && matches!(import.name.as_str(), "EnumFontsW" | "EnumFontFamiliesExW")
+            {
+                let extended = import.name == "EnumFontFamiliesExW";
+                let requested = if extended && words[2] != 0 {
+                    unsafe { mead_rt::wide_to_string((words[2] + 28) as *const u16) }
+                        .unwrap_or_default()
+                } else {
+                    unsafe { mead_rt::wide_to_string(words[2] as *const u16) }.unwrap_or_default()
+                };
+                let mut scratch = ExecutableMapping::allocate_x86(4096, 0)?;
+                let base = scratch.base() as usize;
+                let mut result = 0;
+                let families = [
+                    "Segoe UI",
+                    "Tahoma",
+                    "Arial",
+                    "Times New Roman",
+                    "Courier New",
+                    "MS Sans Serif",
+                ];
+                for family in families.into_iter().filter(|family| {
+                    words[3] != 0
+                        && (requested.is_empty() || requested.eq_ignore_ascii_case(family))
+                }) {
+                    let fields = scratch.as_mut_ptr();
+                    unsafe {
+                        fields.cast::<i32>().write_unaligned(16);
+                        fields.add(16).cast::<i32>().write_unaligned(400);
+                        fields.add(23).write(1);
+                        for (index, unit) in family.encode_utf16().chain([0]).enumerate() {
+                            fields
+                                .add(28 + 2 * index)
+                                .cast::<u16>()
+                                .write_unaligned(unit);
+                        }
+                        mead_winapi::user32::GetTextMetricsW(words[1] as usize, fields.add(512));
+                    }
+                    result = unsafe {
+                        window_callback(
+                            (self as *const Arc<Runtime>) as usize,
+                            words[3],
+                            [base, base + 512, 4, words[4] as usize],
+                        )
+                    } as u32;
+                    if result == 0 {
+                        break;
+                    }
+                }
+                (if extended { 5 } else { 4 }, result)
+            } else if import.dll.eq_ignore_ascii_case("user32.dll")
+                && import.name == "EnumDisplayMonitors"
+            {
+                let mut scratch = ExecutableMapping::allocate_x86(4096, 0)?;
+                let mut rect = [
+                    0,
+                    0,
+                    mead_winapi::user32::GetSystemMetrics(78),
+                    mead_winapi::user32::GetSystemMetrics(79),
+                ];
+                if words[2] != 0 {
+                    let clip = unsafe { (words[2] as *const [i32; 4]).read_unaligned() };
+                    rect = [
+                        rect[0].max(clip[0]),
+                        rect[1].max(clip[1]),
+                        rect[2].min(clip[2]),
+                        rect[3].min(clip[3]),
+                    ];
+                }
+                let mut result = 1;
+                if words[3] == 0 {
+                    result = 0;
+                } else if rect[0] < rect[2] && rect[1] < rect[3] {
+                    unsafe { scratch.as_mut_ptr().cast::<[i32; 4]>().write(rect) };
+                    let monitor = mead_winapi::user32::MonitorFromWindow(0, 1);
+                    result = unsafe {
+                        window_callback(
+                            (self as *const Arc<Runtime>) as usize,
+                            words[3],
+                            [
+                                monitor,
+                                words[1] as usize,
+                                scratch.base() as usize,
+                                words[4] as usize,
+                            ],
+                        )
+                    } as u32;
+                }
+                (4, result)
             } else if import.dll.eq_ignore_ascii_case("shell32.dll")
                 && import.name == "SHBrowseForFolderW"
             {
@@ -447,6 +827,7 @@ impl Runtime {
             } else if import.dll.eq_ignore_ascii_case("ole32.dll") && import.name == "CoTaskMemFree"
             {
                 self.folders.lock().unwrap().remove(&words[1]);
+                self.allocations.lock().unwrap().remove(&words[1]);
                 (1, 0)
             } else if import.dll.eq_ignore_ascii_case("user32.dll")
                 && matches!(
@@ -586,12 +967,123 @@ fn low_command_line() -> io::Result<ExecutableMapping> {
     Ok(mapping)
 }
 
+#[derive(Default)]
+struct Allocations(HashMap<u32, Allocation>);
+
+struct Allocation {
+    mapping: ExecutableMapping,
+    requested: usize,
+}
+
+impl Allocations {
+    fn range_for(&self, address: u32, size: u32) -> bool {
+        self.0.iter().any(|(&base, allocation)| {
+            address
+                .checked_sub(base)
+                .and_then(|offset| offset.checked_add(size))
+                .is_some_and(|end| end as usize <= allocation.mapping.size())
+        })
+    }
+
+    fn insert(&mut self, address: u32, mapping: ExecutableMapping, requested: usize) {
+        self.0.insert(address, Allocation { mapping, requested });
+    }
+
+    fn remove(&mut self, address: &u32) -> Option<Allocation> {
+        self.0.remove(address)
+    }
+
+    fn get(&self, address: &u32) -> Option<&Allocation> {
+        self.0.get(address)
+    }
+
+    fn contains_key(&self, address: &u32) -> bool {
+        self.0.contains_key(address)
+    }
+}
+
+fn low_allocate(allocations: &Mutex<Allocations>, size: usize) -> u32 {
+    ExecutableMapping::allocate_x86(size, 0)
+        .ok()
+        .map_or(0, |mapping| {
+            let address = mapping.base() as u32;
+            allocations.lock().unwrap().insert(address, mapping, size);
+            address
+        })
+}
+
+unsafe fn allocate_bstr(allocations: &Mutex<Allocations>, source: u32, units: u32) -> u32 {
+    let Some(bytes) = units.checked_mul(2).filter(|n| *n <= u32::MAX - 6) else {
+        return 0;
+    };
+    let base = low_allocate(allocations, bytes as usize + 6);
+    if base == 0 {
+        return 0;
+    }
+    let address = base + 4;
+    unsafe {
+        (base as *mut u32).write_unaligned(bytes);
+        if source != 0 {
+            ptr::copy_nonoverlapping(source as *const u16, address as *mut u16, units as usize);
+        }
+    }
+    address
+}
+
+fn free_bstr(allocations: &Mutex<Allocations>, address: u32) {
+    if let Some(base) = address.checked_sub(4) {
+        allocations.lock().unwrap().remove(&base);
+    }
+}
+
+unsafe fn shell_execute32(address: u32) -> u32 {
+    const SHELL_EXECUTE_INFO_SIZE: u32 = 60;
+    if address == 0 || unsafe { (address as *const u32).read_unaligned() } < SHELL_EXECUTE_INFO_SIZE
+    {
+        mead_rt::set_guest_last_error(87);
+        return 0;
+    }
+    let info = address as *mut u32;
+    let [_, _, _, verb, file, _, _, _, _, _, _, _, _, _, _] =
+        unsafe { info.cast::<[u32; 15]>().read_unaligned() };
+    let verb = unsafe { mead_rt::wide_to_string(verb as *const u16) }.unwrap_or_default();
+    let file = unsafe { mead_rt::wide_to_string(file as *const u16) }.unwrap_or_default();
+    let open = verb.is_empty() || verb.eq_ignore_ascii_case("open");
+    let web_url = file.split_once("://").is_some_and(|(scheme, rest)| {
+        (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+            && !rest.is_empty()
+            && !file.chars().any(char::is_control)
+    });
+    unsafe { info.add(14).write_unaligned(0) };
+    if !open || !web_url {
+        unsafe { info.add(8).write_unaligned(31) }; // SE_ERR_NOASSOC
+        mead_rt::set_guest_last_error(1155);
+        return 0;
+    }
+    match std::process::Command::new("xdg-open").arg(file).spawn() {
+        Ok(mut launcher) => {
+            // A browser already running may receive the URL, so there is no
+            // Windows process handle for the requester to wait on.
+            std::thread::spawn(move || {
+                let _ = launcher.wait();
+            });
+            unsafe { info.add(8).write_unaligned(33) };
+            1
+        }
+        Err(_) => {
+            unsafe { info.add(8).write_unaligned(31) };
+            mead_rt::set_guest_last_error(1155);
+            0
+        }
+    }
+}
+
 unsafe fn dispatch(
     import: &Import,
     a: &[u32],
     image: u32,
     command_line: u32,
-    allocations: &Mutex<HashMap<u32, ExecutableMapping>>,
+    allocations: &Mutex<Allocations>,
 ) -> Option<(u32, u32)> {
     let dll = &import.dll;
     macro_rules! call {
@@ -605,6 +1097,351 @@ unsafe fn dispatch(
     }
     if dll.eq_ignore_ascii_case("kernel32.dll") {
         return Some(match import.name.as_str() {
+            "InitializeCriticalSection" => {
+                if a[0] != 0 {
+                    unsafe {
+                        (a[0] as *mut u32).cast::<[u32; 6]>().write_unaligned([
+                            0,
+                            u32::MAX,
+                            0,
+                            0,
+                            0,
+                            0,
+                        ])
+                    };
+                }
+                (1, 0)
+            }
+            "EnterCriticalSection" | "LeaveCriticalSection" | "DeleteCriticalSection" => {
+                let cs = a[0] as *mut u8;
+                match import.name.as_str() {
+                    "EnterCriticalSection" => k::EnterCriticalSection(cs),
+                    "LeaveCriticalSection" => k::LeaveCriticalSection(cs),
+                    _ => k::DeleteCriticalSection(cs),
+                }
+                (1, 0)
+            }
+            "GetStartupInfoW" => {
+                let mut info = [0u32; 17];
+                info[0] = 68;
+                info[15] = unsafe { k::GetStdHandle(-11) } as u32;
+                info[14] = unsafe { k::GetStdHandle(-10) } as u32;
+                info[16] = unsafe { k::GetStdHandle(-12) } as u32;
+                unsafe { (a[0] as *mut [u32; 17]).write_unaligned(info) };
+                (1, 0)
+            }
+            "GetThreadPreferredUILanguages" => {
+                let language = if a[0] & 4 != 0 { "0409" } else { "en-US" };
+                let value: Vec<_> = language.encode_utf16().chain([0, 0]).collect();
+                if a[3] == 0 {
+                    mead_rt::set_guest_last_error(87);
+                    return Some((4, 0));
+                }
+                let capacity = unsafe { (a[3] as *const u32).read_unaligned() } as usize;
+                unsafe {
+                    (a[3] as *mut u32).write_unaligned(value.len() as u32);
+                    if a[1] != 0 {
+                        (a[1] as *mut u32).write_unaligned(1);
+                    }
+                }
+                if a[2] != 0 {
+                    if capacity < value.len() {
+                        mead_rt::set_guest_last_error(122);
+                        return Some((4, 0));
+                    }
+                    unsafe {
+                        ptr::copy_nonoverlapping(value.as_ptr(), a[2] as *mut u16, value.len())
+                    };
+                }
+                (4, 1)
+            }
+            "SetThreadPreferredUILanguages" => {
+                let language =
+                    unsafe { mead_rt::wide_to_string(a[1] as *const u16) }.unwrap_or_default();
+                let supported = matches!(language.as_str(), "" | "en-US" | "0409");
+                if !supported {
+                    mead_rt::set_guest_last_error(87);
+                } else if a[2] != 0 {
+                    unsafe { (a[2] as *mut u32).write_unaligned(u32::from(!language.is_empty())) };
+                }
+                (3, supported.into())
+            }
+            "GetSystemInfo" | "GetNativeSystemInfo" => {
+                let cpus =
+                    std::thread::available_parallelism().map_or(1, |n| n.get().min(32)) as u32;
+                let native = import.name == "GetNativeSystemInfo";
+                let info = [
+                    if native { 9 } else { 0 },
+                    4096,
+                    65536,
+                    0x7ffeffff,
+                    u32::MAX >> (32 - cpus),
+                    cpus,
+                    if native { 8664 } else { 586 },
+                    65536,
+                    6,
+                ];
+                unsafe { (a[0] as *mut [u32; 9]).write_unaligned(info) };
+                (1, 0)
+            }
+            "VirtualAlloc" => {
+                let mut allocations = allocations.lock().unwrap();
+                if a[0] != 0 && a[2] == 0x1000 {
+                    let found = allocations.range_for(a[0], a[1]);
+                    if found {
+                        return Some((4, a[0]));
+                    }
+                }
+                let address = ExecutableMapping::allocate_x86(a[1] as usize, a[0])
+                    .ok()
+                    .filter(|mapping| a[0] == 0 || mapping.base() as u32 == a[0])
+                    .map_or(0, |mapping| {
+                        let address = mapping.base() as u32;
+                        allocations.insert(address, mapping, a[1] as usize);
+                        address
+                    });
+                (4, address)
+            }
+            "VirtualFree" => {
+                let mut allocations = allocations.lock().unwrap();
+                let result = match a[2] {
+                    0x8000 if a[1] == 0 => allocations.remove(&a[0]).is_some(),
+                    0x4000 => allocations.range_for(a[0], a[1]),
+                    _ => false,
+                };
+                (3, result.into())
+            }
+            "VirtualQuery" | "VirtualQueryEx" => {
+                let extra = usize::from(import.name == "VirtualQueryEx");
+                let address = a[extra] & !0xfff;
+                let output = a[extra + 1];
+                let required = 28;
+                if output == 0 || a[extra + 2] < required {
+                    mead_rt::set_guest_last_error(87);
+                    return Some((3 + extra as u32, 0));
+                }
+                let allocations = allocations.lock().unwrap();
+                let image_end = image + mead_rt::guest_image_size() as u32;
+                let region = allocations
+                    .0
+                    .iter()
+                    .find_map(|(&base, allocation)| {
+                        let end = base + allocation.mapping.size() as u32;
+                        (address >= base && address < end).then_some((base, end, 0x20000))
+                    })
+                    .or_else(|| {
+                        (address >= image && address < image_end)
+                            .then_some((image, image_end, 0x1000000))
+                    });
+                let info = if let Some((base, end, kind)) = region {
+                    [address, base, 4, end - address, 0x1000, 4, kind]
+                } else {
+                    let next = allocations
+                        .0
+                        .keys()
+                        .copied()
+                        .chain([image, 0x80000000])
+                        .filter(|&base| base > address)
+                        .min()
+                        .unwrap_or(0);
+                    if next == 0 {
+                        mead_rt::set_guest_last_error(87);
+                        return Some((3 + extra as u32, 0));
+                    }
+                    [address, 0, 0, next - address, 0x10000, 0, 0]
+                };
+                unsafe { (output as *mut [u32; 7]).write_unaligned(info) };
+                (3 + extra as u32, required)
+            }
+            "VirtualProtect" => call!(4, k::VirtualProtect, 0, 1, 2, 3),
+            "GetProcessHeap" | "HeapCreate" => (
+                if import.name == "HeapCreate" { 3 } else { 0 },
+                k::GetProcessHeap() as u32,
+            ),
+            "HeapDestroy" => (1, 1),
+            "HeapAlloc" | "LocalAlloc" | "GlobalAlloc" => {
+                let count = if import.name == "HeapAlloc" { 3 } else { 2 };
+                (
+                    count,
+                    low_allocate(allocations, a[count as usize - 1] as usize),
+                )
+            }
+            "HeapFree" => (
+                3,
+                allocations.lock().unwrap().remove(&a[2]).is_some().into(),
+            ),
+            "LocalFree" => (
+                1,
+                if a[0] == 0 || allocations.lock().unwrap().remove(&a[0]).is_some() {
+                    0
+                } else {
+                    a[0]
+                },
+            ),
+            "GetCPInfoExW" if a[1] == 0 && a[2] != 0 => {
+                let out = a[2] as *mut u8;
+                let page = if a[0] == 0 { k::GetACP() } else { a[0] };
+                let name: Vec<_> = format!("Code page {page}").encode_utf16().collect();
+                unsafe {
+                    out.write_bytes(0, 544);
+                    k::GetCPInfo(page, out);
+                    out.add(18).cast::<u16>().write_unaligned(b'?' as u16);
+                    out.add(20).cast::<u32>().write_unaligned(page);
+                    ptr::copy_nonoverlapping(name.as_ptr(), out.add(24).cast(), name.len());
+                }
+                (3, 1)
+            }
+            "GetCPInfo" => call!(2, k::GetCPInfo, 0, 1),
+            "FormatMessageW" if a[0] & 0x100 == 0 => {
+                call!(7, k::FormatMessageW, 0, 1, 2, 3, 4, 5, 6)
+            }
+            "SwitchToThread" => call!(0, k::SwitchToThread),
+            "UnhandledExceptionFilter" => call!(1, k::UnhandledExceptionFilter, 0),
+            "GetUserDefaultLangID" | "GetSystemDefaultUILanguage" | "GetThreadUILanguage" => {
+                call!(0, k::GetUserDefaultUILanguage)
+            }
+            "GetDateFormatW" => call!(6, k::GetDateFormatW, 0, 1, 2, 3, 4, 5),
+            "CompareStringOrdinal" => call!(5, k::CompareStringOrdinal, 0, 1, 2, 3, 4),
+            "CompareStringW" => (6, unsafe {
+                k::CompareStringOrdinal(
+                    a[2] as *const u16,
+                    a[3] as i32,
+                    a[4] as *const u16,
+                    a[5] as i32,
+                    (a[1] & 1) as i32,
+                )
+            } as u32),
+            "TlsGetValue" => call!(1, k::TlsGetValue, 0),
+            "TlsSetValue" => call!(2, k::TlsSetValue, 0, 1),
+            "GetFileSizeEx" => call!(2, f::GetFileSizeEx, 0, 1),
+            "FindResourceW" => {
+                let resource = unsafe {
+                    k::FindResourceW(a[0] as usize, a[1] as *const u16, a[2] as *const u16)
+                };
+                let size = k::SizeofResource(a[0] as usize, resource);
+                let address = if resource == 0 {
+                    0
+                } else {
+                    low_allocate(allocations, size as usize)
+                };
+                if address != 0 {
+                    unsafe {
+                        ptr::copy_nonoverlapping(
+                            resource as *const u8,
+                            address as *mut u8,
+                            size as usize,
+                        )
+                    };
+                }
+                (3, address)
+            }
+            "SizeofResource" => (
+                2,
+                allocations
+                    .lock()
+                    .unwrap()
+                    .get(&a[1])
+                    .map_or(0, |m| m.requested as u32),
+            ),
+            "LoadResource" => (2, a[1]),
+            "LockResource" => (1, a[0]),
+            "GetCurrentProcessId" => call!(0, k::GetCurrentProcessId),
+            "GetThreadPriority" => call!(1, k::GetThreadPriority, 0),
+            "SetThreadPriority" => call!(2, k::SetThreadPriority, 0, 1),
+            "FileTimeToLocalFileTime" => call!(2, k::FileTimeToLocalFileTime, 0, 1),
+            "LocalFileTimeToFileTime" => call!(2, k::LocalFileTimeToFileTime, 0, 1),
+            "FileTimeToSystemTime" => call!(2, k::FileTimeToSystemTime, 0, 1),
+            "IsDebuggerPresent" => call!(0, k::IsDebuggerPresent),
+            "GetLogicalDrives" => call!(0, f::GetLogicalDrives),
+            "GetCurrentDirectoryW" => call!(2, f::GetCurrentDirectoryW, 0, 1),
+            "FlushFileBuffers" => call!(1, f::FlushFileBuffers, 0),
+            "ReleaseMutex" => call!(1, mead_winapi::sync::ReleaseMutex, 0),
+            "GetTimeZoneInformation" if a[0] != 0 => {
+                let info = a[0] as *mut u8;
+                unsafe { info.write_bytes(0, 172) };
+                (1, 0) // TIME_ZONE_ID_UNKNOWN, fixed UTC with no transitions.
+            }
+            "GetSystemTimeAsFileTime" => {
+                unsafe { k::GetSystemTimeAsFileTime(a[0] as *mut u64) };
+                (1, 0)
+            }
+            "CreateMutexW" if a[0] == 0 => call!(3, mead_winapi::sync::CreateMutexW, 0, 1, 2),
+            "FreeResource" => (1, 0),
+            "GlobalAddAtomW" | "GlobalFindAtomW" => (1, unsafe {
+                atoms::add_or_find(a[0], import.name == "GlobalAddAtomW")
+            }),
+            "GlobalDeleteAtom" => (1, atoms::delete(a[0] & 0xffff)),
+            "GetEnvironmentVariableW" => call!(3, k::GetEnvironmentVariableW, 0, 1, 2),
+            "GetComputerNameW" => call!(2, k::GetComputerNameW, 0, 1),
+            "GetACP" => call!(0, k::GetACP),
+            "GetVersion" => call!(0, k::GetVersion),
+            "SetLastError" => call!(1, k::SetLastError, 0),
+            "QueryPerformanceFrequency" => call!(1, k::QueryPerformanceFrequency, 0),
+            "QueryPerformanceCounter" => call!(1, k::QueryPerformanceCounter, 0),
+            "GetCurrentThread" => call!(0, k::GetCurrentThread),
+            "GetCurrentThreadId" => call!(0, k::GetCurrentThreadId),
+            "GetStdHandle" => call!(1, k::GetStdHandle, 0),
+            "GetExitCodeThread" => call!(2, k::GetExitCodeThread, 0, 1),
+            "GetThreadLocale" => call!(0, k::GetThreadLocale),
+            "SetThreadLocale" => call!(1, k::SetThreadLocale, 0),
+            "IsValidLocale" => call!(2, k::IsValidLocale, 0, 1),
+            "GetLocaleInfoW" => call!(4, k::GetLocaleInfoW, 0, 1, 2, 3),
+            "LCMapStringW" => call!(6, k::LCMapStringW, 0, 1, 2, 3, 4, 5),
+            "GetDriveTypeW" => call!(1, f::GetDriveTypeW, 0),
+            "GetVolumeInformationW" => call!(8, f::GetVolumeInformationW, 0, 1, 2, 3, 4, 5, 6, 7),
+            "SetEndOfFile" => call!(1, f::SetEndOfFile, 0),
+            "CreateEventW" => call!(4, mead_winapi::sync::CreateEventW, 0, 1, 2, 3),
+            "SetEvent" => call!(1, mead_winapi::sync::SetEvent, 0),
+            "ResetEvent" => call!(1, mead_winapi::sync::ResetEvent, 0),
+            "WaitForSingleObject" => call!(2, mead_winapi::sync::WaitForSingleObject, 0, 1),
+            "VerifyVersionInfoW" => (4, unsafe {
+                k::VerifyVersionInfoW(
+                    a[0] as *const u8,
+                    a[1],
+                    u64::from(a[2]) | (u64::from(a[3]) << 32),
+                )
+            } as u32),
+            "GetExitCodeProcess" => call!(2, k::GetExitCodeProcess, 0, 1),
+            "CreateProcessW" => {
+                let mut info = [0u64; 3];
+                let result = unsafe {
+                    k::CreateProcessW(
+                        a[0] as *const u16,
+                        a[1] as *mut u16,
+                        ptr::null(),
+                        ptr::null(),
+                        a[4] as i32,
+                        a[5],
+                        a[6] as *const u8,
+                        a[7] as *const u16,
+                        ptr::null(),
+                        info.as_mut_ptr().cast(),
+                    )
+                };
+                if result != 0 && a[9] != 0 {
+                    let fields = [
+                        info[0] as u32,
+                        info[1] as u32,
+                        info[2] as u32,
+                        (info[2] >> 32) as u32,
+                    ];
+                    unsafe { (a[9] as *mut [u32; 4]).write_unaligned(fields) };
+                }
+                (10, result as u32)
+            }
+            "GetSystemWindowsDirectoryW" => call!(2, k::GetWindowsDirectoryW, 0, 1),
+            "SetFilePointerEx" => (5, unsafe {
+                f::SetFilePointerEx(
+                    a[0] as usize,
+                    (u64::from(a[1]) | (u64::from(a[2]) << 32)) as i64,
+                    a[3] as *mut i64,
+                    a[4],
+                )
+            } as u32),
+            "GetLocalTime" => {
+                unsafe { k::GetLocalTime(a[0] as *mut u16) };
+                (1, 0)
+            }
             "SetErrorMode" => call!(1, k::SetErrorMode, 0),
             "GetVersionExW" => call!(1, k::GetVersionExW, 0),
             "GetTickCount" => call!(0, k::GetTickCount),
@@ -623,9 +1460,16 @@ unsafe fn dispatch(
                 } else {
                     1
                 };
-                (count, module_token(&name))
+                let token = module_token(&name);
+                if std::env::var_os("MEAD_TRACE_X86").is_some() {
+                    mead_rt::log(format_args!("x86 module {name:?} -> {token:#x}"));
+                }
+                if token == 0 {
+                    mead_rt::set_guest_last_error(126);
+                }
+                (count, token)
             }
-            "GetModuleHandleA" => {
+            "GetModuleHandleA" | "LoadLibraryA" => {
                 let name = unsafe { CStr::from_ptr(a[0] as *const std::ffi::c_char) };
                 (1, module_token(&name.to_string_lossy()))
             }
@@ -636,7 +1480,51 @@ unsafe fn dispatch(
             {
                 (1, 1)
             }
+            "FreeLibrary" => {
+                mead_rt::set_guest_last_error(126);
+                (1, 0)
+            }
             "GetUserDefaultUILanguage" => call!(0, k::GetUserDefaultUILanguage),
+            "IsWow64Process2" if a[0] == u32::MAX && a[1] != 0 => {
+                unsafe {
+                    (a[1] as *mut u16).write_unaligned(0x014c); // IMAGE_FILE_MACHINE_I386
+                    if a[2] != 0 {
+                        (a[2] as *mut u16).write_unaligned(0x8664); // IMAGE_FILE_MACHINE_AMD64
+                    }
+                }
+                (3, 1)
+            }
+            "GetSystemWow64DirectoryA" => {
+                let path = b"C:\\Windows\\SysWOW64\0";
+                if a[1] < path.len() as u32 {
+                    (2, path.len() as u32)
+                } else if a[0] != 0 {
+                    unsafe { ptr::copy_nonoverlapping(path.as_ptr(), a[0] as *mut u8, path.len()) };
+                    (2, path.len() as u32 - 1)
+                } else {
+                    (2, 0)
+                }
+            }
+            "GetSystemWow64DirectoryW" => {
+                let path: Vec<_> = r"C:\Windows\SysWOW64".encode_utf16().chain([0]).collect();
+                let size = path.len() as u32;
+                if a[1] < size {
+                    (2, size)
+                } else if a[0] != 0 {
+                    unsafe {
+                        ptr::copy_nonoverlapping(path.as_ptr(), a[0] as *mut u16, path.len())
+                    };
+                    (2, size - 1)
+                } else {
+                    (2, 0)
+                }
+            }
+            "Wow64DisableWow64FsRedirection" if a[0] != 0 => {
+                // Mead has no host filesystem redirection to undo.
+                unsafe { (a[0] as *mut u32).write_unaligned(0) };
+                (1, 1)
+            }
+            "Wow64RevertWow64FsRedirection" if a[0] == 0 => (1, 1),
             "IsWow64Process" if a[0] == u32::MAX && a[1] != 0 => {
                 unsafe { (a[1] as *mut u32).write_unaligned(1) };
                 (2, 1)
@@ -659,6 +1547,7 @@ unsafe fn dispatch(
             "CopyFileW" => call!(3, f::CopyFileW, 0, 1, 2),
             "DeleteFileW" => call!(1, f::DeleteFileW, 0),
             "SetCurrentDirectoryW" => call!(1, f::SetCurrentDirectoryW, 0),
+            "CloseHandle" if a[0] == security::PROCESS_TOKEN => (1, 1),
             "CloseHandle" => call!(1, f::CloseHandle, 0),
             "lstrcpynW" => call!(3, k::lstrcpynW, 0, 1, 2),
             "lstrcatW" => call!(2, k::lstrcatW, 0, 1),
@@ -690,16 +1579,6 @@ unsafe fn dispatch(
             "CreateFileW" if a[3] == 0 => call!(7, f::CreateFileW, 0, 1, 2, 3, 4, 5, 6),
             "ReadFile" if a[4] == 0 => call!(5, f::ReadFile, 0, 1, 2, 3, 4),
             "WriteFile" if a[4] == 0 => call!(5, f::WriteFile, 0, 1, 2, 3, 4),
-            "GlobalAlloc" => {
-                let handle = ExecutableMapping::allocate_x86(a[1] as usize, 0)
-                    .ok()
-                    .map_or(0, |memory| {
-                        let handle = memory.base() as u32;
-                        allocations.lock().unwrap().insert(handle, memory);
-                        handle
-                    });
-                (2, handle)
-            }
             "GlobalLock" => (
                 1,
                 if allocations.lock().unwrap().contains_key(&a[0]) {
@@ -743,6 +1622,10 @@ unsafe fn dispatch(
         });
     }
     if dll.eq_ignore_ascii_case("advapi32.dll") {
+        if let Some(result) = unsafe { security::dispatch(&import.name, a, allocations) } {
+            return Some(result);
+        }
+
         use mead_winapi::advapi32 as reg;
         return Some(match import.name.as_str() {
             "RegOpenKeyExW" if a[4] != 0 => {
@@ -778,6 +1661,15 @@ unsafe fn dispatch(
             "RegQueryValueExW" => call!(6, reg::RegQueryValueExW, 0, 1, 2, 3, 4, 5),
             "RegSetValueExW" => call!(6, reg::RegSetValueExW, 0, 1, 2, 3, 4, 5),
             "RegDeleteValueW" => call!(2, reg::RegDeleteValueW, 0, 1),
+            "RegDeleteKeyExW" => call!(4, reg::RegDeleteKeyExW, 0, 1, 2, 3),
+            "RegDeleteKeyExA" if a[1] != 0 => {
+                let bytes = unsafe { CStr::from_ptr(a[1] as *const std::ffi::c_char) };
+                let name: Vec<_> = bytes.to_string_lossy().encode_utf16().chain([0]).collect();
+                (
+                    4,
+                    reg::RegDeleteKeyExW(a[0] as usize, name.as_ptr(), a[2], a[3]) as u32,
+                )
+            }
             "RegDeleteKeyW" => (
                 2,
                 reg::RegDeleteKeyExW(a[0] as usize, a[1] as *const u16, 0, 0) as u32,
@@ -799,18 +1691,167 @@ unsafe fn dispatch(
             4
         ));
     }
+    if dll.eq_ignore_ascii_case("shell32.dll") && import.name == "ShellExecuteExW" {
+        return Some((1, unsafe { shell_execute32(a[0]) }));
+    }
+    if dll.eq_ignore_ascii_case("shell32.dll") && import.name == "SHChangeNotify" {
+        // Registry and filesystem reads are live. There is no shell cache to invalidate.
+        return Some((4, 0));
+    }
     if dll.eq_ignore_ascii_case("shell32.dll") && import.name == "SHGetFileInfoW" && a[4] == 0 {
         let exists = unsafe { f::GetFileAttributesW(a[0] as *const u16) } != u32::MAX;
         return Some((5, u32::from(exists)));
     }
+    if dll.eq_ignore_ascii_case("imm32.dll") {
+        // Linux text input has no Win32 input-context handle to associate.
+        return Some(match import.name.as_str() {
+            "ImmAssociateContextEx" => (
+                3,
+                u32::from(a[1] == 0 && mead_winapi::user32::IsWindow(a[0] as usize) != 0),
+            ),
+            "ImmGetContext" | "ImmIsIME" | "ImmGetOpenStatus" => (1, 0),
+            "ImmSetOpenStatus" | "ImmReleaseContext" => (2, 0),
+            "ImmSetConversionStatus" | "ImmGetConversionStatus" => (3, 0),
+            _ => return None,
+        });
+    }
+    if dll.eq_ignore_ascii_case("uxtheme.dll") {
+        return Some(match import.name.as_str() {
+            "BufferedPaintInit" | "BufferedPaintUnInit" => (0, 0x8000_4001),
+            "BufferedPaintRenderAnimation" => (2, 0),
+            "BufferedPaintStopAllAnimations" => (1, 0x8000_4001),
+            "OpenThemeDataForDpi" => (3, 0),
+            _ => return None,
+        });
+    }
+    if dll.eq_ignore_ascii_case("dwmapi.dll") {
+        return Some(match import.name.as_str() {
+            "DwmIsCompositionEnabled" if a[0] != 0 => {
+                unsafe { (a[0] as *mut u32).write_unaligned(0) };
+                (1, 0)
+            }
+            "DwmSetWindowAttribute" | "DwmGetWindowAttribute" => (4, 0x8026_3001),
+            "DwmExtendFrameIntoClientArea" => (2, 0x8026_3001),
+            "DwmDefWindowProc" => (5, 0),
+            _ => return None,
+        });
+    }
+    if dll.eq_ignore_ascii_case("msi.dll") {
+        let code = match import.name.as_str() {
+            "MsiQueryProductStateA" if a[0] != 0 => {
+                unsafe { CStr::from_ptr(a[0] as *const std::ffi::c_char) }
+                    .to_string_lossy()
+                    .into_owned()
+            }
+            "MsiQueryProductStateW" if a[0] != 0 => {
+                unsafe { mead_rt::wide_to_string(a[0] as *const u16) }.unwrap_or_default()
+            }
+            "MsiQueryProductStateA" | "MsiQueryProductStateW" => return Some((1, (-2i32) as u32)),
+            _ => return None,
+        };
+        let valid = code.len() == 38
+            && code.is_ascii()
+            && code.starts_with('{')
+            && code.ends_with('}')
+            && code[1..37].split('-').map(str::len).eq([8, 4, 4, 4, 12])
+            && code[1..37]
+                .bytes()
+                .all(|b| b == b'-' || b.is_ascii_hexdigit());
+        if !valid {
+            return Some((1, (-2i32) as u32)); // INSTALLSTATE_INVALIDARG
+        }
+        let registered = ["HKLM", "HKCU"].into_iter().any(|hive| {
+            let key = format!(r"{hive}\Software\Microsoft\Windows\CurrentVersion\Uninstall\{code}");
+            mead_winapi::advapi32::installer_registry_string(&key, "DisplayName")
+                .ok()
+                .flatten()
+                .is_some()
+        });
+        return Some((1, if registered { 5 } else { (-1i32) as u32 }));
+    }
+    if dll.eq_ignore_ascii_case("version.dll") {
+        use mead_winapi::version;
+        return Some(match import.name.as_str() {
+            "GetFileVersionInfoSizeW" => call!(2, version::GetFileVersionInfoSizeW, 0, 1),
+            "GetFileVersionInfoW" => call!(4, version::GetFileVersionInfoW, 0, 1, 2, 3),
+            "VerQueryValueW" if a[2] != 0 => {
+                let mut value = ptr::null_mut();
+                let result = unsafe {
+                    version::VerQueryValueW(
+                        a[0] as *const u8,
+                        a[1] as *const u16,
+                        &mut value,
+                        a[3] as *mut u32,
+                    )
+                };
+                unsafe { (a[2] as *mut u32).write_unaligned(value as usize as u32) };
+                (4, result as u32)
+            }
+            _ => return None,
+        });
+    }
+    if dll.eq_ignore_ascii_case("wtsapi32.dll") {
+        let count = match import.name.as_str() {
+            "WTSRegisterSessionNotification" => 2,
+            "WTSUnRegisterSessionNotification" => 1,
+            _ => return None,
+        };
+        mead_rt::set_guest_last_error(50); // No Windows session manager.
+        return Some((count, 0));
+    }
+    if dll.eq_ignore_ascii_case("oleaut32.dll") {
+        return Some(match import.name.as_str() {
+            "SysAllocStringLen" => (2, unsafe { allocate_bstr(allocations, a[0], a[1]) }),
+            "SysFreeString" => {
+                free_bstr(allocations, a[0]);
+                (1, 0)
+            }
+            "SysReAllocStringLen" if a[0] != 0 => {
+                let target = a[0] as *mut u32;
+                let previous = unsafe { target.read_unaligned() };
+                let value = unsafe { allocate_bstr(allocations, a[1], a[2]) };
+                if value != 0 {
+                    free_bstr(allocations, previous);
+                    unsafe { target.write_unaligned(value) };
+                }
+                (3, u32::from(value != 0))
+            }
+            "VariantInit" if a[0] != 0 => {
+                unsafe { (a[0] as *mut u16).write_unaligned(0) };
+                (1, 0)
+            }
+            "VariantClear" if a[0] != 0 => {
+                let address = a[0] as *mut u8;
+                let kind = unsafe { address.cast::<u16>().read_unaligned() };
+                if kind == 8 {
+                    free_bstr(allocations, unsafe {
+                        address.add(8).cast::<u32>().read_unaligned()
+                    });
+                } else if kind & 0x4000 == 0 && (kind & 0x2000 != 0 || matches!(kind, 9 | 13 | 36))
+                {
+                    return Some((1, 0x8002_0008)); // DISP_E_BADVARTYPE
+                }
+                unsafe { address.cast::<u16>().write_unaligned(0) };
+                (1, 0)
+            }
+            _ => return None,
+        });
+    }
     if dll.eq_ignore_ascii_case("ole32.dll") {
         return Some(match import.name.as_str() {
-            "CoCreateInstance" if a[4] != 0 => {
-                // x86 COM classes require x86 vtables and cannot publish
-                // pointers to Mead's Win64 COM objects.
-                unsafe { (a[4] as *mut u32).write_unaligned(0) };
-                (5, 0x8004_0154) // REGDB_E_CLASSNOTREG
+            "CoInitialize" => call!(1, mead_winapi::ole::CoInitialize, 0),
+            "CoInitializeEx" => call!(2, mead_winapi::ole::CoInitializeEx, 0, 1),
+            "CoUninitialize" => {
+                mead_winapi::ole::CoUninitialize();
+                (0, 0)
             }
+            "CoTaskMemAlloc" => (1, low_allocate(allocations, a[0] as usize)),
+            "IsEqualGUID" if a[0] != 0 && a[1] != 0 => (2, unsafe {
+                u32::from(
+                    (a[0] as *const [u8; 16]).read_unaligned()
+                        == (a[1] as *const [u8; 16]).read_unaligned(),
+                )
+            }),
             "OleInitialize" => call!(1, mead_winapi::ole::OleInitialize, 0),
             "OleUninitialize" => {
                 mead_winapi::ole::OleUninitialize();
@@ -821,6 +1862,217 @@ unsafe fn dispatch(
     }
     if dll.eq_ignore_ascii_case("user32.dll") {
         return Some(match import.name.as_str() {
+            "GetDpiForWindow" => call!(1, mead_winapi::user32::GetDpiForWindow, 0),
+            "GetSystemMetricsForDpi" => call!(2, mead_winapi::user32::GetSystemMetricsForDpi, 0, 1),
+            "AdjustWindowRectExForDpi" => call!(
+                5,
+                mead_winapi::user32::AdjustWindowRectExForDpi,
+                0,
+                1,
+                2,
+                3,
+                4
+            ),
+            "GetWindowDpiAwarenessContext" => {
+                call!(1, mead_winapi::user32::GetWindowDpiAwarenessContext, 0)
+            }
+            "AreDpiAwarenessContextsEqual" => {
+                call!(2, mead_winapi::user32::AreDpiAwarenessContextsEqual, 0, 1)
+            }
+            "SystemParametersInfoForDpi" => call!(
+                5,
+                mead_winapi::user32::SystemParametersInfoForDpi,
+                0,
+                1,
+                2,
+                3,
+                4
+            ),
+            "SetThreadDpiAwarenessContext" => (
+                1,
+                mead_winapi::user32::SetThreadDpiAwarenessContext(a[0] as i32 as isize) as u32,
+            ),
+            "IsWindowUnicode" => (1, mead_winapi::user32::IsWindow(a[0] as usize) as u32),
+            "GetMenuItemID" => call!(2, mead_winapi::user32::GetMenuItemID, 0, 1),
+            "GetMenuState" => call!(3, mead_winapi::user32::GetMenuState, 0, 1, 2),
+            "RemoveMenu" => call!(3, mead_winapi::user32::RemoveMenu, 0, 1, 2),
+            "DeleteMenu" => call!(3, mead_winapi::user32::DeleteMenu, 0, 1, 2),
+            "SendNotifyMessageW" => (
+                4,
+                mead_winapi::user32::PostMessageW(
+                    a[0] as usize,
+                    a[1],
+                    a[2] as usize,
+                    a[3] as i32 as isize,
+                ) as u32,
+            ),
+            "BeginPaint" if a[1] != 0 => {
+                let mut wide = [0u8; 72];
+                let hdc =
+                    unsafe { mead_winapi::user32::BeginPaint(a[0] as usize, wide.as_mut_ptr()) };
+                if hdc != 0 {
+                    unsafe {
+                        (a[1] as *mut u32).write_unaligned(hdc as u32);
+                        ptr::copy_nonoverlapping(wide.as_ptr().add(8), (a[1] + 4) as *mut u8, 60);
+                    }
+                }
+                (2, hdc as u32)
+            }
+            "EndPaint" if a[1] != 0 => {
+                let hdc = unsafe { (a[1] as *const u32).read_unaligned() } as usize;
+                (2, unsafe {
+                    mead_winapi::user32::EndPaint(a[0] as usize, (&hdc as *const usize).cast())
+                } as u32)
+            }
+            "DrawTextExW" => call!(6, mead_winapi::user32::DrawTextExW, 0, 1, 2, 3, 4, 5),
+            "MessageBoxW" => call!(4, mead_winapi::user32::MessageBoxW, 0, 1, 2, 3),
+            "MessageBoxA" => {
+                let wide = |address: u32| -> Vec<u16> {
+                    let string = if address == 0 {
+                        String::new()
+                    } else {
+                        unsafe { CStr::from_ptr(address as *const std::ffi::c_char) }
+                            .to_string_lossy()
+                            .into_owned()
+                    };
+                    string.encode_utf16().chain([0]).collect()
+                };
+                let text = wide(a[1]);
+                let caption = wide(a[2]);
+                (4, unsafe {
+                    mead_winapi::user32::MessageBoxW(
+                        a[0] as usize,
+                        text.as_ptr(),
+                        caption.as_ptr(),
+                        a[3],
+                    )
+                } as u32)
+            }
+            "CharLowerBuffW" | "CharUpperBuffW" => {
+                let upper = import.name == "CharUpperBuffW";
+                for index in 0..a[1] as usize {
+                    let unit = unsafe { (a[0] as *mut u16).add(index) };
+                    if let Some(character) = char::from_u32(unsafe { unit.read() } as u32) {
+                        let converted = if upper {
+                            character.to_uppercase().next()
+                        } else {
+                            character.to_lowercase().next()
+                        };
+                        if let Some(converted) = converted.filter(|c| c.len_utf16() == 1) {
+                            unsafe { unit.write(converted as u16) };
+                        }
+                    }
+                }
+                (2, a[1])
+            }
+            "PeekMessageW" | "PeekMessageA" | "GetMessageW" => {
+                let mut wide = [0u64; 6];
+                let blocking = import.name == "GetMessageW";
+                let result = unsafe {
+                    if blocking {
+                        mead_winapi::user32::GetMessageW(
+                            wide.as_mut_ptr().cast(),
+                            a[1] as usize,
+                            a[2],
+                            a[3],
+                        )
+                    } else {
+                        mead_winapi::user32::PeekMessageW(
+                            wide.as_mut_ptr().cast(),
+                            a[1] as usize,
+                            a[2],
+                            a[3],
+                            a[4],
+                        )
+                    }
+                };
+                if result > 0 || (blocking && result == 0) {
+                    let message = [
+                        wide[0] as u32,
+                        wide[1] as u32,
+                        wide[2] as u32,
+                        wide[3] as u32,
+                        wide[4] as u32,
+                        (wide[4] >> 32) as u32,
+                        wide[5] as u32,
+                        (wide[5] >> 32) as u32,
+                    ];
+                    unsafe { (a[0] as *mut [u32; 8]).write_unaligned(message) };
+                }
+                (if blocking { 4 } else { 5 }, result as u32)
+            }
+            "TranslateMessage" | "DispatchMessageW" | "DispatchMessageA" => {
+                let message = unsafe { (a[0] as *const [u32; 8]).read_unaligned() };
+                let wide = [
+                    u64::from(message[0]),
+                    u64::from(message[1]),
+                    u64::from(message[2]),
+                    message[3] as i32 as i64 as u64,
+                    u64::from(message[4]) | (u64::from(message[5]) << 32),
+                    u64::from(message[6]) | (u64::from(message[7]) << 32),
+                ];
+                (1, unsafe {
+                    if import.name == "TranslateMessage" {
+                        mead_winapi::user32::TranslateMessage(wide.as_ptr().cast()) as u32
+                    } else {
+                        mead_winapi::user32::DispatchMessageW(wide.as_ptr().cast()) as u32
+                    }
+                })
+            }
+            "CreateWindowExW" => call!(
+                12,
+                mead_winapi::user32::CreateWindowExW,
+                0,
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                10,
+                11
+            ),
+            "CharLowerW" => {
+                let lower = |unit| {
+                    char::from_u32(u32::from(unit))
+                        .and_then(|c| c.to_lowercase().next())
+                        .filter(|c| c.len_utf16() == 1)
+                        .map_or(unit, |c| c as u16)
+                };
+                if a[0] <= 0xffff {
+                    (1, lower(a[0] as u16) as u32)
+                } else {
+                    let mut cursor = a[0] as *mut u16;
+                    unsafe {
+                        while cursor.read_unaligned() != 0 {
+                            cursor.write_unaligned(lower(cursor.read_unaligned()));
+                            cursor = cursor.add(1);
+                        }
+                    }
+                    (1, a[0])
+                }
+            }
+            "CharUpperW" => call!(1, mead_winapi::user32::CharUpperW, 0),
+            "MsgWaitForMultipleObjects" if a[0] <= 64 => {
+                let handles: Vec<_> = (0..a[0])
+                    .map(|i| unsafe {
+                        (a[1] as *const u32).add(i as usize).read_unaligned() as usize
+                    })
+                    .collect();
+                (5, unsafe {
+                    mead_winapi::user32::MsgWaitForMultipleObjects(
+                        a[0],
+                        handles.as_ptr(),
+                        a[2] as i32,
+                        a[3],
+                        a[4],
+                    )
+                })
+            }
+            "LoadStringW" if a[3] != 0 => call!(4, k::LoadStringW, 0, 1, 2, 3),
             "CharPrevW" => (2, if a[1] > a[0] { a[1] - 2 } else { a[0] }),
             "CharNextA" => (
                 1,
@@ -928,6 +2180,7 @@ unsafe fn dispatch(
             "EnableMenuItem" => call!(3, mead_winapi::user32::EnableMenuItem, 0, 1, 2),
             "CreatePopupMenu" => call!(0, mead_winapi::user32::CreatePopupMenu),
             "AppendMenuW" => call!(4, mead_winapi::user32::AppendMenuW, 0, 1, 2, 3),
+            "GetClassLongW" => call!(2, mead_winapi::user32::GetClassLongW, 0, 1),
             "SetClassLongW" => call!(3, mead_winapi::user32::SetClassLongW, 0, 1, 2),
             "SystemParametersInfoW" => {
                 call!(4, mead_winapi::user32::SystemParametersInfoW, 0, 1, 2, 3)
@@ -952,8 +2205,209 @@ unsafe fn dispatch(
                 }
             }
             "GetSystemMetrics" => call!(1, mead_winapi::user32::GetSystemMetrics, 0),
+            "RegisterWindowMessageW" => call!(1, mead_winapi::user32::RegisterWindowMessageW, 0),
+            "KillTimer" => call!(2, mead_winapi::user32::KillTimer, 0, 1),
+            "SetPropW" => call!(3, mead_winapi::user32::SetPropW, 0, 1, 2),
+            "GetPropW" => call!(2, mead_winapi::user32::GetPropW, 0, 1),
+            "RemovePropW" => call!(2, mead_winapi::user32::RemovePropW, 0, 1),
+            "PostMessageW" => call!(4, mead_winapi::user32::PostMessageW, 0, 1, 2, 3),
+            "SetParent" => call!(2, mead_winapi::user32::SetParent, 0, 1),
+            "GetKeyboardLayout" => call!(1, mead_winapi::user32::GetKeyboardLayout, 0),
+            "SetActiveWindow" => call!(1, mead_winapi::user32::SetActiveWindow, 0),
+            "GetActiveWindow" => call!(0, mead_winapi::user32::GetActiveWindow),
+            "IsChild" => call!(2, mead_winapi::user32::IsChild, 0, 1),
+            "GetClassNameW" => call!(3, mead_winapi::user32::GetClassNameW, 0, 1, 2),
+            "GetWindowTextW" => call!(3, mead_winapi::user32::GetWindowTextW, 0, 1, 2),
+            "SetFocus" => call!(1, mead_winapi::user32::SetFocus, 0),
+            "GetFocus" => call!(0, mead_winapi::user32::GetFocus),
+            "MoveWindow" => call!(6, mead_winapi::user32::MoveWindow, 0, 1, 2, 3, 4, 5),
+            "ClientToScreen" => call!(2, mead_winapi::user32::ClientToScreen, 0, 1),
+            "GetCursorPos" => call!(1, mead_winapi::user32::GetCursorPos, 0),
+            "SetCursorPos" => call!(2, mead_winapi::user32::SetCursorPos, 0, 1),
+            "SetCapture" => call!(1, mead_winapi::user32::SetCapture, 0),
+            "ReleaseCapture" => call!(0, mead_winapi::user32::ReleaseCapture),
+            "FrameRect" => call!(3, mead_winapi::user32::FrameRect, 0, 1, 2),
+            "SetRect" => call!(5, mead_winapi::user32::SetRect, 0, 1, 2, 3, 4),
+            "ValidateRect" => call!(2, mead_winapi::user32::ValidateRect, 0, 1),
+            "UpdateWindow" => call!(1, mead_winapi::user32::UpdateWindow, 0),
+            "RegisterClipboardFormatW" => {
+                call!(1, mead_winapi::user32::RegisterClipboardFormatW, 0)
+            }
+            "CreateMenu" => call!(0, mead_winapi::user32::CreateMenu),
+            "DestroyMenu" => call!(1, mead_winapi::user32::DestroyMenu, 0),
+            "SetMenu" => call!(2, mead_winapi::user32::SetMenu, 0, 1),
+            "CheckMenuItem" => call!(3, mead_winapi::user32::CheckMenuItem, 0, 1, 2),
+            "GetSubMenu" => call!(2, mead_winapi::user32::GetSubMenu, 0, 1),
+            "IsIconic" => call!(1, mead_winapi::user32::IsIconic, 0),
+            "GetSysColorBrush" => call!(1, mead_winapi::user32::GetSysColorBrush, 0),
+            "AdjustWindowRectEx" => call!(4, mead_winapi::user32::AdjustWindowRectEx, 0, 1, 2, 3),
+            "GetForegroundWindow" => call!(0, mead_winapi::user32::GetForegroundWindow),
+            "GetKeyState" => call!(1, mead_winapi::user32::GetKeyState, 0),
+            "MessageBeep" => call!(1, mead_winapi::user32::MessageBeep, 0),
+            "DrawMenuBar" => call!(1, mead_winapi::user32::DrawMenuBar, 0),
+            "SetScrollInfo" => call!(4, mead_winapi::user32::SetScrollInfo, 0, 1, 2, 3),
+            "GetScrollInfo" => call!(3, mead_winapi::user32::GetScrollInfo, 0, 1, 2),
+            "GetWindow" => call!(2, mead_winapi::user32::GetWindow, 0, 1),
+            "GetLastActivePopup" => call!(1, mead_winapi::user32::GetLastActivePopup, 0),
+            "GetTopWindow" => call!(1, mead_winapi::user32::GetTopWindow, 0),
+            "GetParent" => call!(1, mead_winapi::user32::GetParent, 0),
+            "EnumThreadWindows" => call!(3, mead_winapi::user32::EnumThreadWindows, 0, 1, 2),
+            "EnumWindows" => (2, unsafe {
+                mead_winapi::user32::EnumChildWindows(0, a[0] as usize, a[1] as i32 as isize)
+            } as u32),
+            "GetWindowThreadProcessId" => {
+                call!(2, mead_winapi::user32::GetWindowThreadProcessId, 0, 1)
+            }
+            "EnumChildWindows" => call!(3, mead_winapi::user32::EnumChildWindows, 0, 1, 2),
+            "DrawIcon" => (
+                4,
+                mead_winapi::user32::DrawIconEx(
+                    a[0] as usize,
+                    a[1] as i32,
+                    a[2] as i32,
+                    a[3] as usize,
+                    0,
+                    0,
+                    0,
+                    0,
+                    3,
+                ) as u32,
+            ),
+            "DrawIconEx" => call!(
+                9,
+                mead_winapi::user32::DrawIconEx,
+                0,
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8
+            ),
+            "WaitMessage" => (
+                0,
+                u32::from(
+                    unsafe {
+                        mead_winapi::user32::MsgWaitForMultipleObjects(
+                            0,
+                            ptr::null(),
+                            0,
+                            u32::MAX,
+                            0x04ff,
+                        )
+                    } == 0,
+                ),
+            ),
+            "GetMessageExtraInfo" => (0, 0), // Mead input carries no device-specific extra data.
+            "MapWindowPoints" => call!(4, mead_winapi::user32::MapWindowPoints, 0, 1, 2, 3),
+            "ScrollWindowEx" => call!(
+                8,
+                mead_winapi::user32::ScrollWindowEx,
+                0,
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7
+            ),
+            "ScrollWindow" => (
+                5,
+                u32::from(
+                    unsafe {
+                        mead_winapi::user32::ScrollWindowEx(
+                            a[0] as usize,
+                            a[1] as i32,
+                            a[2] as i32,
+                            a[3] as *const [i32; 4],
+                            a[4] as *const [i32; 4],
+                            0,
+                            ptr::null_mut(),
+                            2,
+                        )
+                    } != 0,
+                ),
+            ),
+            "WindowFromPoint" => call!(2, mead_winapi::user32::WindowFromPoint, 0, 1),
+            "GetCapture" => call!(0, mead_winapi::user32::GetCapture),
+            "IsZoomed" => (
+                1,
+                u32::from(
+                    mead_winapi::user32::GetWindowLongPtrW(a[0] as usize, -16) & 0x0100_0000 != 0,
+                ),
+            ),
+            "GetWindowTextLengthW" => call!(1, mead_winapi::user32::GetWindowTextLengthW, 0),
+            "SetRectEmpty" => {
+                (
+                    1,
+                    unsafe { mead_winapi::user32::SetRect(a[0] as *mut i32, 0, 0, 0, 0) } as u32,
+                )
+            }
+            "OffsetRect" | "InflateRect" if a[0] != 0 => {
+                let rect = a[0] as *mut [i32; 4];
+                let [left, top, right, bottom] = unsafe { rect.read_unaligned() };
+                let (x, y) = (a[1] as i32, a[2] as i32);
+                let updated = if import.name == "OffsetRect" {
+                    [
+                        left.wrapping_add(x),
+                        top.wrapping_add(y),
+                        right.wrapping_add(x),
+                        bottom.wrapping_add(y),
+                    ]
+                } else {
+                    [
+                        left.wrapping_sub(x),
+                        top.wrapping_sub(y),
+                        right.wrapping_add(x),
+                        bottom.wrapping_add(y),
+                    ]
+                };
+                unsafe { rect.write_unaligned(updated) };
+                (3, 1)
+            }
+            "DestroyCursor" => {
+                // Stock cursors in the software renderer are shared by the process.
+                mead_rt::set_guest_last_error(1402);
+                (1, 0)
+            }
+            "GetIconInfo" => call!(2, mead_winapi::user32::GetIconInfo32, 0, 1),
+            "LoadIconW" => call!(2, mead_winapi::user32::LoadIconW, 0, 1),
+            "DestroyIcon" => call!(1, mead_winapi::user32::DestroyIcon, 0),
+            "LoadBitmapW" => call!(2, mead_winapi::user32::LoadBitmapW, 0, 1),
+            "MonitorFromWindow" => call!(2, mead_winapi::user32::MonitorFromWindow, 0, 1),
+            "GetMonitorInfoW" => call!(2, mead_winapi::user32::GetMonitorInfoW, 0, 1),
+            "RedrawWindow" => call!(4, mead_winapi::user32::RedrawWindow, 0, 1, 2, 3),
+            "GetDlgCtrlID" => call!(1, mead_winapi::user32::GetDlgCtrlID, 0),
+            "DrawFocusRect" => call!(2, mead_winapi::user32::DrawFocusRect, 0, 1),
+            "MapVirtualKeyW" => call!(2, mead_winapi::user32::MapVirtualKeyW, 0, 1),
+            "UnregisterClassW" => call!(2, mead_winapi::user32::UnregisterClassW, 0, 1),
+            "SetScrollPos" => call!(4, mead_winapi::user32::SetScrollPos, 0, 1, 2, 3),
+            "GetKeyboardState" => call!(1, mead_winapi::user32::GetKeyboardState, 0),
+            "GetWindowPlacement" => call!(2, mead_winapi::user32::GetWindowPlacement, 0, 1),
+            "SetWindowPlacement" => call!(2, mead_winapi::user32::SetWindowPlacement, 0, 1),
+            "InsertMenuW" => call!(5, mead_winapi::user32::InsertMenuW, 0, 1, 2, 3, 4),
             _ => return None,
         });
+    }
+    if dll.eq_ignore_ascii_case("msimg32.dll") && import.name == "AlphaBlend" {
+        return Some(call!(
+            11,
+            mead_winapi::user32::GdiAlphaBlend,
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10
+        ));
     }
     if dll.eq_ignore_ascii_case("gdi32.dll") {
         return Some(match import.name.as_str() {
@@ -964,8 +2418,135 @@ unsafe fn dispatch(
             "SetTextColor" => call!(2, mead_winapi::user32::SetTextColor, 0, 1),
             "SetBkColor" => call!(2, mead_winapi::user32::SetBkColor, 0, 1),
             "CreateFontIndirectW" => call!(1, mead_winapi::user32::CreateFontIndirectW, 0),
+            "GetObjectW" => call!(3, mead_winapi::user32::GetObjectW32, 0, 1, 2),
+            "CreateDIBSection" => {
+                call!(6, mead_winapi::user32::CreateDIBSection32, 0, 1, 2, 3, 4, 5)
+            }
+            "GetDIBColorTable" => call!(4, mead_winapi::user32::GetDIBColorTable, 0, 1, 2, 3),
+            "SetDIBColorTable" => call!(4, mead_winapi::user32::SetDIBColorTable, 0, 1, 2, 3),
+            "CreateBitmap" => call!(5, mead_winapi::user32::CreateBitmap, 0, 1, 2, 3, 4),
+            "CreateBrushIndirect" if a[0] != 0 => {
+                let [style, color, _hatch] = unsafe { (a[0] as *const [u32; 3]).read_unaligned() };
+                let brush = match style {
+                    0 => mead_winapi::user32::CreateSolidBrush(color),
+                    1 => mead_winapi::user32::GetStockObject(5),
+                    _ => 0,
+                };
+                (1, brush as u32)
+            }
+            "CreatePenIndirect" if a[0] != 0 => {
+                let [style, width, _, color] =
+                    unsafe { (a[0] as *const [u32; 4]).read_unaligned() };
+                (
+                    1,
+                    mead_winapi::user32::CreatePen(style as i32, width as i32, color) as u32,
+                )
+            }
+            "GdiFlush" => (0, 1), // GDI operations in Mead run synchronously.
+            "UnrealizeObject" => call!(1, mead_winapi::user32::UnrealizeObject, 0),
+            "SetROP2" => call!(2, mead_winapi::user32::SetROP2, 0, 1),
+            "GetWindowOrgEx" | "GetViewportOrgEx" | "GetBrushOrgEx" => {
+                let kind = match import.name.as_str() {
+                    "GetWindowOrgEx" => 0,
+                    "GetViewportOrgEx" => 1,
+                    _ => 2,
+                };
+                (2, unsafe {
+                    mead_winapi::user32::dc_origin(a[0] as usize, kind, None, a[1] as *mut [i32; 2])
+                } as u32)
+            }
+            "SetWindowOrgEx" | "SetViewportOrgEx" | "SetBrushOrgEx" => {
+                let kind = match import.name.as_str() {
+                    "SetWindowOrgEx" => 0,
+                    "SetViewportOrgEx" => 1,
+                    _ => 2,
+                };
+                (4, unsafe {
+                    mead_winapi::user32::dc_origin(
+                        a[0] as usize,
+                        kind,
+                        Some([a[1] as i32, a[2] as i32]),
+                        a[3] as *mut [i32; 2],
+                    )
+                } as u32)
+            }
+            "GetCurrentPositionEx" => call!(2, mead_winapi::user32::GetCurrentPositionEx, 0, 1),
+            "SaveDC" => call!(1, mead_winapi::user32::SaveDC, 0),
+            "RestoreDC" => call!(2, mead_winapi::user32::RestoreDC, 0, 1),
+            "ExcludeClipRect" => call!(5, mead_winapi::user32::ExcludeClipRect, 0, 1, 2, 3, 4),
+            "RectVisible" => call!(2, mead_winapi::user32::RectVisible, 0, 1),
+            "GetClipBox" => call!(2, mead_winapi::user32::GetClipBox, 0, 1),
+            "IntersectClipRect" => call!(5, mead_winapi::user32::IntersectClipRect, 0, 1, 2, 3, 4),
+            "GetStretchBltMode" => call!(1, mead_winapi::user32::GetStretchBltMode, 0),
+            "SetStretchBltMode" => call!(2, mead_winapi::user32::SetStretchBltMode, 0, 1),
+            "PatBlt" => call!(6, mead_winapi::user32::PatBlt, 0, 1, 2, 3, 4, 5),
+            "StretchBlt" => call!(
+                11,
+                mead_winapi::user32::StretchBlt,
+                0,
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                10
+            ),
+            "CreatePalette" => call!(1, mead_winapi::user32::CreatePalette, 0),
+            "SelectPalette" => call!(3, mead_winapi::user32::SelectPalette, 0, 1, 2),
+            "RealizePalette" => call!(1, mead_winapi::user32::RealizePalette, 0),
+            "GetPaletteEntries" => call!(4, mead_winapi::user32::GetPaletteEntries, 0, 1, 2, 3),
+            "GetStockObject" => call!(1, mead_winapi::user32::GetStockObject, 0),
+            "CreateSolidBrush" => call!(1, mead_winapi::user32::CreateSolidBrush, 0),
+            "CreateCompatibleBitmap" => {
+                call!(3, mead_winapi::user32::CreateCompatibleBitmap, 0, 1, 2)
+            }
+            "CreateCompatibleDC" => call!(1, mead_winapi::user32::CreateCompatibleDC, 0),
+            "DeleteDC" => call!(1, mead_winapi::user32::DeleteDC, 0),
+            "GetTextMetricsW" => call!(2, mead_winapi::user32::GetTextMetricsW, 0, 1),
+            "GetTextExtentPointW" | "GetTextExtentPoint32W" => {
+                call!(4, mead_winapi::user32::GetTextExtentPoint32W, 0, 1, 2, 3)
+            }
+            "Rectangle" => call!(5, mead_winapi::user32::Rectangle, 0, 1, 2, 3, 4),
+            "CreateRectRgn" => call!(4, mead_winapi::user32::CreateRectRgn, 0, 1, 2, 3),
+            "MoveToEx" => call!(4, mead_winapi::user32::MoveToEx, 0, 1, 2, 3),
+            "LineTo" => call!(3, mead_winapi::user32::LineTo, 0, 1, 2),
+            "BitBlt" => call!(9, mead_winapi::user32::BitBlt, 0, 1, 2, 3, 4, 5, 6, 7, 8),
+            "GetDIBits" => call!(7, mead_winapi::user32::GetDIBits, 0, 1, 2, 3, 4, 5, 6),
+            "ExtTextOutW" => call!(8, mead_winapi::user32::ExtTextOutW, 0, 1, 2, 3, 4, 5, 6, 7),
             _ => return None,
         });
+    }
+    if (dll.eq_ignore_ascii_case("comctl32.dll") && import.name == "_TrackMouseEvent")
+        || (dll.eq_ignore_ascii_case("user32.dll") && import.name == "TrackMouseEvent")
+    {
+        if a[0] == 0 {
+            return Some((1, 0));
+        }
+        let [size, flags, window, hover] = unsafe { (a[0] as *const [u32; 4]).read_unaligned() };
+        if size != 16 {
+            return Some((1, 0));
+        }
+        let mut wide = [
+            24 | (u64::from(flags) << 32),
+            u64::from(window),
+            u64::from(hover),
+        ];
+        let result = unsafe { mead_winapi::user32::TrackMouseEvent(wide.as_mut_ptr().cast()) };
+        if result != 0 && flags & 0x4000_0000 != 0 {
+            unsafe {
+                (a[0] as *mut [u32; 4]).write_unaligned([
+                    16,
+                    (wide[0] >> 32) as u32,
+                    wide[1] as u32,
+                    wide[2] as u32,
+                ])
+            };
+        }
+        return Some((1, result as u32));
     }
     if dll.eq_ignore_ascii_case("comctl32.dll") {
         use mead_winapi::user32::linux_imagelist as list;
@@ -974,9 +2555,58 @@ unsafe fn dispatch(
                 mead_winapi::user32::InitCommonControls();
                 (0, 0)
             }
+            "InitializeFlatSB" => (1, 0),
+            "UninitializeFlatSB" => (1, 0x8000_4001),
+            "FlatSB_SetScrollInfo" => call!(4, mead_winapi::user32::SetScrollInfo, 0, 1, 2, 3),
+            "FlatSB_GetScrollInfo" => call!(3, mead_winapi::user32::GetScrollInfo, 0, 1, 2),
+            "FlatSB_SetScrollPos" => call!(4, mead_winapi::user32::SetScrollPos, 0, 1, 2, 3),
+            "FlatSB_GetScrollPos" => {
+                let mut info = [28u32, 4, 0, 0, 0, 0, 0];
+                unsafe {
+                    mead_winapi::user32::GetScrollInfo(
+                        a[0] as usize,
+                        a[1] as i32,
+                        info.as_mut_ptr().cast(),
+                    )
+                };
+                (2, info[5])
+            }
+            "FlatSB_SetScrollProp" => (4, 0),
+            "FlatSB_GetScrollProp" => (3, 0),
+            "ImageList_SetBkColor" => call!(2, list::ImageList_SetBkColor, 0, 1),
             "ImageList_Create" => call!(5, list::ImageList_Create, 0, 1, 2, 3, 4),
             "ImageList_AddMasked" => call!(3, list::ImageList_AddMasked, 0, 1, 2),
             "ImageList_Destroy" => call!(1, list::ImageList_Destroy, 0),
+            "ImageList_GetIconSize" => call!(
+                3,
+                mead_winapi::user32::linux_imagelist::ImageList_GetIconSize,
+                0,
+                1,
+                2
+            ),
+            "ImageList_SetIconSize" => call!(
+                3,
+                mead_winapi::user32::linux_imagelist::ImageList_SetIconSize,
+                0,
+                1,
+                2
+            ),
+            "ImageList_Draw" => call!(
+                6,
+                mead_winapi::user32::linux_imagelist::ImageList_Draw,
+                0,
+                1,
+                2,
+                3,
+                4,
+                5
+            ),
+            "ImageList_Remove" => call!(
+                2,
+                mead_winapi::user32::linux_imagelist::ImageList_Remove,
+                0,
+                1
+            ),
             _ => return None,
         });
     }

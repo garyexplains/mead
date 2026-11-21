@@ -10,7 +10,7 @@ use mead_loader::MappedImage;
 use mead_pe::Image;
 use mead_rt as rt;
 use mead_winapi::kernel32::{
-    install_import_traps, register_linux_tls_template, with_dll_initialization, StaticTls,
+    install_import_traps, notify_linux_exe_tls, register_linux_tls_template, with_dll_initialization, StaticTls,
 };
 
 use mead_host::linux::{ExecutableMapping, GuestThreadEnvironment};
@@ -47,6 +47,13 @@ pub fn run(image_path: &Path, guest_args: &[String]) -> i32 {
     if !matches!(image.coff.machine, mead_pe::Machine::X64) || !image.optional.is_pe32plus {
         eprintln!("error: unsupported Windows executable architecture");
         return 3;
+    }
+
+    if image_path.file_name().and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("xnviewmp.exe"))
+        && image_path.with_file_name("Qt6Gui.dll").is_file()
+    {
+        mead_winapi::storage::prepare_xnview_environment();
     }
 
     mead_winapi::version::set_version_resource(
@@ -158,10 +165,12 @@ pub fn run(image_path: &Path, guest_args: &[String]) -> i32 {
                         }
                     };
                     let status = mead_winapi::bind_image(&image, write);
-                    let pool = install_import_traps(size, &[&status], write)?;
+                    let delay = mead_winapi::bind_delay_imports(&image, write);
+                    let pool = install_import_traps(size, &[&status, &delay], write)?;
                     rt::log(format_args!(
                         "bound {} implemented imports; installed {} diagnostic traps ({} total) at image 0x{actual_base:X}",
-                        status.bound, status.missed.len(), image.imported_symbol_count()
+                        status.bound + delay.bound, status.missed.len() + delay.missed.len(),
+                        image.imported_symbol_count() + image.delay_imported_symbol_count()
                     ));
                     Ok(pool)
                 }) {
@@ -175,11 +184,11 @@ pub fn run(image_path: &Path, guest_args: &[String]) -> i32 {
                 rt::log(format_args!(
                     "entering guest entry at 0x{entry_va:X} with Win64 ABI and mead TEB"
                 ));
-                if let Some(tls) = &tls {
-                    unsafe { tls.run_callbacks(actual_base as usize, 1, 0) };
-                }
+                notify_linux_exe_tls(1);
                 let entry: extern "win64" fn() -> u32 = unsafe { std::mem::transmute(entry_va as usize) };
-                entry()
+                let code = entry();
+                notify_linux_exe_tls(0);
+                code
             })
             .expect("spawn Linux guest thread")
             .join()

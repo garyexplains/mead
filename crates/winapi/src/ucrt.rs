@@ -59,6 +59,101 @@ pub extern "win64" fn p_argv() -> *mut *mut *mut c_char {
     startup().argv_slot as *mut *mut *mut c_char
 }
 
+pub unsafe extern "win64" fn getenv(name: *const c_char) -> *mut c_char {
+    if name.is_null() {
+        return std::ptr::null_mut();
+    }
+    let name = unsafe { std::ffi::CStr::from_ptr(name) }.to_string_lossy();
+    let Some(value) = crate::storage::lookup_guest_env(&name) else {
+        return std::ptr::null_mut();
+    };
+    let pointer = rt::arena().alloc_tracked(value.len() + 1, 1);
+    unsafe {
+        std::ptr::copy_nonoverlapping(value.as_ptr(), pointer, value.len());
+        pointer.add(value.len()).write(0);
+    }
+    pointer.cast()
+}
+
+pub unsafe extern "win64" fn getenv_s(
+    required: *mut usize,
+    output: *mut c_char,
+    capacity: usize,
+    name: *const c_char,
+) -> i32 {
+    if required.is_null() || name.is_null() || (output.is_null() != (capacity == 0)) {
+        return 22; // EINVAL
+    }
+    let name = unsafe { std::ffi::CStr::from_ptr(name) }.to_string_lossy();
+    let value = crate::storage::lookup_guest_env(&name);
+    let size = value.as_ref().map_or(0, |value| value.len() + 1);
+    unsafe { required.write_unaligned(size) };
+    if capacity == 0 {
+        return 0;
+    }
+    unsafe { output.write(0) };
+    if let Some(value) = value {
+        if size > capacity {
+            return 34; // ERANGE
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(value.as_ptr(), output.cast(), value.len());
+            output.add(value.len()).write(0);
+        }
+    }
+    0
+}
+
+pub unsafe extern "win64" fn wgetenv(name: *const u16) -> *mut u16 {
+    let Some(value) = (unsafe { rt::wide_to_string(name) })
+        .and_then(|name| crate::storage::lookup_guest_env(&name))
+    else {
+        return std::ptr::null_mut();
+    };
+    let units: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+    let pointer = rt::arena().alloc_tracked(units.len() * 2, 2).cast::<u16>();
+    unsafe { pointer.copy_from_nonoverlapping(units.as_ptr(), units.len()) };
+    pointer
+}
+
+pub unsafe extern "win64" fn wgetenv_s(
+    required: *mut usize,
+    output: *mut u16,
+    capacity: usize,
+    name: *const u16,
+) -> i32 {
+    if required.is_null() || name.is_null() || (output.is_null() != (capacity == 0)) {
+        return 22; // EINVAL
+    }
+    let value = unsafe { rt::wide_to_string(name) }
+        .and_then(|name| crate::storage::lookup_guest_env(&name));
+    let size = value.as_ref().map_or(0, |value| value.encode_utf16().count() + 1);
+    unsafe { required.write_unaligned(size) };
+    if capacity == 0 {
+        return 0;
+    }
+    unsafe { output.write(0) };
+    if let Some(value) = value {
+        if size > capacity {
+            return 34; // ERANGE
+        }
+        for (index, unit) in value.encode_utf16().chain(std::iter::once(0)).enumerate() {
+            unsafe { output.add(index).write(unit) };
+        }
+    }
+    0
+}
+
+pub extern "win64" fn get_narrow_winmain_command_line() -> *const c_char {
+    static TAIL: OnceLock<usize> = OnceLock::new();
+    let address = TAIL.get_or_init(|| {
+        let args = rt::guest_args();
+        let tail = crate::kernel32::quote_command_line_arguments(args.get(1..).unwrap_or_default());
+        alloc_c_string(tail.as_bytes())
+    });
+    *address as *const c_char
+}
+
 /// Return the initial empty environment array (`envp[0] == NULL`).
 pub extern "win64" fn get_initial_narrow_environment() -> *mut *mut c_char {
     startup().env as *mut *mut c_char
@@ -89,11 +184,7 @@ pub extern "win64" fn get_wide_winmain_command_line() -> *const u16 {
     static TAIL: OnceLock<usize> = OnceLock::new();
     let addr = *TAIL.get_or_init(|| {
         let args = rt::guest_args();
-        let tail = if args.len() <= 1 {
-            String::new()
-        } else {
-            args[1..].join(" ")
-        };
+        let tail = crate::kernel32::quote_command_line_arguments(args.get(1..).unwrap_or_default());
         let mut units: Vec<u16> = tail.encode_utf16().collect();
         units.push(0);
         let ptr = rt::arena().alloc_bytes_aligned(units.len() * 2, 2) as *mut u16;
@@ -207,9 +298,34 @@ pub unsafe extern "win64" fn stdio_common_vsprintf_s(
     }
     let result = unsafe { stdio_common_vsprintf(options & !3, dst, count, fmt, locale, va) };
     if result < 0 {
+        if std::env::var_os("MEAD_TRACE_EXCEPTIONS").is_some() && !fmt.is_null() {
+            let format = unsafe { std::ffi::CStr::from_ptr(fmt.cast()) };
+            rt::log(format_args!("secure printf failed for {format:?}, buffer length {count}"));
+        }
         unsafe { dst.write(0) };
     }
     result
+}
+
+pub unsafe extern "win64" fn stdio_common_vsnprintf_s(
+    options: u64,
+    dst: *mut u8,
+    capacity: usize,
+    max_count: usize,
+    fmt: *const u8,
+    locale: usize,
+    va: usize,
+) -> i32 {
+    if dst.is_null() || capacity == 0 {
+        return -1;
+    }
+    unsafe { dst.write(0) };
+    if max_count == usize::MAX || max_count < capacity {
+        let count = capacity.min(max_count.saturating_add(1));
+        unsafe { stdio_common_vsprintf(options & !3, dst, count, fmt, locale, va) }
+    } else {
+        unsafe { stdio_common_vsprintf_s(options, dst, capacity, fmt, locale, va) }
+    }
 }
 
 pub unsafe extern "win64" fn stdio_common_vfprintf(

@@ -9,6 +9,36 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn system_random(mut buffer: *mut u8, mut length: usize) -> bool {
+    use std::ffi::c_void;
+
+    unsafe extern "C" {
+        fn getrandom(buffer: *mut c_void, length: usize, flags: u32) -> isize;
+    }
+
+    if buffer.is_null() {
+        return false;
+    }
+    while length != 0 {
+        let count = unsafe { getrandom(buffer.cast(), length, 0) };
+        if count <= 0 {
+            if count < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return false;
+        }
+        buffer = unsafe { buffer.add(count as usize) };
+        length -= count as usize;
+    }
+    true
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn SystemFunction036(buffer: *mut u8, length: u32) -> u8 {
+    u8::from(unsafe { system_random(buffer, length as usize) })
+}
+
 /// `ProcessPrng(buffer, bytes)` — fill with host-produced randomness.
 ///
 /// Return convention: nonzero on success (the guest checks `!= 0`).

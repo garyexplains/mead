@@ -23,11 +23,18 @@ const LB_SELECTSTRING: u32 = 0x018c;
 const LB_GETTOPINDEX: u32 = 0x018e;
 const LB_FINDSTRING: u32 = 0x018f;
 const LB_SETTOPINDEX: u32 = 0x0197;
+const LB_GETITEMRECT: u32 = 0x0198;
+const LB_GETITEMDATA: u32 = 0x0199;
+const LB_SETITEMDATA: u32 = 0x019a;
+const LB_SETITEMHEIGHT: u32 = 0x01a0;
+const LB_ITEMFROMPOINT: u32 = 0x01a9;
 const LB_GETITEMHEIGHT: u32 = 0x01a1;
 const LB_FINDSTRINGEXACT: u32 = 0x01a2;
 
 pub(super) struct ListBox {
     items: Vec<Vec<u16>>,
+    item_data: Vec<isize>,
+    item_height: Option<i32>,
     selected: Option<usize>,
     top: usize,
     viewport: [i32; 4],
@@ -41,6 +48,8 @@ impl Default for ListBox {
     fn default() -> Self {
         Self {
             items: Vec::new(),
+            item_data: Vec::new(),
+            item_height: None,
             selected: None,
             top: 0,
             viewport: [0; 4],
@@ -55,8 +64,9 @@ impl Default for ListBox {
 impl ListBox {
     pub(super) fn new(style: u32) -> Option<Self> {
         // Owner-drawn controls can store arbitrary values in place of strings.
-        const UNSUPPORTED: u32 = 0x0008 | 0x0010 | 0x0020 | 0x0200 | 0x0800 | 0x2000;
-        (style & UNSUPPORTED == 0).then(Self::default)
+        const UNSUPPORTED: u32 = 0x0008 | 0x0200 | 0x0800 | 0x2000;
+        let owner_draw_without_strings = style & 0x0030 != 0 && style & 0x0040 == 0;
+        (style & UNSUPPORTED == 0 && !owner_draw_without_strings).then(Self::default)
     }
 
     fn max_top(&self) -> usize {
@@ -65,6 +75,7 @@ impl ListBox {
 
     fn insert(&mut self, index: usize, text: Vec<u16>) {
         self.items.insert(index, text);
+        self.item_data.insert(index, 0);
         if let Some(selected) = &mut self.selected {
             if index <= *selected {
                 *selected += 1;
@@ -77,6 +88,7 @@ impl ListBox {
 
     fn delete(&mut self, index: usize) {
         self.items.remove(index);
+        self.item_data.remove(index);
         self.selected = self.selected.and_then(|selected| {
             if selected == index {
                 None
@@ -156,7 +168,9 @@ impl ListBox {
         if font != 0 {
             linux_gdi::apply_font(canvas, font);
         }
-        let height = canvas.line_height().saturating_add(2).max(1);
+        let height = self
+            .item_height
+            .unwrap_or_else(|| canvas.line_height().saturating_add(2).max(1));
         self.height = height;
         self.rows = ((b - t - 2) / height).max(1) as usize;
         self.top = self.top.min(self.max_top());
@@ -248,7 +262,7 @@ fn notify(window: &Window) {
 }
 
 pub(super) fn message(hwnd: usize, message: u32, wp: usize, lp: isize) -> Option<isize> {
-    if !(LB_ADDSTRING..=LB_FINDSTRINGEXACT).contains(&message)
+    if !(LB_ADDSTRING..=LB_ITEMFROMPOINT).contains(&message)
         && !matches!(message, 0x0100 | linux_edit::WM_CHAR)
     {
         return None;
@@ -289,6 +303,7 @@ pub(super) fn message(hwnd: usize, message: u32, wp: usize, lp: isize) -> Option
         }
         LB_RESETCONTENT => {
             list.items.clear();
+            list.item_data.clear();
             list.selected = None;
             list.top = 0;
             list.reveal = false;
@@ -358,6 +373,55 @@ pub(super) fn message(hwnd: usize, message: u32, wp: usize, lp: isize) -> Option
             list.reveal = false;
             dirty = true;
             0
+        }
+        LB_GETITEMDATA => list.item_data.get(wp).copied().unwrap_or(LB_ERR),
+        LB_SETITEMDATA => {
+            let Some(data) = list.item_data.get_mut(wp) else {
+                return Some(LB_ERR);
+            };
+            *data = lp;
+            0
+        }
+        LB_SETITEMHEIGHT if (1..=255).contains(&lp) => {
+            list.item_height = Some(lp as i32);
+            list.height = lp as i32;
+            dirty = true;
+            0
+        }
+        LB_GETITEMRECT => {
+            if wp >= list.items.len() || lp == 0 {
+                return Some(LB_ERR);
+            }
+            let top = (wp as i32)
+                .saturating_sub(list.top as i32)
+                .saturating_mul(list.height);
+            let width = window.bounds[2].saturating_sub(window.bounds[0]);
+            unsafe {
+                (lp as *mut [i32; 4]).write_unaligned([
+                    0,
+                    top,
+                    width,
+                    top.saturating_add(list.height),
+                ])
+            };
+            0
+        }
+        LB_ITEMFROMPOINT => {
+            if list.items.is_empty() {
+                return Some(0x10000);
+            }
+            let x = lp as i16 as i32;
+            let y = ((lp as u32) >> 16) as i16 as i32;
+            let width = window.bounds[2].saturating_sub(window.bounds[0]);
+            let height = window.bounds[3].saturating_sub(window.bounds[1]);
+            let index =
+                (list.top + (y.max(0) / list.height.max(1)) as usize).min(list.items.len() - 1);
+            index as isize
+                | if x < 0 || x >= width || y < 0 || y >= height {
+                    0x10000
+                } else {
+                    0
+                }
         }
         LB_GETITEMHEIGHT => list.height as isize,
         0x0100 | linux_edit::WM_CHAR if can_select => {

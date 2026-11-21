@@ -214,6 +214,21 @@ fn config_mounts(dir: &Path, home: Option<&Path>) -> io::Result<BTreeMap<u8, Mou
         .collect()
 }
 
+fn inherited_drive_key(letter: u8) -> String {
+    format!("MEAD_INHERITED_DRIVE_{}", char::from(letter))
+}
+
+/// Keep transient read-only drive letters stable when a guest starts another PE.
+pub(crate) fn inherit(command: &mut std::process::Command) {
+    let Some(drives) = DRIVES.get() else { return };
+    let drives = drives.lock().unwrap();
+    for (&letter, mount) in &drives.mounts {
+        if mount.read_only {
+            command.env(inherited_drive_key(letter), &mount.root);
+        }
+    }
+}
+
 pub(crate) fn initialize(image: &Path) -> io::Result<(PathBuf, String)> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let config = super::config_dir()?;
@@ -221,6 +236,18 @@ pub(crate) fn initialize(image: &Path) -> io::Result<(PathBuf, String)> {
         mounts: config_mounts(&config, home.as_deref())?,
         active: b'C',
     };
+    for letter in b'D'..=b'Z' {
+        if let Some(root) = std::env::var_os(inherited_drive_key(letter))
+            .and_then(|path| PathBuf::from(path).canonicalize().ok())
+            .filter(|root| root.is_dir())
+        {
+            drives.mounts.entry(letter).or_insert(Mount {
+                root,
+                read_only: true,
+                current: Vec::new(),
+            });
+        }
+    }
     if let Some(cwd) = std::env::current_dir()
         .ok()
         .and_then(|cwd| drives.from_host(&cwd))

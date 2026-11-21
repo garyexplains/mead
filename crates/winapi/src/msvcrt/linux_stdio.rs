@@ -426,3 +426,72 @@ mod tests {
         assert_eq!(out[48], 0xcc);
     }
 }
+
+fn wide_filesystem(
+    path: *const u16,
+    write: bool,
+    operation: impl FnOnce(&std::path::Path) -> std::io::Result<()>,
+) -> i32 {
+    let result = unsafe { mead_rt::wide_to_string(path) }
+        .ok_or(std::io::ErrorKind::InvalidInput.into())
+        .and_then(|path| {
+            if write {
+                crate::storage::writable_host_path(&path)
+            } else {
+                crate::storage::host_path(&path)
+            }
+        })
+        .and_then(|path| operation(&path));
+    match result {
+        Ok(()) => 0,
+        Err(error) => {
+            set_io_errno(&error);
+            -1
+        }
+    }
+}
+
+pub extern "win64" fn wunlink(path: *const u16) -> i32 {
+    wide_filesystem(path, true, |path| std::fs::remove_file(path))
+}
+
+pub extern "win64" fn wmkdir(path: *const u16) -> i32 {
+    wide_filesystem(path, true, |path| std::fs::create_dir(path))
+}
+
+pub extern "win64" fn waccess(path: *const u16, mode: i32) -> i32 {
+    if mode & !6 != 0 {
+        set_errno(22);
+        return -1;
+    }
+    let write = mode & 2 != 0;
+    wide_filesystem(path, write, |path| {
+        let metadata = std::fs::metadata(path)?;
+        if write && metadata.permissions().readonly() {
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        } else {
+            Ok(())
+        }
+    })
+}
+
+pub extern "win64" fn wchmod(path: *const u16, mode: i32) -> i32 {
+    use std::os::unix::fs::PermissionsExt;
+
+    const S_IWRITE: i32 = 0x80;
+    const S_IREAD: i32 = 0x100;
+    wide_filesystem(path, true, |path| {
+        let permissions = std::fs::metadata(path)?.permissions().mode();
+        let permissions = if mode & S_IWRITE != 0 {
+            permissions | 0o200
+        } else {
+            permissions & !0o222
+        };
+        let permissions = if mode & S_IREAD != 0 {
+            permissions | 0o400
+        } else {
+            permissions
+        };
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(permissions))
+    })
+}

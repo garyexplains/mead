@@ -26,12 +26,34 @@ static OPEN_KEYS: LazyLock<Mutex<HashMap<usize, String>>> =
 /// Normalized key path → (lowercase value name → typed value).
 type Registry = HashMap<String, HashMap<String, RegValue>>;
 
+#[cfg(target_os = "linux")]
+const WINDOWS_FONTS: &str = r"HKLM\software\microsoft\windows nt\currentversion\fonts";
+
 fn with_registry<T>(
     write: bool,
     operation: impl FnOnce(&mut Registry) -> Result<T, i32>,
 ) -> Result<T, i32> {
     #[cfg(target_os = "linux")]
-    return registry_file::access(write, operation);
+    return registry_file::access(write, |store| {
+        if !write {
+            // Windows enumerates installed font names and filenames through this key.
+            let fonts = crate::user32::linux_fonts::fonts();
+            if !fonts.is_empty() {
+                let values = store.entry(WINDOWS_FONTS.into())
+                    .or_default();
+                for font in fonts {
+                    let name = format!("{} (TrueType)", font.metadata.full_name);
+                    if !values.contains_key(&name.to_ascii_lowercase()) {
+                        values.entry(name).or_insert_with(|| RegValue {
+                            kind: 1, // REG_SZ
+                            bytes: font.filename.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect(),
+                        });
+                    }
+                }
+            }
+        }
+        operation(store)
+    });
     #[cfg(not(target_os = "linux"))]
     {
         static STORE: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registry::new()));
@@ -41,20 +63,28 @@ fn with_registry<T>(
 }
 
 #[cfg(target_os = "linux")]
+const WINDOWS_CURRENT_VERSION: &str = r"HKLM\software\microsoft\windows\currentversion";
+
+#[cfg(target_os = "linux")]
+fn windows_directory_value(name: &str) -> Option<RegValue> {
+    let path = match name {
+        "programfilesdir" => crate::storage::PROGRAM_FILES,
+        "commonfilesdir" => r"C:\Program Files\Common Files",
+        _ => return None,
+    };
+    Some(RegValue {
+        kind: 1, // REG_SZ
+        bytes: path.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect(),
+    })
+}
+
+#[cfg(target_os = "linux")]
 fn initial_registry() -> Registry {
     HashMap::from([(
-        r"HKLM\software\microsoft\windows\currentversion".into(),
-        HashMap::from([(
-            "programfilesdir".into(),
-            RegValue {
-                kind: 1, // REG_SZ
-                bytes: crate::storage::PROGRAM_FILES
-                    .encode_utf16()
-                    .chain([0])
-                    .flat_map(u16::to_le_bytes)
-                    .collect(),
-            },
-        )]),
+        WINDOWS_CURRENT_VERSION.into(),
+        ["programfilesdir", "commonfilesdir"].into_iter()
+            .filter_map(|name| windows_directory_value(name).map(|value| (name.into(), value)))
+            .collect(),
     )])
 }
 
@@ -285,11 +315,20 @@ pub unsafe extern "win64" fn RegQueryValueExW(
         .unwrap_or_default()
         .to_ascii_lowercase();
     let val = match with_registry(false, |store| {
-        store
-            .get(&path)
-            .and_then(|values| values.get(&name))
-            .cloned()
-            .ok_or(2)
+        let value = store.get(&path).and_then(|values| values.get(&name)).cloned();
+        #[cfg(target_os = "linux")]
+        let value = value.or_else(|| {
+            if path == WINDOWS_CURRENT_VERSION {
+                windows_directory_value(&name)
+            } else if path == WINDOWS_FONTS {
+                store.get(&path)?.iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case(&name))
+                    .map(|(_, value)| value.clone())
+            } else {
+                None
+            }
+        });
+        value.ok_or(2)
     }) {
         Ok(value) => value,
         Err(status) => return status,
@@ -377,20 +416,52 @@ pub unsafe extern "win64" fn RegSetKeyValueW(
 }
 
 pub extern "win64" fn RegQueryInfoKeyW(
-    _key: usize,
-    _class: *mut u16,
-    _cch_class: *mut u32,
+    key: usize,
+    class: *mut u16,
+    cch_class: *mut u32,
     _reserved: *mut u32,
-    _subkeys: *mut u32,
-    _max_subkey_len: *mut u32,
-    _max_class_len: *mut u32,
-    _values: *mut u32,
-    _max_value_name_len: *mut u32,
-    _max_value_len: *mut u32,
-    _sec_desc: *mut u32,
-    _last_write: *mut u8,
+    subkeys: *mut u32,
+    max_subkey_len: *mut u32,
+    max_class_len: *mut u32,
+    values: *mut u32,
+    max_value_name_len: *mut u32,
+    max_value_len: *mut u32,
+    sec_desc: *mut u32,
+    last_write: *mut u8,
 ) -> i32 {
-    0
+    let path = resolve_key_path(key, std::ptr::null());
+    with_registry(false, |store| {
+        let prefix = format!("{path}\\");
+        let children: std::collections::HashSet<_> = store.keys()
+            .filter_map(|name| name.strip_prefix(&prefix).and_then(|name| name.split('\\').next()))
+            .collect();
+        let entries = store.get(&path);
+        for (output, value) in [
+            (subkeys, children.len()),
+            (max_subkey_len, children.iter().map(|name| name.encode_utf16().count()).max().unwrap_or(0)),
+            (max_class_len, 0),
+            (values, entries.map_or(0, HashMap::len)),
+            (max_value_name_len, entries.into_iter().flat_map(|values| values.keys())
+                .map(|name| name.encode_utf16().count()).max().unwrap_or(0)),
+            (max_value_len, entries.into_iter().flat_map(|values| values.values())
+                .map(|value| value.bytes.len()).max().unwrap_or(0)),
+            (sec_desc, 0),
+        ] {
+            if !output.is_null() {
+                unsafe { output.write_unaligned(value as u32) };
+            }
+        }
+        if !cch_class.is_null() {
+            if !class.is_null() && unsafe { cch_class.read_unaligned() } != 0 {
+                unsafe { class.write_unaligned(0) };
+            }
+            unsafe { cch_class.write_unaligned(0) };
+        }
+        if !last_write.is_null() {
+            unsafe { last_write.cast::<u64>().write_unaligned(0) };
+        }
+        Ok(0)
+    }).unwrap_or_else(|status| status)
 }
 
 pub extern "win64" fn RegDeleteKeyExW(
@@ -414,16 +485,52 @@ pub extern "win64" fn RegDeleteKeyExW(
 }
 
 pub extern "win64" fn RegEnumValueW(
-    _key: usize,
-    _index: u32,
-    _value_name: *mut u16,
-    _cch_value_name: *mut u32,
+    key: usize,
+    index: u32,
+    value_name: *mut u16,
+    cch_value_name: *mut u32,
     _reserved: *mut u32,
-    _kind: *mut u32,
-    _data: *mut u8,
-    _cb_data: *mut u32,
+    kind: *mut u32,
+    data: *mut u8,
+    cb_data: *mut u32,
 ) -> i32 {
-    259 // ERROR_NO_MORE_ITEMS
+    if value_name.is_null() || cch_value_name.is_null() || (!data.is_null() && cb_data.is_null()) {
+        return 87; // ERROR_INVALID_PARAMETER
+    }
+    let path = resolve_key_path(key, std::ptr::null());
+    with_registry(false, |store| {
+        let values = store.get(&path).ok_or(259)?;
+        let mut values: Vec<_> = values.iter().collect();
+        values.sort_unstable_by_key(|&(name, _)| name);
+        let &(name, value) = values.get(index as usize).ok_or(259)?;
+        if path.ends_with(r"\fonts") && std::env::var_os("MEAD_TRACE_FONTS").is_some() {
+            rt::log(format_args!("RegEnumValueW({path:?}, {index}) -> {name:?}"));
+        }
+        let units: Vec<_> = name.encode_utf16().chain([0]).collect();
+        if unsafe { cch_value_name.read_unaligned() } < units.len() as u32 {
+            return Err(234); // ERROR_MORE_DATA
+        }
+        unsafe {
+            for (offset, unit) in units.iter().enumerate() {
+                value_name.add(offset).write_unaligned(*unit);
+            }
+            cch_value_name.write_unaligned(units.len() as u32 - 1);
+            if !kind.is_null() {
+                kind.write_unaligned(value.kind);
+            }
+            if !cb_data.is_null() {
+                let capacity = cb_data.read_unaligned();
+                cb_data.write_unaligned(value.bytes.len() as u32);
+                if !data.is_null() {
+                    if (capacity as usize) < value.bytes.len() {
+                        return Err(234);
+                    }
+                    data.copy_from_nonoverlapping(value.bytes.as_ptr(), value.bytes.len());
+                }
+            }
+        }
+        Ok(0)
+    }).unwrap_or_else(|status| status)
 }
 
 pub extern "win64" fn DecryptFileW(_file_name: *const u16, _reserved: u32) -> i32 {
@@ -519,4 +626,19 @@ pub unsafe extern "win64" fn AllocateAndInitializeSid(
 pub extern "win64" fn FreeSid(sid: usize) -> usize {
     ALLOCATED_SIDS.lock().unwrap().remove(&sid);
     0
+}
+
+pub unsafe extern "win64" fn GetSidSubAuthorityCount(sid: *mut u8) -> *mut u8 {
+    if sid.is_null() {
+        std::ptr::null_mut()
+    } else {
+        unsafe { sid.add(1) }
+    }
+}
+
+pub unsafe extern "win64" fn GetSidSubAuthority(sid: *mut u8, index: u32) -> *mut u32 {
+    if sid.is_null() || index >= u32::from(unsafe { sid.add(1).read() }) {
+        return std::ptr::null_mut();
+    }
+    unsafe { sid.add(8 + index as usize * 4).cast() }
 }

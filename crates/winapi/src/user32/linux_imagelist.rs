@@ -52,6 +52,10 @@ pub(super) fn load_icon(name: *const u16, width: i32, height: i32) -> Option<usi
     None
 }
 
+pub(super) fn icon_image(handle: usize) -> Option<Image> {
+    ICONS.lock().unwrap().get(&handle).cloned()
+}
+
 pub(super) fn destroy_icon(handle: usize) -> bool {
     ICONS.lock().unwrap().remove(&handle).is_some()
 }
