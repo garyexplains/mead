@@ -62,6 +62,15 @@ pub unsafe extern "win64" fn SleepConditionVariableSRW(
     result
 }
 
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn SleepConditionVariableCS(
+    condition: *mut usize,
+    lock: *mut u8,
+    milliseconds: u32,
+) -> i32 {
+    unsafe { backend::SleepConditionVariableCS(condition, lock, milliseconds) }
+}
+
 #[cfg(not(windows))]
 mod backend {
     use std::collections::{HashMap, VecDeque};
@@ -207,12 +216,39 @@ mod backend {
             }
         };
 
-        let mut gate = GATE.lock().unwrap();
+        let gate = GATE.lock().unwrap();
         if !release(word, mode) {
             mead_rt::set_guest_last_error(ERROR_INVALID_PARAMETER);
             return 0;
         }
-        let key = condition as usize;
+        let (gate, woke) = wait_for_condition(condition as usize, milliseconds, gate);
+        // Both success and timeout return with the original SRW mode held.
+        drop(acquire(word, mode, gate));
+        sleep_result(woke)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub unsafe fn SleepConditionVariableCS(
+        condition: *mut usize,
+        lock: *mut u8,
+        milliseconds: u32,
+    ) -> i32 {
+        if condition.is_null() || !condition.is_aligned() || lock.is_null() {
+            mead_rt::set_guest_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let gate = GATE.lock().unwrap();
+        if !crate::kernel32::release_critical_section_for_wait(lock) {
+            mead_rt::set_guest_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let (gate, woke) = wait_for_condition(condition as usize, milliseconds, gate);
+        drop(gate);
+        crate::kernel32::EnterCriticalSection(lock);
+        sleep_result(woke)
+    }
+
+    fn wait_for_condition(key: usize, milliseconds: u32, mut gate: Guard) -> (Guard, bool) {
         let waiter = Arc::new(Waiter::default());
         gate.entry(key).or_default().push_back(waiter.clone());
         let notified = |_: &mut Queues| !waiter.ready.load(Ordering::Relaxed);
@@ -239,8 +275,10 @@ mod backend {
                 }
             }
         }
-        // Both success and timeout return with the original SRW mode held.
-        drop(acquire(word, mode, gate));
+        (gate, woke)
+    }
+
+    fn sleep_result(woke: bool) -> i32 {
         if !woke {
             mead_rt::set_guest_last_error(ERROR_TIMEOUT);
         }

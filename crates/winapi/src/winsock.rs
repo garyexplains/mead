@@ -266,6 +266,61 @@ extern "win64" fn ioctlsocket(fd: usize, request: u32, value: *mut u32) -> i32 {
     result(unsafe { host_ioctl(fd as i32, request, value) })
 }
 
+unsafe extern "win64" fn getsockopt(
+    fd: usize, level: i32, opt: i32, data: *mut u8, len: *mut u32,
+) -> i32 {
+    if !events::known(fd) {
+        return failed(10038);
+    }
+    let (level, opt) = match (level, opt) {
+        (0xffff, 4) => (1, 2),
+        (0xffff, 8) => (1, 9),
+        (0xffff, 0x10) => (1, 5),
+        (0xffff, 0x20) => (1, 6),
+        (0xffff, 0x1001) => (1, 7),
+        (0xffff, 0x1002) => (1, 8),
+        (0xffff, 0x1007) => (1, 4),
+        (0xffff, 0x1008) => (1, 3),
+        (6, 1) => (6, 1),
+        (41, 27) => (41, 26),
+        _ => return failed(10042),
+    };
+    result(unsafe { host_getsockopt(fd as i32, level, opt, data, len) })
+}
+
+pub(crate) fn resolve_ordinal(ordinal: u16) -> Option<usize> {
+    let name = match ordinal {
+        1 => "accept",
+        2 => "bind",
+        3 => "closesocket",
+        4 => "connect",
+        5 => "getpeername",
+        6 => "getsockname",
+        7 => "getsockopt",
+        8 => "htonl",
+        9 => "htons",
+        10 => "ioctlsocket",
+        11 => "inet_addr",
+        12 => "inet_ntoa",
+        13 => "listen",
+        14 => "ntohl",
+        15 => "ntohs",
+        16 => "recv",
+        19 => "send",
+        21 => "setsockopt",
+        22 => "shutdown",
+        23 => "socket",
+        52 => "gethostbyname",
+        55 => "getservbyname",
+        57 => "gethostname",
+        115 => "WSAStartup",
+        116 => "WSACleanup",
+        111 => "WSAGetLastError",
+        _ => return None,
+    };
+    resolve(name)
+}
+
 unsafe extern "win64" fn setsockopt(
     fd: usize,
     level: i32,
@@ -355,6 +410,7 @@ pub(crate) fn resolve(name: &str) -> Option<usize> {
         recv,
         shutdown,
         ioctlsocket,
+        getsockopt,
         setsockopt,
         htonl,
         htons,

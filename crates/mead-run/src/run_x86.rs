@@ -1900,6 +1900,19 @@ unsafe fn dispatch(
             }
             "GetExitCodeProcess" => call!(2, k::GetExitCodeProcess, 0, 1),
             "CreateProcessW" => {
+                let mut startup = [0u64; 13];
+                let startup_ptr = if a[8] == 0 {
+                    ptr::null()
+                } else {
+                    let guest = a[8] as *const u32;
+                    if unsafe { guest.read_unaligned() } < 68 {
+                        mead_rt::set_guest_last_error(87);
+                        return Some((10, 0));
+                    }
+                    startup[0] = 104;
+                    startup[2] = unsafe { guest.add(2).read_unaligned() } as u64;
+                    startup.as_ptr().cast()
+                };
                 let mut info = [0u64; 3];
                 let result = unsafe {
                     k::CreateProcessW(
@@ -1911,7 +1924,7 @@ unsafe fn dispatch(
                         a[5],
                         a[6] as *const u8,
                         a[7] as *const u16,
-                        ptr::null(),
+                        startup_ptr,
                         info.as_mut_ptr().cast(),
                     )
                 };
@@ -2574,6 +2587,20 @@ unsafe fn dispatch(
     }
     if dll.eq_ignore_ascii_case("user32.dll") {
         return Some(match import.name.as_str() {
+            "GetProcessWindowStation" => call!(0, mead_winapi::user32::GetProcessWindowStation),
+            "GetThreadDesktop" => call!(1, mead_winapi::user32::GetThreadDesktop, 0),
+            "SetThreadDesktop" => call!(1, mead_winapi::user32::SetThreadDesktop, 0),
+            "SetProcessWindowStation" => call!(1, mead_winapi::user32::SetProcessWindowStation, 0),
+            "CloseDesktop" => call!(1, mead_winapi::user32::CloseDesktop, 0),
+            "CloseWindowStation" => call!(1, mead_winapi::user32::CloseWindowStation, 0),
+            "GetUserObjectInformationW" => call!(5, mead_winapi::user32::GetUserObjectInformationW, 0, 1, 2, 3, 4),
+            "CreateWindowStationW" if a[3] == 0 => call!(4, mead_winapi::user32::CreateWindowStationW, 0, 1, 2, 3),
+            "CreateDesktopW" if a[5] == 0 => call!(6, mead_winapi::user32::CreateDesktopW, 0, 1, 2, 3, 4, 5),
+            "CreateWindowStationW" | "CreateDesktopW" => {
+                mead_rt::set_guest_last_error(50);
+                (if import.name == "CreateDesktopW" { 6 } else { 4 }, 0)
+            }
+
             "IsDialogMessageW" => {
                 if a[1] == 0 { return Some((2, 0)); }
                 let message = unsafe { (a[1] as *const [u32; 8]).read_unaligned() };

@@ -1419,6 +1419,11 @@ pub unsafe extern "win64" fn CreateWindowExW(
     instance: usize,
     param: usize,
 ) -> usize {
+    #[cfg(target_os = "linux")]
+    if !linux_desktop::interactive() {
+        rt::set_guest_last_error(5);
+        return 0;
+    }
     let class = unsafe { find_class(class_name) };
     let Some(class) = class else {
         rt::log(format_args!(
@@ -7158,3 +7163,12 @@ pub fn decode_png_pixels(bytes: &[u8]) -> Option<(usize, usize, Vec<u32>)> {
     let image = linux_imagelist::decode_png(bytes)?;
     Some((image.width, image.height, image.pixels))
 }
+
+#[cfg(target_os = "linux")]
+pub(crate) mod linux_desktop;
+#[cfg(target_os = "linux")]
+pub use linux_desktop::{
+    CloseDesktop, CloseWindowStation, CreateDesktopW, CreateWindowStationW,
+    GetProcessWindowStation, GetThreadDesktop, GetUserObjectInformationW,
+    SetProcessWindowStation, SetThreadDesktop,
+};

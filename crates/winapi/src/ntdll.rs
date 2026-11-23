@@ -303,10 +303,17 @@ pub unsafe extern "win64" fn NtOpenProcessToken(
     _desired_access: u32,
     token_handle: *mut usize,
 ) -> NtStatus {
-    if !token_handle.is_null() {
-        token_handle.write(0x2_0088);
-    }
-    STATUS_SUCCESS
+    let previous_error = rt::guest_last_error();
+    let result = unsafe { crate::kernel32::OpenProcessToken(_process, _desired_access, token_handle) };
+    let status = if result != 0 {
+        STATUS_SUCCESS
+    } else if rt::guest_last_error() == 6 {
+        0xc000_0008_u32 as i32 // STATUS_INVALID_HANDLE
+    } else {
+        STATUS_INVALID_PARAMETER
+    };
+    rt::set_guest_last_error(previous_error);
+    status
 }
 
 pub unsafe extern "win64" fn NtOpenThreadToken(
@@ -328,6 +335,19 @@ pub unsafe extern "win64" fn NtQueryInformationToken(
     info_len: u32,
     return_len: *mut u32,
 ) -> NtStatus {
+    #[cfg(target_os = "linux")]
+    if _info_class == 25 {
+        let previous_error = rt::guest_last_error();
+        let result = unsafe { crate::kernel32::GetTokenInformation(_token, _info_class, info, info_len, return_len) };
+        let status = match (result, rt::guest_last_error()) {
+            (1, _) => STATUS_SUCCESS,
+            (_, 122) => 0xc000_0023_u32 as i32, // STATUS_BUFFER_TOO_SMALL
+            (_, 6) => 0xc000_0008_u32 as i32, // STATUS_INVALID_HANDLE
+            _ => STATUS_INVALID_PARAMETER,
+        };
+        rt::set_guest_last_error(previous_error);
+        return status;
+    }
     if !return_len.is_null() {
         return_len.write(4);
     }
@@ -521,4 +541,161 @@ pub extern "win64" fn RtlFindLeastSignificantBit(ul: u64) -> i8 {
     } else {
         ul.trailing_zeros() as i8
     }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn NtDeviceIoControlFile(
+    handle: usize,
+    _event: usize,
+    _apc: usize,
+    _apc_context: usize,
+    io_status: *mut u8,
+    code: u32,
+    input: *const u8,
+    input_length: u32,
+    output: *mut u8,
+    output_length: u32,
+) -> NtStatus {
+    let previous_error = rt::guest_last_error();
+    let mut transferred = 0;
+    let success = unsafe {
+        crate::kernel32::DeviceIoControl(
+            handle, code, input, input_length, output, output_length,
+            &mut transferred, std::ptr::null_mut(),
+        )
+    };
+    let status = match (success, rt::guest_last_error()) {
+        (1, _) => STATUS_SUCCESS,
+        (_, 5) => STATUS_ACCESS_DENIED,
+        (_, 6) => 0xc000_0008_u32 as i32, // STATUS_INVALID_HANDLE
+        (_, 87) => STATUS_INVALID_PARAMETER,
+        _ => 0xc000_0010_u32 as i32, // STATUS_INVALID_DEVICE_REQUEST
+    };
+    unsafe { write_io_status(io_status, status, transferred as usize) };
+    rt::set_guest_last_error(previous_error);
+    status
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn NtQueryInformationFile(
+    file: usize,
+    io_status: *mut u8,
+    information: *mut u8,
+    length: u32,
+    information_class: u32,
+) -> NtStatus {
+    let (class, size) = match information_class {
+        4 => (0, 40), // FileBasicInformation
+        5 => (1, 24), // FileStandardInformation
+        9 => (2, 0),  // FileNameInformation
+        _ => return 0xc000_0003_u32 as i32, // STATUS_INVALID_INFO_CLASS
+    };
+    let previous_error = rt::guest_last_error();
+    let result = unsafe {
+        crate::storage::GetFileInformationByHandleEx(file, class, information, length)
+    };
+    let status = match (result, rt::guest_last_error()) {
+        (1, _) => STATUS_SUCCESS,
+        (_, 6) => 0xc000_0008_u32 as i32, // STATUS_INVALID_HANDLE
+        (_, 122) => 0xc000_0004_u32 as i32, // STATUS_INFO_LENGTH_MISMATCH
+        (_, 234) => 0x8000_0005_u32 as i32, // STATUS_BUFFER_OVERFLOW
+        _ => STATUS_INVALID_PARAMETER,
+    };
+    let transferred = match (result, size) {
+        (1, 0) => 4 + unsafe { information.cast::<u32>().read_unaligned() } as usize,
+        (1, size) => size,
+        _ => 0,
+    };
+    unsafe { write_io_status(io_status, status, transferred) };
+    rt::set_guest_last_error(previous_error);
+    status
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn NtQueryDirectoryFile(
+    file: usize,
+    event: usize,
+    apc: usize,
+    _apc_context: usize,
+    io_status: *mut u8,
+    output: *mut u8,
+    length: u32,
+    class: u32,
+    single: u8,
+    filename: *const u8,
+    restart: u8,
+) -> NtStatus {
+    if output.is_null() || apc != 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let pattern = if filename.is_null() {
+        None
+    } else {
+        let bytes = unsafe { filename.cast::<u16>().read_unaligned() } as usize;
+        let buffer = unsafe { filename.add(8).cast::<*const u16>().read_unaligned() };
+        if bytes % 2 != 0 || (bytes != 0 && buffer.is_null()) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        (bytes != 0).then(|| {
+            String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(buffer, bytes / 2) })
+        })
+    };
+    let output = unsafe { std::slice::from_raw_parts_mut(output, length as usize) };
+    let (status, bytes) =
+        match crate::storage::nt_directory::query(file, class, pattern, restart != 0, single != 0, output) {
+            Ok(bytes) => (STATUS_SUCCESS, bytes),
+            Err(status) => (status, 0),
+        };
+    unsafe { write_io_status(io_status, status, bytes) };
+    if event != 0 {
+        crate::sync::SetEvent(event);
+    }
+    status
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn NtQuerySystemInformation(
+    class: u32,
+    information: *mut u8,
+    length: u32,
+    returned: *mut u32,
+) -> NtStatus {
+    let size = match class {
+        0 => 64, // SystemBasicInformation
+        1 => 12, // SystemProcessorInformation
+        _ => return 0xc000_0003_u32 as i32, // STATUS_INVALID_INFO_CLASS
+    };
+    if !returned.is_null() {
+        unsafe { returned.write_unaligned(size) };
+    }
+    if length < size {
+        return 0xc000_0004_u32 as i32; // STATUS_INFO_LENGTH_MISMATCH
+    }
+    if information.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let mut system = [0u8; 48];
+    unsafe { crate::kernel32::GetSystemInfo(system.as_mut_ptr()) };
+    let value = |offset| u32::from_le_bytes(system[offset..offset + 4].try_into().unwrap());
+    let output = unsafe { std::slice::from_raw_parts_mut(information, size as usize) };
+    output.fill(0);
+    if class == 0 {
+        let page_size = value(4);
+        let pages = std::fs::read_to_string("/proc/meminfo").ok()
+            .map_or(0, |info| crate::kernel32::linux_memory_bytes(&info, "MemTotal"))
+            / u64::from(page_size);
+        let pages = pages.min(u64::from(u32::MAX)) as u32;
+        output[4..8].copy_from_slice(&156250u32.to_le_bytes());
+        output[8..12].copy_from_slice(&page_size.to_le_bytes());
+        output[12..16].copy_from_slice(&pages.to_le_bytes());
+        output[20..24].copy_from_slice(&pages.saturating_sub(1).to_le_bytes());
+        output[24..28].copy_from_slice(&system[40..44]);
+        output[32..56].copy_from_slice(&system[8..32]);
+        output[56] = value(32).min(255) as u8;
+    } else {
+        output[..2].copy_from_slice(&system[..2]);
+        output[2..6].copy_from_slice(&system[44..48]);
+        output[6..8].copy_from_slice(&(value(32) as u16).to_le_bytes());
+    }
+    STATUS_SUCCESS
 }

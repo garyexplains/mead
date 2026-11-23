@@ -11,6 +11,8 @@ use mead_rt as rt;
 
 #[cfg(target_os = "linux")]
 mod named_event;
+#[cfg(target_os = "linux")]
+pub(crate) mod io_completion;
 
 /// `WAIT_OBJECT_0`
 pub const WAIT_OBJECT_0: u32 = 0;
@@ -999,6 +1001,8 @@ pub unsafe extern "win64" fn MsgWaitForMultipleObjectsEx(
 }
 
 mod srw;
+#[cfg(target_os = "linux")]
+pub use srw::SleepConditionVariableCS;
 pub use srw::{
     AcquireSRWLockExclusive, AcquireSRWLockShared, InitializeConditionVariable,
     InitializeSRWLock, ReleaseSRWLockExclusive, ReleaseSRWLockShared,
@@ -1006,44 +1010,105 @@ pub use srw::{
     WakeAllConditionVariable, WakeConditionVariable,
 };
 
+const INIT_ONCE_CHECK_ONLY: u32 = 1;
+const INIT_ONCE_ASYNC: u32 = 2;
+const INIT_ONCE_INIT_FAILED: u32 = 4;
+static INIT_ONCE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static INIT_ONCE_CHANGED: std::sync::Condvar = std::sync::Condvar::new();
+
 pub unsafe extern "win64" fn InitOnceBeginInitialize(
     init_once: *mut usize,
     flags: u32,
     pending: *mut i32,
     context: *mut usize,
 ) -> i32 {
-    if init_once.is_null() {
+    if init_once.is_null() || pending.is_null() || !matches!(flags, 0 | INIT_ONCE_CHECK_ONLY | INIT_ONCE_ASYNC) {
+        rt::set_guest_last_error(87);
         return 0;
     }
-    let val = init_once.read();
-    if (val & 3) == 2 {
-        if !pending.is_null() {
-            pending.write(0);
+    let mut lock = INIT_ONCE_LOCK.lock().unwrap();
+    loop {
+        let value = unsafe { init_once.read() };
+        let in_progress = if flags == INIT_ONCE_ASYNC { 3 } else { 1 };
+        match value & 3 {
+            2 => {
+                unsafe { pending.write(0) };
+                if !context.is_null() {
+                    unsafe { context.write(value & !3) };
+                }
+                return 1;
+            }
+            _ if flags == INIT_ONCE_CHECK_ONLY => {
+                rt::set_guest_last_error(31);
+                return 0;
+            }
+            0 => unsafe { init_once.write(in_progress) },
+            1 if in_progress == 1 => {
+                lock = INIT_ONCE_CHANGED.wait(lock).unwrap();
+                continue;
+            }
+            3 if in_progress == 3 => {}
+            _ => {
+                rt::set_guest_last_error(87);
+                return 0;
+            }
         }
-        if !context.is_null() {
-            context.write(val & !3);
-        }
+        unsafe { pending.write(1) };
         return 1;
     }
-    if flags & 1 != 0 {
-        // INIT_ONCE_CHECK_ONLY
-        return 0;
-    }
-    if !pending.is_null() {
-        pending.write(1);
-    }
-    1
 }
 
 pub unsafe extern "win64" fn InitOnceComplete(
     init_once: *mut usize,
-    _flags: u32,
+    flags: u32,
     context: usize,
 ) -> i32 {
-    if !init_once.is_null() {
-        init_once.write((context & !3) | 2);
+    if init_once.is_null() || context & 3 != 0
+        || !matches!(flags, 0 | INIT_ONCE_ASYNC | INIT_ONCE_INIT_FAILED)
+        || (flags == INIT_ONCE_INIT_FAILED && context != 0)
+    {
+        rt::set_guest_last_error(87);
+        return 0;
     }
+    let _lock = INIT_ONCE_LOCK.lock().unwrap();
+    let expected = if flags == INIT_ONCE_ASYNC { 3 } else { 1 };
+    if unsafe { init_once.read() } != expected {
+        rt::set_guest_last_error(31);
+        return 0;
+    }
+    unsafe { init_once.write(if flags == INIT_ONCE_INIT_FAILED { 0 } else { context | 2 }) };
+    INIT_ONCE_CHANGED.notify_all();
     1
+}
+
+pub unsafe extern "win64" fn InitOnceExecuteOnce(
+    init_once: *mut usize,
+    callback: Option<unsafe extern "win64" fn(*mut usize, usize, *mut usize) -> i32>,
+    parameter: usize,
+    context: *mut usize,
+) -> i32 {
+    let Some(callback) = callback else {
+        rt::set_guest_last_error(87);
+        return 0;
+    };
+    let mut pending = 0;
+    let result = unsafe { InitOnceBeginInitialize(init_once, 0, &mut pending, context) };
+    if result == 0 || pending == 0 {
+        return result;
+    }
+
+    let mut value = 0;
+    if unsafe { callback(init_once, parameter, &mut value) } == 0 {
+        unsafe { InitOnceComplete(init_once, INIT_ONCE_INIT_FAILED, 0) };
+        return 0;
+    }
+    let result = unsafe { InitOnceComplete(init_once, 0, value) };
+    if result != 0 && !context.is_null() {
+        unsafe { context.write(value) };
+    } else if result == 0 {
+        unsafe { InitOnceComplete(init_once, INIT_ONCE_INIT_FAILED, 0) };
+    }
+    result
 }
 
 pub unsafe extern "win64" fn CreateEventExW(
@@ -1065,6 +1130,20 @@ pub unsafe extern "win64" fn CreateMutexExW(
 ) -> usize {
     let initial_owner = (flags & 0x0000_0001) as i32;
     CreateMutexW(security, initial_owner, name)
+}
+
+pub unsafe extern "win64" fn CreateSemaphoreA(
+    security: *const u8,
+    count: i32,
+    maximum: i32,
+    name: *const u8,
+) -> usize {
+    let wide = (!name.is_null()).then(|| {
+        unsafe { crate::kernel32::ms_string(name) }
+            .encode_utf16().chain([0]).collect::<Vec<_>>()
+    });
+    let name = wide.as_ref().map_or(std::ptr::null(), |name| name.as_ptr());
+    unsafe { CreateSemaphoreW(security, count, maximum, name) }
 }
 
 pub unsafe extern "win64" fn CreateSemaphoreW(
@@ -1162,6 +1241,35 @@ pub unsafe extern "win64" fn ReleaseSemaphore(
 #[cfg(all(test, not(windows)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn init_once_shares_completed_context_across_threads() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        unsafe extern "win64" fn initialize(_: *mut usize, counter: usize, context: *mut usize) -> i32 {
+            unsafe {
+                (&*(counter as *const AtomicUsize)).fetch_add(1, Ordering::Relaxed);
+                context.write(16);
+            }
+            1
+        }
+        let once = std::sync::Mutex::new(0usize);
+        let counter = AtomicUsize::new(0);
+        // The separate InitOnce lock serializes access to the guest word.
+        let address = (&mut *once.lock().unwrap() as *mut usize) as usize;
+        let parameter = &counter as *const AtomicUsize as usize;
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(move || {
+                    let mut context = 0;
+                    assert_eq!(unsafe {
+                        InitOnceExecuteOnce(address as *mut usize, Some(initialize), parameter, &mut context)
+                    }, 1);
+                    assert_eq!(context, 16);
+                });
+            }
+        });
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

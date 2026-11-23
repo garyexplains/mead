@@ -18,6 +18,8 @@ pub(crate) mod named_mapping;
 pub mod named_pipe;
 #[cfg(target_os = "linux")]
 pub mod anonymous_pipe;
+#[cfg(target_os = "linux")]
+pub(crate) mod nt_directory;
 
 #[cfg(target_os = "linux")]
 pub(crate) fn config_dir() -> std::io::Result<std::path::PathBuf> {
@@ -248,6 +250,7 @@ pub unsafe extern "win64" fn CreateFileW(
 
     const GENERIC_READ: u32 = 0x8000_0000;
     const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_APPEND_DATA: u32 = 4;
     const CREATE_NEW: u32 = 1;
     const CREATE_ALWAYS: u32 = 2;
     const OPEN_EXISTING: u32 = 3;
@@ -255,10 +258,36 @@ pub unsafe extern "win64" fn CreateFileW(
     const TRUNCATE_EXISTING: u32 = 5;
 
     let wants_read = desired_access & GENERIC_READ != 0;
-    let wants_write = desired_access & GENERIC_WRITE != 0;
+    let append_only = desired_access & FILE_APPEND_DATA != 0 && desired_access & GENERIC_WRITE == 0;
+    let wants_write = desired_access & GENERIC_WRITE != 0 || append_only;
     rt::log(format_args!(
         "CreateFileW({path:?}) access=0x{desired_access:X} disposition={creation_disposition} flags=0x{_flags_and_attributes:X}"
     ));
+    if creation_disposition == OPEN_EXISTING {
+        if path.eq_ignore_ascii_case("CONIN$") {
+            return mead_console::HSTD_INPUT;
+        }
+        if path.eq_ignore_ascii_case("CONOUT$") {
+            return mead_console::HSTD_OUTPUT;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if path.eq_ignore_ascii_case("NUL") || path.eq_ignore_ascii_case(r"\\.\NUL") {
+        return match std::fs::OpenOptions::new()
+            .read(wants_read || !wants_write)
+            .write(wants_write)
+            .open("/dev/null")
+        {
+            Ok(file) => {
+                rt::set_guest_last_error(0);
+                push_file(HostFile::Disk { file, path: "NUL".into(), delete_on_close: false })
+            }
+            Err(error) => {
+                rt::set_guest_last_error(file_error(&error));
+                usize::MAX
+            }
+        };
+    }
     let mut options = std::fs::OpenOptions::new();
     options.read(wants_read || !wants_write);
     options.write(wants_write);
@@ -281,6 +310,10 @@ pub unsafe extern "win64" fn CreateFileW(
         _ => {
             options.read(true);
         }
+    }
+
+    if append_only {
+        options.append(true);
     }
 
     const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
@@ -420,6 +453,8 @@ pub unsafe extern "win64" fn ReadFile(
     });
     match result {
         Some(Ok(count)) => {
+            #[cfg(target_os = "linux")]
+            crate::sync::io_completion::complete_file(handle, count, overlapped);
             if !read.is_null() {
                 *read = count as u32;
             }
@@ -518,6 +553,8 @@ pub unsafe extern "win64" fn WriteFile(
     });
     match result {
         Some(Ok(count)) => {
+            #[cfg(target_os = "linux")]
+            crate::sync::io_completion::complete_file(handle, count, overlapped);
             if !written.is_null() {
                 *written = count as u32;
             }
@@ -552,12 +589,32 @@ fn pipe_io_result(result: Result<usize, u32>, transferred: *mut u32) -> i32 {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn can_complete_io(handle: usize) -> bool {
+    with_file(handle, |file| matches!(file, HostFile::Disk { .. })).unwrap_or(false)
+}
+
 /// `CloseHandle` — close a guest file handle.
 pub extern "win64" fn CloseHandle(handle: usize) -> i32 {
+    #[cfg(target_os = "linux")]
+    if let Some(result) = crate::sync::io_completion::close(handle) {
+        return result;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(result) = crate::kernel32::close_process_token(handle) {
+        return result;
+    }
     #[cfg(target_os = "linux")]
     if let Some(result) = anonymous_pipe::close(handle) { return result; }
     #[cfg(target_os = "linux")]
     if named_mapping::close(handle) || named_pipe::close(handle) { return 1; }
+    if (0x6500_0000..0x6600_0000).contains(&handle) {
+        let closed = FILE_MAPPINGS.lock().unwrap().remove(&handle).is_some();
+        if !closed {
+            rt::set_guest_last_error(6);
+        }
+        return i32::from(closed);
+    }
     if let Some(result) = crate::sync::close_sync_handle(handle) {
         #[cfg(not(windows))]
         if result != 0 {
@@ -573,6 +630,8 @@ pub extern "win64" fn CloseHandle(handle: usize) -> i32 {
     let index = handle - FILE_HANDLE_BASE;
     #[cfg(target_os = "linux")]
     inherited_files::forget(handle);
+    #[cfg(target_os = "linux")]
+    nt_directory::close(handle);
     let entry = FILES.lock().unwrap().get_mut(index).and_then(Option::take);
     let Some(_entry) = entry else {
         rt::set_guest_last_error(6); // ERROR_INVALID_HANDLE
@@ -594,6 +653,10 @@ pub extern "win64" fn CloseHandle(handle: usize) -> i32 {
 
 /// `GetFileType` — disk for files, character for the console.
 pub extern "win64" fn GetFileType(handle: usize) -> u32 {
+    #[cfg(target_os = "linux")]
+    if with_file(handle, |file| matches!(file, HostFile::Disk { path, .. } if path == "NUL")).unwrap_or(false) {
+        return 2; // FILE_TYPE_CHAR
+    }
     if is_console_handle(handle) {
         2 // FILE_TYPE_CHAR
     } else {
@@ -1320,8 +1383,13 @@ static FILE_MAPPINGS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<usize, (usize, usize)>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
+#[cfg(target_os = "linux")]
+static FILE_VIEWS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<usize, (usize, usize)>>,
+> = std::sync::LazyLock::new(Default::default);
+
 static NEXT_MAP_HANDLE: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0x5000);
+    std::sync::atomic::AtomicUsize::new(0x6500_0000);
 
 pub unsafe extern "win64" fn CreateFileMappingW(
     file_handle: usize,
@@ -1373,13 +1441,29 @@ pub extern "win64" fn MapViewOfFile(
         (u64::from(_offset_high) << 32) | u64::from(offset_low), _bytes_to_map) {
         return result;
     }
-    FILE_MAPPINGS
-        .lock()
-        .unwrap()
-        .get(&mapping_handle)
-        .copied()
-        .map(|(base, _)| base + offset_low as usize)
-        .unwrap_or(0)
+    let mappings = FILE_MAPPINGS.lock().unwrap();
+    let Some(&(base, size)) = mappings.get(&mapping_handle) else {
+        rt::set_guest_last_error(6);
+        return 0;
+    };
+    let offset = (u64::from(_offset_high) << 32) | u64::from(offset_low);
+    if offset >= size as u64 || _bytes_to_map > size - offset as usize {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    let available = size - offset as usize;
+    let mapped_size = if _bytes_to_map != 0 { _bytes_to_map } else { available };
+    let address = base + offset as usize;
+    #[cfg(target_os = "linux")]
+    {
+        let mut views = FILE_VIEWS.lock().unwrap();
+        let view = views.entry(address).or_insert((mapped_size, 0));
+        view.0 = view.0.max(mapped_size);
+        view.1 += 1;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = mapped_size;
+    address
 }
 
 #[cfg(target_os = "linux")]
@@ -1388,9 +1472,7 @@ pub unsafe extern "win64" fn ImageNtHeader(base: *const u8) -> *const u8 {
     let length = if base_addr == rt::guest_image_base() as usize && !base.is_null() {
         rt::guest_image_size() as usize
     } else {
-        FILE_MAPPINGS.lock().unwrap().values()
-            .find_map(|&(start, length)| (start == base_addr).then_some(length))
-            .unwrap_or(0)
+        FILE_VIEWS.lock().unwrap().get(&base_addr).map_or(0, |&(size, _)| size)
     };
     if length < 64 || unsafe { base.cast::<u16>().read_unaligned() } != 0x5a4d {
         return std::ptr::null();
@@ -1409,6 +1491,16 @@ pub unsafe extern "win64" fn ImageNtHeader(base: *const u8) -> *const u8 {
 pub extern "win64" fn UnmapViewOfFile(_base_address: usize) -> i32 {
     #[cfg(target_os = "linux")]
     if let Some(result) = named_mapping::unmap(_base_address) { return result; }
+    #[cfg(target_os = "linux")]
+    {
+        let mut views = FILE_VIEWS.lock().unwrap();
+        if let Some((_, count)) = views.get_mut(&_base_address) {
+            *count -= 1;
+            if *count == 0 {
+                views.remove(&_base_address);
+            }
+        }
+    }
     1
 }
 

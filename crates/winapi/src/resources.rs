@@ -223,9 +223,22 @@ pub unsafe fn load_string(id: u32, buffer: *mut u16, capacity: i32) -> i32 {
         rt::log(format_args!("LoadStringW(id={id}) -> missing"));
         return 0;
     };
-    if buffer.is_null() || capacity <= 0 {
+    if buffer.is_null() || capacity < 0 {
         rt::set_guest_last_error(87); // ERROR_INVALID_PARAMETER
         return 0;
+    }
+
+    if capacity == 0 {
+        // Windows returns a read-only pointer to UTF-16 data for this form.
+        // Arena storage survives a later resource-table replacement.
+        let bytes = text.len() * std::mem::size_of::<u16>();
+        let data = rt::arena().alloc_tracked(bytes.max(2), 2).cast::<u16>();
+        unsafe {
+            data.copy_from_nonoverlapping(text.as_ptr(), text.len());
+            buffer.cast::<*const u16>().write_unaligned(data);
+        }
+        rt::set_guest_last_error(0);
+        return text.len() as i32;
     }
 
     let copied = text.len().min((capacity as usize).saturating_sub(1));
@@ -268,7 +281,20 @@ fn decode_string_block(block_id: u32, bytes: &[u8]) -> Option<HashMap<u32, Vec<u
 
 #[cfg(test)]
 mod tests {
-    use super::decode_string_block;
+    use super::{decode_string_block, load_string, string_table};
+
+    #[test]
+    fn zero_capacity_returns_pointer_to_full_resource() {
+        let id = 0xffff;
+        let value: Vec<_> = "version-directory".encode_utf16().collect();
+        string_table().lock().unwrap().insert(id, value.clone());
+        let mut address = std::ptr::null::<u16>();
+        let count = unsafe { load_string(id, (&mut address as *mut *const u16).cast(), 0) };
+        string_table().lock().unwrap().remove(&id);
+        assert_eq!(count as usize, value.len());
+        assert!(!address.is_null());
+        assert_eq!(unsafe { std::slice::from_raw_parts(address, count as usize) }, value);
+    }
 
     #[test]
     fn decodes_the_string_id_block_layout() {

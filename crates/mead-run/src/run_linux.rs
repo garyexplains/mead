@@ -102,6 +102,7 @@ pub fn run(image_path: &Path, guest_args: &[String]) -> i32 {
     rt::set_guest_image_base(actual_base);
     rt::set_guest_image_size(image.optional.size_of_image as u64);
     mead_host::linux::install_crash_reporter();
+    mead_host::linux::install_breakpoint_reporter();
     mead_host::linux::set_crash_guest_image(actual_base, image.optional.size_of_image as u64);
     // Optional watchpoints for on-host debugging: MEAD_WATCH_RVAS="0x1,0x2,..."
     if let Ok(list) = std::env::var("MEAD_WATCH_RVAS") {

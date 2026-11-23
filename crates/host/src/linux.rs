@@ -400,6 +400,16 @@ pub fn install_crash_reporter() {
     }
 }
 
+/// Report unhandled Win64 guest breakpoints through the normal crash reporter.
+pub fn install_breakpoint_reporter() {
+    unsafe {
+        let mut action: SigAction = std::mem::zeroed();
+        action.sa_sigaction = mead_crash_entry as *const () as usize;
+        action.sa_flags = LIBC_SA_SIGINFO | LIBC_SA_NODEFER;
+        sigaction(LIBC_SIGTRAP, &action, std::ptr::null_mut());
+    }
+}
+
 /// Signal handler: print the faulting RIP and the guest RVA, then die.
 #[unsafe(no_mangle)]
 extern "C" fn mead_crash_handler(signal: i32, _info: *mut u8, context: *mut u8) {

@@ -1,12 +1,10 @@
 //! `ProcessPrng` — host entropy for the guest's random needs.
 //!
 //! Rust standard library resolves `ProcessPrng` inside the OS-provided
-//! `bcryptprimitives.dll` and calls it for `HashMap` seeds and OS random. With
-//! no real backend yet, mead mixes host wall time and address-space layout
-//! into a fast xorshift stream. This is honest entropy for seeding, not a
-//! cryptographic generator; a proper backend can call each host OS's
-//! `getrandom`/`BCryptGenRandom` later.
+//! `bcryptprimitives.dll` and calls it for `HashMap` seeds and OS random.
+//! Linux uses the kernel random source. Other hosts retain the existing seed fallback.
 
+#[cfg(not(target_os = "linux"))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(target_os = "linux")]
@@ -42,6 +40,12 @@ pub unsafe extern "win64" fn SystemFunction036(buffer: *mut u8, length: u32) -> 
 /// `ProcessPrng(buffer, bytes)` — fill with host-produced randomness.
 ///
 /// Return convention: nonzero on success (the guest checks `!= 0`).
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn ProcessPrng(buffer: *mut u8, bytes: usize) -> i32 {
+    i32::from(bytes == 0 || unsafe { system_random(buffer, bytes) })
+}
+
+#[cfg(not(target_os = "linux"))]
 pub unsafe extern "win64" fn ProcessPrng(buffer: *mut u8, bytes: usize) -> i32 {
     if buffer.is_null() {
         return 0;
@@ -55,6 +59,7 @@ pub unsafe extern "win64" fn ProcessPrng(buffer: *mut u8, bytes: usize) -> i32 {
 }
 
 /// Seed from wall clock, a counter and address-space layout.
+#[cfg(not(target_os = "linux"))]
 fn seed() -> u64 {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -67,6 +72,7 @@ fn seed() -> u64 {
 }
 
 /// One xorshift64* step.
+#[cfg(not(target_os = "linux"))]
 fn next(state: &mut u64) -> u64 {
     *state ^= *state << 13;
     *state ^= *state >> 7;

@@ -750,3 +750,31 @@ pub unsafe extern "win64" fn GetSidSubAuthority(sid: *mut u8, index: u32) -> *mu
     }
     unsafe { sid.add(8 + index as usize * 4).cast() }
 }
+
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn GetSecurityInfo(
+    _handle: usize,
+    _kind: u32,
+    _information: u32,
+    owner: *mut usize,
+    group: *mut usize,
+    dacl: *mut usize,
+    sacl: *mut usize,
+    descriptor: *mut usize,
+) -> u32 {
+    for output in [owner, group, dacl, sacl, descriptor] {
+        if !output.is_null() {
+            unsafe { output.write_unaligned(0) };
+        }
+    }
+    if let Some(status) = unsafe {
+        crate::user32::linux_desktop::get_security(_handle, _kind, _information, dacl, descriptor)
+    } {
+        return status;
+    }
+    rt::log(format_args!(
+        "GetSecurityInfo(handle={_handle:#X}, type={_kind}, information={_information:#X}) -> ERROR_NOT_SUPPORTED"
+    ));
+    50 // ERROR_NOT_SUPPORTED
+}
