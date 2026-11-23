@@ -3,6 +3,8 @@
 use mead_rt as rt;
 pub(crate) mod automation;
 #[cfg(target_os = "linux")]
+pub(crate) mod automation_array;
+#[cfg(target_os = "linux")]
 pub(crate) mod file_dialog;
 
 static COM_STATE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

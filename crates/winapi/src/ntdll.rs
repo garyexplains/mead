@@ -336,7 +336,7 @@ pub unsafe extern "win64" fn NtQueryInformationToken(
     return_len: *mut u32,
 ) -> NtStatus {
     #[cfg(target_os = "linux")]
-    if _info_class == 25 {
+    if matches!(_info_class, 1 | 25) {
         let previous_error = rt::guest_last_error();
         let result = unsafe { crate::kernel32::GetTokenInformation(_token, _info_class, info, info_len, return_len) };
         let status = match (result, rt::guest_last_error()) {

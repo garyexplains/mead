@@ -243,6 +243,52 @@ pub extern "win64" fn GetCurrentProcess() -> usize {
     usize::MAX
 }
 
+#[cfg(target_os = "linux")]
+fn current_wow64_target(process: usize) -> bool {
+    if process == GetCurrentProcess() {
+        return true;
+    }
+    if GetProcessId(process) != 0 {
+        rt::set_guest_last_error(50);
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn IsWow64Process(process: usize, wow64: *mut i32) -> i32 {
+    if wow64.is_null() {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    if !current_wow64_target(process) {
+        return 0;
+    }
+    unsafe { wow64.write_unaligned(0) }; // Native Win64 guest.
+    1
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn IsWow64Process2(
+    process: usize,
+    process_machine: *mut u16,
+    native_machine: *mut u16,
+) -> i32 {
+    if process_machine.is_null() {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    if !current_wow64_target(process) {
+        return 0;
+    }
+    unsafe {
+        process_machine.write_unaligned(0); // IMAGE_FILE_MACHINE_UNKNOWN for a native guest.
+        if !native_machine.is_null() {
+            native_machine.write_unaligned(0x8664); // IMAGE_FILE_MACHINE_AMD64
+        }
+    }
+    1
+}
+
 pub extern "win64" fn GetCurrentProcessId() -> u32 {
     unsafe { host::GetCurrentProcessId() }
 }
@@ -1420,6 +1466,12 @@ pub unsafe extern "win64" fn GetProcAddress(module: usize, procedure: *const u8)
             ));
             return addr;
         }
+        #[cfg(target_os = "linux")]
+        if let Some(address) = module_dll_name(module)
+            .and_then(|dll| crate::resolve_ordinal(&normalize_dll_stem(&dll), ordinal as u16))
+        {
+            return address;
+        }
         rt::log(format_args!("GetProcAddress(ordinal {ordinal}) -> 0"));
         return 0;
     }
@@ -2180,6 +2232,18 @@ pub unsafe extern "win64" fn GetModuleHandleExW(
     0
 }
 
+pub unsafe extern "win64" fn GetModuleHandleExA(
+    flags: u32,
+    name: *const u8,
+    module: *mut usize,
+) -> i32 {
+    if flags & 0x4 != 0 || name.is_null() {
+        return unsafe { GetModuleHandleExW(flags, name.cast(), module) };
+    }
+    let name: Vec<u16> = unsafe { ms_string(name) }.encode_utf16().chain([0]).collect();
+    unsafe { GetModuleHandleExW(flags, name.as_ptr(), module) }
+}
+
 mod local_storage;
 
 static FLS_VALUES: local_storage::Slots<true> = local_storage::Slots::new();
@@ -2765,6 +2829,55 @@ pub extern "win64" fn GetUserDefaultUILanguage() -> u16 {
 }
 
 #[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn GetThreadPreferredUILanguages(
+    flags: u32,
+    count: *mut u32,
+    output: *mut u16,
+    size: *mut u32,
+) -> i32 {
+    const LANGUAGE_ID: u32 = 4;
+    const LANGUAGE_NAME: u32 = 8;
+    const MERGE_FALLBACKS: u32 = 0x30;
+    const THREAD_LANGUAGES: u32 = 0x40;
+    if size.is_null()
+        || flags & !(LANGUAGE_ID | LANGUAGE_NAME | MERGE_FALLBACKS | THREAD_LANGUAGES) != 0
+        || flags & (LANGUAGE_ID | LANGUAGE_NAME) == (LANGUAGE_ID | LANGUAGE_NAME)
+        || flags & THREAD_LANGUAGES != 0 && flags & MERGE_FALLBACKS != 0
+    {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    let locale = if flags & THREAD_LANGUAGES != 0 {
+        "" // No thread-specific override is configured.
+    } else if flags & LANGUAGE_ID != 0 {
+        "0409"
+    } else {
+        "en-US"
+    };
+    let units: Vec<u16> = locale.encode_utf16().chain([0, 0]).collect();
+    let capacity = unsafe { size.read_unaligned() };
+    unsafe { size.write_unaligned(units.len() as u32) };
+    if !count.is_null() {
+        unsafe { count.write_unaligned(0) };
+    }
+    if output.is_null() && capacity != 0 {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    if !output.is_null() {
+        if (capacity as usize) < units.len() {
+            rt::set_guest_last_error(122);
+            return 0;
+        }
+        unsafe { std::ptr::copy_nonoverlapping(units.as_ptr(), output, units.len()) };
+    }
+    if !count.is_null() {
+        unsafe { count.write_unaligned(u32::from(!locale.is_empty())) };
+    }
+    1
+}
+
+#[cfg(target_os = "linux")]
 pub extern "win64" fn IsValidLocale(locale: u32, flags: u32) -> i32 {
     i32::from(matches!(locale, 0x007f | 0x0400 | 0x0409 | 0x0800) && flags & !3 == 0)
 }
@@ -2878,13 +2991,26 @@ pub unsafe extern "win64" fn GetProcessMitigationPolicy(
 
 #[cfg(target_os = "linux")]
 static PROCESS_TOKEN_HANDLES: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<usize, u32>>,
+    std::sync::Mutex<std::collections::HashMap<usize, ProcessTokenHandle>>,
 > = std::sync::LazyLock::new(Default::default);
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+pub(crate) struct ProcessTokenHandle {
+    pub access: u32,
+    pub current_process: bool,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) const GUEST_USER_SID: [u8; 28] = [
+    1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0xe8, 3, 0, 0,
+];
 
 pub(crate) const MEDIUM_INTEGRITY_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 16, 0, 0x20, 0, 0];
 
 #[cfg(target_os = "linux")]
-pub(crate) fn process_token_access(handle: usize) -> Option<u32> {
+pub(crate) fn process_token(handle: usize) -> Option<ProcessTokenHandle> {
     PROCESS_TOKEN_HANDLES.lock().unwrap().get(&handle).copied()
 }
 
@@ -2912,7 +3038,8 @@ pub unsafe extern "win64" fn OpenProcessToken(
     #[cfg(target_os = "linux")]
     let handle = {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        if GetProcessId(_process) == 0 {
+        let pid = GetProcessId(_process);
+        if pid == 0 {
             return 0;
         }
         static NEXT: AtomicUsize = AtomicUsize::new(0x6400_0000);
@@ -2924,7 +3051,13 @@ pub unsafe extern "win64" fn OpenProcessToken(
         if access & (GENERIC_ACCESS | MAXIMUM_ALLOWED) != 0 {
             access |= 0x0002_0000; // READ_CONTROL
         }
-        PROCESS_TOKEN_HANDLES.lock().unwrap().insert(handle, access);
+        if access & (0x1000_0000 | MAXIMUM_ALLOWED) != 0 {
+            access |= 0x0008_0000; // WRITE_OWNER
+        }
+        PROCESS_TOKEN_HANDLES.lock().unwrap().insert(
+            handle,
+            ProcessTokenHandle { access, current_process: pid == GetCurrentProcessId() },
+        );
         handle
     };
     #[cfg(not(target_os = "linux"))]
@@ -2941,29 +3074,35 @@ pub unsafe extern "win64" fn GetTokenInformation(
     return_len: *mut u32,
 ) -> i32 {
     #[cfg(target_os = "linux")]
-    if _token != (-4isize) as usize && process_token_access(_token).is_none() {
+    if _token != (-4isize) as usize && process_token(_token).is_none() {
         rt::set_guest_last_error(6);
         return 0;
     }
-    const TOKEN_INTEGRITY_LEVEL: u32 = 25;
-    if class == TOKEN_INTEGRITY_LEVEL {
-        const SIZE: u32 = 28; // TOKEN_MANDATORY_LABEL followed by one SID.
+    let label: Option<(&[u8], u32)> = match class {
+        #[cfg(target_os = "linux")]
+        1 => Some((&GUEST_USER_SID, 0)), // TokenUser
+        25 => Some((&MEDIUM_INTEGRITY_SID, 0x20)), // TokenIntegrityLevel
+        _ => None,
+    };
+    if let Some((label, attributes)) = label {
+        let size = 16 + label.len(); // Win64 SID_AND_ATTRIBUTES, then SID.
         if !return_len.is_null() {
-            unsafe { return_len.write_unaligned(SIZE) };
+            unsafe { return_len.write_unaligned(size as u32) };
         }
-        if info.is_null() || len < SIZE {
+        if info.is_null() || (len as usize) < size {
             rt::set_guest_last_error(122);
             return 0;
         }
         let sid = unsafe { info.add(16) };
         unsafe {
-            info.write_bytes(0, SIZE as usize);
+            info.write_bytes(0, size);
             info.cast::<usize>().write_unaligned(sid as usize);
-            info.add(8).cast::<u32>().write_unaligned(0x20); // SE_GROUP_INTEGRITY
-            std::ptr::copy_nonoverlapping(MEDIUM_INTEGRITY_SID.as_ptr(), sid, MEDIUM_INTEGRITY_SID.len());
+            info.add(8).cast::<u32>().write_unaligned(attributes);
+            std::ptr::copy_nonoverlapping(label.as_ptr(), sid, label.len());
         }
         return 1;
     }
+    rt::log(format_args!("GetTokenInformation: unimplemented class {class}"));
     if !return_len.is_null() {
         return_len.write(4);
     }

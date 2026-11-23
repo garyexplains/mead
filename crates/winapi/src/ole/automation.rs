@@ -1,6 +1,6 @@
 //! OLE Automation strings and scalar variants.
 
-use std::alloc::{alloc_zeroed, dealloc, Layout};
+use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ptr;
 
 fn bstr_layout(bytes: u32) -> Layout {
@@ -113,4 +113,49 @@ pub unsafe extern "win64" fn VariantCopy(dest: *mut Variant, src: *const Variant
     }
     unsafe { ptr::copy_nonoverlapping(src, dest, 1) };
     0
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn LoadRegTypeLib(
+    guid: *const u8,
+    _major: u16,
+    _minor: u16,
+    _locale: u32,
+    library: *mut usize,
+) -> i32 {
+    if guid.is_null() || library.is_null() {
+        return 0x8007_0057_u32 as i32; // E_INVALIDARG
+    }
+    unsafe { library.write_unaligned(0) };
+    // Mead's automation layer does not currently register any system type libraries.
+    0x8002_801d_u32 as i32 // TYPE_E_LIBNOTREGISTERED
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn VariantInit(variant: *mut Variant) {
+    if !variant.is_null() {
+        unsafe { variant.write_bytes(0, 1) };
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn VarBstrCmp(
+    left: *const u16,
+    right: *const u16,
+    _locale: u32,
+    flags: u32,
+) -> i32 {
+    if flags & !1 != 0 {
+        return 0x8007_0057_u32 as i32; // E_INVALIDARG
+    }
+    let ordering = unsafe {
+        crate::kernel32::CompareStringOrdinal(
+            left,
+            SysStringLen(left) as i32,
+            right,
+            SysStringLen(right) as i32,
+            (flags & 1) as i32,
+        )
+    };
+    ordering - 1
 }

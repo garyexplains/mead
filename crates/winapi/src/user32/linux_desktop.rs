@@ -20,6 +20,7 @@ struct Object {
     station: Option<usize>,
     interactive: bool,
     access: u32,
+    dacl: Option<Vec<u8>>,
 }
 
 struct Objects {
@@ -44,6 +45,7 @@ static OBJECTS: LazyLock<Mutex<Objects>> = LazyLock::new(|| {
                     station: None,
                     interactive,
                     access: u32::MAX,
+                    dacl: None,
                 },
             ),
             (
@@ -53,6 +55,7 @@ static OBJECTS: LazyLock<Mutex<Objects>> = LazyLock::new(|| {
                     station: Some(DEFAULT_STATION),
                     interactive,
                     access: u32::MAX,
+                    dacl: None,
                 },
             ),
         ]
@@ -184,28 +187,32 @@ fn descriptor(station: bool) -> [u8; 64] {
         DESKTOP_ACCESS
     };
     bytes[32..36].copy_from_slice(&access.to_le_bytes());
-    bytes[36..44].copy_from_slice(&[1, 5, 0, 0, 0, 0, 0, 5]);
-    bytes[44..48].copy_from_slice(&21u32.to_le_bytes());
-    bytes[60..64].copy_from_slice(&1000u32.to_le_bytes());
+    bytes[36..].copy_from_slice(&crate::kernel32::GUEST_USER_SID);
     bytes
 }
 
-unsafe fn accepts_security(attributes: *const u8, station: bool) -> bool {
+unsafe fn security_dacl(attributes: *const u8, station: bool) -> Result<Option<Vec<u8>>, u32> {
     if attributes.is_null() {
-        return true;
+        return Ok(None);
     }
     if unsafe { attributes.cast::<u32>().read_unaligned() } < 24 {
-        return false;
+        return Err(87);
     }
     let supplied = unsafe { attributes.add(8).cast::<*const u8>().read_unaligned() };
-    // Currently accept a default descriptor or a copy returned by GetSecurityInfo.
-    // The allocation-size check avoids reading beyond caller-owned descriptors.
-    supplied.is_null()
-        || (rt::arena().tracked_size(supplied as usize) == Some(64)
-            && unsafe { supplied.cast::<[u8; 64]>().read_unaligned() } == descriptor(station))
+    if supplied.is_null() {
+        return Ok(None);
+    }
+    unsafe {
+        crate::advapi32::security_descriptor::copy_desktop_dacl(
+            supplied,
+            &descriptor(station)[20..],
+        )
+    }
+    .map(Some)
+    .ok_or(50)
 }
 
-fn create(name: Option<String>, station: bool, desired: u32) -> usize {
+fn create(name: Option<String>, station: bool, desired: u32, dacl: Option<Vec<u8>>) -> usize {
     let limit = if station {
         STATION_ACCESS
     } else {
@@ -247,6 +254,7 @@ fn create(name: Option<String>, station: bool, desired: u32) -> usize {
             station: parent,
             interactive: false,
             access,
+            dacl,
         },
     );
     rt::set_guest_last_error(0);
@@ -259,10 +267,14 @@ pub unsafe extern "win64" fn CreateWindowStationW(
     access: u32,
     attributes: *const u8,
 ) -> usize {
-    if flags != 0 || !unsafe { accepts_security(attributes, true) } {
+    if flags != 0 {
         return fail(50);
     }
-    create(unsafe { rt::wide_to_string(name) }, true, access)
+    let dacl = match unsafe { security_dacl(attributes, true) } {
+        Ok(dacl) => dacl,
+        Err(error) => return fail(error),
+    };
+    create(unsafe { rt::wide_to_string(name) }, true, access, dacl)
 }
 
 pub unsafe extern "win64" fn CreateDesktopW(
@@ -273,11 +285,7 @@ pub unsafe extern "win64" fn CreateDesktopW(
     access: u32,
     attributes: *const u8,
 ) -> usize {
-    if !device.is_null()
-        || devmode != 0
-        || flags != 0
-        || !unsafe { accepts_security(attributes, false) }
-    {
+    if !device.is_null() || devmode != 0 || flags != 0 {
         return fail(50);
     }
     let Some(name) = (unsafe { rt::wide_to_string(name) }) else {
@@ -287,7 +295,11 @@ pub unsafe extern "win64" fn CreateDesktopW(
         return fail(5);
     }
 
-    create(Some(name), false, access)
+    let dacl = match unsafe { security_dacl(attributes, false) } {
+        Ok(dacl) => dacl,
+        Err(error) => return fail(error),
+    };
+    create(Some(name), false, access, dacl)
 }
 
 fn close(handle: usize, station: bool) -> i32 {
@@ -388,13 +400,16 @@ pub(crate) unsafe fn get_security(
     if object.access & READ_CONTROL == 0 {
         return Some(5);
     }
-    let data = descriptor(object.station.is_none());
+    let default = descriptor(object.station.is_none());
+    let dacl_bytes = object.dacl.as_deref().unwrap_or(&default[20..]);
+    let mut data = Vec::from(&default[..20]);
+    data.extend_from_slice(dacl_bytes);
     let address = crate::kernel32::LocalAlloc(0, data.len());
     if address == 0 {
         return Some(8);
     }
     unsafe {
-        (address as *mut [u8; 64]).write_unaligned(data);
+        ptr::copy_nonoverlapping(data.as_ptr(), address as *mut u8, data.len());
         output.write_unaligned(address);
         if !dacl.is_null() {
             dacl.write_unaligned(address + 20);
@@ -562,6 +577,51 @@ pub(crate) fn launch_isolated(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_desktop_preserves_a_restricted_code_deny_entry() {
+        let mut acl = descriptor(false)[20..].to_vec();
+        let deny = [
+            1, 0, 20, 0, 0x3e, 1, 0x0d, 0, 1, 1, 0, 0, 0, 0, 0, 5, 12, 0, 0, 0,
+        ];
+        acl.splice(8..8, deny);
+        let acl_size = acl.len() as u16;
+        acl[2..4].copy_from_slice(&acl_size.to_le_bytes());
+        acl[4..6].copy_from_slice(&2u16.to_le_bytes());
+        let absolute_descriptor = [0x0004_0001usize, 0, 0, 0, acl.as_ptr() as usize];
+        let attrs = [24usize, absolute_descriptor.as_ptr() as usize, 0];
+        let name: Vec<_> = "MeadRestrictedAclTest".encode_utf16().chain([0]).collect();
+        let desktop = unsafe {
+            CreateDesktopW(
+                name.as_ptr(),
+                ptr::null(),
+                0,
+                0,
+                0x1000_0000,
+                attrs.as_ptr().cast(),
+            )
+        };
+        assert_ne!(desktop, 0);
+        let (mut result, mut security) = (0, 0);
+        assert_eq!(
+            unsafe {
+                get_security(
+                    desktop,
+                    WINDOW_OBJECT,
+                    DACL_INFORMATION,
+                    &mut result,
+                    &mut security,
+                )
+            },
+            Some(0)
+        );
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(result as *const u8, acl.len()) },
+            acl
+        );
+        crate::kernel32::LocalFree(security);
+        assert_eq!(CloseDesktop(desktop), 1);
+    }
 
     #[test]
     fn alternate_desktop_resolves_to_isolated_launch_and_queries_its_acl() {

@@ -682,6 +682,7 @@ pub unsafe extern "win64" fn GetFileSecurityW(
     0
 }
 
+#[cfg(not(target_os = "linux"))]
 pub unsafe extern "win64" fn GetSecurityDescriptorOwner(
     _security_descriptor: *const u8,
     owner: *mut usize,
@@ -753,6 +754,56 @@ pub unsafe extern "win64" fn GetSidSubAuthority(sid: *mut u8, index: u32) -> *mu
 
 
 #[cfg(target_os = "linux")]
+static TOKEN_OBJECT_POLICY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn SetSecurityInfo(
+    handle: usize,
+    kind: u32,
+    information: u32,
+    _owner: *const u8,
+    _group: *const u8,
+    _dacl: *const u8,
+    sacl: *const u8,
+) -> u32 {
+    if kind != 6 || information != 0x10 {
+        return 50;
+    }
+    let Some(token) = crate::kernel32::process_token(handle) else {
+        return 6;
+    };
+    if token.access & 0x0008_0000 == 0 { // WRITE_OWNER
+        return 5;
+    }
+    if !token.current_process {
+        return 50;
+    }
+    let mut size_info = [0u32; 3];
+    let mut ace = 0;
+    if unsafe { security_descriptor::GetAclInformation(sacl, size_info.as_mut_ptr().cast(), 12, 2) } == 0
+        || size_info[0] != 1
+        || unsafe { security_descriptor::GetAce(sacl, 0, &mut ace) } == 0
+    {
+        return 1336;
+    }
+    let ace = ace as *const u8;
+    if unsafe { ace.cast::<[u8; 4]>().read_unaligned() } != [0x11, 0, 20, 0] {
+        return 1336;
+    }
+    let mask = unsafe { ace.add(4).cast::<u32>().read_unaligned() };
+    let sid = unsafe { ace.add(8).cast::<[u8; 12]>().read_unaligned() };
+    if mask & !7 != 0 {
+        return 1336;
+    }
+    if sid != crate::kernel32::MEDIUM_INTEGRITY_SID {
+        return 50;
+    }
+    TOKEN_OBJECT_POLICY.store(mask, std::sync::atomic::Ordering::Relaxed);
+    rt::log(format_args!("SetSecurityInfo: current token object policy = {mask:#x}"));
+    0
+}
+
+#[cfg(target_os = "linux")]
 pub unsafe extern "win64" fn GetSecurityInfo(
     handle: usize,
     kind: u32,
@@ -775,8 +826,8 @@ pub unsafe extern "win64" fn GetSecurityInfo(
     const LABEL_SECURITY_INFORMATION: u32 = 0x10;
     const READ_CONTROL: u32 = 0x0002_0000;
     if kind == SE_KERNEL_OBJECT && information == LABEL_SECURITY_INFORMATION {
-        if let Some(access) = crate::kernel32::process_token_access(handle) {
-            if access & READ_CONTROL == 0 {
+        if let Some(token) = crate::kernel32::process_token(handle) {
+            if token.access & READ_CONTROL == 0 {
                 return 5;
             }
 
@@ -786,7 +837,13 @@ pub unsafe extern "win64" fn GetSecurityInfo(
             data[2..4].copy_from_slice(&0x8010u16.to_le_bytes()); // SELF_RELATIVE | SACL_PRESENT
             data[12..16].copy_from_slice(&20u32.to_le_bytes());
             data[20..28].copy_from_slice(&[2, 0, 28, 0, 1, 0, 0, 0]);
-            data[28..36].copy_from_slice(&[0x11, 0, 20, 0, 1, 0, 0, 0]); // NO_WRITE_UP
+            data[28..32].copy_from_slice(&[0x11, 0, 20, 0]);
+            let policy = if token.current_process {
+                TOKEN_OBJECT_POLICY.load(std::sync::atomic::Ordering::Relaxed)
+            } else {
+                1 // NO_WRITE_UP
+            };
+            data[32..36].copy_from_slice(&policy.to_le_bytes());
             data[36..].copy_from_slice(&crate::kernel32::MEDIUM_INTEGRITY_SID);
             let address = crate::kernel32::LocalAlloc(0, data.len());
             if address == 0 {
@@ -852,3 +909,6 @@ mod security_info_tests {
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+pub(crate) mod security_descriptor;

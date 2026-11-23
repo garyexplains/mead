@@ -6995,6 +6995,19 @@ pub extern "win64" fn SetCoalescableTimer(hwnd: usize, id: usize, interval: u32,
 }
 
 #[cfg(target_os = "linux")]
+#[cfg(target_os = "linux")]
+pub extern "win64" fn SetProcessDpiAwareness(awareness: u32) -> i32 {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static AWARENESS: AtomicU32 = AtomicU32::new(u32::MAX);
+    if awareness > 2 {
+        return 0x8007_0057_u32 as i32; // E_INVALIDARG
+    }
+    match AWARENESS.compare_exchange(u32::MAX, awareness, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => 0,
+        Err(_) => 0x8007_0005_u32 as i32, // E_ACCESSDENIED
+    }
+}
+
 pub extern "win64" fn GetDpiForSystem() -> u32 { 96 }
 
 #[cfg(target_os = "linux")]
