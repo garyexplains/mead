@@ -236,6 +236,8 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "CreateEventA" => Some(fn_addr!(sync::CreateEventA)),
         "SetEvent" => Some(fn_addr!(sync::SetEvent)),
         "ResetEvent" => Some(fn_addr!(sync::ResetEvent)),
+        #[cfg(target_os = "linux")]
+        "OpenMutexW" => Some(fn_addr!(sync::OpenMutexW)),
         "CreateMutexW" => Some(fn_addr!(sync::CreateMutexW)),
         "CreateMutexA" => Some(fn_addr!(sync::CreateMutexA)),
         "ReleaseMutex" => Some(fn_addr!(sync::ReleaseMutex)),

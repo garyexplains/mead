@@ -3015,6 +3015,18 @@ pub unsafe extern "win64" fn CreateProcessW(
             return 0;
         }
     };
+    #[cfg(target_os = "linux")]
+    match std::fs::metadata(&target) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => {
+            rt::set_guest_last_error(5);
+            return 0;
+        }
+        Err(error) => {
+            rt::set_guest_last_error(crate::storage::file_error(&error));
+            return 0;
+        }
+    }
     let mut command = std::process::Command::new(mead_exe);
     command.arg("run").arg(target).args(child_args);
     #[cfg(target_os = "linux")]

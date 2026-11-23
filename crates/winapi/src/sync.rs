@@ -313,6 +313,7 @@ enum KernelObject {
     Semaphore { count: i32, maximum: i32 },
     /// A mutex; phase 1 treats the guest thread as the only owner.
     Mutex {
+        name: Option<String>,
         #[allow(dead_code)] // owned is bookkeeping for the thread milestone
         owned: bool,
     },
@@ -553,20 +554,7 @@ pub unsafe extern "win64" fn CreateMutexW(
         return track_native_handle(unsafe { host_create_mutex_w(_security, initial_owner, name) });
     }
     #[cfg(not(windows))]
-    {
-        let handle = next_handle();
-        OBJECTS.lock().unwrap().insert(
-            handle,
-            KernelObject::Mutex {
-                owned: initial_owner != 0,
-            },
-        );
-        let text = unsafe { rt::wide_to_string(name) }.unwrap_or_default();
-        if !text.is_empty() {
-            rt::log(format_args!("CreateMutexW({text:?}) -> 0x{handle:X}"));
-        }
-        handle
-    }
+    create_mutex(initial_owner, unsafe { rt::wide_to_string(name) })
 }
 
 /// `CreateMutexA` — narrow form.
@@ -580,20 +568,44 @@ pub unsafe extern "win64" fn CreateMutexA(
         return track_native_handle(unsafe { host_create_mutex_a(_security, initial_owner, name) });
     }
     #[cfg(not(windows))]
-    {
-        let handle = next_handle();
-        OBJECTS.lock().unwrap().insert(
-            handle,
-            KernelObject::Mutex {
-                owned: initial_owner != 0,
-            },
-        );
-        let text = unsafe { crate::kernel32::ms_string(name) };
-        if !text.is_empty() {
-            rt::log(format_args!("CreateMutexA({text:?}) -> 0x{handle:X}"));
-        }
-        handle
+    create_mutex(initial_owner, Some(unsafe { crate::kernel32::ms_string(name) }))
+}
+
+#[cfg(not(windows))]
+fn open_mutex(table: &mut ObjectTable, name: &str) -> Option<usize> {
+    let (&id, (_, count)) = table.objects.iter_mut().find(|(_, (object, _))| {
+        matches!(object, KernelObject::Mutex { name: Some(existing), .. } if existing == name)
+    })?;
+    let handle = next_handle();
+    *count += 1;
+    table.handles.insert(handle, id);
+    Some(handle)
+}
+
+#[cfg(not(windows))]
+fn create_mutex(initial_owner: i32, name: Option<String>) -> usize {
+    let name = name.filter(|name| !name.is_empty());
+    let mut table = OBJECTS.lock().unwrap();
+    if let Some(handle) = name.as_deref().and_then(|name| open_mutex(&mut table, name)) {
+        rt::set_guest_last_error(183);
+        return handle;
     }
+    let handle = next_handle();
+    table.insert(handle, KernelObject::Mutex { owned: initial_owner != 0, name });
+    rt::set_guest_last_error(0);
+    handle
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn OpenMutexW(_access: u32, _inherit: i32, name: *const u16) -> usize {
+    let Some(name) = (unsafe { rt::wide_to_string(name) }).filter(|name| !name.is_empty()) else {
+        rt::set_guest_last_error(87);
+        return 0;
+    };
+    open_mutex(&mut OBJECTS.lock().unwrap(), &name).unwrap_or_else(|| {
+        rt::set_guest_last_error(2);
+        0
+    })
 }
 
 /// `ReleaseMutex` — the guest always owns the mutex it releases.
@@ -604,7 +616,7 @@ pub extern "win64" fn ReleaseMutex(handle: usize) -> i32 {
     }
     #[cfg(not(windows))]
     match with_object(handle, |object| match object {
-        KernelObject::Mutex { owned } => {
+        KernelObject::Mutex { owned, .. } => {
             *owned = false;
             1
         }
@@ -1150,6 +1162,23 @@ pub unsafe extern "win64" fn ReleaseSemaphore(
 #[cfg(all(test, not(windows)))]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn named_mutex_can_be_opened_until_its_last_handle_closes() {
+        let name: Vec<_> = "MeadMutexLifetimeTest".encode_utf16().chain([0]).collect();
+        let first = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        let second = unsafe { OpenMutexW(0x100000, 0, name.as_ptr()) };
+        assert_ne!(first, 0);
+        assert_ne!(second, 0);
+        assert_ne!(first, second);
+        assert_eq!(close_sync_handle(first), Some(1));
+        let third = unsafe { OpenMutexW(0x100000, 0, name.as_ptr()) };
+        assert_ne!(third, 0);
+        assert_eq!(close_sync_handle(second), Some(1));
+        assert_eq!(close_sync_handle(third), Some(1));
+        assert_eq!(unsafe { OpenMutexW(0x100000, 0, name.as_ptr()) }, 0);
+    }
 
     #[test]
     fn semaphore_wait_consumes_one_count_and_wakes_after_release() {

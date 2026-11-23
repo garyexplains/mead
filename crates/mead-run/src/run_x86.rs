@@ -49,7 +49,12 @@ const MODULES: &[&str] = &[
 ];
 const MODULE_TOKEN: u32 = 0x2000;
 const DYNAMIC: &[(&str, &str)] = &[
+    ("kernel32.dll", "ExpandEnvironmentStringsW"),
+    ("kernel32.dll", "GetTickCount"),
+    ("kernel32.dll", "MultiByteToWideChar"),
+    ("kernel32.dll", "WideCharToMultiByte"),
     ("shell32.dll", "SHGetFolderPathW"),
+    ("shell32.dll", "SHGetKnownFolderPath"),
     ("shfolder.dll", "SHGetFolderPathW"),
     ("kernel32.dll", "IsWow64Process"),
     ("kernel32.dll", "IsWow64Process2"),
@@ -1784,7 +1789,12 @@ unsafe fn dispatch(
                 unsafe { k::GetSystemTimeAsFileTime(a[0] as *mut u64) };
                 (1, 0)
             }
-            "CreateMutexW" if a[0] == 0 => call!(3, mead_winapi::sync::CreateMutexW, 0, 1, 2),
+            "OpenMutexW" => call!(3, mead_winapi::sync::OpenMutexW, 0, 1, 2),
+            "CreateMutexW" => (
+                3,
+                unsafe { mead_winapi::sync::CreateMutexW(ptr::null(), a[1] as i32, a[2] as *const u16) }
+                    as u32,
+            ),
             "FreeResource" => (1, 0),
             "GlobalAddAtomW" | "GlobalFindAtomW" => (1, unsafe {
                 atoms::add_or_find(a[0], import.name == "GlobalAddAtomW")
@@ -2096,6 +2106,36 @@ unsafe fn dispatch(
             "SetFileAttributesW" => call!(2, f::SetFileAttributesW, 0, 1),
             "RemoveDirectoryW" => call!(1, f::RemoveDirectoryW, 0),
             "SetEnvironmentVariableW" => call!(2, f::SetEnvironmentVariableW, 0, 1),
+            "CreatePipe" => {
+                if a[0] == 0 || a[1] == 0 {
+                    mead_rt::set_guest_last_error(87);
+                    return Some((4, 0));
+                }
+                let inherit = a[2] != 0
+                    && unsafe { (a[2] as *const u32).add(2).read_unaligned() } != 0;
+                match f::anonymous_pipe::create(inherit) {
+                    Ok((reader, writer)) => {
+                        unsafe {
+                            (a[0] as *mut u32).write_unaligned(reader as u32);
+                            (a[1] as *mut u32).write_unaligned(writer as u32);
+                        }
+                        (4, 1)
+                    }
+                    Err(error) => {
+                        mead_rt::set_guest_last_error(error);
+                        (4, 0)
+                    }
+                }
+            }
+            "SetHandleInformation" => {
+                match f::anonymous_pipe::set_flags(a[0] as usize, a[1], a[2]) {
+                    Ok(()) => (3, 1),
+                    Err(error) => {
+                        mead_rt::set_guest_last_error(error);
+                        (3, 0)
+                    }
+                }
+            }
             "CreateNamedPipeW" => {
                 let path = unsafe { mead_rt::wide_to_string(a[0] as *const u16) }.unwrap_or_default();
                 (8, f::named_pipe::create(&path, a[1], a[2], a[3]) as u32)
@@ -2267,6 +2307,32 @@ unsafe fn dispatch(
             3,
             4
         ));
+    }
+    if dll.eq_ignore_ascii_case("shell32.dll") && import.name == "SHGetKnownFolderPath" {
+        if a[3] == 0 {
+            return Some((4, 0x8007_0057));
+        }
+        let output = a[3] as *mut u32;
+        unsafe { output.write_unaligned(0) };
+        if a[0] == 0 {
+            return Some((4, 0x8007_0057));
+        }
+        let id = unsafe { (a[0] as *const [u8; 16]).read_unaligned() };
+        let token = a[2] as i32 as isize as usize;
+        let path = match mead_winapi::shell32::known_folder_path(id, a[1], token) {
+            Ok(path) => path,
+            Err(code) => return Some((4, code)),
+        };
+        let units: Vec<_> = path.encode_utf16().chain([0]).collect();
+        let address = low_allocate(allocations, units.len() * 2);
+        if address == 0 {
+            return Some((4, 0x8007_000e));
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(units.as_ptr(), address as *mut u16, units.len());
+            output.write_unaligned(address);
+        }
+        return Some((4, 0));
     }
     if dll.eq_ignore_ascii_case("shlwapi.dll") && import.name == "SHAutoComplete" {
         // Accept shell completion setup for an edit window. The Linux

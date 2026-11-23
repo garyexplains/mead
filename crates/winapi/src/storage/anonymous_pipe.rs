@@ -1,0 +1,114 @@
+//! Anonymous guest pipes with independently owned read and write handles.
+
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, LazyLock, Mutex,
+};
+
+enum End {
+    Reader(io::PipeReader),
+    Writer(io::PipeWriter),
+}
+
+struct PipeHandle {
+    end: Arc<End>,
+    flags: u32,
+}
+
+static HANDLES: LazyLock<Mutex<HashMap<usize, PipeHandle>>> = LazyLock::new(Default::default);
+static NEXT: AtomicUsize = AtomicUsize::new(0x6200_0000);
+
+pub fn create(inherit: bool) -> Result<(usize, usize), u32> {
+    let (reader, writer) = io::pipe().map_err(|error| super::file_error(&error))?;
+    let read_handle = NEXT.fetch_add(2, Ordering::Relaxed);
+    let write_handle = read_handle + 1;
+    let mut handles = HANDLES.lock().unwrap();
+    for (handle, end) in [
+        (read_handle, End::Reader(reader)),
+        (write_handle, End::Writer(writer)),
+    ] {
+        handles.insert(
+            handle,
+            PipeHandle {
+                end: Arc::new(end),
+                flags: inherit.into(),
+            },
+        );
+    }
+    Ok((read_handle, write_handle))
+}
+
+fn get(handle: usize) -> Option<Arc<End>> {
+    Some(HANDLES.lock().unwrap().get(&handle)?.end.clone())
+}
+
+pub fn close(handle: usize) -> Option<i32> {
+    let mut handles = HANDLES.lock().unwrap();
+    if handles.get(&handle)?.flags & 2 != 0 {
+        mead_rt::set_guest_last_error(6);
+        return Some(0);
+    }
+    handles.remove(&handle);
+    Some(1)
+}
+
+pub fn set_flags(handle: usize, mask: u32, flags: u32) -> Result<(), u32> {
+    if mask & !3 != 0 {
+        return Err(87);
+    }
+    let mut handles = HANDLES.lock().unwrap();
+    let pipe = handles.get_mut(&handle).ok_or(6u32)?;
+    pipe.flags = (pipe.flags & !mask) | (flags & mask);
+    Ok(())
+}
+
+pub fn read(handle: usize, buffer: &mut [u8]) -> Option<Result<usize, u32>> {
+    let end = get(handle)?;
+    Some(match end.as_ref() {
+        End::Reader(reader) => match (&mut &*reader).read(buffer) {
+            Ok(0) if !buffer.is_empty() => Err(109),
+            Ok(count) => Ok(count),
+            Err(error) => Err(super::file_error(&error)),
+        },
+        End::Writer(_) => Err(5),
+    })
+}
+
+pub fn write(handle: usize, buffer: &[u8]) -> Option<Result<usize, u32>> {
+    let end = get(handle)?;
+    Some(match end.as_ref() {
+        End::Writer(writer) => (&mut &*writer)
+            .write_all(buffer)
+            .map(|()| buffer.len())
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::BrokenPipe {
+                    109
+                } else {
+                    super::file_error(&error)
+                }
+            }),
+        End::Reader(_) => Err(5),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pipe_transfers_bytes_and_signals_writer_close() {
+        let (reader, writer) = create(false).unwrap();
+        assert_eq!(write(writer, b"abc"), Some(Ok(3)));
+        let mut output = [0; 4];
+        assert_eq!(read(reader, &mut output), Some(Ok(3)));
+        assert_eq!(&output[..3], b"abc");
+        assert_eq!(set_flags(writer, 2, 2), Ok(()));
+        assert_eq!(close(writer), Some(0));
+        assert_eq!(set_flags(writer, 2, 0), Ok(()));
+        assert_eq!(close(writer), Some(1));
+        assert_eq!(read(reader, &mut output), Some(Err(109)));
+        assert_eq!(close(reader), Some(1));
+    }
+}

@@ -161,6 +161,38 @@ pub unsafe extern "win64" fn SHGetFolderPathW(
     0
 }
 
+#[cfg(target_os = "linux")]
+pub fn known_folder_path(id: [u8; 16], flags: u32, token: usize) -> Result<&'static str, u32> {
+    if token != 0 && token != usize::MAX {
+        return Err(0x8007_0057);
+    }
+    let id = u128::from_be_bytes([
+        id[3], id[2], id[1], id[0], id[5], id[4], id[7], id[6],
+        id[8], id[9], id[10], id[11], id[12], id[13], id[14], id[15],
+    ]);
+    let path = match id {
+        0x5cd7aee2_2219_4a67_b85d_6c9ce15660cb => r"C:\Users\Default\AppData\Local\Programs",
+        0xbcbd3057_ca5c_4622_b42d_bc56db0ae516 => r"C:\Users\Default\AppData\Local\Programs\Common",
+        0xf1b32785_6fba_4fcf_9d55_7b8e7f157091 => r"C:\Users\Default\AppData\Local",
+        0x3eb685db_65f9_4cf6_a03a_e3ef65729f3d => r"C:\Users\Default\AppData\Roaming",
+        0xb4bfcc3a_db2c_424c_b029_7fe99a87c641 => r"C:\Users\Default\Desktop",
+        0x5e6c858f_0e22_4760_9afe_ea3317b67173 => r"C:\Users\Default",
+        0xa77f5d77_2e2b_44c3_a6a2_aba601054a51 => r"C:\Users\Default\AppData\Roaming\Microsoft\Windows\Start Menu\Programs",
+        0x625b53c3_ab48_4ec1_ba1f_a1ef4146fc19 => r"C:\Users\Default\AppData\Roaming\Microsoft\Windows\Start Menu",
+        0x0139d44e_6afe_49f2_8690_3dafcae6ffb8 => r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs",
+        0xa4115719_d62e_491d_aa7c_e74b8be3b067 => r"C:\ProgramData\Microsoft\Windows\Start Menu",
+        0x62ab5d82_fdc1_4dc3_a9dd_070d1d495d97 => r"C:\ProgramData",
+        _ => return Err(0x8007_0057),
+    };
+    const CREATE: u32 = 0x8000;
+    if flags & CREATE != 0 {
+        crate::storage::writable_host_path(path)
+            .and_then(std::fs::create_dir_all)
+            .map_err(|error| 0x8007_0000 | crate::storage::file_error(&error))?;
+    }
+    Ok(path)
+}
+
 pub unsafe extern "win64" fn SHGetKnownFolderPath(
     _rfid: *const u8,
     _flags: u32,

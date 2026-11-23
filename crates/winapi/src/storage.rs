@@ -16,6 +16,8 @@ pub(crate) mod drives;
 pub(crate) mod named_mapping;
 #[cfg(target_os = "linux")]
 pub mod named_pipe;
+#[cfg(target_os = "linux")]
+pub mod anonymous_pipe;
 
 #[cfg(target_os = "linux")]
 pub(crate) fn config_dir() -> std::io::Result<std::path::PathBuf> {
@@ -359,6 +361,13 @@ pub unsafe extern "win64" fn ReadFile(
         rt::set_guest_last_error(87);
         return 0;
     }
+    #[cfg(target_os = "linux")]
+    if let Some(result) = anonymous_pipe::read(
+        handle,
+        unsafe { std::slice::from_raw_parts_mut(buffer, bytes as usize) },
+    ) {
+        return pipe_io_result(result, read);
+    }
     // The console pseudo-handles are not in the file table; serve them
     // directly so guest diagnostics (panic messages) reach the terminal.
     #[cfg(target_os = "linux")]
@@ -456,6 +465,10 @@ pub unsafe extern "win64" fn WriteFile(
         return 0;
     }
     let source = std::slice::from_raw_parts(buffer, bytes as usize);
+    #[cfg(target_os = "linux")]
+    if let Some(result) = anonymous_pipe::write(handle, source) {
+        return pipe_io_result(result, written);
+    }
     // Console pseudo-handles bypass the file table.
     #[cfg(target_os = "linux")]
     if named_pipe::contains(handle) {
@@ -523,8 +536,26 @@ pub unsafe extern "win64" fn WriteFile(
     }
 }
 
+#[cfg(target_os = "linux")]
+fn pipe_io_result(result: Result<usize, u32>, transferred: *mut u32) -> i32 {
+    match result {
+        Ok(count) => {
+            if !transferred.is_null() {
+                unsafe { transferred.write_unaligned(count as u32) };
+            }
+            1
+        }
+        Err(error) => {
+            rt::set_guest_last_error(error);
+            0
+        }
+    }
+}
+
 /// `CloseHandle` — close a guest file handle.
 pub extern "win64" fn CloseHandle(handle: usize) -> i32 {
+    #[cfg(target_os = "linux")]
+    if let Some(result) = anonymous_pipe::close(handle) { return result; }
     #[cfg(target_os = "linux")]
     if named_mapping::close(handle) || named_pipe::close(handle) { return 1; }
     if let Some(result) = crate::sync::close_sync_handle(handle) {
