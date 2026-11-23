@@ -193,6 +193,12 @@ pub(super) fn load(name: &str, imported: bool) -> Option<usize> {
 }
 
 fn map(name: &str, imported: bool) -> Option<usize> {
+    let name = name.trim();
+    if (name.contains(['/', '\\']) || name.as_bytes().get(1) == Some(&b':'))
+        && crate::storage::host_path(name).is_ok_and(|path| !crate::storage::drives::external_dll_allowed(&path))
+    {
+        return None;
+    }
     if let Some(base) = find_loaded_guest_dll(name) {
         let mut modules = GUEST_DLL_MODULES.lock().unwrap();
         let module = modules.get_mut(&base)?;

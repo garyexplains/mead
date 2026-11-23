@@ -14,6 +14,8 @@ use mead_rt as rt;
 pub(crate) mod drives;
 #[cfg(target_os = "linux")]
 pub(crate) mod named_mapping;
+#[cfg(target_os = "linux")]
+pub mod named_pipe;
 
 #[cfg(target_os = "linux")]
 pub(crate) fn config_dir() -> std::io::Result<std::path::PathBuf> {
@@ -37,6 +39,9 @@ pub fn initialize_drives(image: &std::path::Path) -> std::io::Result<(std::path:
 }
 
 #[cfg(target_os = "linux")]
+pub const VC_REDIST_X64_DIRECTORY: &str = r"C:\Runtimes\VC14\x64";
+
+#[cfg(target_os = "linux")]
 pub fn installer_destination(path: &str) -> std::io::Result<std::path::PathBuf> {
     if !path.get(..3).is_some_and(|prefix| prefix.eq_ignore_ascii_case("C:\\")) {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "installer destination must be on guest C:"));
@@ -44,7 +49,7 @@ pub fn installer_destination(path: &str) -> std::io::Result<std::path::PathBuf> 
     writable_host_path(path)
 }
 
-pub(crate) fn host_path(path: &str) -> std::io::Result<std::path::PathBuf> {
+pub fn host_path(path: &str) -> std::io::Result<std::path::PathBuf> {
     translated_path(path, false)
 }
 
@@ -157,6 +162,26 @@ fn with_file<T>(handle: usize, f: impl FnOnce(&mut HostFile) -> T) -> Option<T> 
     files.get_mut(index)?.as_mut().map(f)
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn duplicate_file_handle(handle: usize) -> std::io::Result<usize> {
+    let copy = with_file(handle, |entry| {
+        Ok(match entry {
+            HostFile::Disk { file, path, delete_on_close: false } => HostFile::Disk {
+                file: file.try_clone()?,
+                path: path.clone(),
+                delete_on_close: false,
+            },
+            HostFile::Disk { delete_on_close: true, .. } => {
+                return Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
+            }
+            HostFile::ConsoleIn => HostFile::ConsoleIn,
+            HostFile::ConsoleOut => HostFile::ConsoleOut,
+            HostFile::ConsoleErr => HostFile::ConsoleErr,
+        })
+    }).ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))??;
+    Ok(push_file(copy))
+}
+
 /// Register the three console pseudo-handles so file APIs can recognise them.
 pub fn register_console_handles() {
     let mut files = FILES.lock().unwrap();
@@ -210,6 +235,10 @@ pub unsafe extern "win64" fn CreateFileW(
     _template_file: usize,
 ) -> usize {
     let path = rt::wide_to_string(name).unwrap_or_default();
+    #[cfg(target_os = "linux")]
+    if named_pipe::is_pipe_path(&path) {
+        return named_pipe::open(&path);
+    }
     if path.is_empty() {
         rt::set_guest_last_error(123); // ERROR_ENVVAR_NOT_FOUND
         return usize::MAX; // INVALID_HANDLE_VALUE
@@ -332,6 +361,24 @@ pub unsafe extern "win64" fn ReadFile(
     }
     // The console pseudo-handles are not in the file table; serve them
     // directly so guest diagnostics (panic messages) reach the terminal.
+    #[cfg(target_os = "linux")]
+    if named_pipe::contains(handle) {
+        if buffer.is_null() && bytes != 0 {
+            rt::set_guest_last_error(87);
+            return 0;
+        }
+        let buffer = if bytes == 0 { &mut [][..] }
+            else { unsafe { std::slice::from_raw_parts_mut(buffer, bytes as usize) } };
+        return match named_pipe::read(handle, buffer).unwrap_or(Err(6)) {
+            Ok((count, more)) => {
+                if !read.is_null() { unsafe { read.write_unaligned(count as u32) }; }
+                if more { rt::set_guest_last_error(234); 0 }
+                else if count == 0 && bytes != 0 { rt::set_guest_last_error(109); 0 }
+                else { 1 }
+            }
+            Err(error) => { rt::set_guest_last_error(error); 0 }
+        };
+    }
     if is_console_handle(handle) {
         let target = std::slice::from_raw_parts_mut(buffer, bytes as usize);
         let result = match handle {
@@ -410,6 +457,22 @@ pub unsafe extern "win64" fn WriteFile(
     }
     let source = std::slice::from_raw_parts(buffer, bytes as usize);
     // Console pseudo-handles bypass the file table.
+    #[cfg(target_os = "linux")]
+    if named_pipe::contains(handle) {
+        if buffer.is_null() && bytes != 0 {
+            rt::set_guest_last_error(87);
+            return 0;
+        }
+        let buffer = if bytes == 0 { &[][..] }
+            else { unsafe { std::slice::from_raw_parts(buffer, bytes as usize) } };
+        return match named_pipe::write(handle, buffer).unwrap_or(Err(6)) {
+            Ok(count) => {
+                if !written.is_null() { unsafe { written.write_unaligned(count as u32) }; }
+                1
+            }
+            Err(error) => { rt::set_guest_last_error(error); 0 }
+        };
+    }
     if is_console_handle(handle) {
         let result = match handle {
             mead_console::HSTD_OUTPUT => std::io::stdout().write_all(source).map(|()| source.len()),
@@ -463,11 +526,13 @@ pub unsafe extern "win64" fn WriteFile(
 /// `CloseHandle` — close a guest file handle.
 pub extern "win64" fn CloseHandle(handle: usize) -> i32 {
     #[cfg(target_os = "linux")]
-    if named_mapping::close(handle) { return 1; }
+    if named_mapping::close(handle) || named_pipe::close(handle) { return 1; }
     if let Some(result) = crate::sync::close_sync_handle(handle) {
         #[cfg(not(windows))]
         if result != 0 {
             crate::kernel32::forget_thread_handle(handle);
+            #[cfg(target_os = "linux")]
+            crate::kernel32::forget_child_process_handle(handle);
         }
         return result;
     }
@@ -475,6 +540,8 @@ pub extern "win64" fn CloseHandle(handle: usize) -> i32 {
         return 1;
     }
     let index = handle - FILE_HANDLE_BASE;
+    #[cfg(target_os = "linux")]
+    inherited_files::forget(handle);
     let entry = FILES.lock().unwrap().get_mut(index).and_then(Option::take);
     let Some(_entry) = entry else {
         rt::set_guest_last_error(6); // ERROR_INVALID_HANDLE
@@ -1865,8 +1932,7 @@ pub unsafe extern "win64" fn GetSystemDirectoryW(buffer: *mut u16, size: u32) ->
     units.len() as u32
 }
 
-/// `GetEnvironmentStringsW` — the guest environment as a double-NUL wide block.
-pub unsafe extern "win64" fn GetEnvironmentStringsW() -> usize {
+pub fn guest_environment_block() -> Vec<u16> {
     let env = GUEST_ENV.lock().unwrap();
     let mut wide: Vec<u16> = Vec::new();
     for (key, value) in env.iter() {
@@ -1875,8 +1941,16 @@ pub unsafe extern "win64" fn GetEnvironmentStringsW() -> usize {
         wide.extend(value.encode_utf16());
         wide.push(0);
     }
+    if wide.is_empty() {
+        wide.push(0);
+    }
     wide.push(0);
-    rt::arena().alloc_utf16(&wide) as usize
+    wide
+}
+
+/// `GetEnvironmentStringsW` — the guest environment as a double-NUL wide block.
+pub unsafe extern "win64" fn GetEnvironmentStringsW() -> usize {
+    rt::arena().alloc_utf16(&guest_environment_block()) as usize
 }
 
 /// `FreeEnvironmentStringsW` — the block is arena-owned.
@@ -2053,4 +2127,122 @@ pub extern "win64" fn FindNextStreamW(handle: usize, output: *mut u8) -> i32 {
         else if output.is_null() { 87 } else { 38 };
     rt::set_guest_last_error(error);
     0
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) mod inherited_files {
+    use super::{HostFile, FILES, FILE_HANDLE_BASE};
+    use std::collections::BTreeSet;
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::process::CommandExt;
+    use std::sync::Mutex;
+
+    const ENV: &str = "MEAD_INHERITED_FILES";
+    const F_GETFD: i32 = 1;
+    const F_SETFD: i32 = 2;
+    const FD_CLOEXEC: i32 = 1;
+    static HANDLES: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
+
+    unsafe extern "C" {
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    }
+
+    pub(crate) fn mark(handle: usize) {
+        HANDLES.lock().unwrap().insert(handle);
+    }
+
+    pub(super) fn forget(handle: usize) {
+        HANDLES.lock().unwrap().remove(&handle);
+    }
+
+    pub(crate) fn pass(command: &mut std::process::Command, inherit: bool) -> io::Result<()> {
+        command.env_remove(ENV);
+        if !inherit { return Ok(()); }
+        let handles = HANDLES.lock().unwrap();
+        let files = FILES.lock().unwrap();
+        let mut descriptors = Vec::new();
+        let mut exported = Vec::new();
+        for &handle in handles.iter() {
+            if let Some(Some(HostFile::Disk { file, .. })) = files.get(handle - FILE_HANDLE_BASE) {
+                let descriptor = file.try_clone()?;
+                exported.push(format!("{handle}:{}", descriptor.as_raw_fd()));
+                descriptors.push(descriptor);
+            }
+        }
+        if !descriptors.is_empty() {
+            command.env(ENV, exported.join(","));
+            unsafe {
+                command.pre_exec(move || {
+                    for descriptor in &descriptors {
+                        if fcntl(descriptor.as_raw_fd(), F_SETFD, 0) < 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                    }
+                    Ok(())
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn restore() {
+        let Ok(entries) = std::env::var(ENV) else { return };
+        let mut files = FILES.lock().unwrap();
+        let mut seen = BTreeSet::new();
+        for entry in entries.split(',') {
+            let Some((handle, fd)) = entry.split_once(':') else { continue };
+            let (Ok(handle), Ok(fd)) = (handle.parse::<usize>(), fd.parse::<i32>()) else {
+                continue;
+            };
+            if !(FILE_HANDLE_BASE..=FILE_HANDLE_BASE + 65_535).contains(&handle)
+                || fd < 3 || !seen.insert(fd)
+            {
+                continue;
+            }
+            let flags = unsafe { fcntl(fd, F_GETFD) };
+            if flags < 0 || flags & FD_CLOEXEC != 0 || unsafe { fcntl(fd, F_SETFD, FD_CLOEXEC) } < 0 {
+                continue;
+            }
+            let file = unsafe { std::fs::File::from_raw_fd(fd) };
+            let path = std::fs::read_link(format!("/proc/self/fd/{fd}"))
+                .ok().and_then(|path| super::dos_path(&path)).unwrap_or_default();
+            let index = handle - FILE_HANDLE_BASE;
+            if files.len() <= index {
+                files.resize_with(index + 1, || None);
+            }
+            if files[index].is_none() {
+                files[index] = Some(HostFile::Disk { file, path, delete_on_close: false });
+            }
+        }
+        drop(files);
+        // An inherited handle is itself inheritable by further child guests.
+        let files = FILES.lock().unwrap();
+        let inherited: Vec<_> = files.iter().enumerate()
+            .filter_map(|(index, file)| file.as_ref().map(|_| FILE_HANDLE_BASE + index)).collect();
+        drop(files);
+        HANDLES.lock().unwrap().extend(inherited);
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn restore_inherited_files() {
+    inherited_files::restore();
+}
+
+#[cfg(target_os = "linux")]
+pub fn mark_inherited_file(handle: usize) {
+    if handle >= FILE_HANDLE_BASE {
+        inherited_files::mark(handle);
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn guest_dll_allowed(path: &std::path::Path) -> bool {
+    drives::external_dll_allowed(path)
+}
+
+#[cfg(target_os = "linux")]
+pub fn guest_file_path(path: &std::path::Path) -> Option<String> {
+    dos_path(path)
 }

@@ -7,6 +7,8 @@ use mead_rt as rt;
 
 #[cfg(target_os = "linux")]
 pub(crate) mod item_id;
+#[cfg(target_os = "linux")]
+pub(crate) mod folder;
 
 /// `ShellExecuteW` — report that no mead shell handler is registered.
 pub unsafe extern "win64" fn ShellExecuteW(
@@ -347,15 +349,7 @@ pub unsafe extern "win64" fn CommandLineToArgvW(
     }
     unsafe { argument_count.write(0) };
     let len = unsafe { crate::kernel32::lstrlenW(command_line) } as usize;
-    let args = if len == 0 {
-        let path = rt::guest_args()
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "guest.exe".into());
-        vec![path.replace('/', "\\").encode_utf16().collect()]
-    } else {
-        split_command_line(unsafe { std::slice::from_raw_parts(command_line, len) })
-    };
+    let args = command_line_arguments(unsafe { std::slice::from_raw_parts(command_line, len) });
     let pointer_bytes = (args.len() + 1) * std::mem::size_of::<*mut u16>();
     let string_bytes = args.iter().map(|arg| (arg.len() + 1) * 2).sum::<usize>();
     let argv = crate::kernel32::LocalAlloc(0, pointer_bytes + string_bytes) as *mut *mut u16;
@@ -377,6 +371,18 @@ pub unsafe extern "win64" fn CommandLineToArgvW(
         argument_count.write(args.len() as i32);
     }
     argv
+}
+
+pub fn command_line_arguments(line: &[u16]) -> Vec<Vec<u16>> {
+    if line.is_empty() {
+        let path = rt::guest_args()
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "guest.exe".into());
+        vec![path.replace('/', "\\").encode_utf16().collect()]
+    } else {
+        split_command_line(line)
+    }
 }
 
 fn split_command_line(mut line: &[u16]) -> Vec<Vec<u16>> {

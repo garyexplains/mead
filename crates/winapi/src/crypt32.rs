@@ -7,6 +7,68 @@ use std::sync::{
     Arc, LazyLock, Mutex,
 };
 
+use aes::cipher::{Block, BlockDecrypt, BlockEncrypt, KeyInit};
+use aes::Aes256;
+use std::io::Read;
+
+struct MemoryProtector {
+    cipher: Aes256,
+    iv: Block<Aes256>,
+}
+
+static MEMORY_PROTECTOR: LazyLock<Option<MemoryProtector>> = LazyLock::new(|| {
+    let mut key = aes::cipher::Key::<Aes256>::default();
+    let mut iv = Block::<Aes256>::default();
+    let mut entropy = std::fs::File::open("/dev/urandom").ok()?;
+    entropy.read_exact(&mut key).ok()?;
+    entropy.read_exact(&mut iv).ok()?;
+    Some(MemoryProtector { cipher: Aes256::new(&key), iv })
+});
+
+unsafe fn protect_memory(data: *mut u8, size: u32, flags: u32, encrypt: bool) -> i32 {
+    if data.is_null() || size == 0 || size % 16 != 0 || flags > 2 {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    if flags != 0 {
+        // Cross-process and same-logon scopes need a key shared across guests.
+        rt::set_guest_last_error(50);
+        return 0;
+    }
+    let Some(protector) = MEMORY_PROTECTOR.as_ref() else {
+        rt::set_guest_last_error(31);
+        return 0;
+    };
+    let bytes = unsafe { std::slice::from_raw_parts_mut(data, size as usize) };
+    let mut previous = protector.iv;
+    for chunk in bytes.chunks_exact_mut(16) {
+        let block = Block::<Aes256>::from_mut_slice(chunk);
+        if encrypt {
+            for (byte, mask) in block.iter_mut().zip(previous) {
+                *byte ^= mask;
+            }
+            protector.cipher.encrypt_block(block);
+            previous = *block;
+        } else {
+            let ciphertext = *block;
+            protector.cipher.decrypt_block(block);
+            for (byte, mask) in block.iter_mut().zip(previous) {
+                *byte ^= mask;
+            }
+            previous = ciphertext;
+        }
+    }
+    1
+}
+
+pub unsafe extern "win64" fn CryptProtectMemory(data: *mut u8, size: u32, flags: u32) -> i32 {
+    unsafe { protect_memory(data, size, flags, true) }
+}
+
+pub unsafe extern "win64" fn CryptUnprotectMemory(data: *mut u8, size: u32, flags: u32) -> i32 {
+    unsafe { protect_memory(data, size, flags, false) }
+}
+
 const BAD_CONTENT: u32 = 0x8009_2009;
 const X509_PKCS7_ENCODING: u32 = 0x0001_0001;
 const QUERY_SIGNED: u32 = 8;
@@ -244,6 +306,21 @@ pub unsafe extern "win64" fn CryptMsgGetParam(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_process_memory_protection_round_trips_across_buffers() {
+        let original = [b'a'; 32];
+        let mut encrypted = original;
+        unsafe {
+            assert_eq!(CryptProtectMemory(encrypted.as_mut_ptr(), 32, 0), 1);
+            assert_ne!(encrypted, original);
+            let mut copy = encrypted;
+            assert_eq!(CryptUnprotectMemory(copy.as_mut_ptr(), 32, 0), 1);
+            assert_eq!(copy, original);
+            assert_eq!(CryptProtectMemory(copy.as_mut_ptr(), 31, 0), 0);
+            assert_eq!(CryptProtectMemory(copy.as_mut_ptr(), 32, 1), 0);
+        }
+    }
 
     #[test]
     fn queries_binary_signed_data_without_claiming_a_trust_result() {

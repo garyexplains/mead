@@ -407,20 +407,18 @@ fn expand_env_vars(text: &str) -> String {
     out
 }
 
-pub unsafe extern "win64" fn FormatMessageW(
+pub const FORMAT_MESSAGE_ALLOCATE_BUFFER: u32 = 0x0100;
+pub const FORMAT_MESSAGE_IGNORE_INSERTS: u32 = 0x0200;
+const FORMAT_MESSAGE_FROM_STRING: u32 = 0x0400;
+pub const FORMAT_MESSAGE_ARGUMENT_ARRAY: u32 = 0x2000;
+
+/// Render a message while leaving argument width and allocation to the caller.
+pub unsafe fn format_message_wide(
     flags: u32,
     source: *const u8,
     message_id: u32,
-    _lang: u32,
-    buffer: *mut u16,
-    _count: u32,
-    args: usize,
-) -> u32 {
-    const FORMAT_MESSAGE_ALLOCATE_BUFFER: u32 = 0x0000_0100;
-    const FORMAT_MESSAGE_IGNORE_INSERTS: u32 = 0x0000_0200;
-    const FORMAT_MESSAGE_FROM_STRING: u32 = 0x0000_0400;
-    const FORMAT_MESSAGE_ARGUMENT_ARRAY: u32 = 0x0000_2000;
-
+    mut argument: impl FnMut(usize) -> Option<usize>,
+) -> Vec<u16> {
     let pattern = if (flags & FORMAT_MESSAGE_FROM_STRING != 0) && !source.is_null() {
         rt::wide_to_string(source as *const u16).unwrap_or_default()
     } else if let Some(msg) = crate::resources::lookup_message_table(message_id) {
@@ -429,20 +427,9 @@ pub unsafe extern "win64" fn FormatMessageW(
         format!("Mead runtime: error {message_id}")
     };
 
-    let text = if (flags & FORMAT_MESSAGE_IGNORE_INSERTS != 0) || args == 0 {
+    let text = if flags & FORMAT_MESSAGE_IGNORE_INSERTS != 0 {
         pattern
     } else {
-        let arg_array: *const usize = if flags & FORMAT_MESSAGE_ARGUMENT_ARRAY != 0 {
-            args as *const usize
-        } else {
-            // Without FORMAT_MESSAGE_ARGUMENT_ARRAY, `Arguments` is `va_list*`.
-            let candidate = (args as *const usize).read_unaligned();
-            if candidate > 0x1_0000 {
-                candidate as *const usize
-            } else {
-                args as *const usize
-            }
-        };
         let mut rendered = String::new();
         let mut chars = pattern.chars().peekable();
         while let Some(c) = chars.next() {
@@ -474,23 +461,21 @@ pub unsafe extern "win64" fn FormatMessageW(
                     }
                     Some(digit @ '1'..='9') => {
                         chars.next();
-                        let idx = (digit as usize) - ('1' as usize);
-                        // Optional `!format!` suffix after `%1`, e.g. `%1!s!`
+                        let mut number = digit.to_digit(10).unwrap() as usize;
+                        if let Some(second) = chars.peek().and_then(|next| next.to_digit(10)) {
+                            chars.next();
+                            number = number * 10 + second as usize;
+                        }
+                        let mut format = String::new();
                         if chars.peek() == Some(&'!') {
                             chars.next();
                             for ch in chars.by_ref() {
-                                if ch == '!' {
-                                    break;
-                                }
+                                if ch == '!' { break; }
+                                format.push(ch);
                             }
                         }
-                        if !arg_array.is_null() {
-                            let ptr = arg_array.add(idx).read_unaligned();
-                            if ptr > 0x1_0000 {
-                                if let Some(arg_str) = rt::wide_to_string(ptr as *const u16) {
-                                    rendered.push_str(&arg_str);
-                                }
-                            }
+                        if let Some(value) = argument(number - 1) {
+                            rendered.push_str(&unsafe { format_message_insert(value, &format) });
                         }
                         continue;
                     }
@@ -501,19 +486,98 @@ pub unsafe extern "win64" fn FormatMessageW(
         }
         rendered
     };
+    text.encode_utf16().collect()
+}
 
-    let units: Vec<u16> = text.encode_utf16().collect();
+unsafe fn format_message_insert(value: usize, format: &str) -> String {
+    let conversion = format.chars().last().unwrap_or('s');
+    let modifiers = if format.is_empty() { "" } else { &format[..format.len() - conversion.len_utf8()] };
+    let flags = modifiers.trim_end_matches(['h', 'l', 'w']);
+    let (width, precision) = flags.split_once('.').map_or((flags, None), |(width, precision)| {
+        (width, precision.parse::<usize>().ok())
+    });
+    let left = width.starts_with('-');
+    let zero = width.starts_with('0') && !left;
+    let width = width.trim_start_matches(['-', '+', '#', ' ']).parse::<usize>().unwrap_or(0).min(4096);
+    let mut text = match conversion {
+        'd' | 'i' => (value as i32).to_string(),
+        'u' => (value as u32).to_string(),
+        'x' => format!("{:x}", value as u32),
+        'X' => format!("{:X}", value as u32),
+        'o' => format!("{:o}", value as u32),
+        'p' => format!("{value:X}"),
+        'c' | 'C' => char::from_u32(value as u16 as u32).unwrap_or(char::REPLACEMENT_CHARACTER).to_string(),
+        's' | 'S' if value > 0x1_0000 => {
+            if modifiers.ends_with('h') || (conversion == 'S' && !modifiers.ends_with(['l', 'w'])) {
+                unsafe { std::ffi::CStr::from_ptr(value as *const i8) }.to_string_lossy().into_owned()
+            } else {
+                unsafe { rt::wide_to_string(value as *const u16) }.unwrap_or_default()
+            }
+        }
+        _ => String::new(),
+    };
+    if matches!(conversion, 's' | 'S') {
+        if let Some(precision) = precision {
+            text = text.chars().take(precision).collect();
+        }
+    }
+    if left {
+        format!("{text:<width$}")
+    } else if zero && matches!(conversion, 'd' | 'i' | 'u' | 'x' | 'X' | 'o' | 'p') {
+        if let Some(digits) = text.strip_prefix('-') {
+            format!("-{digits:0>width$}", width = width.saturating_sub(1))
+        } else {
+            format!("{text:0>width$}")
+        }
+    } else {
+        format!("{text:>width$}")
+    }
+}
+
+pub unsafe extern "win64" fn FormatMessageW(
+    flags: u32,
+    source: *const u8,
+    message_id: u32,
+    _lang: u32,
+    buffer: *mut u16,
+    count: u32,
+    args: usize,
+) -> u32 {
+    if buffer.is_null() {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    let arg_array = if args == 0 || flags & FORMAT_MESSAGE_IGNORE_INSERTS != 0 {
+        std::ptr::null()
+    } else if flags & FORMAT_MESSAGE_ARGUMENT_ARRAY != 0 {
+        args as *const usize
+    } else {
+        let candidate = unsafe { (args as *const usize).read_unaligned() };
+        if candidate > 0x1_0000 { candidate as *const usize } else { args as *const usize }
+    };
+    let flags_for_render = if args == 0 { flags | FORMAT_MESSAGE_IGNORE_INSERTS } else { flags };
+    let units = unsafe { format_message_wide(flags_for_render, source, message_id, |index| {
+        (!arg_array.is_null()).then(|| arg_array.add(index).read_unaligned())
+    }) };
+    let needed = units.len() + 1;
     if flags & FORMAT_MESSAGE_ALLOCATE_BUFFER != 0 {
-        if buffer.is_null() {
+        let size = needed.max(count as usize) * 2;
+        let alloc = LocalAlloc(0x40, size) as *mut u16;
+        if alloc.is_null() {
+            rt::set_guest_last_error(8);
             return 0;
         }
-        let alloc = LocalAlloc(0x40, (units.len() + 1) * 2) as *mut u16;
-        let _ = write_wide_zero_terminated(alloc, &units);
-        (buffer as *mut usize).write_unaligned(alloc as usize);
+        unsafe {
+            write_wide_zero_terminated(alloc, &units);
+            (buffer as *mut usize).write_unaligned(alloc as usize);
+        }
         return units.len() as u32;
     }
-
-    write_wide_zero_terminated(buffer, &units).unwrap_or(0)
+    if (count as usize) < needed {
+        rt::set_guest_last_error(122);
+        return 0;
+    }
+    unsafe { write_wide_zero_terminated(buffer, &units).unwrap_or(0) }
 }
 
 /// Write a wide zero-terminated copy into `buffer`, returning chars written.
@@ -734,13 +798,28 @@ pub fn get_guest_dll_path(module: usize) -> Option<String> {
 static DEFAULT_DLL_DIRS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 #[cfg(target_os = "linux")]
+const LOAD_LIBRARY_SEARCH_USER_DIRS: u32 = 0x0400;
+#[cfg(target_os = "linux")]
+const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0800;
+#[cfg(target_os = "linux")]
+const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x1000;
+const LOAD_LIBRARY_SEARCH_APPLICATION_DIR: u32 = 0x0200;
+
+#[cfg(target_os = "linux")]
 pub extern "win64" fn SetDefaultDllDirectories(flags: u32) -> i32 {
-    const ALLOWED: u32 = 0x0200 | 0x0400 | 0x0800 | 0x1000;
-    if flags == 0 || flags & !ALLOWED != 0 {
+    const DEFAULTS: u32 = LOAD_LIBRARY_SEARCH_APPLICATION_DIR
+        | LOAD_LIBRARY_SEARCH_USER_DIRS
+        | LOAD_LIBRARY_SEARCH_SYSTEM32;
+    if flags == 0 || flags & !(DEFAULTS | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) != 0 {
         rt::set_guest_last_error(87);
         return 0;
     }
-    DEFAULT_DLL_DIRS.store(if flags & 0x1000 != 0 { flags | 0x0e00 } else { flags }, std::sync::atomic::Ordering::Relaxed);
+    let search = if flags & LOAD_LIBRARY_SEARCH_DEFAULT_DIRS != 0 {
+        flags | DEFAULTS
+    } else {
+        flags
+    };
+    DEFAULT_DLL_DIRS.store(search, std::sync::atomic::Ordering::Relaxed);
     1
 }
 
@@ -772,7 +851,7 @@ fn resolve_guest_dll_path(name: &str) -> Option<std::path::PathBuf> {
     } else {
         Vec::new()
     };
-    if !qualified && (search == 0 || search & 0x0200 != 0) {
+    if !qualified && (search == 0 || search & LOAD_LIBRARY_SEARCH_APPLICATION_DIR != 0) {
         if let Some(first) = rt::guest_args().first() {
             if let Some((parent, _)) = first.rsplit_once(['/', '\\']) {
                 let candidate = format!("{parent}/{}", file_only.to_string_lossy());
@@ -783,8 +862,13 @@ fn resolve_guest_dll_path(name: &str) -> Option<std::path::PathBuf> {
         }
     }
     #[cfg(target_os = "linux")]
-    if !qualified && search & 0x0800 != 0 {
+    if !qualified && (search == 0 || search & LOAD_LIBRARY_SEARCH_SYSTEM32 != 0) {
         if let Ok(path) = crate::storage::host_path(&format!(r"C:\Windows\System32\{}", file_only.display())) {
+            candidates.push(path);
+        }
+        if let Ok(path) = crate::storage::host_path(&format!(
+            r"{}\{}", crate::storage::VC_REDIST_X64_DIRECTORY, file_only.display()
+        )) {
             candidates.push(path);
         }
     }
@@ -793,7 +877,9 @@ fn resolve_guest_dll_path(name: &str) -> Option<std::path::PathBuf> {
 
     #[cfg(target_os = "linux")]
     if crate::storage::drives::mask().is_some() {
-        return candidates.into_iter().find(|path| path.is_file());
+        return candidates.into_iter().find(|path| {
+            path.is_file() && crate::storage::drives::external_dll_allowed(path)
+        });
     }
     #[cfg(target_os = "linux")]
     {
@@ -2847,9 +2933,24 @@ pub extern "win64" fn WaitForThreadpoolTimerCallbacks(_pti: usize, _cancel_pendi
 
 pub extern "win64" fn CloseThreadpoolTimer(_pti: usize) {}
 
+#[derive(Clone)]
+struct GuestProcess {
+    pid: u32,
+    exit_code: std::sync::Arc<std::sync::atomic::AtomicU32>,
+}
+
+impl GuestProcess {
+    fn new(pid: u32, code: u32) -> Self {
+        Self { pid, exit_code: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(code)) }
+    }
+}
+
 static CHILD_EXIT_CODES: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<usize, u32>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    std::sync::Mutex<std::collections::HashMap<usize, GuestProcess>>,
+> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(target_os = "linux")]
+const GUEST_PARENT_ENV: &str = "MEAD_GUEST_PARENT_PID";
 
 fn split_windows_cmdline(cmdline: &str) -> Vec<String> {
     let mut args = Vec::new();
@@ -2920,6 +3021,11 @@ pub unsafe extern "win64" fn CreateProcessW(
     {
         crate::linux_named_objects::inherit(&mut command);
         crate::storage::drives::inherit(&mut command);
+        command.env(GUEST_PARENT_ENV, GetCurrentProcessId().to_string());
+        if let Err(error) = crate::storage::inherited_files::pass(&mut command, _inherit_handles != 0) {
+            rt::set_guest_last_error(crate::storage::file_error(&error));
+            return 0;
+        }
     }
     let directory = rt::wide_to_string(current_dir).filter(|path| !path.is_empty())
         .or_else(crate::storage::current_guest_directory);
@@ -2938,13 +3044,29 @@ pub unsafe extern "win64" fn CreateProcessW(
         return 0;
     };
     let child_pid = child.id();
-    let exit_code = child.wait().ok().and_then(|s| s.code()).unwrap_or(1) as u32;
-
-    let h_process = crate::sync::CreateEventW(std::ptr::null(), 1, 1, std::ptr::null());
-    CHILD_EXIT_CODES
-        .lock()
-        .unwrap()
-        .insert(h_process, exit_code);
+    #[cfg(target_os = "linux")]
+    let (h_process, h_thread) = {
+        let process = crate::sync::CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
+        let thread = crate::sync::CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
+        let status = GuestProcess::new(child_pid, 259); // STILL_ACTIVE
+        CHILD_EXIT_CODES.lock().unwrap().insert(process, status.clone());
+        let signal = crate::sync::duplicate_sync_handle(process).unwrap();
+        std::thread::spawn(move || {
+            let code = child.wait().ok().and_then(|status| status.code()).unwrap_or(1) as u32;
+            status.exit_code.store(code, std::sync::atomic::Ordering::Release);
+            crate::sync::SetEvent(thread);
+            crate::sync::SetEvent(signal);
+            crate::storage::CloseHandle(signal);
+        });
+        (process, thread)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (h_process, h_thread) = {
+        let exit_code = child.wait().ok().and_then(|s| s.code()).unwrap_or(1) as u32;
+        let process = crate::sync::CreateEventW(std::ptr::null(), 1, 1, std::ptr::null());
+        CHILD_EXIT_CODES.lock().unwrap().insert(process, GuestProcess::new(child_pid, exit_code));
+        (process, CURRENT_THREAD)
+    };
 
     if !proc_info.is_null() {
         // PROCESS_INFORMATION on x64 (24 bytes): hProcess, hThread, dwProcessId, dwThreadId
@@ -2952,7 +3074,7 @@ pub unsafe extern "win64" fn CreateProcessW(
         proc_info
             .add(8)
             .cast::<usize>()
-            .write_unaligned(CURRENT_THREAD);
+            .write_unaligned(h_thread);
         proc_info.add(16).cast::<u32>().write_unaligned(child_pid);
         proc_info.add(20).cast::<u32>().write_unaligned(child_pid);
     }
@@ -3237,13 +3359,94 @@ pub extern "win64" fn ResumeThread(thread: usize) -> u32 {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn OpenProcess(_access: u32, inherit: i32, pid: u32) -> usize {
+    if pid == 0 || inherit != 0 {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    let existing = {
+        let statuses = CHILD_EXIT_CODES.lock().unwrap();
+        statuses.iter().find(|(_, process)| process.pid == pid)
+            .map(|(&handle, process)| (handle, process.clone()))
+    };
+    if let Some((handle, process)) = existing {
+        if let Some(duplicate) = crate::sync::duplicate_sync_handle(handle) {
+            CHILD_EXIT_CODES.lock().unwrap().insert(duplicate, process);
+            return duplicate;
+        }
+    }
+    // Limit guest process handles to this process and recursive Mead parents.
+    let actual_parent = std::fs::read_to_string("/proc/self/status").ok().and_then(|status| {
+        status.lines().find_map(|line| line.strip_prefix("PPid:")?.trim().parse::<u32>().ok())
+    });
+    let configured_parent = std::env::var(GUEST_PARENT_ENV).ok().and_then(|pid| pid.parse::<u32>().ok());
+    if pid != GetCurrentProcessId() && (actual_parent != Some(pid) || configured_parent != Some(pid)) {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    let handle = crate::sync::CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
+    let status = GuestProcess::new(pid, 259);
+    CHILD_EXIT_CODES.lock().unwrap().insert(handle, status.clone());
+    if pid != GetCurrentProcessId() {
+        let signal = crate::sync::duplicate_sync_handle(handle).unwrap();
+        std::thread::spawn(move || {
+            let path = format!("/proc/{pid}/stat");
+            while std::fs::read_to_string(&path).is_ok_and(|data| {
+                data.rsplit_once(") ").is_some_and(|(_, fields)| !fields.starts_with('Z'))
+            }) {
+                if !CHILD_EXIT_CODES.lock().unwrap().contains_key(&handle) { break; }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            status.exit_code.store(0, std::sync::atomic::Ordering::Release);
+            crate::sync::SetEvent(signal);
+            crate::storage::CloseHandle(signal);
+        });
+    }
+    handle
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn GetProcessId(process: usize) -> u32 {
+    if process == GetCurrentProcess() {
+        return GetCurrentProcessId();
+    }
+    if let Some(status) = CHILD_EXIT_CODES.lock().unwrap().get(&process) {
+        return status.pid;
+    }
+    rt::set_guest_last_error(6);
+    0
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn ProcessIdToSessionId(pid: u32, session: *mut u32) -> i32 {
+    if session.is_null() {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    if pid != GetCurrentProcessId()
+        && !CHILD_EXIT_CODES.lock().unwrap().values().any(|process| process.pid == pid)
+    {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    // The current guest and its child processes share Mead's interactive session.
+    unsafe { session.write_unaligned(1) };
+    1
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn forget_child_process_handle(handle: usize) {
+    CHILD_EXIT_CODES.lock().unwrap().remove(&handle);
+}
+
 pub unsafe extern "win64" fn GetExitCodeProcess(process: usize, exit_code: *mut u32) -> i32 {
     if !exit_code.is_null() {
         let code = CHILD_EXIT_CODES
             .lock()
             .unwrap()
             .get(&process)
-            .copied()
+            .map(|status| status.exit_code.load(std::sync::atomic::Ordering::Acquire))
             .unwrap_or(0);
         exit_code.write(code);
     }
@@ -3314,10 +3517,64 @@ pub unsafe extern "win64" fn DuplicateHandle(
     _inherit_handle: i32,
     _options: u32,
 ) -> i32 {
-    if !target_handle.is_null() {
-        target_handle.write(source_handle);
+    #[cfg(target_os = "linux")]
+    {
+        const CLOSE_SOURCE: u32 = 1;
+        const SAME_ACCESS: u32 = 2;
+        if _source_process != GetCurrentProcess() || _target_process != GetCurrentProcess()
+            || _options & !(CLOSE_SOURCE | SAME_ACCESS) != 0
+            || (_options & SAME_ACCESS == 0 && _desired_access != 0)
+        {
+            rt::set_guest_last_error(50);
+            return 0;
+        }
+        if target_handle.is_null() && _options & CLOSE_SOURCE == 0 {
+            rt::set_guest_last_error(87);
+            return 0;
+        }
+        if target_handle.is_null() {
+            return crate::storage::CloseHandle(source_handle);
+        }
+        let duplicate = if THREAD_EXIT_CODES.lock().unwrap().contains_key(&source_handle)
+            || CHILD_EXIT_CODES.lock().unwrap().contains_key(&source_handle)
+        {
+            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+        } else if _inherit_handle != 0 {
+            let result = crate::storage::duplicate_file_handle(source_handle);
+            if let Ok(handle) = result {
+                crate::storage::inherited_files::mark(handle);
+            }
+            result
+        } else if let Some(handle) = crate::sync::duplicate_sync_handle(source_handle) {
+            Ok(handle)
+        } else {
+            crate::storage::duplicate_file_handle(source_handle)
+        };
+        if _options & CLOSE_SOURCE != 0 {
+            crate::storage::CloseHandle(source_handle);
+        }
+        return match duplicate {
+            Ok(handle) => {
+                unsafe { target_handle.write(handle) };
+                1
+            }
+            Err(error) => {
+                rt::set_guest_last_error(match error.kind() {
+                    std::io::ErrorKind::NotFound => 6,
+                    std::io::ErrorKind::Unsupported => 50,
+                    _ => crate::storage::file_error(&error),
+                });
+                0
+            }
+        };
     }
-    1
+    #[cfg(not(target_os = "linux"))]
+    {
+        if !target_handle.is_null() {
+            target_handle.write(source_handle);
+        }
+        1
+    }
 }
 
 pub extern "win64" fn SetErrorMode(_mode: u32) -> u32 {
@@ -3366,7 +3623,7 @@ pub unsafe extern "win64" fn SystemTimeToFileTime(_st: *const u16, ft: *mut u32)
 #[cfg(target_os = "linux")]
 pub(crate) mod file_time;
 #[cfg(target_os = "linux")]
-pub use file_time::LocalFileTimeToFileTime;
+pub use file_time::{DosDateTimeToFileTime, FileTimeToDosDateTime, LocalFileTimeToFileTime, SystemTimeToTzSpecificLocalTime};
 
 #[cfg(not(target_os = "linux"))]
 pub unsafe extern "win64" fn FileTimeToSystemTime(_ft: *const u32, st: *mut u16) -> i32 {
@@ -3867,17 +4124,26 @@ pub unsafe extern "win64" fn GetStringTypeW(
     for (i, &u) in slice.iter().enumerate() {
         let mut flags = 0u16;
         if let Some(ch) = char::from_u32(u as u32) {
-            if ch.is_ascii_uppercase() {
-                flags |= 0x0001 | 0x0100; // C1_UPPER | C1_ALPHA
+            if ch.is_alphabetic() {
+                flags |= 0x0100; // C1_ALPHA
             }
-            if ch.is_ascii_lowercase() {
-                flags |= 0x0002 | 0x0100; // C1_LOWER | C1_ALPHA
+            if ch.is_uppercase() {
+                flags |= 0x0001;
+            }
+            if ch.is_lowercase() {
+                flags |= 0x0002;
             }
             if ch.is_ascii_digit() {
                 flags |= 0x0004; // C1_DIGIT
             }
-            if ch.is_ascii_whitespace() {
+            if ch.is_whitespace() {
                 flags |= 0x0008; // C1_SPACE
+            }
+            if ch == '\t' || (ch.is_whitespace() && !matches!(ch, '\r' | '\n' | '\u{000b}' | '\u{000c}' | '\u{0085}' | '\u{2028}' | '\u{2029}')) {
+                flags |= 0x0040; // C1_BLANK
+            }
+            if !ch.is_control() {
+                flags |= 0x0200; // C1_DEFINED for ordinary characters
             }
             if ch.is_ascii_punctuation() {
                 flags |= 0x0010; // C1_PUNCT

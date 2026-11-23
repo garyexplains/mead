@@ -15,26 +15,60 @@ pub unsafe extern "win64" fn SHGetSpecialFolderLocation(
         return INVALID_ARGUMENT;
     }
     unsafe { output.write_unaligned(0) };
+    if folder & 0xff == 0 {
+        let desktop = crate::ole::CoTaskMemAlloc(2) as *mut u16;
+        unsafe {
+            desktop.write(0);
+            output.write_unaligned(desktop as usize);
+        }
+        return 0;
+    }
     let mut path = [0u16; MAX_PATH];
     let status = unsafe { super::SHGetFolderPathW(window, folder, 0, 0, path.as_mut_ptr()) };
     if status != 0 {
         return status;
     }
-    let length = path
-        .iter()
-        .position(|&unit| unit == 0)
-        .unwrap_or(MAX_PATH - 1);
-    let item_size = (length + 3) * 2;
-    let item = crate::ole::CoTaskMemAlloc(item_size + 2) as *mut u16;
+    let path = unsafe { rt::wide_to_string(path.as_ptr()) }.unwrap_or_default();
+    unsafe { output.write_unaligned(path_item(&path) as usize) };
+    0
+}
+
+pub(super) fn path_item(path: &str) -> *mut u16 {
+    let units: Vec<_> = path.encode_utf16().chain([0]).collect();
+    let size = (units.len() + 2) * 2;
+    let Ok(size_word) = u16::try_from(size) else {
+        return std::ptr::null_mut();
+    };
+    let item = crate::ole::CoTaskMemAlloc(size + 2) as *mut u16;
     unsafe {
-        item.write(item_size as u16);
+        item.write(size_word);
         item.add(1).write(PATH_ITEM);
         item.add(2)
-            .copy_from_nonoverlapping(path.as_ptr(), length + 1);
-        item.add(item_size / 2).write(0);
-        output.write_unaligned(item as usize);
+            .copy_from_nonoverlapping(units.as_ptr(), units.len());
+        item.add(size / 2).write(0);
     }
-    0
+    item
+}
+
+pub(super) unsafe fn item_path(item: *const u16) -> Option<String> {
+    if item.is_null() {
+        return None;
+    }
+    unsafe { item_bytes(item) }?;
+    let item = unsafe { ILFindLastID(item) };
+    let size = usize::from(unsafe { item.read_unaligned() });
+    if size < 6
+        || size % 2 != 0
+        || unsafe { item.add(1).read_unaligned() } != PATH_ITEM
+        || unsafe { item.add(size / 2 - 1).read_unaligned() } != 0
+        || unsafe { item.add(size / 2).read_unaligned() } != 0
+    {
+        return None;
+    }
+    let units: Vec<_> = (2..size / 2 - 1)
+        .map(|index| unsafe { item.add(index).read_unaligned() })
+        .collect();
+    String::from_utf16(&units).ok()
 }
 
 pub unsafe extern "win64" fn SHGetPathFromIDListW(item: *const u16, output: *mut u16) -> i32 {
@@ -42,23 +76,14 @@ pub unsafe extern "win64" fn SHGetPathFromIDListW(item: *const u16, output: *mut
         return 0;
     }
     unsafe { output.write_unaligned(0) };
-    if item.is_null() {
+    let Some(path) = (unsafe { item_path(item) }) else {
         return 0;
-    }
-    let size = usize::from(unsafe { item.read_unaligned() });
-    if !(6..=(MAX_PATH + 2) * 2).contains(&size)
-        || size % 2 != 0
-        || unsafe { item.add(1).read_unaligned() } != PATH_ITEM
-        || unsafe { item.add(size / 2 - 1).read_unaligned() } != 0
-        || unsafe { item.add(size / 2).read_unaligned() } != 0
-    {
-        return 0;
-    }
-    unsafe {
-        output
-            .cast::<u8>()
-            .copy_from_nonoverlapping(item.add(2).cast(), size - 4)
     };
+    let units: Vec<_> = path.encode_utf16().chain([0]).collect();
+    if units.len() > MAX_PATH {
+        return 0;
+    }
+    unsafe { output.copy_from_nonoverlapping(units.as_ptr(), units.len()) };
     1
 }
 
@@ -157,3 +182,123 @@ extern "win64" fn did_alloc(_: usize, pointer: usize) -> i32 {
 }
 
 extern "win64" fn heap_minimize(_: usize) {}
+
+pub unsafe extern "win64" fn CoGetMalloc(context: u32, output: *mut usize) -> i32 {
+    if context != 1 {
+        if !output.is_null() {
+            unsafe { output.write_unaligned(0) };
+        }
+        return INVALID_ARGUMENT;
+    }
+    unsafe { SHGetMalloc(output) }
+}
+
+unsafe fn item_bytes(item: *const u16) -> Option<usize> {
+    if item.is_null() {
+        return None;
+    }
+    let mut length = 0usize;
+    loop {
+        let size =
+            usize::from(unsafe { item.cast::<u8>().add(length).cast::<u16>().read_unaligned() });
+        if size == 0 {
+            return Some(length);
+        }
+        length += size;
+        if size < 2 || length > usize::from(u16::MAX) {
+            return None;
+        }
+    }
+}
+
+unsafe fn copy_items(
+    left: *const u16,
+    left_bytes: usize,
+    right: *const u16,
+    right_bytes: usize,
+) -> *mut u16 {
+    let output = crate::ole::CoTaskMemAlloc(left_bytes + right_bytes + 2) as *mut u8;
+    unsafe {
+        if left_bytes != 0 {
+            output.copy_from_nonoverlapping(left.cast(), left_bytes);
+        }
+        if right_bytes != 0 {
+            output
+                .add(left_bytes)
+                .copy_from_nonoverlapping(right.cast(), right_bytes);
+        }
+        output
+            .add(left_bytes + right_bytes)
+            .cast::<u16>()
+            .write_unaligned(0);
+    }
+    output.cast()
+}
+
+pub unsafe extern "win64" fn ILClone(item: *const u16) -> *mut u16 {
+    let Some(bytes) = (unsafe { item_bytes(item) }) else {
+        return std::ptr::null_mut();
+    };
+    unsafe { copy_items(item, bytes, std::ptr::null(), 0) }
+}
+
+pub unsafe extern "win64" fn ILCloneFirst(item: *const u16) -> *mut u16 {
+    if item.is_null() {
+        return std::ptr::null_mut();
+    }
+    let bytes = unsafe { item.read_unaligned() } as usize;
+    if bytes == 1 {
+        return std::ptr::null_mut();
+    }
+    unsafe { copy_items(item, bytes, std::ptr::null(), 0) }
+}
+
+pub unsafe extern "win64" fn ILCombine(left: *const u16, right: *const u16) -> *mut u16 {
+    if left.is_null() {
+        return unsafe { ILClone(right) };
+    }
+    if right.is_null() {
+        return unsafe { ILClone(left) };
+    }
+    let (Some(left_bytes), Some(right_bytes)) =
+        (unsafe { item_bytes(left) }, unsafe { item_bytes(right) })
+    else {
+        return std::ptr::null_mut();
+    };
+    if left_bytes + right_bytes > usize::from(u16::MAX) {
+        return std::ptr::null_mut();
+    }
+    unsafe { copy_items(left, left_bytes, right, right_bytes) }
+}
+
+pub unsafe extern "win64" fn ILFindLastID(item: *const u16) -> *const u16 {
+    let mut last = item;
+    let mut next = item;
+    while !next.is_null() {
+        last = next;
+        next = unsafe { ILGetNext(next) };
+        if !next.is_null() && unsafe { next.read_unaligned() } == 0 {
+            break;
+        }
+    }
+    last
+}
+
+pub unsafe extern "win64" fn ILRemoveLastID(item: *mut u16) -> i32 {
+    if item.is_null() || unsafe { item.read_unaligned() } == 0 {
+        return 0;
+    }
+    let last = unsafe { ILFindLastID(item) };
+    unsafe { last.cast_mut().write_unaligned(0) };
+    1
+}
+
+pub unsafe extern "win64" fn ILGetNext(item: *const u16) -> *const u16 {
+    if !item.is_null() {
+        let bytes = unsafe { item.read_unaligned() } as usize;
+        if bytes >= 2 {
+            return unsafe { item.cast::<u8>().add(bytes).cast() };
+        }
+    }
+    std::ptr::null()
+}

@@ -1,5 +1,5 @@
 //! 32-bit SID and access-token layouts for Mead's virtual Windows user.
-use super::{low_allocate, Allocations};
+use super::{Allocations, low_allocate};
 use std::{ptr, sync::Mutex};
 
 pub const PROCESS_TOKEN: u32 = 0x2_0088;
@@ -11,6 +11,70 @@ pub unsafe fn dispatch(
     allocations: &Mutex<Allocations>,
 ) -> Option<(u32, u32)> {
     Some(match name {
+        "ConvertStringSecurityDescriptorToSecurityDescriptorW" => {
+            (4, unsafe { convert_descriptor(a, allocations) }.into())
+        }
+        "InitializeSecurityDescriptor" => {
+            if a[0] == 0 || a[1] != 1 {
+                mead_rt::set_guest_last_error(87);
+                (2, 0)
+            } else {
+                let descriptor = a[0] as *mut u8;
+                unsafe {
+                    ptr::write_bytes(descriptor, 0, 20);
+                    descriptor.write(1);
+                }
+                (2, 1)
+            }
+        }
+        "SetSecurityDescriptorDacl" => {
+            let descriptor = a[0] as *mut u8;
+            if descriptor.is_null() || unsafe { descriptor.read() } != 1 {
+                mead_rt::set_guest_last_error(87);
+                (4, 0)
+            } else {
+                let flags = unsafe { descriptor.add(2).cast::<u16>() };
+                let old = unsafe { flags.read_unaligned() };
+                if old & 0x8000 != 0 {
+                    mead_rt::set_guest_last_error(1338);
+                    (4, 0)
+                } else {
+                    let mut control = old & !0x000c;
+                    if a[1] != 0 {
+                        control |= 0x0004;
+                        if a[3] != 0 {
+                            control |= 0x0008;
+                        }
+                        unsafe { descriptor.add(16).cast::<u32>().write_unaligned(a[2]) };
+                    }
+                    unsafe { flags.write_unaligned(control) };
+                    (4, 1)
+                }
+            }
+        }
+        "DecryptFileW" => {
+            if a[1] != 0 || a[0] == 0 {
+                mead_rt::set_guest_last_error(87);
+                (2, 0)
+            } else {
+                let path =
+                    unsafe { mead_rt::wide_to_string(a[0] as *const u16) }.unwrap_or_default();
+                let exists = mead_winapi::storage::host_path(&path).and_then(std::fs::metadata);
+                match exists {
+                    Ok(_) => (2, 1), // Mead files are not encrypted with guest EFS.
+                    Err(error) => {
+                        mead_rt::set_guest_last_error(
+                            if error.kind() == std::io::ErrorKind::NotFound {
+                                2
+                            } else {
+                                5
+                            },
+                        );
+                        (2, 0)
+                    }
+                }
+            }
+        }
         "GetUserNameW" if a[1] != 0 => {
             let name: Vec<_> = "Default".encode_utf16().chain([0]).collect();
             let size = a[1] as *mut u32;
@@ -31,6 +95,70 @@ pub unsafe fn dispatch(
         "OpenThreadToken" => {
             mead_rt::set_guest_last_error(1008); // ERROR_NO_TOKEN
             (4, 0)
+        }
+        "CreateWellKnownSid" => {
+            const SIMPLE_SIDS: &[(u32, &str)] = &[
+                (0, "S-1-0-0"),
+                (1, "WD"),
+                (2, "S-1-2-0"),
+                (3, "S-1-3-0"),
+                (4, "S-1-3-1"),
+                (9, "S-1-5-2"),
+                (11, "S-1-5-4"),
+                (13, "S-1-5-6"),
+                (15, "S-1-5-7"),
+                (17, "AU"),
+                (22, "SY"),
+                (23, "LS"),
+                (24, "NS"),
+                (26, "BA"),
+                (27, "BU"),
+                (28, "S-1-5-32-546"),
+            ];
+            let result = SIMPLE_SIDS
+                .iter()
+                .find(|(kind, _)| *kind == a[0])
+                .and_then(|(_, name)| sid_string(name));
+            if let Some(sid) = result.filter(|_| a[1] == 0 && a[3] != 0) {
+                let size = a[3] as *mut u32;
+                let capacity = unsafe { size.read_unaligned() };
+                unsafe { size.write_unaligned(sid.len() as u32) };
+                if a[2] == 0 || (capacity as usize) < sid.len() {
+                    mead_rt::set_guest_last_error(122);
+                    (4, 0)
+                } else {
+                    unsafe { ptr::copy_nonoverlapping(sid.as_ptr(), a[2] as *mut u8, sid.len()) };
+                    (4, 1)
+                }
+            } else {
+                mead_rt::set_guest_last_error(87);
+                (4, 0)
+            }
+        }
+        "SetEntriesInAclW" => (4, unsafe { set_entries(a, allocations) }),
+        "SetNamedSecurityInfoW" => {
+            let result = unsafe { set_named_security(a) };
+            if result != 0 && std::env::var_os("MEAD_TRACE_X86").is_some() {
+                mead_rt::log(format_args!(
+                    "SetNamedSecurityInfoW status {result}, fields {:x?}",
+                    &a[1..7]
+                ));
+            }
+            (7, result)
+        }
+        "InitializeAcl" => {
+            if a[0] == 0 || !(8..=u16::MAX as u32).contains(&a[1]) || !matches!(a[2], 2 | 4) {
+                mead_rt::set_guest_last_error(87);
+                (3, 0)
+            } else {
+                let data = a[0] as *mut u8;
+                unsafe {
+                    data.write_bytes(0, a[1] as usize);
+                    data.write(a[2] as u8);
+                    data.add(2).cast::<u16>().write_unaligned(a[1] as u16);
+                }
+                (3, 1)
+            }
         }
         "AllocateAndInitializeSid" => {
             if a[0] == 0 || a[1] > 8 || a[10] == 0 {
@@ -117,4 +245,374 @@ unsafe fn token_information(a: &[u32]) -> bool {
         }
     }
     true
+}
+
+unsafe fn acl_bytes<'a>(address: u32) -> Option<&'a [u8]> {
+    if address == 0 {
+        return None;
+    }
+    let header = address as *const u8;
+    if !matches!(unsafe { header.read() }, 2 | 4) {
+        return None;
+    }
+    let len = unsafe { header.add(2).cast::<u16>().read_unaligned() } as usize;
+    if len < 8 {
+        return None;
+    }
+    Some(unsafe { std::slice::from_raw_parts(header, len) })
+}
+
+unsafe fn set_entries(a: &[u32], allocations: &Mutex<Allocations>) -> u32 {
+    if a[3] == 0 || (a[0] != 0 && a[1] == 0) || a[0] > 4096 {
+        return 87;
+    }
+    unsafe { (a[3] as *mut u32).write_unaligned(0) };
+    let mut entries = Vec::<Vec<u8>>::new();
+    if a[2] != 0 {
+        let Some(acl) = (unsafe { acl_bytes(a[2]) }) else {
+            return 1336;
+        };
+        let count = u16::from_le_bytes([acl[4], acl[5]]);
+        let mut rest = &acl[8..];
+        for _ in 0..count {
+            let Some(size) = rest.get(2..4) else {
+                return 1336;
+            };
+            let size = u16::from_le_bytes([size[0], size[1]]) as usize;
+            if size < 8 || size > rest.len() {
+                return 1336;
+            }
+            let (ace, tail) = rest.split_at(size);
+            entries.push(ace.to_vec());
+            rest = tail;
+        }
+    }
+    for index in 0..a[0] as usize {
+        let fields = unsafe { (a[1] as *const [u32; 8]).add(index).read_unaligned() };
+        let [
+            permissions,
+            mode,
+            inheritance,
+            multiple,
+            operation,
+            form,
+            _,
+            trustee,
+        ] = fields;
+        if multiple != 0 || operation != 0 || form != 0 || inheritance & !0x1f != 0 {
+            return 50; // Only SID trustees and file inheritance bits.
+        }
+        let Some(principal) = (unsafe { sid(trustee) }) else {
+            return 1337;
+        };
+        if matches!(mode, 2 | 4) {
+            entries.retain(|ace| !matches!(ace[0], 0 | 1) || &ace[8..] != principal);
+        }
+        if mode == 4 {
+            continue;
+        }
+        let kind = match mode {
+            1 | 2 => 0,
+            3 => 1,
+            _ => return 50,
+        };
+        let mut ace = vec![kind, inheritance as u8];
+        ace.extend(((8 + principal.len()) as u16).to_le_bytes());
+        ace.extend(permissions.to_le_bytes());
+        ace.extend(principal);
+        if kind == 1 {
+            entries.insert(0, ace);
+        } else {
+            entries.push(ace);
+        }
+    }
+    let length = 8 + entries.iter().map(Vec::len).sum::<usize>();
+    if length > u16::MAX as usize {
+        return 1336;
+    }
+    let mut acl = vec![2, 0];
+    acl.extend((length as u16).to_le_bytes());
+    acl.extend((entries.len() as u16).to_le_bytes());
+    acl.extend([0, 0]);
+    acl.extend(entries.into_iter().flatten());
+    let address = low_allocate(allocations, acl.len());
+    if address == 0 {
+        return 8;
+    }
+    unsafe {
+        ptr::copy_nonoverlapping(acl.as_ptr(), address as *mut u8, acl.len());
+        (a[3] as *mut u32).write_unaligned(address);
+    }
+    0
+}
+
+unsafe fn set_named_security(a: &[u32]) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    const DACL: u32 = 4;
+    const PROTECTED_DACL: u32 = 0x8000_0000;
+    const UNPROTECTED_DACL: u32 = 0x2000_0000;
+    const OWNER: u32 = 1;
+    let system = sid_string("SY").unwrap();
+    let admins = sid_string("BA").unwrap();
+    if a[0] == 0
+        || a[1] != 1
+        || a[2] & !(OWNER | DACL | PROTECTED_DACL | UNPROTECTED_DACL) != 0
+        || a[4] != 0
+        || a[6] != 0
+    {
+        return 50;
+    }
+    if a[2] & OWNER != 0
+        && !(unsafe { sid(a[3]) }).is_some_and(|owner| owner == system || owner == admins)
+    {
+        return 50;
+    }
+    let name = unsafe { mead_rt::wide_to_string(a[0] as *const u16) }.unwrap_or_default();
+    let target = match mead_winapi::storage::installer_destination(&name) {
+        Ok(path) => path,
+        Err(_) => return 5,
+    };
+    let metadata = match std::fs::metadata(&target) {
+        Ok(info) => info,
+        Err(error) => {
+            return if error.kind() == std::io::ErrorKind::NotFound {
+                2
+            } else {
+                5
+            };
+        }
+    };
+
+    let acl = unsafe { acl_bytes(a[5]) };
+    if a[2] & UNPROTECTED_DACL != 0 && (a[5] == 0 || acl.is_some_and(|acl| acl[4..6] == [0, 0])) {
+        let parent_mode = target
+            .parent()
+            .and_then(|path| std::fs::metadata(path).ok())
+            .map_or(0, |parent| parent.permissions().mode());
+        let mode = metadata.permissions().mode();
+        let permitted = mode & (!0o077 | (parent_mode & 0o077));
+        if mode != permitted
+            && std::fs::set_permissions(&target, std::fs::Permissions::from_mode(permitted))
+                .is_err()
+        {
+            return 5;
+        }
+        return 0;
+    }
+    let Some(acl) = acl else {
+        return 1336;
+    };
+    // System and administrator map to the Linux owner. Guest read/execute
+    // grants can retain existing group/other bits, but never broaden them.
+    let everyone = sid_string("WD").unwrap();
+    let users = sid_string("BU").unwrap();
+    let mut public_mode = 0;
+    let count = u16::from_le_bytes([acl[4], acl[5]]);
+    let mut rest = &acl[8..];
+    for _ in 0..count {
+        let Some(size) = rest.get(2..4) else {
+            return 1336;
+        };
+        let size = u16::from_le_bytes([size[0], size[1]]) as usize;
+        if size < 8 || size > rest.len() {
+            return 1336;
+        }
+        let (ace, tail) = rest.split_at(size);
+        if ace[0] != 0 {
+            return 50;
+        }
+        let principal = &ace[8..];
+        let rights = u32::from_le_bytes(ace[4..8].try_into().unwrap());
+        if principal == everyone || principal == users {
+            if rights & !0xa000_0000 != 0 {
+                return 50;
+            }
+            if rights & 0x8000_0000 != 0 {
+                public_mode |= 0o044;
+            }
+            if rights & 0x2000_0000 != 0 {
+                public_mode |= 0o011;
+            }
+        } else if (principal != system && principal != admins)
+            || !matches!(rights, 0x001f_01ff | 0x1000_0000)
+        {
+            return 50;
+        }
+        rest = tail;
+    }
+    if count == 0 {
+        return 50;
+    }
+    let permissions = metadata.permissions();
+    let mode = permissions.mode();
+    let permitted = mode & (!0o077 | public_mode);
+    if mode != permitted
+        && std::fs::set_permissions(target, std::fs::Permissions::from_mode(permitted)).is_err()
+    {
+        return 5;
+    }
+    0
+}
+
+/// Convert an ordinary SDDL DACL to a SECURITY_DESCRIPTOR_RELATIVE.
+fn descriptor(text: &str) -> Option<Vec<u8>> {
+    let mut acl = text.strip_prefix("D:")?;
+    let mut control = 0x8004u16; // SELF_RELATIVE | DACL_PRESENT
+    while !acl.is_empty() && !acl.starts_with('(') {
+        let (rest, flag) = if let Some(rest) = acl.strip_prefix("AI") {
+            (rest, 0x0400)
+        } else if let Some(rest) = acl.strip_prefix("AR") {
+            (rest, 0x0100)
+        } else {
+            (acl.strip_prefix('P')?, 0x1000)
+        };
+        control |= flag;
+        acl = rest;
+    }
+    let mut result = vec![0u8; 28];
+    result[0] = 1;
+    result[2..4].copy_from_slice(&control.to_le_bytes());
+    result[16..20].copy_from_slice(&20u32.to_le_bytes());
+    result[20] = 2; // ACL_REVISION for ordinary allow/deny ACEs
+    let mut count = 0u16;
+    while !acl.is_empty() {
+        let (ace, rest) = acl.strip_prefix('(')?.split_once(')')?;
+        acl = rest;
+        let fields: Vec<_> = ace.split(';').collect();
+        let [kind, flags, rights, "", "", principal] = fields.as_slice() else {
+            return None;
+        };
+        let kind = match *kind {
+            "A" => 0,
+            "D" => 1,
+            _ => return None,
+        };
+        let flags = tokens(
+            flags,
+            &[("OI", 1), ("CI", 2), ("NP", 4), ("IO", 8), ("ID", 16)],
+        )? as u8;
+        let rights = access_mask(rights)?;
+        let principal = sid_string(principal)?;
+        let length = (8 + principal.len()) as u16;
+        result.extend([kind, flags]);
+        result.extend(length.to_le_bytes());
+        result.extend(rights.to_le_bytes());
+        result.extend(principal);
+        count = count.checked_add(1)?;
+    }
+    let length = u16::try_from(result.len() - 20).ok()?;
+    result[22..24].copy_from_slice(&length.to_le_bytes());
+    result[24..26].copy_from_slice(&count.to_le_bytes());
+    Some(result)
+}
+
+fn tokens(mut text: &str, table: &[(&str, u32)]) -> Option<u32> {
+    let mut value = 0;
+    while !text.is_empty() {
+        let (tail, bit) = table
+            .iter()
+            .find_map(|&(name, bit)| text.strip_prefix(name).map(|tail| (tail, bit)))?;
+        text = tail;
+        value |= bit;
+    }
+    Some(value)
+}
+
+fn access_mask(text: &str) -> Option<u32> {
+    let (symbolic, numeric) = match text.split_once("0x") {
+        Some((prefix, hex)) => (prefix, u32::from_str_radix(hex, 16).ok()?),
+        None => (text, 0),
+    };
+    Some(
+        numeric
+            | tokens(
+                symbolic,
+                &[
+                    ("GA", 0x10000000),
+                    ("GR", 0x80000000),
+                    ("GW", 0x40000000),
+                    ("GX", 0x20000000),
+                    ("FA", 0x001f01ff),
+                    ("FR", 0x00120089),
+                    ("FW", 0x00120116),
+                    ("FX", 0x001200a0),
+                    ("RC", 0x00020000),
+                    ("SD", 0x00010000),
+                    ("WD", 0x00040000),
+                    ("WO", 0x00080000),
+                ],
+            )?,
+    )
+}
+
+fn sid_string(principal: &str) -> Option<Vec<u8>> {
+    let principal = match principal {
+        "SY" => "S-1-5-18",
+        "BA" => "S-1-5-32-544",
+        "BU" => "S-1-5-32-545",
+        "WD" => "S-1-1-0",
+        "AU" => "S-1-5-11",
+        "LS" => "S-1-5-19",
+        "NS" => "S-1-5-20",
+        principal => principal,
+    };
+    let mut components = principal.strip_prefix("S-1-")?.split('-');
+    let authority: u64 = components.next()?.parse().ok()?;
+    if authority >= (1u64 << 48) {
+        return None;
+    }
+    let subs: Vec<u32> = components.map(str::parse).collect::<Result<_, _>>().ok()?;
+    if subs.len() > 15 {
+        return None;
+    }
+    let mut result = vec![1, subs.len() as u8];
+    result.extend(&authority.to_be_bytes()[2..]);
+    for sub in subs {
+        result.extend(sub.to_le_bytes());
+    }
+    Some(result)
+}
+
+unsafe fn convert_descriptor(a: &[u32], allocations: &Mutex<Allocations>) -> bool {
+    if a[0] == 0 || a[2] == 0 {
+        mead_rt::set_guest_last_error(87);
+        return false;
+    }
+    if a[1] != 1 {
+        mead_rt::set_guest_last_error(1305);
+        return false;
+    }
+    let text = unsafe { mead_rt::wide_to_string(a[0] as *const u16) }.unwrap_or_default();
+    let Some(data) = descriptor(&text) else {
+        mead_rt::set_guest_last_error(1336);
+        return false;
+    };
+    let address = low_allocate(allocations, data.len());
+    if address == 0 {
+        mead_rt::set_guest_last_error(8);
+        return false;
+    }
+    unsafe {
+        ptr::copy_nonoverlapping(data.as_ptr(), address as *mut u8, data.len());
+        (a[2] as *mut u32).write_unaligned(address);
+        if a[3] != 0 {
+            (a[3] as *mut u32).write_unaligned(data.len() as u32)
+        };
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_allow_aces_to_self_relative_dacl() {
+        let data = descriptor("D:(A;;GA;;;SY)(A;;GRGW0x00100000;;;WD)").unwrap();
+        assert_eq!(&data[2..4], &0x8004u16.to_le_bytes());
+        assert_eq!(&data[16..20], &20u32.to_le_bytes());
+        assert_eq!(&data[24..26], &2u16.to_le_bytes());
+        assert_eq!(&data[52..56], &0xc0100000u32.to_le_bytes());
+        assert!(descriptor("D:(A;;0xjunk;;;WD)").is_none());
+    }
 }

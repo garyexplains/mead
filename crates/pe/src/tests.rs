@@ -320,7 +320,7 @@ fn export_directory_parses_named_ordinal_and_forwarder_exports() {
 
     buf[0x760..0x76B].copy_from_slice(b"plugin.dll\0");
     buf[0x770..0x77A].copy_from_slice(b"PluginAdd\0");
-    buf[0x780..0x795].copy_from_slice(b"KERNEL32.GetVersion\0");
+    buf[0x780..0x794].copy_from_slice(b"KERNEL32.GetVersion\0");
 
     let img = Image::parse(&buf).unwrap();
     let exports = img.exports().expect("export directory parsed");

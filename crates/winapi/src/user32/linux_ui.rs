@@ -6,8 +6,8 @@ use std::cmp::Ordering::{Equal, Greater, Less};
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
-const WS_VISIBLE: u32 = 0x1000_0000;
-const WS_DISABLED: u32 = 0x0800_0000;
+pub(super) const WS_VISIBLE: u32 = 0x1000_0000;
+pub(super) const WS_DISABLED: u32 = 0x0800_0000;
 const WS_BORDER: u32 = 0x0080_0000;
 const MF_DISABLED: u32 = 0x0003;
 const MF_CHECKED: u32 = 0x0008;

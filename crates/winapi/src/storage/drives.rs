@@ -6,8 +6,10 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-const DEFAULT_CONFIG: &str =
+const DRIVE_DEFAULTS: &str =
     "# Drive roots. Relative paths are resolved here.\nC = C\n# D = /path/to/another/drive\n";
+const RUNTIME_DEFAULT: &str =
+    "# Allow DLLs from shared Windows runtime directories.\nuse_external_runtimes = true\n";
 
 struct Mount {
     root: PathBuf,
@@ -18,6 +20,7 @@ struct Mount {
 struct Drives {
     mounts: BTreeMap<u8, Mount>,
     active: u8,
+    use_external_runtimes: bool,
 }
 
 static DRIVES: OnceLock<Mutex<Drives>> = OnceLock::new();
@@ -147,35 +150,40 @@ impl Drives {
     }
 }
 
-fn config_mounts(dir: &Path, home: Option<&Path>) -> io::Result<BTreeMap<u8, Mount>> {
+fn read_config(dir: &Path) -> io::Result<String> {
     fs::create_dir_all(dir)?;
-    let path = dir.join("drives.conf");
-    // Publish a complete initial file, including when two instances start together.
-    let mut text = match fs::read_to_string(&path) {
+    let path = dir.join("mead.conf");
+    match fs::read_to_string(&path) {
+        Ok(text) => return Ok(text),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let drives = match fs::read_to_string(dir.join("drives.conf")) {
         Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let temporary = dir.join(format!(".drives.conf.{}", std::process::id()));
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temporary)?;
-            let result = (|| {
-                file.write_all(DEFAULT_CONFIG.as_bytes())?;
-                match fs::hard_link(&temporary, &path) {
-                    Ok(()) => Ok(DEFAULT_CONFIG.to_owned()),
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                        fs::read_to_string(&path)
-                    }
-                    Err(error) => Err(error),
-                }
-            })();
-            let _ = fs::remove_file(temporary);
-            result?
-        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => DRIVE_DEFAULTS.to_owned(),
         Err(error) => return Err(error),
     };
-    // C remains available if the user only lists additional drives.
-    text.insert_str(0, "C = C\n");
+    let text = format!("{RUNTIME_DEFAULT}\n{drives}");
+    let temporary = dir.join(format!(".mead.conf.{}", std::process::id()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)?;
+    let result = (|| {
+        file.write_all(text.as_bytes())?;
+        match fs::hard_link(&temporary, &path) {
+            Ok(()) => Ok(text),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => fs::read_to_string(&path),
+            Err(error) => Err(error),
+        }
+    })();
+    let _ = fs::remove_file(temporary);
+    result
+}
+
+fn read_drives(dir: &Path, home: Option<&Path>) -> io::Result<Drives> {
+    let text = format!("C = C\n{}", read_config(dir)?);
+    let mut use_external_runtimes = true;
     let mut roots = BTreeMap::new();
     for line in text
         .lines()
@@ -183,6 +191,19 @@ fn config_mounts(dir: &Path, home: Option<&Path>) -> io::Result<BTreeMap<u8, Mou
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
     {
         let (letter, value) = line.split_once('=').ok_or_else(invalid_path)?;
+        if letter.trim().eq_ignore_ascii_case("use_external_runtimes") {
+            use_external_runtimes = match value.trim() {
+                "true" => true,
+                "false" => false,
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "mead.conf: use_external_runtimes must be true or false",
+                    ));
+                }
+            };
+            continue;
+        }
         let [letter] = letter.trim().as_bytes() else {
             return Err(invalid_path());
         };
@@ -198,7 +219,7 @@ fn config_mounts(dir: &Path, home: Option<&Path>) -> io::Result<BTreeMap<u8, Mou
         };
         roots.insert(letter.to_ascii_uppercase(), root);
     }
-    roots
+    let mounts = roots
         .into_iter()
         .map(|(letter, root)| {
             fs::create_dir_all(&root)?;
@@ -211,7 +232,12 @@ fn config_mounts(dir: &Path, home: Option<&Path>) -> io::Result<BTreeMap<u8, Mou
                 },
             ))
         })
-        .collect()
+        .collect::<io::Result<_>>()?;
+    Ok(Drives {
+        mounts,
+        active: b'C',
+        use_external_runtimes,
+    })
 }
 
 fn inherited_drive_key(letter: u8) -> String {
@@ -232,10 +258,7 @@ pub(crate) fn inherit(command: &mut std::process::Command) {
 pub(crate) fn initialize(image: &Path) -> io::Result<(PathBuf, String)> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let config = super::config_dir()?;
-    let mut drives = Drives {
-        mounts: config_mounts(&config, home.as_deref())?,
-        active: b'C',
-    };
+    let mut drives = read_drives(&config, home.as_deref())?;
     for letter in b'D'..=b'Z' {
         if let Some(root) = std::env::var_os(inherited_drive_key(letter))
             .and_then(|path| PathBuf::from(path).canonicalize().ok())
@@ -285,6 +308,54 @@ pub(crate) fn initialize(image: &Path) -> io::Result<(PathBuf, String)> {
         .set(Mutex::new(drives))
         .map_err(|_| io::Error::other("DOS drives already initialized"))?;
     Ok((image, name))
+}
+
+pub(crate) fn external_dll_allowed(path: &Path) -> bool {
+    let Some(drives) = DRIVES.get() else {
+        return true;
+    };
+    let drives = drives.lock().unwrap();
+    drives.external_dll_allowed(path)
+}
+
+impl Drives {
+    fn external_dll_allowed(&self, path: &Path) -> bool {
+        if self.use_external_runtimes {
+            return true;
+        }
+        let root = &self.mounts[&b'C'].root;
+        !shared_runtime_path(root, path)
+            && !path
+                .canonicalize()
+                .is_ok_and(|absolute| shared_runtime_path(root, &absolute))
+    }
+}
+
+fn shared_runtime_path(root: &Path, path: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(root) else {
+        return false;
+    };
+    let mut components = relative.iter().map(|part| part.to_string_lossy());
+    let Some(first) = components.next() else {
+        return false;
+    };
+    if first.eq_ignore_ascii_case("Runtimes") {
+        return true;
+    }
+    let Some(second) = components.next() else {
+        return false;
+    };
+    if first.eq_ignore_ascii_case("Windows") {
+        return ["System32", "SysWOW64", "WinSxS", "Microsoft.NET"]
+            .iter()
+            .any(|name| second.eq_ignore_ascii_case(name));
+    }
+    ["Program Files", "Program Files (x86)"]
+        .iter()
+        .any(|name| first.eq_ignore_ascii_case(name))
+        && ["dotnet", "Java", "Eclipse Adoptium"]
+            .iter()
+            .any(|name| second.eq_ignore_ascii_case(name))
 }
 
 pub(crate) fn host_path(raw: &str, write: bool) -> Option<io::Result<PathBuf>> {
@@ -383,18 +454,38 @@ mod tests {
     fn creates_default_config_and_loads_custom_roots() {
         let fixture = Fixture::new();
         let dir = fixture.0.canonicalize().unwrap();
-        let defaults = config_mounts(&dir, None).unwrap();
-        assert_eq!(defaults[&b'C'].root, dir.join("C"));
-        assert_eq!(
-            fs::read_to_string(dir.join("drives.conf")).unwrap(),
-            DEFAULT_CONFIG
+        let defaults = read_drives(&dir, None).unwrap();
+        assert_eq!(defaults.mounts[&b'C'].root, dir.join("C"));
+        assert!(defaults.use_external_runtimes);
+        let custom = "C = data folder\nD = ~/extra\nuse_external_runtimes = false\n";
+        fs::write(dir.join("mead.conf"), custom).unwrap();
+        let drives = read_drives(&dir, Some(&dir)).unwrap();
+        assert_eq!(drives.mounts[&b'C'].root, dir.join("data folder"));
+        assert_eq!(drives.mounts[&b'D'].root, dir.join("extra"));
+        assert!(
+            !drives.external_dll_allowed(&dir.join("data folder/Windows/System32/runtime.dll"))
         );
-        let custom = "C = data folder\nD = ~/extra\n";
-        fs::write(dir.join("drives.conf"), custom).unwrap();
-        let mounts = config_mounts(&dir, Some(&dir)).unwrap();
-        assert_eq!(mounts[&b'C'].root, dir.join("data folder"));
-        assert_eq!(mounts[&b'D'].root, dir.join("extra"));
-        assert_eq!(fs::read_to_string(dir.join("drives.conf")).unwrap(), custom);
+        assert!(!drives.external_dll_allowed(&dir.join("data folder/Runtimes/dotnet/runtime.dll")));
+        assert!(drives.external_dll_allowed(&dir.join("data folder/Apps/runtime.dll")));
+        assert_eq!(fs::read_to_string(dir.join("mead.conf")).unwrap(), custom);
+    }
+
+    #[test]
+    fn carries_legacy_drive_mappings_into_general_config() {
+        let fixture = Fixture::new();
+        let legacy = "D = extra\n";
+        fs::write(fixture.0.join("drives.conf"), legacy).unwrap();
+        let drives = read_drives(&fixture.0, None).unwrap();
+        assert!(drives.use_external_runtimes);
+        assert_eq!(
+            drives.mounts[&b'D'].root,
+            fixture.0.canonicalize().unwrap().join("extra")
+        );
+        assert!(
+            fs::read_to_string(fixture.0.join("mead.conf"))
+                .unwrap()
+                .ends_with(legacy)
+        );
     }
 
     #[test]
@@ -425,6 +516,7 @@ mod tests {
                 ),
             ]),
             active: b'C',
+            use_external_runtimes: true,
         };
         for input in [
             r"C:hello.txt",

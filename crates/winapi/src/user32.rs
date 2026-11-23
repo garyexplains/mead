@@ -706,6 +706,8 @@ mod linux_toolbar_bitmap;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux_ansi;
 #[cfg(target_os = "linux")]
+pub use linux_ansi::LoadCursorA;
+#[cfg(target_os = "linux")]
 mod linux_progress;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux_ui;
@@ -716,6 +718,8 @@ const STATIC_CLASS: u32 = 0x8082;
 const LISTBOX_CLASS: u32 = 0x8083;
 const COMBOBOX_CLASS: u32 = 0x8085;
 const PROGRESS_CLASS: u32 = 0x8091;
+#[cfg(target_os = "linux")]
+const SYSLINK_CLASS: u32 = 0x809a;
 const WS_CHILD: u32 = 0x4000_0000;
 #[cfg(target_os = "linux")]
 const HWND_MESSAGE: usize = (-3isize) as usize;
@@ -1375,6 +1379,8 @@ unsafe fn find_class(id_or_name: *const u16) -> Option<WindowClass> {
         "COMBOBOXEX32" => Some(0x8098),
         "REBARWINDOW32" => Some(0x8099),
         "TOOLTIPS_CLASS32" => Some(0x8098),
+        #[cfg(target_os = "linux")]
+        "SYSLINK" => Some(SYSLINK_CLASS),
         _ => None,
     };
     builtin_atom.map(|atom| WindowClass {
@@ -1512,7 +1518,7 @@ pub unsafe extern "win64" fn CreateWindowExW(
         #[cfg(target_os = "linux")]
         control_class: match class.name.to_ascii_lowercase().as_str() {
             "tbutton" | "tnewbutton" | "tcheckbox" | "tnewcheckbox" | "tradiobutton" | "tnewradiobutton" => BUTTON_CLASS,
-            "tstatictext" | "tnewstatictext" => STATIC_CLASS,
+            "tstatictext" | "tnewstatictext" | "syslink" => STATIC_CLASS,
             "tcombobox" | "tnewcombobox" => COMBOBOX_CLASS,
             _ => class.atom,
         },
@@ -3182,6 +3188,36 @@ pub unsafe extern "win64" fn SetDlgItemTextW(
     unsafe { SetWindowTextW(GetDlgItem(_dialog, _item_id), _text) }
 }
 
+#[cfg(target_os = "linux")]
+pub extern "win64" fn GetNextDlgTabItem(dialog: usize, current: usize, previous: i32) -> usize {
+    use linux_ui::{WS_DISABLED, WS_VISIBLE};
+    const WS_TABSTOP: u32 = 0x0001_0000;
+    let windows = WINDOWS.lock().unwrap();
+    let mut children: Vec<_> = windows
+        .iter()
+        .filter(|window| window.parent == Some(dialog) && !window.destroying)
+        .collect();
+    if previous != 0 {
+        children.reverse();
+    }
+    let start = if current == 0 {
+        0
+    } else {
+        let Some(position) = children.iter().position(|window| window.hwnd == current) else {
+            return 0;
+        };
+        position + 1
+    };
+    children
+        .iter()
+        .cycle()
+        .skip(start)
+        .take(children.len())
+        .find(|window| (window.style & (WS_VISIBLE | WS_DISABLED | WS_TABSTOP))
+            == (WS_VISIBLE | WS_TABSTOP))
+        .map_or(current, |window| window.hwnd)
+}
+
 /// `GetDlgItemTextW` — retrieve the title or text associated with a child control.
 pub unsafe extern "win64" fn GetDlgItemTextW(
     _dialog: usize,
@@ -3538,7 +3574,9 @@ pub unsafe extern "win64" fn GetMessageW(
                 }
                 return if queued.message == WM_QUIT { 0 } else { 1 };
             }
-            if !mead_host::linux_x11::has_guest_windows() {
+            if !mead_host::linux_x11::has_guest_windows()
+                && !WINDOWS.lock().unwrap().iter().any(|window| !window.destroying)
+            {
                 // No input source is attached: report an exhausted queue the
                 // way an empty queue behaves for message-only guests.
                 rt::log(format_args!("GetMessageW -> 0 (no host window, queue empty)"));
@@ -6907,6 +6945,7 @@ fn window_class_name(hwnd: usize) -> Option<String> {
         0x8097 => "ToolbarWindow32",
         0x8098 => "ComboBoxEx32",
         0x8099 => "ReBarWindow32",
+        SYSLINK_CLASS => "SysLink",
         _ => return None,
     }.into())
 }
@@ -7112,4 +7151,10 @@ pub extern "win64" fn EnableThemeDialogTexture(window: usize, flags: u32) -> i32
 pub extern "win64" fn ImmGetContext(_window: usize) -> usize {
     // X11 key events in Mead do not currently provide an IMM input context.
     0
+}
+
+#[cfg(target_os = "linux")]
+pub fn decode_png_pixels(bytes: &[u8]) -> Option<(usize, usize, Vec<u32>)> {
+    let image = linux_imagelist::decode_png(bytes)?;
+    Some((image.width, image.height, image.pixels))
 }

@@ -148,7 +148,7 @@ impl Kind {
 }
 
 #[derive(Debug, PartialEq)]
-enum Value<'a> {
+pub(crate) enum Value<'a> {
     Null,
     String(&'a str),
     Integer(i32),
@@ -194,12 +194,12 @@ fn read_rows<'a>(
     Ok(rows)
 }
 
-struct Column {
+pub(crate) struct Column {
     name: String,
     kind: Kind,
 }
 
-struct Database {
+pub(crate) struct Database {
     file: cfb::CompoundFile<File>,
     streams: BTreeMap<String, PathBuf>,
     pool: StringPool,
@@ -207,7 +207,7 @@ struct Database {
 }
 
 impl Database {
-    fn open(path: &Path) -> io::Result<Self> {
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
         let mut file = cfb::open(path)?;
         let mut streams = BTreeMap::new();
         for entry in file.read_root_storage().filter(|entry| entry.is_stream()) {
@@ -288,7 +288,7 @@ impl Database {
         })
     }
 
-    fn table(&mut self, name: &str) -> io::Result<(&[Column], Vec<Vec<Value<'_>>>)> {
+    pub(crate) fn table(&mut self, name: &str) -> io::Result<(&[Column], Vec<Vec<Value<'_>>>)> {
         let columns = self
             .tables
             .get(name)

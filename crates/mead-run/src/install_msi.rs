@@ -43,10 +43,10 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
-struct TemporaryDirectory(PathBuf);
+pub(crate) struct TemporaryDirectory(pub(crate) PathBuf);
 
 impl TemporaryDirectory {
-    fn new(parent: &Path) -> io::Result<Self> {
+    pub(crate) fn new(parent: &Path) -> io::Result<Self> {
         use std::os::unix::fs::DirBuilderExt;
 
         let stamp = std::time::SystemTime::now()
@@ -197,7 +197,7 @@ impl Database {
     }
 }
 
-fn leaf(name: &str) -> io::Result<&str> {
+pub(crate) fn leaf(name: &str) -> io::Result<&str> {
     let name = name.rsplit('|').next().unwrap_or(name);
     if name.is_empty()
         || name == "."

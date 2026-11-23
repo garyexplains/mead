@@ -9,7 +9,7 @@ mod wintrust;
 #[cfg(target_os = "linux")]
 mod wininet;
 #[cfg(target_os = "linux")]
-mod crypt32;
+pub mod crypt32;
 pub mod host;
 pub mod kernel32;
 #[cfg(target_os = "linux")]
@@ -129,6 +129,10 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "waveOutOpen" => Some(fn_addr!(winmm::waveOutOpen)),
         // --- kernel32 -----------------------------------------------------
         "GetCurrentProcess" => Some(fn_addr!(kernel32::GetCurrentProcess)),
+        #[cfg(target_os = "linux")]
+        "GetProcessId" => Some(fn_addr!(kernel32::GetProcessId)),
+        #[cfg(target_os = "linux")]
+        "ProcessIdToSessionId" => Some(fn_addr!(kernel32::ProcessIdToSessionId)),
         "GetCurrentProcessId" => Some(fn_addr!(kernel32::GetCurrentProcessId)),
         "GetCurrentThreadId" => Some(fn_addr!(kernel32::GetCurrentThreadId)),
         "GetSystemTimeAsFileTime" => Some(fn_addr!(kernel32::GetSystemTimeAsFileTime)),
@@ -480,6 +484,10 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "CryptMsgGetParam" => Some(fn_addr!(crypt32::CryptMsgGetParam)),
         #[cfg(target_os = "linux")]
         "CertCloseStore" => Some(fn_addr!(crypt32::CertCloseStore)),
+        #[cfg(target_os = "linux")]
+        "CryptProtectMemory" => Some(fn_addr!(crypt32::CryptProtectMemory)),
+        #[cfg(target_os = "linux")]
+        "CryptUnprotectMemory" => Some(fn_addr!(crypt32::CryptUnprotectMemory)),
         #[cfg(target_os = "linux")]
         "CryptMsgClose" => Some(fn_addr!(crypt32::CryptMsgClose)),
         #[cfg(target_os = "linux")]
@@ -1416,6 +1424,9 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "CoCreateInstance" => Some(fn_addr!(ole::CoCreateInstance)),
         "CoCreateGuid" => Some(fn_addr!(ole::CoCreateGuid)),
         "CoTaskMemFree" => Some(fn_addr!(ole::CoTaskMemFree)),
+        "CoTaskMemRealloc" => Some(fn_addr!(ole::CoTaskMemRealloc)),
+        #[cfg(target_os = "linux")]
+        "CoGetMalloc" => Some(fn_addr!(shell32::item_id::CoGetMalloc)),
         "CoTaskMemAlloc" => Some(fn_addr!(ole::CoTaskMemAlloc)),
         "CoCreateFreeThreadedMarshaler" => Some(fn_addr!(ole::CoCreateFreeThreadedMarshaler)),
         "CoWaitForMultipleHandles" => Some(fn_addr!(ole::CoWaitForMultipleHandles)),
@@ -1444,6 +1455,12 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "GetPrinterDriverW" => Some(fn_addr!(ole::GetPrinterDriverW)),
         "ClosePrinter" => Some(fn_addr!(ole::ClosePrinter)),
         "FindMimeFromData" => Some(fn_addr!(ole::FindMimeFromData)),
+        #[cfg(target_os = "linux")]
+        "CLSIDFromProgID" => Some(fn_addr!(ole::CLSIDFromProgID)),
+        #[cfg(target_os = "linux")]
+        "CLSIDFromString" => Some(fn_addr!(ole::CLSIDFromString)),
+        "IIDFromString" => Some(fn_addr!(ole::IIDFromString)),
+        "StringFromCLSID" | "StringFromIID" => Some(fn_addr!(ole::StringFromCLSID)),
         "StringFromGUID2" => Some(fn_addr!(ole::StringFromGUID2)),
 
         // --- RPCRT4 ---------------------------------------------------------
@@ -1474,6 +1491,8 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "SHGetPathFromIDListW" => Some(fn_addr!(shell32::item_id::SHGetPathFromIDListW)),
         #[cfg(target_os = "linux")]
         "SHGetMalloc" => Some(fn_addr!(shell32::item_id::SHGetMalloc)),
+        #[cfg(target_os = "linux")]
+        "SHGetDesktopFolder" => Some(fn_addr!(shell32::folder::SHGetDesktopFolder)),
         "SHGetKnownFolderPath" => Some(fn_addr!(shell32::SHGetKnownFolderPath)),
         "SHCreateItemFromParsingName" => Some(fn_addr!(shell32::SHCreateItemFromParsingName)),
         "ShellAboutW" => Some(fn_addr!(shell32::ShellAboutW)),
@@ -1519,6 +1538,20 @@ pub fn resolve_ordinal(dll: &str, ordinal: u16) -> Option<usize> {
     let lower = dll.to_ascii_lowercase();
     let stem = lower.strip_suffix(".dll").unwrap_or(&lower);
     match (stem, ordinal) {
+        #[cfg(target_os = "linux")]
+        ("shell32", 16) => Some(fn_addr!(shell32::item_id::ILFindLastID)),
+        #[cfg(target_os = "linux")]
+        ("shell32", 17) => Some(fn_addr!(shell32::item_id::ILRemoveLastID)),
+        #[cfg(target_os = "linux")]
+        ("shell32", 18) => Some(fn_addr!(shell32::item_id::ILClone)),
+        #[cfg(target_os = "linux")]
+        ("shell32", 19) => Some(fn_addr!(shell32::item_id::ILCloneFirst)),
+        #[cfg(target_os = "linux")]
+        ("shell32", 25) => Some(fn_addr!(shell32::item_id::ILCombine)),
+        #[cfg(target_os = "linux")]
+        ("shell32", 153) => Some(fn_addr!(shell32::item_id::ILGetNext)),
+        #[cfg(target_os = "linux")]
+        ("shell32", 155) => Some(fn_addr!(ole::CoTaskMemFree)),
         ("oleaut32", 2) => Some(fn_addr!(ole::automation::SysAllocString)),
         ("oleaut32", 4) => Some(fn_addr!(ole::automation::SysAllocStringLen)),
         ("oleaut32", 6) => Some(fn_addr!(ole::automation::SysFreeString)),

@@ -24,6 +24,7 @@ pub fn run(image_path: &Path, guest_args: &[String]) -> i32 {
         }
     };
 
+    mead_winapi::storage::restore_inherited_files();
     let image_path = host_image_path.as_path();
     let bytes = match std::fs::read(image_path) {
         Ok(bytes) => bytes,

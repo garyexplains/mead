@@ -225,7 +225,7 @@ pub extern "win64" fn ImageList_Draw(
     ))
 }
 
-fn decode_png(bytes: &[u8]) -> Option<Image> {
+pub(super) fn decode_png(bytes: &[u8]) -> Option<Image> {
     use mead_host::linux_x11::HostLibrary;
     if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return None;

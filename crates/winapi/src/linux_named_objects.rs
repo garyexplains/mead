@@ -19,7 +19,7 @@ extern "C" fn cleanup() {
     }
 }
 
-fn directory() -> io::Result<&'static Path> {
+pub(crate) fn directory() -> io::Result<&'static Path> {
     DIRECTORY
         .get_or_init(|| {
             if let Some(path) = std::env::var_os(DIRECTORY_ENV) {

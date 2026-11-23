@@ -320,6 +320,80 @@ unsafe fn format_guid_raw(guid: *const u8) -> String {
     bytes.iter().map(|byte| format!("{byte:02X}")).collect()
 }
 
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn CLSIDFromProgID(prog_id: *const u16, clsid: *mut [u8; 16]) -> i32 {
+    const INVALID_CLASS_STRING: i32 = 0x8004_01f3u32 as i32;
+    let Some(prog_id) = (unsafe { rt::wide_to_string(prog_id) }) else {
+        return 0x8007_0057u32 as i32; // E_INVALIDARG
+    };
+    if clsid.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    if prog_id.is_empty() || prog_id.contains(['\\', '/']) {
+        return INVALID_CLASS_STRING;
+    }
+    for hive in [r"HKCU\Software\Classes", "HKCR", r"HKLM\Software\Classes"] {
+        let key = format!(r"{hive}\{prog_id}\CLSID");
+        if let Ok(Some(value)) = crate::advapi32::installer_registry_string(&key, "") {
+            if let Some(guid) = parse_com_guid(&value) {
+                unsafe { clsid.write_unaligned(guid) };
+                return 0;
+            }
+        }
+    }
+    let builtin = match prog_id.to_ascii_lowercase().as_str() {
+        "msxml2.domdocument" | "msxml2.domdocument.3.0" => Some(0x21e21ff80000b989_11d3c551f5078f32u128),
+        _ => None,
+    };
+    if let Some(id) = builtin {
+        unsafe { clsid.write_unaligned(id.to_le_bytes()) };
+        return 0;
+    }
+    rt::log(format_args!("CLSIDFromProgID({prog_id:?}) -> CO_E_CLASSSTRING"));
+    INVALID_CLASS_STRING
+}
+
+fn parse_com_guid(text: &str) -> Option<[u8; 16]> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 38 || bytes[0] != b'{' || bytes[37] != b'}'
+        || ![9, 14, 19, 24].into_iter().all(|i| bytes[i] == b'-')
+    {
+        return None;
+    }
+    let mut guid = parse_guid_from_wide(&text.encode_utf16().collect::<Vec<_>>())?;
+    guid[..4].reverse();
+    guid[4..6].reverse();
+    guid[6..8].reverse();
+    Some(guid)
+}
+
+pub unsafe extern "win64" fn IIDFromString(text: *const u16, guid: *mut [u8; 16]) -> i32 {
+    if guid.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    let value = unsafe { rt::wide_to_string(text) };
+    if value.as_ref().is_some_and(|value| value.encode_utf16().count() != 38) {
+        return 0x8007_0057u32 as i32;
+    }
+    let Some(parsed) = value.as_deref().map_or(Some([0; 16]), parse_com_guid) else {
+        return 0x8004_01f4u32 as i32; // CO_E_IIDSTRING
+    };
+    unsafe { guid.write_unaligned(parsed) };
+    0
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn CLSIDFromString(text: *const u16, guid: *mut [u8; 16]) -> i32 {
+    if text.is_null() {
+        return unsafe { IIDFromString(text, guid) };
+    }
+    if unsafe { text.read_unaligned() } == b'{' as u16 {
+        let status = unsafe { IIDFromString(text, guid) };
+        return if status == 0 || guid.is_null() { status } else { 0x8004_01f3u32 as i32 };
+    }
+    unsafe { CLSIDFromProgID(text, guid) }
+}
+
 /// Generate a GUID in-process (random-ish, uniqueness over perfection).
 pub unsafe extern "win64" fn CoCreateGuid(guid: *mut u8) -> i32 {
     if guid.is_null() {
@@ -338,23 +412,50 @@ pub unsafe extern "win64" fn StringFromGUID2(guid: *const u8, buffer: *mut u16, 
     let g = unsafe { std::slice::from_raw_parts(guid, 16) };
     let text = format!(
         "{{{:02X}{:02X}{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
-        g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7], g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]
+        g[3], g[2], g[1], g[0], g[5], g[4], g[7], g[6], g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]
     );
-    let wide: Vec<u16> = text.encode_utf16().collect();
-    if wide.len() + 1 > count as usize {
-        return 0;
+    for (index, unit) in text.encode_utf16().chain([0]).enumerate() {
+        unsafe { buffer.add(index).write_unaligned(unit) };
     }
-    unsafe {
-        for (i, v) in wide.iter().enumerate() {
-            buffer.add(i).write(*v);
-        }
-        buffer.add(wide.len()).write(0);
-    }
-    (wide.len() + 1) as i32
+    39
 }
 
-/// Nothing owns arena memory here; a no-op for now.
-pub extern "win64" fn CoTaskMemFree(_ptr: *mut u8) {}
+pub unsafe extern "win64" fn StringFromCLSID(guid: *const u8, output: *mut *mut u16) -> i32 {
+    if output.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    unsafe { output.write_unaligned(std::ptr::null_mut()) };
+    if guid.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    let buffer = CoTaskMemAlloc(39 * 2) as *mut u16;
+    if buffer.is_null() {
+        return 0x8007_000eu32 as i32;
+    }
+    unsafe {
+        StringFromGUID2(guid, buffer, 39);
+        output.write_unaligned(buffer);
+    }
+    0
+}
+
+pub extern "win64" fn CoTaskMemFree(pointer: *mut u8) {
+    rt::arena().forget_tracked(pointer as usize);
+}
+
+pub extern "win64" fn CoTaskMemRealloc(pointer: usize, bytes: usize) -> usize {
+    if pointer == 0 {
+        return CoTaskMemAlloc(bytes);
+    }
+    if bytes == 0 {
+        CoTaskMemFree(pointer as *mut u8);
+        return 0;
+    }
+    if rt::arena().tracked_size(pointer).is_none() {
+        return 0;
+    }
+    crate::kernel32::HeapReAlloc(crate::kernel32::GetProcessHeap(), 0, pointer, bytes)
+}
 
 mod pseudo_guid {
     use std::sync::atomic::AtomicU64;

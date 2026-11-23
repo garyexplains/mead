@@ -133,6 +133,70 @@ pub fn installer_registry_write_strings(entries: Vec<(String, String, String)>) 
     }).map_err(|status| std::io::Error::other(format!("Mead registry write failed ({status})")))
 }
 
+#[cfg(target_os = "linux")]
+pub enum InstallerRegistryValue {
+    String(String),
+    Dword(u32),
+}
+
+#[cfg(target_os = "linux")]
+pub fn installer_registry_write(
+    entries: Vec<(String, Option<(String, InstallerRegistryValue)>)>,
+) -> std::io::Result<()> {
+    with_registry(true, |store| {
+        for (path, entry) in entries {
+            let path = installer_key(&path);
+            create_key(store, &path);
+            if let Some((name, value)) = entry {
+                let value = match value {
+                    InstallerRegistryValue::String(text) => RegValue {
+                        kind: 1,
+                        bytes: text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect(),
+                    },
+                    InstallerRegistryValue::Dword(number) => RegValue {
+                        kind: 4, bytes: number.to_le_bytes().to_vec(),
+                    },
+                };
+                store.get_mut(&path).unwrap().insert(name.to_ascii_lowercase(), value);
+            }
+        }
+        Ok(())
+    }).map_err(|status| std::io::Error::other(format!("Mead registry write failed ({status})")))
+}
+
+#[cfg(target_os = "linux")]
+pub fn installer_add_source(product: &str, kind: &str, source: String, index: u32) -> u32 {
+    with_registry(true, |store| {
+        if !store.get(&installer_key(product)).is_some_and(|values| values.contains_key("upgradecode")) {
+            return Err(1605);
+        }
+        let path = installer_key(&format!(r"{product}\SourceList\{kind}"));
+        create_key(store, &path);
+        let values = store.get_mut(&path).unwrap();
+        let count = values.len() as u32;
+        let position = if index == 0 { count + 1 } else { index.min(count + 1) };
+        for number in (position..=count).rev() {
+            if let Some(value) = values.remove(&number.to_string()) {
+                values.insert((number + 1).to_string(), value);
+            }
+        }
+        let bytes = source.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+        values.insert(position.to_string(), RegValue { kind: 2, bytes });
+        Ok(0)
+    }).unwrap_or_else(|status| status) as u32
+}
+
+#[cfg(target_os = "linux")]
+pub fn installer_registry_children(path: &str) -> std::io::Result<Vec<String>> {
+    let prefix = format!("{}\\", installer_key(path));
+    with_registry(false, |store| {
+        let children: std::collections::BTreeSet<_> = store.keys()
+            .filter_map(|path| path.strip_prefix(&prefix)?.split('\\').next())
+            .map(str::to_owned).collect();
+        Ok(children.into_iter().collect())
+    }).map_err(|status| std::io::Error::other(format!("Mead registry read failed ({status})")))
+}
+
 static NEXT_HKEY: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(REG_KEY_BASE);
 
@@ -212,6 +276,29 @@ pub unsafe extern "win64" fn RegOpenKeyW(
     }
     rt::set_guest_last_error(0);
     0 // ERROR_SUCCESS
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe fn open_existing_key(
+    parent: usize, subkey: *const u16, result: *mut usize,
+) -> i32 {
+    if result.is_null() {
+        return 87;
+    }
+    let path = resolve_key_path(parent, subkey);
+    if !matches!(path.as_str(), "HKLM" | "HKCU" | "HKCR" | "HKU") {
+        let prefix = format!("{path}\\");
+        match with_registry(false, |store| {
+            Ok(store.contains_key(&path) || store.keys().any(|child| child.starts_with(&prefix)))
+        }) {
+            Ok(true) => {}
+            Ok(false) => return 2,
+            Err(status) => return status,
+        }
+    }
+    let handle = allocate_key_handle(path);
+    unsafe { result.write_unaligned(handle) };
+    0
 }
 
 pub unsafe extern "win64" fn RegOpenKeyExW(
@@ -549,16 +636,37 @@ pub extern "win64" fn DuplicateEncryptionInfoFile(
 
 #[allow(clippy::too_many_arguments)]
 pub extern "win64" fn RegEnumKeyExW(
-    _key: usize,
-    _index: u32,
-    _name: *mut u16,
-    _cch_name: *mut u32,
+    key: usize,
+    index: u32,
+    name: *mut u16,
+    cch_name: *mut u32,
     _reserved: *mut u32,
-    _class: *mut u16,
-    _cch_class: *mut u32,
-    _last_write: *mut u8,
+    class: *mut u16,
+    cch_class: *mut u32,
+    last_write: *mut u8,
 ) -> i32 {
-    259 // ERROR_NO_MORE_ITEMS
+    if name.is_null() || cch_name.is_null() { return 87; }
+    let parent = resolve_key_path(key, std::ptr::null());
+    with_registry(false, |store| {
+        let prefix = format!("{parent}\\");
+        let children: std::collections::BTreeSet<_> = store.keys()
+            .filter_map(|path| path.strip_prefix(&prefix)?.split('\\').next())
+            .collect();
+        let selected = children.into_iter().nth(index as usize).ok_or(259)?;
+        let wide: Vec<_> = selected.encode_utf16().collect();
+        if unsafe { cch_name.read_unaligned() } as usize <= wide.len() { return Err(234); }
+        unsafe {
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), name, wide.len());
+            name.add(wide.len()).write_unaligned(0);
+            cch_name.write_unaligned(wide.len() as u32);
+            if !cch_class.is_null() {
+                if !class.is_null() && cch_class.read_unaligned() != 0 { class.write_unaligned(0); }
+                cch_class.write_unaligned(0);
+            }
+            if !last_write.is_null() { last_write.cast::<u64>().write_unaligned(0); }
+        }
+        Ok(0)
+    }).unwrap_or_else(|status| status)
 }
 
 pub unsafe extern "win64" fn GetFileSecurityW(

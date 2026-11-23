@@ -181,7 +181,7 @@ pub fn close_sync_handle(handle: usize) -> Option<i32> {
         }
     }
     #[cfg(not(windows))]
-    if OBJECTS.lock().unwrap().remove(&handle).is_some() {
+    if OBJECTS.lock().unwrap().close(handle) {
         OBJECT_CHANGED.notify_all();
         return Some(1);
     }
@@ -325,11 +325,55 @@ enum KernelObject {
     },
 }
 
-/// Handles → objects. Keyed by synthetic handle value.
+/// Each handle refers to an object ID, which is retained until its last handle closes.
 #[cfg(not(windows))]
-static OBJECTS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<usize, KernelObject>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+#[derive(Default)]
+struct ObjectTable {
+    handles: std::collections::HashMap<usize, usize>,
+    objects: std::collections::HashMap<usize, (KernelObject, usize)>,
+}
+
+#[cfg(not(windows))]
+impl ObjectTable {
+    fn insert(&mut self, handle: usize, object: KernelObject) {
+        self.handles.insert(handle, handle);
+        self.objects.insert(handle, (object, 1));
+    }
+
+    fn close(&mut self, handle: usize) -> bool {
+        let Some(id) = self.handles.remove(&handle) else { return false };
+        let (_, count) = self.objects.get_mut(&id).unwrap();
+        *count -= 1;
+        if *count == 0 {
+            self.objects.remove(&id);
+        }
+        true
+    }
+
+    fn get(&self, handle: &usize) -> Option<&KernelObject> {
+        let id = self.handles.get(handle)?;
+        self.objects.get(id).map(|(object, _)| object)
+    }
+
+    fn get_mut(&mut self, handle: &usize) -> Option<&mut KernelObject> {
+        let id = self.handles.get(handle)?;
+        self.objects.get_mut(id).map(|(object, _)| object)
+    }
+}
+
+#[cfg(not(windows))]
+static OBJECTS: std::sync::LazyLock<std::sync::Mutex<ObjectTable>> =
+    std::sync::LazyLock::new(Default::default);
+
+#[cfg(target_os = "linux")]
+pub(crate) fn duplicate_sync_handle(handle: usize) -> Option<usize> {
+    let mut table = OBJECTS.lock().unwrap();
+    let id = *table.handles.get(&handle)?;
+    let duplicate = next_handle();
+    table.objects.get_mut(&id)?.1 += 1;
+    table.handles.insert(duplicate, id);
+    Some(duplicate)
+}
 
 #[cfg(not(windows))]
 static OBJECT_CHANGED: std::sync::Condvar = std::sync::Condvar::new();
@@ -785,12 +829,12 @@ fn wait_objects(handles: &[usize], wait_all: bool, timeout_ms: u32) -> u32 {
         .then(|| Duration::from_millis(u64::from(timeout_ms)));
     let mut objects = OBJECTS.lock().unwrap();
     loop {
-        if handles.iter().any(|handle| !objects.contains_key(handle)) {
+        if handles.iter().any(|handle| objects.get(handle).is_none()) {
             rt::set_guest_last_error(6); // ERROR_INVALID_HANDLE
             return WAIT_FAILED;
         }
         if wait_all {
-            if handles.iter().all(|handle| signaled(&objects[handle])) {
+            if handles.iter().all(|handle| signaled(objects.get(handle).unwrap())) {
                 for handle in handles {
                     consume_signal(objects.get_mut(handle).unwrap());
                 }
@@ -807,7 +851,7 @@ fn wait_objects(handles: &[usize], wait_all: bool, timeout_ms: u32) -> u32 {
             return WAIT_TIMEOUT;
         }
         let timer = handles.iter().filter_map(|handle| {
-            let object = &objects[handle];
+            let object = objects.get(handle).unwrap();
             if signaled(object) {
                 None
             } else {
@@ -815,7 +859,7 @@ fn wait_objects(handles: &[usize], wait_all: bool, timeout_ms: u32) -> u32 {
             }
         }).min();
         #[cfg(target_os = "linux")]
-        let timer = if handles.iter().any(|handle| matches!(objects[handle], KernelObject::NamedEvent(_))) {
+        let timer = if handles.iter().any(|handle| matches!(objects.get(handle), Some(KernelObject::NamedEvent(_)))) {
             Some(timer.map_or(MAX_UNSIGNALED_SLEEP, |delay| delay.min(MAX_UNSIGNALED_SLEEP)))
         } else {
             timer

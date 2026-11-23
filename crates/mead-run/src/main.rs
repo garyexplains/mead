@@ -16,6 +16,8 @@ mod run_x86;
 #[cfg(target_os = "linux")]
 mod install_msi;
 #[cfg(target_os = "linux")]
+mod install_runtime_msi;
+#[cfg(target_os = "linux")]
 mod msi_database;
 #[cfg(windows)]
 mod run_windows;
