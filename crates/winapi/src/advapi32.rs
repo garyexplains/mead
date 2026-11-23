@@ -754,9 +754,9 @@ pub unsafe extern "win64" fn GetSidSubAuthority(sid: *mut u8, index: u32) -> *mu
 
 #[cfg(target_os = "linux")]
 pub unsafe extern "win64" fn GetSecurityInfo(
-    _handle: usize,
-    _kind: u32,
-    _information: u32,
+    handle: usize,
+    kind: u32,
+    information: u32,
     owner: *mut usize,
     group: *mut usize,
     dacl: *mut usize,
@@ -768,13 +768,87 @@ pub unsafe extern "win64" fn GetSecurityInfo(
             unsafe { output.write_unaligned(0) };
         }
     }
+    if descriptor.is_null() {
+        return 87; // ERROR_INVALID_PARAMETER
+    }
+    const SE_KERNEL_OBJECT: u32 = 6;
+    const LABEL_SECURITY_INFORMATION: u32 = 0x10;
+    const READ_CONTROL: u32 = 0x0002_0000;
+    if kind == SE_KERNEL_OBJECT && information == LABEL_SECURITY_INFORMATION {
+        if let Some(access) = crate::kernel32::process_token_access(handle) {
+            if access & READ_CONTROL == 0 {
+                return 5;
+            }
+
+            // SECURITY_DESCRIPTOR_RELATIVE, ACL, then SYSTEM_MANDATORY_LABEL_ACE.
+            let mut data = [0u8; 48];
+            data[0] = 1;
+            data[2..4].copy_from_slice(&0x8010u16.to_le_bytes()); // SELF_RELATIVE | SACL_PRESENT
+            data[12..16].copy_from_slice(&20u32.to_le_bytes());
+            data[20..28].copy_from_slice(&[2, 0, 28, 0, 1, 0, 0, 0]);
+            data[28..36].copy_from_slice(&[0x11, 0, 20, 0, 1, 0, 0, 0]); // NO_WRITE_UP
+            data[36..].copy_from_slice(&crate::kernel32::MEDIUM_INTEGRITY_SID);
+            let address = crate::kernel32::LocalAlloc(0, data.len());
+            if address == 0 {
+                return 8;
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(data.as_ptr(), address as *mut u8, data.len());
+                descriptor.write_unaligned(address);
+                if !sacl.is_null() {
+                    sacl.write_unaligned(address + 20);
+                }
+            }
+            return 0;
+        }
+        if (0x6400_0000..0x6500_0000).contains(&handle) || handle == 0 {
+            return 6;
+        }
+    }
     if let Some(status) = unsafe {
-        crate::user32::linux_desktop::get_security(_handle, _kind, _information, dacl, descriptor)
+        crate::user32::linux_desktop::get_security(handle, kind, information, dacl, descriptor)
     } {
         return status;
     }
     rt::log(format_args!(
-        "GetSecurityInfo(handle={_handle:#X}, type={_kind}, information={_information:#X}) -> ERROR_NOT_SUPPORTED"
+        "GetSecurityInfo(handle={handle:#X}, type={kind}, information={information:#X}) -> ERROR_NOT_SUPPORTED"
     ));
     50 // ERROR_NOT_SUPPORTED
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod security_info_tests {
+    use super::*;
+
+    #[test]
+    fn token_integrity_label_requires_read_control_and_returns_a_relative_sacl() {
+        let mut token = 0;
+        let mut sacl = 0;
+        let mut descriptor = 0;
+        let process = crate::kernel32::GetCurrentProcess();
+        unsafe {
+            assert_eq!(crate::kernel32::OpenProcessToken(process, 0x20000, &mut token), 1);
+            let query = |token, sacl, descriptor| {
+                GetSecurityInfo(
+                    token, 6, 0x10, std::ptr::null_mut(), std::ptr::null_mut(),
+                    std::ptr::null_mut(), sacl, descriptor,
+                )
+            };
+            assert_eq!(query(token, &mut sacl, &mut descriptor), 0);
+            assert_eq!(sacl, descriptor + 20);
+            let header = (descriptor as *const [u8; 20]).read_unaligned();
+            assert_eq!(&header[..4], &[1, 0, 0x10, 0x80]);
+            assert_eq!(&header[12..16], &20u32.to_le_bytes());
+            let acl = (sacl as *const [u8; 28]).read_unaligned();
+            assert_eq!(&acl[..16], &[2, 0, 28, 0, 1, 0, 0, 0, 0x11, 0, 20, 0, 1, 0, 0, 0]);
+            assert_eq!(&acl[16..], &crate::kernel32::MEDIUM_INTEGRITY_SID);
+            assert_eq!(crate::kernel32::LocalFree(descriptor), 0);
+            assert_eq!(crate::kernel32::close_process_token(token), Some(1));
+            assert_eq!(query(token, &mut sacl, &mut descriptor), 6);
+            assert_eq!((sacl, descriptor), (0, 0));
+            assert_eq!(crate::kernel32::OpenProcessToken(process, 8, &mut token), 1);
+            assert_eq!(query(token, &mut sacl, &mut descriptor), 5);
+            assert_eq!(crate::kernel32::close_process_token(token), Some(1));
+        }
+    }
 }

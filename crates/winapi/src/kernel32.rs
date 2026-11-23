@@ -2878,15 +2878,22 @@ pub unsafe extern "win64" fn GetProcessMitigationPolicy(
 
 #[cfg(target_os = "linux")]
 static PROCESS_TOKEN_HANDLES: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashSet<usize>>,
+    std::sync::Mutex<std::collections::HashMap<usize, u32>>,
 > = std::sync::LazyLock::new(Default::default);
+
+pub(crate) const MEDIUM_INTEGRITY_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 16, 0, 0x20, 0, 0];
+
+#[cfg(target_os = "linux")]
+pub(crate) fn process_token_access(handle: usize) -> Option<u32> {
+    PROCESS_TOKEN_HANDLES.lock().unwrap().get(&handle).copied()
+}
 
 #[cfg(target_os = "linux")]
 pub(crate) fn close_process_token(handle: usize) -> Option<i32> {
     if !(0x6400_0000..0x6500_0000).contains(&handle) {
         return None;
     }
-    let closed = PROCESS_TOKEN_HANDLES.lock().unwrap().remove(&handle);
+    let closed = PROCESS_TOKEN_HANDLES.lock().unwrap().remove(&handle).is_some();
     if !closed {
         rt::set_guest_last_error(6);
     }
@@ -2910,7 +2917,14 @@ pub unsafe extern "win64" fn OpenProcessToken(
         }
         static NEXT: AtomicUsize = AtomicUsize::new(0x6400_0000);
         let handle = NEXT.fetch_add(1, Ordering::Relaxed);
-        PROCESS_TOKEN_HANDLES.lock().unwrap().insert(handle);
+        // Map generic rights to the standard rights carried by token handles.
+        let mut access = _desired_access;
+        const GENERIC_ACCESS: u32 = 0xf000_0000;
+        const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+        if access & (GENERIC_ACCESS | MAXIMUM_ALLOWED) != 0 {
+            access |= 0x0002_0000; // READ_CONTROL
+        }
+        PROCESS_TOKEN_HANDLES.lock().unwrap().insert(handle, access);
         handle
     };
     #[cfg(not(target_os = "linux"))]
@@ -2927,7 +2941,7 @@ pub unsafe extern "win64" fn GetTokenInformation(
     return_len: *mut u32,
 ) -> i32 {
     #[cfg(target_os = "linux")]
-    if _token != (-4isize) as usize && !PROCESS_TOKEN_HANDLES.lock().unwrap().contains(&_token) {
+    if _token != (-4isize) as usize && process_token_access(_token).is_none() {
         rt::set_guest_last_error(6);
         return 0;
     }
@@ -2946,8 +2960,7 @@ pub unsafe extern "win64" fn GetTokenInformation(
             info.write_bytes(0, SIZE as usize);
             info.cast::<usize>().write_unaligned(sid as usize);
             info.add(8).cast::<u32>().write_unaligned(0x20); // SE_GROUP_INTEGRITY
-            std::ptr::copy_nonoverlapping([1, 1, 0, 0, 0, 0, 0, 16].as_ptr(), sid, 8);
-            sid.add(8).cast::<u32>().write_unaligned(0x2000); // Medium integrity
+            std::ptr::copy_nonoverlapping(MEDIUM_INTEGRITY_SID.as_ptr(), sid, MEDIUM_INTEGRITY_SID.len());
         }
         return 1;
     }
