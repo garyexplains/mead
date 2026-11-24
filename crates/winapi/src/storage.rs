@@ -607,6 +607,10 @@ pub(crate) fn can_complete_io(handle: usize) -> bool {
 /// `CloseHandle` — close a guest file handle.
 pub extern "win64" fn CloseHandle(handle: usize) -> i32 {
     #[cfg(target_os = "linux")]
+    if let Some(result) = crate::kernel32::linux_jobs::close(handle) {
+        return result;
+    }
+    #[cfg(target_os = "linux")]
     if let Some(result) = crate::kernel32::close_query_process_handle(handle) {
         return result;
     }

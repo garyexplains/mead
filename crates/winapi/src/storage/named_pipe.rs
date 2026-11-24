@@ -334,6 +334,18 @@ mod tests {
             assert_eq!(super::super::MapViewOfFile(excluded, 4, 0, 0, 4096), 0);
             assert_eq!(super::super::UnmapViewOfFile(view), 1);
             assert_eq!(super::super::CloseHandle(section), 1);
+            let mut object_type = [0u8; 168];
+            let mut returned = 0;
+            assert_eq!(
+                unsafe {
+                    crate::ntdll::NtQueryObject(
+                        handle, 2, object_type.as_mut_ptr(), object_type.len() as u32, &mut returned,
+                    )
+                },
+                0
+            );
+            assert_eq!(returned, 114);
+            assert_eq!(&object_type[104..114], b"F\0i\0l\0e\0\0\0");
             assert_eq!(write(handle, b"child"), Some(Ok(5)));
             assert!(close(handle));
             return;

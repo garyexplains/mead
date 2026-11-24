@@ -336,12 +336,13 @@ pub unsafe extern "win64" fn NtQueryInformationToken(
     return_len: *mut u32,
 ) -> NtStatus {
     #[cfg(target_os = "linux")]
-    if matches!(_info_class, 1 | 25) {
+    if matches!(_info_class, 1 | 2 | 3 | 6 | 8 | 9 | 11 | 21 | 25 | 28 | 40) {
         let previous_error = rt::guest_last_error();
         let result = unsafe { crate::kernel32::GetTokenInformation(_token, _info_class, info, info_len, return_len) };
         let status = match (result, rt::guest_last_error()) {
             (1, _) => STATUS_SUCCESS,
             (_, 122) => 0xc000_0023_u32 as i32, // STATUS_BUFFER_TOO_SMALL
+            (_, 5) => 0xc000_0022_u32 as i32, // STATUS_ACCESS_DENIED
             (_, 6) => 0xc000_0008_u32 as i32, // STATUS_INVALID_HANDLE
             _ => STATUS_INVALID_PARAMETER,
         };
@@ -619,6 +620,48 @@ pub unsafe extern "win64" fn NtQueryInformationFile(
     unsafe { write_io_status(io_status, status, transferred) };
     rt::set_guest_last_error(previous_error);
     status
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn NtQueryObject(
+    handle: usize, class: u32, output: *mut u8, length: u32, returned: *mut u32,
+) -> NtStatus {
+    const TYPE_HEADER_SIZE: usize = 104;
+    if class != 2 {
+        return 0xc000_0003u32 as i32; // STATUS_INVALID_INFO_CLASS
+    }
+    let name = if crate::storage::named_pipe::contains(handle) || crate::storage::can_complete_io(handle) {
+        "File"
+    } else if crate::storage::file_mapping_size(handle).is_some() {
+        "Section"
+    } else if crate::kernel32::process_token(handle).is_some() {
+        "Token"
+    } else {
+        return 0xc000_0008u32 as i32; // STATUS_INVALID_HANDLE
+    };
+    let units: Vec<_> = name.encode_utf16().chain([0]).collect();
+    let string_bytes = units.len() * 2;
+    let required = TYPE_HEADER_SIZE + string_bytes;
+    if !returned.is_null() {
+        unsafe { returned.write_unaligned(required as u32) };
+    }
+    if (length as usize) < required {
+        return 0xc000_0004u32 as i32; // STATUS_INFO_LENGTH_MISMATCH
+    }
+    if output.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    unsafe {
+        output.write_bytes(0, required);
+        let text = output.add(TYPE_HEADER_SIZE).cast::<u16>();
+        output.cast::<u16>().write_unaligned((string_bytes - 2) as u16);
+        output.add(2).cast::<u16>().write_unaligned(string_bytes as u16);
+        output.add(8).cast::<*mut u16>().write_unaligned(text);
+        for (index, unit) in units.into_iter().enumerate() {
+            text.add(index).write_unaligned(unit);
+        }
+    }
+    STATUS_SUCCESS
 }
 
 #[cfg(target_os = "linux")]

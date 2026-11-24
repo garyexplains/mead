@@ -3029,10 +3029,17 @@ static PROCESS_TOKEN_HANDLES: std::sync::LazyLock<
 > = std::sync::LazyLock::new(Default::default);
 
 #[cfg(target_os = "linux")]
-#[derive(Clone, Copy)]
+pub(crate) mod linux_tokens;
+
+#[cfg(target_os = "linux")]
+pub(crate) mod linux_jobs;
+
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
 pub(crate) struct ProcessTokenHandle {
     pub access: u32,
     pub current_process: bool,
+    state: std::sync::Arc<std::sync::Mutex<linux_tokens::Token>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -3045,7 +3052,19 @@ pub(crate) const MEDIUM_INTEGRITY_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 16, 0, 0
 
 #[cfg(target_os = "linux")]
 pub(crate) fn process_token(handle: usize) -> Option<ProcessTokenHandle> {
-    PROCESS_TOKEN_HANDLES.lock().unwrap().get(&handle).copied()
+    PROCESS_TOKEN_HANDLES.lock().unwrap().get(&handle).cloned()
+}
+
+#[cfg(target_os = "linux")]
+fn store_process_token(token: ProcessTokenHandle) -> usize {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0x6400_0000);
+    let handle = NEXT.fetch_add(1, Ordering::Relaxed);
+    if handle >= 0x6500_0000 {
+        return 0;
+    }
+    PROCESS_TOKEN_HANDLES.lock().unwrap().insert(handle, token);
+    handle
 }
 
 #[cfg(target_os = "linux")]
@@ -3071,13 +3090,10 @@ pub unsafe extern "win64" fn OpenProcessToken(
     }
     #[cfg(target_os = "linux")]
     let handle = {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         let pid = GetProcessId(_process);
         if pid == 0 {
             return 0;
         }
-        static NEXT: AtomicUsize = AtomicUsize::new(0x6400_0000);
-        let handle = NEXT.fetch_add(1, Ordering::Relaxed);
         // Map generic rights to the standard rights carried by token handles.
         let mut access = _desired_access;
         const GENERIC_ACCESS: u32 = 0xf000_0000;
@@ -3088,14 +3104,24 @@ pub unsafe extern "win64" fn OpenProcessToken(
         if access & (0x1000_0000 | MAXIMUM_ALLOWED) != 0 {
             access |= 0x0008_0000; // WRITE_OWNER
         }
-        PROCESS_TOKEN_HANDLES.lock().unwrap().insert(
-            handle,
-            ProcessTokenHandle { access, current_process: pid == GetCurrentProcessId() },
-        );
-        handle
+        if access & (0x1000_0000 | MAXIMUM_ALLOWED) != 0 {
+            access |= 0x000f_01ff; // TOKEN_ALL_ACCESS
+        }
+        if access & 0x8000_0000 != 0 {
+            access |= 8; // TOKEN_QUERY
+        }
+        store_process_token(ProcessTokenHandle {
+            access,
+            current_process: pid == GetCurrentProcessId(),
+            state: Default::default(),
+        })
     };
     #[cfg(not(target_os = "linux"))]
     let handle = 0x2_0088;
+    if handle == 0 {
+        rt::set_guest_last_error(8);
+        return 0;
+    }
     unsafe { token_handle.write_unaligned(handle) };
     1
 }
@@ -3108,9 +3134,8 @@ pub unsafe extern "win64" fn GetTokenInformation(
     return_len: *mut u32,
 ) -> i32 {
     #[cfg(target_os = "linux")]
-    if _token != (-4isize) as usize && process_token(_token).is_none() {
-        rt::set_guest_last_error(6);
-        return 0;
+    if let Some(result) = unsafe { linux_tokens::query_handle(_token, class, info, len, return_len) } {
+        return result;
     }
     let label: Option<(&[u8], u32)> = match class {
         #[cfg(target_os = "linux")]
@@ -3928,6 +3953,18 @@ pub unsafe extern "win64" fn CreateProcessAsUserW(
     startup_info: *const u8,
     proc_info: *mut u8,
 ) -> i32 {
+    #[cfg(target_os = "linux")]
+    if _token != 0 {
+        let Some(token) = process_token(_token) else {
+            rt::set_guest_last_error(6);
+            return 0;
+        };
+        if linux_tokens::is_restricted(&token) {
+            // Token restrictions cannot currently be applied by the child launcher.
+            rt::set_guest_last_error(50);
+            return 0;
+        }
+    }
     CreateProcessW(
         app_name,
         cmd_line,
@@ -3968,6 +4005,40 @@ pub unsafe extern "win64" fn DuplicateHandle(
             }
             unsafe { target_handle.write_unaligned(handle) };
             return 1;
+        }
+        if _source_process == GetCurrentProcess()
+            && _target_process == GetCurrentProcess()
+            && (0x6400_0000..0x6500_0000).contains(&source_handle)
+            && _options & !(CLOSE_SOURCE | SAME_ACCESS) == 0
+        {
+            let same_access = _options & SAME_ACCESS != 0 || _desired_access == 0x0200_0000;
+            let result = match process_token(source_handle) {
+                None => Err(6),
+                Some(_) if _inherit_handle != 0 => Err(50),
+                Some(token) if !same_access && _desired_access & !token.access != 0 => Err(5),
+                Some(mut token) if !target_handle.is_null() => {
+                    if !same_access {
+                        token.access = _desired_access;
+                    }
+                    let handle = store_process_token(token);
+                    if handle == 0 { Err(8) } else { Ok(handle) }
+                }
+                Some(_) if _options & CLOSE_SOURCE != 0 => return crate::storage::CloseHandle(source_handle),
+                Some(_) => Err(87),
+            };
+            if _options & CLOSE_SOURCE != 0 {
+                close_process_token(source_handle);
+            }
+            return match result {
+                Ok(handle) => {
+                    unsafe { target_handle.write_unaligned(handle) };
+                    1
+                }
+                Err(error) => {
+                    rt::set_guest_last_error(error);
+                    0
+                }
+            };
         }
         const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
         if _source_process == GetCurrentProcess()

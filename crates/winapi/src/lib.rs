@@ -572,6 +572,12 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "GetTimeFormatW" => Some(fn_addr!(kernel32::GetTimeFormatW)),
         "GetProcessMitigationPolicy" => Some(fn_addr!(kernel32::GetProcessMitigationPolicy)),
         "OpenProcessToken" => Some(fn_addr!(kernel32::OpenProcessToken)),
+        #[cfg(target_os = "linux")]
+        "CreateRestrictedToken" => Some(fn_addr!(kernel32::linux_tokens::CreateRestrictedToken)),
+        #[cfg(target_os = "linux")]
+        "DuplicateTokenEx" => Some(fn_addr!(kernel32::linux_tokens::DuplicateTokenEx)),
+        #[cfg(target_os = "linux")]
+        "SetTokenInformation" => Some(fn_addr!(kernel32::linux_tokens::SetTokenInformation)),
         "GetSidSubAuthorityCount" => Some(fn_addr!(advapi32::GetSidSubAuthorityCount)),
         "GetSidSubAuthority" => Some(fn_addr!(advapi32::GetSidSubAuthority)),
         "GetTokenInformation" => Some(fn_addr!(kernel32::GetTokenInformation)),
@@ -583,6 +589,14 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "CloseThreadpoolTimer" => Some(fn_addr!(kernel32::CloseThreadpoolTimer)),
         "CreateProcessW" => Some(fn_addr!(kernel32::CreateProcessW)),
         "CreateProcessAsUserW" => Some(fn_addr!(kernel32::CreateProcessAsUserW)),
+        #[cfg(target_os = "linux")]
+        "AssignProcessToJobObject" => Some(fn_addr!(kernel32::linux_jobs::AssignProcessToJobObject)),
+        #[cfg(target_os = "linux")]
+        "QueryInformationJobObject" => Some(fn_addr!(kernel32::linux_jobs::QueryInformationJobObject)),
+        #[cfg(target_os = "linux")]
+        "SetInformationJobObject" => Some(fn_addr!(kernel32::linux_jobs::SetInformationJobObject)),
+        #[cfg(target_os = "linux")]
+        "CreateJobObjectW" => Some(fn_addr!(kernel32::linux_jobs::CreateJobObjectW)),
         "IsTextUnicode" => Some(fn_addr!(kernel32::IsTextUnicode)),
         "VirtualAlloc" => Some(fn_addr!(kernel32::VirtualAlloc)),
         "VirtualFree" => Some(fn_addr!(kernel32::VirtualFree)),
@@ -1256,6 +1270,8 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "NtQueryInformationFile" => Some(fn_addr!(ntdll::NtQueryInformationFile)),
         #[cfg(target_os = "linux")]
         "NtQuerySection" => Some(fn_addr!(ntdll::NtQuerySection)),
+        #[cfg(target_os = "linux")]
+        "NtQueryObject" => Some(fn_addr!(ntdll::NtQueryObject)),
         #[cfg(target_os = "linux")]
         "NtQueryDirectoryFile" => Some(fn_addr!(ntdll::NtQueryDirectoryFile)),
         #[cfg(target_os = "linux")]
