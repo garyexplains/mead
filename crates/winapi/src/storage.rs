@@ -21,6 +21,8 @@ mod anonymous_mapping;
 #[cfg(target_os = "linux")]
 pub mod anonymous_pipe;
 #[cfg(target_os = "linux")]
+pub(crate) mod directory_changes;
+#[cfg(target_os = "linux")]
 pub(crate) mod nt_directory;
 
 #[cfg(target_os = "linux")]
@@ -708,6 +710,7 @@ pub unsafe extern "win64" fn GetOverlappedResult(
         rt::set_guest_last_error(6);
         return 0;
     }
+    if wait != 0 { directory_changes::wait(handle, overlapped as usize); }
     unsafe { named_pipe::overlapped::result(handle, overlapped, count, wait != 0) }
 }
 
@@ -757,7 +760,7 @@ pub(crate) fn receive_disk_file(fd: std::os::fd::OwnedFd) -> std::io::Result<usi
 pub extern "win64" fn CloseHandle(handle: usize) -> i32 {
     #[cfg(target_os = "linux")]
     if named_pipe::close(handle) {
-        crate::sync::io_completion::close(handle);
+        crate::sync::io_completion::detach_file(handle);
         return 1;
     }
     #[cfg(target_os = "linux")]
@@ -807,6 +810,11 @@ pub extern "win64" fn CloseHandle(handle: usize) -> i32 {
     #[cfg(target_os = "linux")]
     nt_directory::close(handle);
     let entry = FILES.lock().unwrap().get_mut(index).and_then(Option::take);
+    #[cfg(target_os = "linux")]
+    {
+        directory_changes::close(handle);
+        crate::sync::io_completion::detach_file(handle);
+    }
     let Some(_entry) = entry else {
         rt::set_guest_last_error(6); // ERROR_INVALID_HANDLE
         return 0;

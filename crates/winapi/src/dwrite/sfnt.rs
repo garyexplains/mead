@@ -209,6 +209,14 @@ fn advance_and_bearing(header: &[u8], data: &[u8], glyph: usize) -> Option<(u32,
     Some((advance, bearing))
 }
 
+pub(super) fn horizontal_advance(bytes: &[u8], glyph: u16) -> Option<u32> {
+    if glyph >= glyph_count(bytes) {
+        return None;
+    }
+    advance_and_bearing(table(bytes, b"hhea")?, table(bytes, b"hmtx")?, glyph.into())
+        .map(|(advance, _)| advance)
+}
+
 pub(super) fn glyph_record(bytes: &[u8], glyph: u16) -> Option<&[u8]> {
     if glyph >= glyph_count(bytes) {
         return None;

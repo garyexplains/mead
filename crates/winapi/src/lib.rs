@@ -9,6 +9,8 @@ mod wintrust;
 #[cfg(target_os = "linux")]
 mod wininet;
 #[cfg(target_os = "linux")]
+mod winhttp;
+#[cfg(target_os = "linux")]
 pub mod crypt32;
 pub mod host;
 pub mod kernel32;
@@ -391,6 +393,8 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         #[cfg(target_os = "linux")]
         "CancelIoEx" => Some(fn_addr!(storage::named_pipe::CancelIoEx)),
         #[cfg(target_os = "linux")]
+        "ReadDirectoryChangesW" => Some(fn_addr!(storage::directory_changes::ReadDirectoryChangesW)),
+        #[cfg(target_os = "linux")]
         "GetOverlappedResult" => Some(fn_addr!(storage::GetOverlappedResult)),
         #[cfg(target_os = "linux")]
         "CancelIo" => Some(fn_addr!(storage::named_pipe::CancelIo)),
@@ -533,6 +537,8 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         #[cfg(target_os = "linux")]
         "FindFirstStreamW" => Some(fn_addr!(storage::FindFirstStreamW)),
         #[cfg(target_os = "linux")]
+        #[cfg(target_os = "linux")]
+        "WinHttpGetIEProxyConfigForCurrentUser" => Some(fn_addr!(winhttp::WinHttpGetIEProxyConfigForCurrentUser)),
         "InternetCrackUrlW" => Some(fn_addr!(wininet::InternetCrackUrlW)),
         #[cfg(target_os = "linux")]
         "EnableThemeDialogTexture" => Some(fn_addr!(user32::EnableThemeDialogTexture)),

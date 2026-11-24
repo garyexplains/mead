@@ -352,7 +352,9 @@ pub extern "win64" fn CancelIo(handle: usize) -> i32 {
         rt::set_guest_last_error(6);
         return 0;
     }
-    overlapped::cancel(handle, 0, Some(crate::kernel32::GetCurrentThreadId()));
+    let owner = Some(crate::kernel32::GetCurrentThreadId());
+    overlapped::cancel(handle, 0, owner);
+    super::directory_changes::cancel(handle, 0, owner);
     1
 }
 
@@ -361,7 +363,7 @@ pub extern "win64" fn CancelIoEx(handle: usize, overlapped: usize) -> i32 {
         rt::set_guest_last_error(6);
         return 0;
     }
-    if overlapped::cancel(handle, overlapped, None) {
+    if overlapped::cancel(handle, overlapped, None) || super::directory_changes::cancel(handle, overlapped, None) {
         1
     } else {
         rt::set_guest_last_error(1168);

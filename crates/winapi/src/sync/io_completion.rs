@@ -40,12 +40,15 @@ const PORT_BASE: usize = 0x6600_0000;
 static HANDLES: LazyLock<Mutex<Handles>> = LazyLock::new(Default::default);
 static NEXT_PORT: AtomicUsize = AtomicUsize::new(PORT_BASE);
 
+pub(crate) fn detach_file(handle: usize) {
+    HANDLES.lock().unwrap().files.remove(&handle);
+}
+
 pub(crate) fn close(handle: usize) -> Option<i32> {
-    let mut handles = HANDLES.lock().unwrap();
-    handles.files.remove(&handle);
     if !(PORT_BASE..PORT_BASE + 0x0100_0000).contains(&handle) {
         return None;
     }
+    let mut handles = HANDLES.lock().unwrap();
     let Some(port) = handles.ports.remove(&handle) else {
         rt::set_guest_last_error(6);
         return Some(0);

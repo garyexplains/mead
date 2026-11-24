@@ -95,7 +95,7 @@ mod raster;
 use raster::glyph_analysis;
 mod custom;
 use custom::{custom_collection, custom_file, register_collection, register_file, unregister_collection, unregister_file};
-use format::text_format;
+use format::{text_format, text_layout};
 
 enum Font {
     Installed(&'static InstalledFile),
@@ -158,6 +158,7 @@ enum Payload {
     Stream(Arc<[u8]>, u64),
     Factory(custom::Loaders),
     Format(format::TextFormat),
+    Layout(format::layout::Layout),
     GlyphAnalysis(raster::Analysis),
     Collection(Families),
     Family(Families, Arc<FontFamily>),
@@ -183,6 +184,7 @@ impl Payload {
             Self::Loader => (LOCAL_LOADER, LOADER_VTABLE.0.as_ptr()),
             Self::Stream(..) => (STREAM, STREAM_VTABLE.0.as_ptr()),
             Self::GlyphAnalysis(_) => (raster::IID, raster::VTABLE.0.as_ptr()),
+            Self::Layout(_) => (format::layout::IID, format::layout::VTABLE.0.as_ptr()),
             Self::Format(_) => (format::IID, format::TEXT_FORMAT_VTABLE.0.as_ptr()),
             Self::Factory(_) => (FACTORY, FACTORY_VTABLE.0.as_ptr()),
             Self::Collection(_) => (COLLECTION, COLLECTION_VTABLE.0.as_ptr()),
@@ -218,6 +220,7 @@ unsafe extern "win64" fn query(this: *mut Object, iid: *const u128, out: *mut *m
     let iid = unsafe { iid.read_unaligned() };
     let (own, _) = unsafe { (*this).payload.interface() };
     if iid != UNKNOWN && iid != own && !(own == FAMILY && iid == LIST)
+        && !(own == format::layout::IID && iid == format::IID)
         && !(own == LOCAL_LOADER && iid == LOADER)
     {
         if std::env::var_os("MEAD_TRACE_ISOLATED_CHILD").is_some() {
@@ -593,9 +596,6 @@ fn trace_unsupported(method: &str) {
     }
 }
 unsupported!(new_object() -> object);
-unsupported!(
-    text_layout(_text: usize, _count: u32, _format: usize, _width: f32, _height: f32) -> object
-);
 unsupported!(
     gdi_layout(
         _text: usize,

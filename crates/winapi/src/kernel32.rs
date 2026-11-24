@@ -928,6 +928,7 @@ fn mead_module(name: &str) -> bool {
             | "ws2_32"
             | "wsock32"
             | "bcryptprimitives"
+            | "winhttp"
     ) || stem.starts_with("api-ms-win-core-")
         || stem.starts_with("api-ms-win-crt-")
         || file == "vulkan-1.dll"

@@ -109,6 +109,18 @@ fn installer_key(path: &str) -> String {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) fn registry_values(path: &str, names: &[&str]) -> Result<Vec<Option<(u32, Vec<u8>)>>, i32> {
+    let path = installer_key(path);
+    with_registry(false, |store| {
+        let key = store.get(&path);
+        Ok(names.iter().map(|name| {
+            let value = key?.get(&name.to_ascii_lowercase())?;
+            Some((value.kind, value.bytes.clone()))
+        }).collect())
+    })
+}
+
+#[cfg(target_os = "linux")]
 pub fn installer_registry_string(path: &str, name: &str) -> std::io::Result<Option<String>> {
     with_registry(false, |store| {
         let value = store.get(&installer_key(path))

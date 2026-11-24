@@ -1,6 +1,8 @@
 //! DirectWrite text formatting state shared with text layout.
 use super::*;
 use std::sync::Mutex;
+pub(in crate::dwrite) mod layout;
+pub(super) use layout::text_layout;
 
 pub(super) const IID: u128 = guid(
     0x9c906818,
@@ -9,14 +11,23 @@ pub(super) const IID: u128 = guid(
     [0xa1, 0x51, 0x7c, 0x5e, 0x22, 0x5d, 0xb5, 0x5a],
 );
 
-struct ComRef(usize);
+#[derive(Clone)]
+struct ComRef(Arc<ComPointer>);
+
+struct ComPointer(usize);
+
+impl ComRef {
+    fn address(&self) -> usize {
+        self.0 .0
+    }
+}
 
 impl ComRef {
     unsafe fn retain(object: usize) -> Self {
         if object != 0 {
             unsafe { Self::adjust(object, 1) };
         }
-        Self(object)
+        Self(Arc::new(ComPointer(object)))
     }
 
     unsafe fn adjust(object: usize, slot: usize) {
@@ -27,14 +38,15 @@ impl ComRef {
     }
 }
 
-impl Drop for ComRef {
+impl Drop for ComPointer {
     fn drop(&mut self) {
         if self.0 != 0 {
-            unsafe { Self::adjust(self.0, 2) };
+            unsafe { ComRef::adjust(self.0, 2) };
         }
     }
 }
 
+#[derive(Clone)]
 struct Options {
     alignment: u32,
     paragraph: u32,
@@ -59,10 +71,11 @@ pub(super) struct TextFormat {
 }
 
 unsafe fn format<'a>(this: *mut Object) -> &'a TextFormat {
-    let Payload::Format(format) = (unsafe { &(*this).payload }) else {
-        unreachable!()
-    };
-    format
+    match unsafe { &(*this).payload } {
+        Payload::Format(format) => format,
+        Payload::Layout(layout) => &layout.format,
+        _ => unreachable!(),
+    }
 }
 
 pub(super) unsafe extern "win64" fn text_format(
@@ -105,7 +118,7 @@ pub(super) unsafe extern "win64" fn text_format(
         flow: 0,
         tab: size * 4.0,
         trimming: [0; 3],
-        sign: ComRef(0),
+        sign: unsafe { ComRef::retain(0) },
         spacing: (0, 0.0, 0.0),
     };
     unsafe {
@@ -191,9 +204,11 @@ unsafe extern "win64" fn trimming(
     let options = unsafe { format(this) }.options.lock().unwrap();
     unsafe {
         value.write_unaligned(options.trimming);
-        let reference = ComRef::retain(options.sign.0);
-        sign.write_unaligned(reference.0);
-        std::mem::forget(reference);
+        let address = options.sign.address();
+        if address != 0 {
+            ComRef::adjust(address, 1);
+        }
+        sign.write_unaligned(address);
     }
     0
 }
@@ -233,7 +248,7 @@ unsafe extern "win64" fn collection(this: *mut Object, out: *mut *mut Object) ->
     if out.is_null() {
         return E_INVALIDARG;
     }
-    let existing = unsafe { format(this) }.collection.0;
+    let existing = unsafe { format(this) }.collection.address();
     if existing == 0 {
         return unsafe { system_collection(this, out, 0) };
     }

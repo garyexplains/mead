@@ -330,6 +330,7 @@ pub extern "win64" fn RtlNtStatusToDosError(status: NtStatus) -> u32 {
         0xc000_00b5 => 121, // STATUS_IO_TIMEOUT
         0xc000_0120 => 995, // STATUS_CANCELLED
         0xc000_014b => 109, // STATUS_PIPE_BROKEN
+        0xc000_0185 => 1117, // STATUS_IO_DEVICE_ERROR
         _ => 317, // ERROR_MR_MID_NOT_FOUND
     }
 }
