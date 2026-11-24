@@ -3324,6 +3324,13 @@ pub unsafe extern "win64" fn CreateProcessW(
     _startup_info: *const u8,
     proc_info: *mut u8,
 ) -> i32 {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os(CHILD_PROCESS_RESTRICTED_ENV).as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+    {
+        rt::set_guest_last_error(367); // ERROR_CHILD_PROCESS_BLOCKED
+        return 0;
+    }
     let app = rt::wide_to_string(app_name).unwrap_or_default();
     let line = rt::wide_to_string(cmd_line).unwrap_or_default();
     let tokens = split_windows_cmdline(&line);
@@ -3400,7 +3407,7 @@ pub unsafe extern "win64" fn CreateProcessW(
             }
             let attributes = if _creation_flags & 0x0008_0000 != 0 {
                 match unsafe { process_startup_attributes(_startup_info) } {
-                    Ok(Some(attributes)) if !attributes.other => attributes,
+                    Ok(Some(attributes)) if attributes.isolation_supported() => attributes,
                     Ok(None) => ProcessAttributes::default(),
                     Ok(Some(_)) => {
                         rt::set_guest_last_error(50);
@@ -3431,7 +3438,8 @@ pub unsafe extern "win64" fn CreateProcessW(
                 }
             };
             match crate::user32::linux_desktop::launch_isolated(
-                &mead_exe, &target, child_args, &station, &desktop, _creation_flags & 4 != 0, objects,
+                &mead_exe, &target, child_args, &station, &desktop, _creation_flags & 4 != 0,
+                attributes.child_process_policy == Some(1), objects,
             ) {
                 Ok((child, gate)) => {
                     startup_gate = gate;
@@ -3458,7 +3466,12 @@ pub unsafe extern "win64" fn CreateProcessW(
             command.env(GUEST_PARENT_ENV, GetCurrentProcessId().to_string());
             let handle_list = if _creation_flags & 0x0008_0000 != 0 {
                 match unsafe { process_startup_attributes(_startup_info) } {
-                    Ok(attributes) => attributes.and_then(|attributes| attributes.handles),
+                    Ok(attributes) => attributes.and_then(|attributes| {
+                        if attributes.child_process_policy == Some(1) {
+                            command.env(CHILD_PROCESS_RESTRICTED_ENV, "1");
+                        }
+                        attributes.handles
+                    }),
                     Err(error) => {
                         rt::set_guest_last_error(error);
                         return 0;
@@ -3987,7 +4000,20 @@ pub unsafe extern "win64" fn GetExitCodeProcess(process: usize, exit_code: *mut 
 #[derive(Clone, Default)]
 struct ProcessAttributes {
     handles: Option<Vec<usize>>,
+    jobs: Option<Vec<usize>>,
+    child_process_policy: Option<u32>,
+    component_filter: Option<u32>,
     other: bool,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) const CHILD_PROCESS_RESTRICTED_ENV: &str = "MEAD_CHILD_PROCESS_RESTRICTED";
+
+#[cfg(target_os = "linux")]
+impl ProcessAttributes {
+    fn isolation_supported(&self) -> bool {
+        !self.other && self.jobs.is_none() && self.component_filter.unwrap_or(0) == 0
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -4048,11 +4074,13 @@ pub extern "win64" fn UpdateProcThreadAttribute(
     _return_size: *mut usize,
 ) -> i32 {
     #[cfg(target_os = "linux")]
-    if _attribute == 0x0002_0002 {
-        let width = std::mem::size_of::<usize>();
-        if _value.is_null() || _size == 0 || _size % width != 0 || _size / width > 65_536
-            || _flags != 0 || !_prev_value.is_null() || !_return_size.is_null()
-        {
+    {
+        const HANDLE_LIST: usize = 0x0002_0002;
+        const JOB_LIST: usize = 0x0002_000d;
+        const CHILD_PROCESS_POLICY: usize = 0x0002_000e;
+        const COMPONENT_FILTER: usize = 0x0002_001a;
+
+        if _flags != 0 || !_prev_value.is_null() || !_return_size.is_null() || _value.is_null() {
             rt::set_guest_last_error(87);
             return 0;
         }
@@ -4061,18 +4089,44 @@ pub extern "win64" fn UpdateProcThreadAttribute(
             rt::set_guest_last_error(87);
             return 0;
         };
-        if list.handles.is_some() {
-            rt::set_guest_last_error(183);
-            return 0;
-        }
-        list.handles = Some((0.._size / width).map(|index| {
-            unsafe { _value.cast::<usize>().add(index).read_unaligned() }
-        }).collect());
-    }
-    #[cfg(target_os = "linux")]
-    if _attribute != 0x0002_0002 {
-        if let Some(list) = PROCESS_HANDLE_LISTS.lock().unwrap().get_mut(&(_list as usize)) {
-            list.other = true;
+        match _attribute {
+            HANDLE_LIST | JOB_LIST => {
+                let width = std::mem::size_of::<usize>();
+                if _size == 0 || _size % width != 0 || _size / width > 65_536 {
+                    rt::set_guest_last_error(87);
+                    return 0;
+                }
+                let destination = if _attribute == HANDLE_LIST { &mut list.handles } else { &mut list.jobs };
+                if destination.is_some() {
+                    rt::set_guest_last_error(183);
+                    return 0;
+                }
+                *destination = Some((0.._size / width).map(|index| {
+                    unsafe { _value.cast::<usize>().add(index).read_unaligned() }
+                }).collect());
+            }
+            CHILD_PROCESS_POLICY | COMPONENT_FILTER => {
+                if _size != std::mem::size_of::<u32>() {
+                    rt::set_guest_last_error(87);
+                    return 0;
+                }
+                let value = unsafe { _value.cast::<u32>().read_unaligned() };
+                if _attribute == CHILD_PROCESS_POLICY && value > 1 {
+                    rt::set_guest_last_error(50);
+                    return 0;
+                }
+                let destination = if _attribute == CHILD_PROCESS_POLICY {
+                    &mut list.child_process_policy
+                } else {
+                    &mut list.component_filter
+                };
+                if destination.is_some() {
+                    rt::set_guest_last_error(183);
+                    return 0;
+                }
+                *destination = Some(value);
+            }
+            _ => list.other = true,
         }
     }
     1
@@ -4105,8 +4159,21 @@ pub unsafe extern "win64" fn CreateProcessAsUserW(
         };
         if linux_tokens::is_restricted(&token) {
             // Token restrictions cannot currently be applied by the child launcher.
+            let attributes = if creation_flags & 0x0008_0000 != 0 {
+                match unsafe { process_startup_attributes(startup_info) } {
+                    Ok(attributes) => attributes,
+                    Err(error) => {
+                        rt::set_guest_last_error(error);
+                        return 0;
+                    }
+                }
+            } else {
+                None
+            }.unwrap_or_default();
+            let jobs = attributes.jobs.as_ref().map_or(0, Vec::len);
             rt::log(format_args!(
-                "CreateProcessAsUserW: restricted launch unavailable (flags={creation_flags:#x}, inherit_handles={inherit_handles})"
+                "CreateProcessAsUserW: restricted launch unavailable (flags={creation_flags:#x}, inherit_handles={inherit_handles}, jobs={jobs}, child_policy={:?}, component_filter={:?}, other_attributes={})",
+                attributes.child_process_policy, attributes.component_filter, attributes.other
             ));
             rt::set_guest_last_error(50);
             return 0;

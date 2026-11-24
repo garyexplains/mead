@@ -466,6 +466,7 @@ pub(crate) fn launch_isolated(
     station: &str,
     desktop: &str,
     suspended: bool,
+    restrict_child_processes: bool,
     objects: Vec<(usize, u32, std::os::fd::OwnedFd)>,
 ) -> Result<(std::process::Child, Option<crate::kernel32::linux_startup_gate::Gate>), u32> {
     use std::io::{BufRead, BufReader};
@@ -527,6 +528,9 @@ pub(crate) fn launch_isolated(
         "--info-fd",
         "2",
     ]);
+    if restrict_child_processes {
+        command.args(["--setenv", crate::kernel32::CHILD_PROCESS_RESTRICTED_ENV, "1"]);
+    }
     let (mut gate, stdin) = if suspended || !objects.is_empty() {
         let (gate, stdin) = crate::kernel32::linux_startup_gate::Gate::new()
             .map_err(|error| crate::storage::file_error(&error))?;
