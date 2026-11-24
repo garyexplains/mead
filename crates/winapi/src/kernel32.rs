@@ -3398,6 +3398,8 @@ pub unsafe extern "win64" fn CreateProcessW(
 
     #[cfg(target_os = "linux")]
     let mut startup_gate = None;
+    #[cfg(target_os = "linux")]
+    let mut job_handles = Vec::new();
     let child = if let Some((station, desktop)) = isolated {
         #[cfg(target_os = "linux")]
         {
@@ -3437,10 +3439,14 @@ pub unsafe extern "win64" fn CreateProcessW(
                     return 0;
                 }
             };
-            match crate::user32::linux_desktop::launch_isolated(
-                &mead_exe, &target, child_args, &station, &desktop, _creation_flags & 4 != 0,
-                attributes.child_process_policy == Some(1), objects,
-            ) {
+            job_handles = attributes.jobs.unwrap_or_default();
+            let restrict_children = attributes.child_process_policy == Some(1);
+            match linux_jobs::launch(&job_handles, restrict_children, || {
+                crate::user32::linux_desktop::launch_isolated(
+                    &mead_exe, &target, child_args, &station, &desktop, _creation_flags & 4 != 0,
+                    restrict_children, objects,
+                )
+            }) {
                 Ok((child, gate)) => {
                     startup_gate = gate;
                     child
@@ -3466,6 +3472,10 @@ pub unsafe extern "win64" fn CreateProcessW(
             command.env(GUEST_PARENT_ENV, GetCurrentProcessId().to_string());
             let handle_list = if _creation_flags & 0x0008_0000 != 0 {
                 match unsafe { process_startup_attributes(_startup_info) } {
+                    Ok(Some(attributes)) if attributes.jobs.is_some() => {
+                        rt::set_guest_last_error(50);
+                        return 0;
+                    }
                     Ok(attributes) => attributes.and_then(|attributes| {
                         if attributes.child_process_policy == Some(1) {
                             command.env(CHILD_PROCESS_RESTRICTED_ENV, "1");
@@ -3503,16 +3513,20 @@ pub unsafe extern "win64" fn CreateProcessW(
             rt::set_guest_last_error(2);
             return 0;
         };
+        #[cfg(target_os = "linux")]
+        let child = std::sync::Arc::new(std::sync::Mutex::new(ChildProcess {
+            process: child, termination_code: None,
+        }));
         child
     };
+    #[cfg(target_os = "linux")]
+    let child_pid = child.lock().unwrap().process.id();
+    #[cfg(not(target_os = "linux"))]
     let child_pid = child.id();
     #[cfg(target_os = "linux")]
     let (h_process, h_thread) = {
         let process = crate::sync::CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
         let thread = crate::sync::CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
-        let child = std::sync::Arc::new(std::sync::Mutex::new(ChildProcess {
-            process: child, termination_code: None,
-        }));
         let mut status = GuestProcess::new(child_pid, 259); // STILL_ACTIVE
         status.child = Some(child.clone());
         CHILD_EXIT_CODES.lock().unwrap().insert(process, status.clone());
@@ -3536,6 +3550,7 @@ pub unsafe extern "win64" fn CreateProcessW(
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
             };
+            linux_jobs::child_exited(&job_handles, &child);
             if let Some(gate) = startup_gate {
                 gate.lock().unwrap().take();
                 SUSPENDED_CHILDREN.lock().unwrap().remove(&thread);
@@ -4012,7 +4027,7 @@ pub(crate) const CHILD_PROCESS_RESTRICTED_ENV: &str = "MEAD_CHILD_PROCESS_RESTRI
 #[cfg(target_os = "linux")]
 impl ProcessAttributes {
     fn isolation_supported(&self) -> bool {
-        !self.other && self.jobs.is_none() && self.component_filter.unwrap_or(0) == 0
+        !self.other && self.component_filter.unwrap_or(0) == 0
     }
 }
 
