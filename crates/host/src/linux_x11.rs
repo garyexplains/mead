@@ -59,8 +59,7 @@ struct Xlib {
     XDestroyImage: unsafe extern "C" fn(*mut XImage) -> i32,
     XCreatePixmap: unsafe extern "C" fn(usize, usize, u32, u32, u32) -> usize,
     XFreePixmap: unsafe extern "C" fn(usize, usize) -> i32,
-    XSetWindowBackgroundPixmap: unsafe extern "C" fn(usize, usize, usize) -> i32,
-    XClearWindow: unsafe extern "C" fn(usize, usize) -> i32,
+    XCopyArea: unsafe extern "C" fn(usize, usize, usize, usize, i32, i32, u32, u32, i32, i32) -> i32,
     XPutImage: unsafe extern "C" fn(usize, usize, usize, *mut XImage, i32, i32, i32, i32, u32, u32) -> i32,
     XOpenDisplay: unsafe extern "C" fn(name: *const u8) -> usize,
     #[allow(dead_code)] // kept for the shutdown path
@@ -120,8 +119,7 @@ fn resolve() -> Option<Xlib> {
         XDestroyImage: transmute_symbol(&library, "XDestroyImage")?,
         XCreatePixmap: transmute_symbol(&library, "XCreatePixmap")?,
         XFreePixmap: transmute_symbol(&library, "XFreePixmap")?,
-        XSetWindowBackgroundPixmap: transmute_symbol(&library, "XSetWindowBackgroundPixmap")?,
-        XClearWindow: transmute_symbol(&library, "XClearWindow")?,
+        XCopyArea: transmute_symbol(&library, "XCopyArea")?,
         XPutImage: transmute_symbol(&library, "XPutImage")?,
         XOpenDisplay: transmute_symbol(&library, "XOpenDisplay")?,
         XCloseDisplay: transmute_symbol(&library, "XCloseDisplay")?,
@@ -397,58 +395,89 @@ pub fn display_pointer() -> Option<usize> {
 }
 
 /// Guest HWND token → host X11 window registry.
+struct GuestWindow {
+    host: HostWindow,
+    frame: Option<RetainedFrame>,
+}
+
+struct RetainedFrame {
+    pixmap: usize,
+    width: u32,
+    height: u32,
+}
+
+impl RetainedFrame {
+    fn blit(&self, state: &X11State, window: HostWindow) {
+        // The window clips the copy when it has shrunk. When it grows the
+        // uncovered area keeps its background until the guest supplies a frame.
+        unsafe {
+            let gc = (state.lib.XDefaultGC)(state.display, state.screen);
+            (state.lib.XCopyArea)(state.display, self.pixmap, window.xid, gc,
+                0, 0, self.width, self.height, 0, 0);
+            (state.lib.XFlush)(state.display);
+        }
+    }
+}
+
+impl Drop for RetainedFrame {
+    fn drop(&mut self) {
+        if let Some(state) = state() {
+            unsafe { (state.lib.XFreePixmap)(state.display, self.pixmap) };
+        }
+    }
+}
+
 static GUEST_WINDOWS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<usize, HostWindow>>,
+    std::sync::Mutex<std::collections::HashMap<usize, GuestWindow>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 /// Register a host window for a guest HWND token.
-///
-/// Called by the USER32 surface when the guest creates a top-level window.
 pub fn register_guest_window(hwnd: usize, host_window: HostWindow) {
-    GUEST_WINDOWS.lock().unwrap().insert(hwnd, host_window);
+    GUEST_WINDOWS.lock().unwrap().insert(hwnd, GuestWindow { host: host_window, frame: None });
 }
 
 /// The X11 window id backing a guest HWND token, or `None`.
 pub fn window_xid(hwnd: usize) -> Option<usize> {
-    GUEST_WINDOWS
-        .lock()
-        .unwrap()
-        .get(&hwnd)
-        .map(|window| window.xid)
+    GUEST_WINDOWS.lock().unwrap().get(&hwnd).map(|window| window.host.xid)
 }
 
-/// Present a retained frame to a registered guest window. The server can
-/// restore the pixels on exposure without another guest GPU submission.
+/// Present a frame and retain it for host exposures.
 pub fn present_guest_rgb(hwnd: usize, width: u32, height: u32, pixels: &[u32]) -> bool {
-    let windows = GUEST_WINDOWS.lock().unwrap();
-    let Some(window) = windows.get(&hwnd) else { return false };
+    let mut windows = GUEST_WINDOWS.lock().unwrap();
+    let Some(window) = windows.get_mut(&hwnd) else { return false };
     let Some(state) = state() else { return false };
     if width == 0 || height == 0 {
         return false;
     }
-    let lib = &state.lib;
-    unsafe {
-        let depth = (lib.XDefaultDepth)(state.display, state.screen);
-        let frame = (lib.XCreatePixmap)(state.display, window.xid, width, height, depth as u32);
-        if frame == 0 {
-            return false;
-        }
-        let uploaded = upload_rgb(state, frame, width, height, pixels);
-        if uploaded {
-            (lib.XSetWindowBackgroundPixmap)(state.display, window.xid, frame);
-            (lib.XClearWindow)(state.display, window.xid);
-        }
-        // The server retains its own reference while the window uses the pixmap.
-        (lib.XFreePixmap)(state.display, frame);
-        (lib.XFlush)(state.display);
-        uploaded
+    let pixmap = unsafe {
+        let depth = (state.lib.XDefaultDepth)(state.display, state.screen);
+        (state.lib.XCreatePixmap)(state.display, window.host.xid, width, height, depth as u32)
+    };
+    if pixmap == 0 {
+        return false;
+    }
+    let frame = RetainedFrame { pixmap, width, height };
+    if !upload_rgb(state, frame.pixmap, width, height, pixels) {
+        return false;
+    }
+    frame.blit(state, window.host);
+    window.frame = Some(frame);
+    true
+}
+
+/// Restore the last GPU frame without repeating it as an X11 background.
+pub fn restore_guest_frame(hwnd: usize) {
+    let windows = GUEST_WINDOWS.lock().unwrap();
+    let Some(window) = windows.get(&hwnd) else { return };
+    if let (Some(state), Some(frame)) = (state(), window.frame.as_ref()) {
+        frame.blit(state, window.host);
     }
 }
 
 /// Forget a guest HWND token (window destroyed).
 pub fn unregister_guest_window(hwnd: usize) {
-    if let Some(host_window) = GUEST_WINDOWS.lock().unwrap().remove(&hwnd) {
-        destroy_window(host_window);
+    if let Some(window) = GUEST_WINDOWS.lock().unwrap().remove(&hwnd) {
+        destroy_window(window.host);
     }
 }
 
@@ -684,7 +713,7 @@ pub fn hwnd_for_xid(xid: usize) -> Option<usize> {
         .lock()
         .unwrap()
         .iter()
-        .find_map(|(hwnd, window)| (window.xid == xid).then_some(*hwnd))
+        .find_map(|(hwnd, window)| (window.host.xid == xid).then_some(*hwnd))
 }
 
 /// Whether any guest window has a host X11 representation.

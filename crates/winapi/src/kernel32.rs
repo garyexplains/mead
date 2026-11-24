@@ -4540,6 +4540,74 @@ pub(crate) fn open_child_thread(pid: usize, tid: usize, access: u32) -> Result<u
 }
 
 #[cfg(target_os = "linux")]
+struct CurrentThreadObject {
+    signal: usize,
+    exit_status: std::cell::Cell<u32>,
+    state: std::sync::Arc<ChildThread>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for CurrentThreadObject {
+    fn drop(&mut self) {
+        self.state.exit_code.store(self.exit_status.get(), std::sync::atomic::Ordering::Release);
+        crate::sync::SetEvent(self.signal);
+        crate::storage::CloseHandle(self.signal);
+    }
+}
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    static CURRENT_THREAD_OBJECT: std::cell::RefCell<Option<CurrentThreadObject>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(target_os = "linux")]
+fn duplicate_current_thread(access: u32) -> Result<usize, u32> {
+    if access & !THREAD_ALL_ACCESS != 0 {
+        return Err(5);
+    }
+    CURRENT_THREAD_OBJECT.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let object = slot.get_or_insert_with(|| CurrentThreadObject {
+            signal: unsafe { crate::sync::CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) },
+            exit_status: std::cell::Cell::new(0),
+            state: std::sync::Arc::new(ChildThread {
+                id: GetCurrentThreadId(),
+                exit_code: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(259)),
+                startup_gate: std::sync::Mutex::new(None),
+            }),
+        });
+        let handle = crate::sync::duplicate_sync_handle(object.signal).ok_or(8u32)?;
+        CHILD_THREADS.lock().unwrap().insert(handle, ChildThreadHandle { thread: object.state.clone(), access });
+        Ok(handle)
+    })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn duplicated_current_thread_is_a_real_waitable_handle() {
+    let (send, recv) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let process = GetCurrentProcess();
+        let mut duplicate = 0;
+        assert_eq!(unsafe {
+            DuplicateHandle(process, GetCurrentThread(), process, &mut duplicate, 0x0010_004a, 0, 0)
+        }, 1);
+        send.send((duplicate, GetCurrentThreadId())).unwrap();
+        released.recv().unwrap();
+    });
+    let (handle, tid) = recv.recv().unwrap();
+    assert_ne!(handle, CURRENT_THREAD);
+    assert_eq!(GetThreadId(handle), tid);
+    assert_eq!(crate::sync::WaitForSingleObject(handle, 0), 0x102);
+    release.send(()).unwrap();
+    worker.join().unwrap();
+    assert_eq!(crate::sync::WaitForSingleObject(handle, 0), 0);
+    assert_eq!(crate::storage::CloseHandle(handle), 1);
+}
+
+#[cfg(target_os = "linux")]
 static SUSPENDED_THREADS: std::sync::Mutex<std::collections::BTreeMap<usize, ThreadStart>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
@@ -4662,6 +4730,12 @@ pub unsafe extern "win64" fn CreateThread(
             unsafe { start_fn(parameter) }
         };
 
+        #[cfg(target_os = "linux")]
+        CURRENT_THREAD_OBJECT.with(|slot| {
+            if let Some(object) = slot.borrow().as_ref() {
+                object.exit_status.set(code);
+            }
+        });
         let mut exit_codes = THREAD_EXIT_CODES.lock().unwrap();
         if let Some(status) = exit_codes.get_mut(&h_thread) {
             status.exit_code = code;
@@ -5136,6 +5210,21 @@ pub unsafe extern "win64" fn DuplicateHandle(
     {
         const CLOSE_SOURCE: u32 = 1;
         const SAME_ACCESS: u32 = 2;
+        if source_handle == CURRENT_THREAD || source_handle == usize::MAX - 1 {
+            if _source_process == GetCurrentProcess() && _target_process == GetCurrentProcess()
+                && _options & !(CLOSE_SOURCE | SAME_ACCESS) == 0 && _inherit_handle == 0
+            {
+                if target_handle.is_null() {
+                    rt::set_guest_last_error(87);
+                    return 0;
+                }
+                let access = if _options & SAME_ACCESS != 0 { THREAD_ALL_ACCESS } else { _desired_access };
+                return memory_result(duplicate_current_thread(access).map(|handle| {
+                    unsafe { target_handle.write_unaligned(handle) };
+                    1
+                }));
+            }
+        }
         if source_handle == GetCurrentProcess()
             && _source_process == GetCurrentProcess()
             && _target_process == GetCurrentProcess()

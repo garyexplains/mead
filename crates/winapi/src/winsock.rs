@@ -178,10 +178,11 @@ extern "win64" fn WSACloseEvent(event: usize) -> i32 {
 }
 
 extern "win64" fn closesocket(fd: usize) -> i32 {
-    if !forget(fd) {
-        return failed(10038);
+    if overlapped::close(fd) {
+        0
+    } else {
+        failed(10038)
     }
-    result(unsafe { host_close(fd as i32) })
 }
 
 fn input_address(addr: *const u8, len: i32) -> Option<[u8; 28]> {
@@ -209,7 +210,21 @@ extern "win64" fn connect(fd: usize, addr: *const u8, len: i32) -> i32 {
         connecting(fd);
         return failed(10035);
     }
-    result(code)
+    let result = result(code);
+    if result < 0 && std::env::var_os("MEAD_TRACE_NETWORK").is_some() {
+        let port = u16::from_be_bytes([addr[2], addr[3]]);
+        let address = if len == 16 {
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(addr[4], addr[5], addr[6], addr[7]))
+        } else {
+            let octets: [u8; 16] = addr[8..24].try_into().unwrap();
+            std::net::IpAddr::V6(std::net::Ipv6Addr::from(octets))
+        };
+        mead_rt::log(format_args!(
+            "Winsock connect({address}, port={port}) failed: {}",
+            LAST_ERROR.get()
+        ));
+    }
+    result
 }
 
 extern "win64" fn bind(fd: usize, addr: *const u8, len: i32) -> i32 {
@@ -432,9 +447,16 @@ extern "win64" fn inet_ntoa(address: u32) -> *const u8 {
 
 mod events;
 mod names;
+pub(crate) mod overlapped;
+use overlapped::{WSAGetOverlappedResult, WSAIoctl, WSARecv, WSASend};
+
+pub(crate) fn is_socket(fd: usize) -> bool {
+    events::known(fd)
+}
+
 pub(crate) use events::pump;
 use events::{
-    connected, connecting, forget, listening, rearm, WSAAsyncSelect, WSAEnumNetworkEvents,
+    connected, connecting, listening, rearm, WSAAsyncSelect, WSAEnumNetworkEvents,
     WSAEventSelect,
 };
 use names::{freeaddrinfo, getaddrinfo, inet_ntop, WSAAddressToStringA};
@@ -456,6 +478,10 @@ pub(crate) fn resolve(name: &str) -> Option<usize> {
         WSACleanup,
         WSAGetLastError,
         WSASocketW,
+        WSASend,
+        WSARecv,
+        WSAIoctl,
+        WSAGetOverlappedResult,
         WSACreateEvent,
         WSAResetEvent,
         WSACloseEvent,

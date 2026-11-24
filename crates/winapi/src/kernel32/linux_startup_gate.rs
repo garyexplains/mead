@@ -1,7 +1,6 @@
 //! Private bootstrap channel for isolated guests. It carries only selected
 //! guest objects and the command that releases the suspended startup.
 use std::{
-    ffi::c_void,
     fs::File,
     io::{self, Read, Write},
     mem::size_of,
@@ -42,22 +41,7 @@ fn read_number<const N: usize>(socket: &mut UnixStream) -> io::Result<[u8; N]> {
     Ok(bytes)
 }
 
-#[repr(C)]
-struct IoVec {
-    base: *mut c_void,
-    length: usize,
-}
-
-#[repr(C)]
-struct MsgHdr {
-    name: *mut c_void,
-    name_len: u32,
-    io: *mut IoVec,
-    io_count: usize,
-    control: *mut Control,
-    control_len: usize,
-    flags: i32,
-}
+use crate::linux_socket::{IoVec, MsgHdr, recvmsg, sendmsg};
 
 // The trailing padding is the difference between CMSG_LEN and CMSG_SPACE.
 #[repr(C)]
@@ -74,15 +58,13 @@ const SCM_RIGHTS: i32 = 1;
 const CONTROL_LENGTH: usize = 20;
 
 unsafe extern "C" {
-    fn sendmsg(fd: i32, message: *const MsgHdr, flags: i32) -> isize;
-    fn recvmsg(fd: i32, message: *mut MsgHdr, flags: i32) -> isize;
     fn dup2(source: i32, destination: i32) -> i32;
     fn fcntl(fd: i32, command: i32, ...) -> i32;
 }
 
 fn message(byte: &mut u8, io: &mut IoVec, control: &mut Control) -> MsgHdr {
     *io = IoVec {
-        base: ptr::from_mut(byte).cast(),
+        base: ptr::from_mut(byte) as usize,
         length: 1,
     };
     MsgHdr {
@@ -90,7 +72,7 @@ fn message(byte: &mut u8, io: &mut IoVec, control: &mut Control) -> MsgHdr {
         name_len: 0,
         io,
         io_count: 1,
-        control,
+        control: ptr::from_mut(control).cast(),
         control_len: size_of::<Control>(),
         flags: 0,
     }
@@ -473,7 +455,7 @@ pub fn prepare() -> io::Result<Option<PendingStartup>> {
 
 fn send_descriptor(socket: &UnixStream, mut byte: u8, fd: &OwnedFd) -> io::Result<()> {
     let mut io = IoVec {
-        base: ptr::null_mut(),
+        base: 0,
         length: 0,
     };
     let mut control = Control {
@@ -503,7 +485,7 @@ fn send_descriptor(socket: &UnixStream, mut byte: u8, fd: &OwnedFd) -> io::Resul
 fn receive_packet(socket: &mut UnixStream) -> io::Result<(u8, Option<OwnedFd>)> {
     let mut byte = 0;
     let mut io = IoVec {
-        base: ptr::null_mut(),
+        base: 0,
         length: 0,
     };
     let mut control = Control {

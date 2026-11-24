@@ -2,6 +2,7 @@
 mod atoms;
 mod cabinet;
 mod cryptoapi;
+mod crt;
 mod dll;
 mod gdiplus;
 mod msi;
@@ -46,6 +47,8 @@ const MODULES: &[&str] = &[
     "crypt32.dll",
     "cabinet.dll",
     "rpcrt4.dll",
+    "ucrtbase.dll",
+    "msvcrt.dll",
 ];
 const MODULE_TOKEN: u32 = 0x2000;
 const DYNAMIC: &[(&str, &str)] = &[
@@ -117,6 +120,7 @@ fn import_name(dll_name: &str, symbol: &Symbol) -> String {
 fn module_token(name: &str) -> u32 {
     let lower = name.to_ascii_lowercase();
     let file = lower.rsplit(['\\', '/']).next().unwrap_or_default();
+    let file = if file.starts_with("api-ms-win-crt-") { "ucrtbase.dll" } else { file };
     MODULES
         .iter()
         .position(|dll| file == *dll || dll.strip_suffix(".dll") == Some(file))
@@ -153,6 +157,7 @@ fn execute(image: &Image<'_>, guest_path: String, args: &[String]) -> io::Result
         image.imported_symbol_count()
             + image.delay_imported_symbol_count()
             + DYNAMIC.len()
+            + crt::EXPORTS.len()
             + cabinet::EXPORTS.len()
             + dll::EXTRA_GATES
             + shell_link::METHODS.len()
@@ -196,6 +201,10 @@ fn execute(image: &Image<'_>, guest_path: String, args: &[String]) -> io::Result
     let dynamic_offset = table.len();
     table.extend(DYNAMIC.iter().map(|&(dll, name)| Import {
         dll: dll.into(),
+        name: name.into(),
+    }));
+    table.extend(crt::EXPORTS.iter().map(|&name| Import {
+        dll: "ucrtbase.dll".into(),
         name: name.into(),
     }));
     let cabinet_offset = table.len();
@@ -259,6 +268,7 @@ fn execute(image: &Image<'_>, guest_path: String, args: &[String]) -> io::Result
         xml_objects: Default::default(),
         shell_links: Default::default(),
         allocations: Default::default(),
+        crt: Default::default(),
         suspended: Default::default(),
         folders: Default::default(),
         error: Default::default(),
@@ -292,6 +302,7 @@ struct Runtime {
     xml_objects: Mutex<HashMap<u32, msxml::Object>>,
     shell_links: Mutex<shell_link::Links>,
     allocations: Mutex<Allocations>,
+    crt: Mutex<crt::State>,
     suspended: Mutex<HashMap<u32, Arc<ThreadStart>>>,
     folders: Mutex<HashMap<u32, (ExecutableMapping, Vec<u16>)>>,
     error: Mutex<Option<io::Error>>,
@@ -424,6 +435,25 @@ thread_local! {
 }
 
 impl Runtime {
+    fn run_crt_initializers(self: &Arc<Self>, first: u32, last: u32, stop_on_error: bool) -> io::Result<u32> {
+        if first == 0 || last <= first {
+            return Ok(0);
+        }
+        if (last - first) % 4 != 0 {
+            return Err(io::Error::other("invalid x86 CRT initializer table bounds"));
+        }
+        for slot in (first..last).step_by(4) {
+            let initializer = unsafe { (slot as *const u32).read_unaligned() };
+            if initializer != 0 {
+                let result = self.call_guest(initializer, &[])?;
+                if stop_on_error && result != 0 {
+                    return Ok(result);
+                }
+            }
+        }
+        Ok(0)
+    }
+
     fn call_guest(self: &Arc<Self>, address: u32, args: &[u32]) -> io::Result<u32> {
         let mut stack = ExecutableMapping::allocate_x86(128 * 1024, 0)?;
         let start = stack.base() as u32;
@@ -669,7 +699,12 @@ impl Runtime {
 
     fn drive(self: &Arc<Self>, registers: &mut Registers, start: u32, end: u32) -> io::Result<u32> {
         registers.fs_selector = TEB32_SELECTOR.get();
-        while let Some(id) = unsafe { self.gates.resume(registers) }? {
+        loop {
+            let id = {
+                let _fpu = crt::apply_fpu(self);
+                unsafe { self.gates.resume(registers) }?
+            };
+            let Some(id) = id else { break };
             let dynamic_import;
             let import = if let Some(import) = self.table.get(id) {
                 import
@@ -731,6 +766,12 @@ impl Runtime {
                 (count, unsafe {
                     shell_link::call(self, method, &words[1..])
                 })
+            } else if crt::is_crt(&import.dll) {
+                if let Some(code) = crt::exit_status(self, &import.name, words[1])? {
+                    return Ok(code);
+                }
+                // PE32 CRT exports use cdecl. The caller removes the arguments.
+                (0, crt::dispatch(self, &import.name, &words[1..])?.ok_or_else(unsupported)?)
             } else if import.dll.eq_ignore_ascii_case("cabinet.dll") {
                 // FDI exports are cdecl. The guest caller removes their arguments.
                 (0, cabinet::dispatch(self, &import.name, &words[1..]).ok_or_else(unsupported)?)
@@ -749,6 +790,10 @@ impl Runtime {
                         CStr::from_ptr(words[2] as *const std::ffi::c_char).to_bytes()
                     });
                     dll::export(self, words[1], name, words[2]).unwrap_or(0)
+                } else if module.is_some_and(|module| crt::is_crt(module)) && words[2] > 0xffff {
+                    let name = unsafe { CStr::from_ptr(words[2] as *const i8) }.to_bytes();
+                    crt::EXPORTS.iter().position(|symbol| symbol.as_bytes() == name)
+                        .map_or(0, |index| self.gates.import(self.dynamic_offset + DYNAMIC.len() + index))
                 } else if module == Some(&"cabinet.dll") {
                     let name = (words[2] > 0xffff).then(|| unsafe {
                         CStr::from_ptr(words[2] as *const std::ffi::c_char).to_bytes()
@@ -797,7 +842,10 @@ impl Runtime {
                 let value = match name {
                     Some(name) => {
                         let builtin = module_token(&name);
-                        if builtin != 0 { builtin }
+                        if crt::is_crt(&name) {
+                            let external = if lookup { dll::find(self, &name) } else { dll::load(self, &name) };
+                            external.unwrap_or(builtin)
+                        } else if builtin != 0 { builtin }
                         else if lookup { dll::find(self, &name).unwrap_or(0) }
                         else { dll::load(self, &name).unwrap_or(0) }
                     }

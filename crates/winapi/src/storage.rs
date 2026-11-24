@@ -695,7 +695,7 @@ pub(crate) fn disk_handle_access(handle: usize) -> Option<u32> {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn can_complete_io(handle: usize) -> bool {
-    named_pipe::completion_capable(handle) || with_file(handle, |file| matches!(file, HostFile::Disk { .. })).unwrap_or(false)
+    crate::winsock::is_socket(handle) || named_pipe::completion_capable(handle) || with_file(handle, |file| matches!(file, HostFile::Disk { .. })).unwrap_or(false)
 }
 
 #[cfg(target_os = "linux")]
@@ -710,7 +710,13 @@ pub unsafe extern "win64" fn GetOverlappedResult(
         rt::set_guest_last_error(6);
         return 0;
     }
-    if wait != 0 { directory_changes::wait(handle, overlapped as usize); }
+    if wait != 0 {
+        if crate::winsock::is_socket(handle) {
+            crate::winsock::overlapped::wait_for_completion(handle, overlapped as usize);
+        } else {
+            directory_changes::wait(handle, overlapped as usize);
+        }
+    }
     unsafe { named_pipe::overlapped::result(handle, overlapped, count, wait != 0) }
 }
 
@@ -846,6 +852,21 @@ pub extern "win64" fn close_guest_handle(handle: usize) -> i32 {
     const STATUS_INVALID_HANDLE: u32 = 0xc000_0008;
     rt::log(format_args!("CloseHandle({handle:#x}): strict handle violation"));
     std::process::exit(STATUS_INVALID_HANDLE as i32);
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn CreateNamedPipeA(
+    name: *const u8, open_mode: u32, pipe_mode: u32, max_instances: u32,
+    out_buffer: u32, in_buffer: u32, timeout: u32, attributes: *const u8,
+) -> usize {
+    if name.is_null() {
+        rt::set_guest_last_error(87);
+        return usize::MAX;
+    }
+    let units: Vec<u16> = unsafe { std::ffi::CStr::from_ptr(name.cast()) }
+        .to_bytes().iter().copied().map(u16::from).chain([0]).collect();
+    unsafe { CreateNamedPipeW(units.as_ptr(), open_mode, pipe_mode, max_instances,
+        out_buffer, in_buffer, timeout, attributes) }
 }
 
 /// `GetFileType` — disk for files, character for the console.

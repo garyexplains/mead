@@ -928,6 +928,7 @@ fn drain_host_events() {
         }
         match kind {
             HostEventKind::Expose => {
+                mead_host::linux_x11::restore_guest_frame(hwnd);
                 if let Some(window) = WINDOWS.lock().unwrap().iter_mut().find(|window| window.hwnd == hwnd) {
                     window.ui.dirty = true;
                     linux_gdi::invalidate(window, None, false);
@@ -1009,6 +1010,7 @@ fn drain_host_events() {
             }
         }
     }
+    linux_ui::dispatch_host_resizes();
     linux_listview::refresh_visible_text();
     linux_bars::refresh_labels();
     linux_ui::present_dirty();

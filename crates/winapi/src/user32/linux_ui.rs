@@ -33,6 +33,7 @@ pub(super) struct WindowUi {
     pub(super) menu: usize,
     pub(super) font: usize,
     pub(super) size: (u32, u32),
+    host_resize_pending: bool,
     pub(super) dirty: bool,
     pub(super) check: u32,
     pub(super) tree: super::linux_treeview::Tree,
@@ -786,19 +787,63 @@ pub(super) fn invalidate(windows: &mut [Window], mut hwnd: usize) -> bool {
 }
 
 pub(super) fn resize(hwnd: usize, size: (u32, u32)) {
-    if let Some(window) = WINDOWS
-        .lock()
-        .unwrap()
-        .iter_mut()
-        .find(|window| window.hwnd == hwnd)
-    {
-        if window.ui.size != size {
-            window.ui.size = size;
-            window.ui.dirty = true;
-            linux_gdi::validate(window, None);
-            linux_gdi::invalidate(window, None, true);
-            post_size(window);
-        }
+    let mut windows = WINDOWS.lock().unwrap();
+    let Some(window) = windows.iter_mut().find(|window| window.hwnd == hwnd) else { return };
+    if window.ui.size == size {
+        return;
+    }
+    window.ui.size = size;
+    window.bounds[2] = window.bounds[0].saturating_add(size.0 as i32);
+    window.bounds[3] = window.bounds[1].saturating_add(size.1 as i32);
+    window.ui.host_resize_pending = true;
+    window.ui.dirty = true;
+    linux_gdi::validate(window, None);
+    linux_gdi::invalidate(window, None, true);
+}
+
+#[repr(C)]
+struct WindowPos {
+    hwnd: usize,
+    insert_after: usize,
+    x: i32,
+    y: i32,
+    cx: i32,
+    cy: i32,
+    flags: u32,
+}
+
+pub(super) fn dispatch_host_resizes() {
+    const WM_WINDOWPOSCHANGED: u32 = 0x0047;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    let thread = crate::kernel32::GetCurrentThreadId();
+    let x86 = super::X86_WINDOW_CALLBACK.get().is_some();
+    let positions = {
+        let mut windows = WINDOWS.lock().unwrap();
+        windows.iter_mut().filter(|window| window.owner_thread == thread && !window.destroying)
+            .filter_map(|window| {
+                if !std::mem::take(&mut window.ui.host_resize_pending) {
+                    return None;
+                }
+                post_size(window);
+                // PE32 needs a WINDOWPOS in the x86 guest address space.
+                (!x86).then(|| WindowPos {
+                    hwnd: window.hwnd,
+                    insert_after: 0,
+                    x: window.bounds[0],
+                    y: window.bounds[1],
+                    cx: window.ui.size.0 as i32,
+                    cy: window.ui.size.1 as i32,
+                    flags: SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                })
+            }).collect::<Vec<_>>()
+    };
+    // Keep pointer-bearing messages synchronous so the guest never sees a
+    // WINDOWPOS whose storage has expired. Window procedures may be reentrant.
+    for mut position in positions {
+        super::dispatch_to_wndproc(position.hwnd, WM_WINDOWPOSCHANGED, 0,
+            (&mut position as *mut WindowPos) as isize);
     }
 }
 

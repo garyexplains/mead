@@ -47,6 +47,8 @@ mod winmm;
 #[cfg(target_os = "linux")]
 mod winsock;
 #[cfg(target_os = "linux")]
+mod linux_socket;
+#[cfg(target_os = "linux")]
 mod iphlpapi;
 
 pub mod advapi32;
@@ -386,6 +388,8 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "lstrcpyW" => Some(fn_addr!(kernel32::lstrcpyW)),
         "QueryPerformanceFrequency" => Some(fn_addr!(kernel32::QueryPerformanceFrequency)),
         "GetFileType" => Some(fn_addr!(storage::GetFileType)),
+        #[cfg(target_os = "linux")]
+        "CreateNamedPipeA" => Some(fn_addr!(storage::CreateNamedPipeA)),
         #[cfg(target_os = "linux")]
         "CreateNamedPipeW" => Some(fn_addr!(storage::CreateNamedPipeW)),
         #[cfg(target_os = "linux")]

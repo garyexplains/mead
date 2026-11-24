@@ -83,8 +83,9 @@ fn get(handle: usize) -> Option<Arc<Pipe>> {
 }
 
 pub fn is_pipe_path(path: &str) -> bool {
-    path.get(..9)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"\\.\pipe\"))
+    path.get(..9).is_some_and(|prefix| {
+        [r"\\.\pipe\", r"\\?\pipe\"].iter().any(|form| prefix.eq_ignore_ascii_case(form))
+    })
 }
 
 /// Accept a self-relative descriptor with no owner, group or DACL and a
@@ -355,6 +356,7 @@ pub extern "win64" fn CancelIo(handle: usize) -> i32 {
     let owner = Some(crate::kernel32::GetCurrentThreadId());
     overlapped::cancel(handle, 0, owner);
     super::directory_changes::cancel(handle, 0, owner);
+    crate::winsock::overlapped::cancel(handle, 0, owner);
     1
 }
 
@@ -363,7 +365,8 @@ pub extern "win64" fn CancelIoEx(handle: usize, overlapped: usize) -> i32 {
         rt::set_guest_last_error(6);
         return 0;
     }
-    if overlapped::cancel(handle, overlapped, None) || super::directory_changes::cancel(handle, overlapped, None) {
+    if overlapped::cancel(handle, overlapped, None) || super::directory_changes::cancel(handle, overlapped, None)
+        || crate::winsock::overlapped::cancel(handle, overlapped, None) {
         1
     } else {
         rt::set_guest_last_error(1168);
@@ -493,6 +496,20 @@ mod tests {
         assert_eq!(super::super::UnmapViewOfFile(view), 1);
         assert_eq!(super::super::CloseHandle(section), 1);
         assert_eq!(super::super::CloseHandle(source), 1);
+        assert!(close(client));
+        assert!(close(server));
+    }
+
+    #[test]
+    fn ansi_pipe_server_accepts_extended_path_client() {
+        let server = unsafe { super::super::CreateNamedPipeA(
+            c"\\\\.\\pipe\\mead-ansi-extended-test".as_ptr().cast(),
+            3, 0, 1, 0, 0, 0, std::ptr::null(),
+        ) };
+        assert_ne!(server, usize::MAX);
+        let client = open(r"\\?\pipe\mead-ansi-extended-test");
+        assert_ne!(client, usize::MAX);
+        assert_eq!(connect(server, 0), 1);
         assert!(close(client));
         assert!(close(server));
     }
