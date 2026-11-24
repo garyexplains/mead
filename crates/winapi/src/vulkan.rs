@@ -34,9 +34,11 @@ const VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR: u32 = 1_000_004_000;
 
 /// The host loader library and its guest-callable dispatch entry point.
 struct HostVulkan {
+    library: usize,
     /// A trampoline that forwards a Win64 call to the host's
     /// `vkGetInstanceProcAddr`.
     get_instance_proc_addr: unsafe extern "win64" fn(usize, *const u8) -> usize,
+    get_device_proc_addr: unsafe extern "C" fn(usize, *const u8) -> usize,
 }
 
 unsafe extern "C" {
@@ -52,8 +54,9 @@ static HOST: OnceLock<Option<HostVulkan>> = OnceLock::new();
 /// Shim pool base address, allocated once (leaked RWX mapping).
 static SHIM_POOL: OnceLock<usize> = OnceLock::new();
 /// Total bytes in the shim pool (checked against the cursor).
-const SHIM_POOL_BYTES: usize = 0x1000 * 32;
-static SHIM_CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const SHIM_POOL_BYTES: usize = shims::SHIM_SIZE * 1024;
+static SHIMS: std::sync::Mutex<std::collections::BTreeMap<usize, usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 fn host_vulkan() -> Option<&'static HostVulkan> {
     HOST.get_or_init(|| {
@@ -72,7 +75,8 @@ fn host_vulkan() -> Option<&'static HostVulkan> {
         }
         let name = b"vkGetInstanceProcAddr\0".to_vec();
         let address = unsafe { dlsym(handle, name.as_ptr()) };
-        if address == 0 {
+        let device_address = unsafe { dlsym(handle, c"vkGetDeviceProcAddr".as_ptr().cast()) };
+        if address == 0 || device_address == 0 {
             return None;
         }
         // The host loader is called from guest (Win64) state, so resolve
@@ -86,7 +90,9 @@ fn host_vulkan() -> Option<&'static HostVulkan> {
         // SAFETY: the pool was just filled with the forwarding shim.
         let guest_fn: GuestProc = unsafe { std::mem::transmute(trampoline.as_mut_ptr()) };
         Some(HostVulkan {
+            library: handle,
             get_instance_proc_addr: guest_fn,
+            get_device_proc_addr: unsafe { std::mem::transmute::<usize, HostProc>(device_address) },
         })
     })
     .as_ref()
@@ -98,6 +104,18 @@ unsafe extern "win64" fn guest_get_instance_proc_addr(instance: usize, name: *co
     resolve(&text, instance).unwrap_or(0)
 }
 
+unsafe extern "win64" fn guest_get_device_proc_addr(device: usize, name: *const u8) -> usize {
+    let Some(host) = host_vulkan() else { return 0 };
+    if device == 0 || name.is_null() {
+        return 0;
+    }
+    match unsafe { (host.get_device_proc_addr)(device, name) } {
+        0 => 0,
+        address => presentation::export(&unsafe { crate::kernel32::ms_string(name) })
+            .unwrap_or_else(|| shim_for(address)),
+    }
+}
+
 /// Resolve a `vk*` name for the guest.
 ///
 /// `instance` may be 0 during instance creation; custom handlers do not need
@@ -106,6 +124,7 @@ pub fn resolve(name: &str, instance: usize) -> Option<usize> {
     let host = host_vulkan()?;
     match name {
         "vkGetInstanceProcAddr" => Some(guest_get_instance_proc_addr as *const () as usize),
+        "vkGetDeviceProcAddr" => Some(guest_get_device_proc_addr as *const () as usize),
         "vkCreateInstance" => Some(vkCreateInstance as *const () as usize),
         "vkEnumerateInstanceExtensionProperties" => {
             Some(vkEnumerateInstanceExtensionProperties as *const () as usize)
@@ -121,23 +140,31 @@ pub fn resolve(name: &str, instance: usize) -> Option<usize> {
             if address == 0 {
                 None
             } else {
-                Some(shim_for(address))
+                Some(presentation::export(name).unwrap_or_else(|| shim_for(address)))
             }
         }
     }
 }
 
+mod presentation;
+
 /// A guest-callable trampoline for `host_address` (a SysV function pointer).
 fn shim_for(host_address: usize) -> usize {
+    let mut shims = SHIMS.lock().unwrap();
+    if let Some(&address) = shims.get(&host_address) {
+        return address;
+    }
     let base = *SHIM_POOL
         .get_or_init(|| crate::host_executable_pool(SHIM_POOL_BYTES).as_mut_ptr() as usize);
-    let slot = SHIM_CURSOR.fetch_add(shims::SHIM_SIZE, std::sync::atomic::Ordering::SeqCst);
+    let slot = shims.len() * shims::SHIM_SIZE;
     if slot + shims::SHIM_SIZE > SHIM_POOL_BYTES {
         panic!("vulkan shim pool exhausted");
     }
     // SAFETY: the slot is freshly reserved RWX memory.
-    unsafe { shims::write((base + slot) as *mut u8, host_address) };
-    base + slot
+    let address = base + slot;
+    unsafe { shims::write(address as *mut u8, host_address) };
+    shims.insert(host_address, address);
+    address
 }
 
 // --- custom handlers ---------------------------------------------------------
@@ -145,7 +172,7 @@ fn shim_for(host_address: usize) -> usize {
 /// `vkCreateInstance` — rewrite the extension list for the host.
 ///
 /// `VK_KHR_win32_surface` cannot exist on the host, so it becomes
-/// `VK_KHR_xlib_surface`; everything else is forwarded unchanged.
+/// `VK_KHR_xlib_surface` or the headless equivalent for an isolated desktop.
 pub unsafe extern "win64" fn vkCreateInstance(
     create_info: *const u8,
     _allocator: *const u8,
@@ -163,6 +190,11 @@ pub unsafe extern "win64" fn vkCreateInstance(
     // 0x30 enabledExtensionCount, 0x38 ppEnabledExtensionNames. Size 0x40.
     let mut names: Vec<usize> = Vec::new();
     let mut win32_requested = false;
+    let surface_extension = if crate::user32::linux_desktop::interactive() {
+        c"VK_KHR_xlib_surface"
+    } else {
+        c"VK_EXT_headless_surface"
+    };
     let extension_count = unsafe { create_info.add(0x30).cast::<u32>().read() } as usize;
     let extension_names = unsafe { create_info.add(0x38).cast::<*const *const u8>().read() };
     for index in 0..extension_count {
@@ -176,7 +208,10 @@ pub unsafe extern "win64" fn vkCreateInstance(
         let text = unsafe { crate::kernel32::ms_string(name_ptr) };
         if text == "VK_KHR_win32_surface" {
             win32_requested = true;
-            names.push(crate::alloc_c_string(b"VK_KHR_xlib_surface"));
+            let extension = surface_extension.as_ptr() as usize;
+            if !names.contains(&extension) {
+                names.push(extension);
+            }
         } else {
             names.push(name_ptr as usize);
         }
@@ -206,8 +241,8 @@ pub unsafe extern "win64" fn vkCreateInstance(
     let result = unsafe { host_create(rewrite as *const u8, std::ptr::null(), instance_out) };
     if result == 0 {
         rt::log(format_args!(
-            "vkCreateInstance -> success ({} extensions, win32→xlib={win32_requested})",
-            names.len()
+            "vkCreateInstance -> success ({} extensions, Win32 surface mapped to {:?})",
+            names.len(), win32_requested.then_some(surface_extension)
         ));
     } else {
         rt::log(format_args!("vkCreateInstance -> {result}"));
@@ -289,6 +324,42 @@ pub unsafe extern "win64" fn vkCreateWin32SurfaceKHR(
     // VkWin32SurfaceCreateInfoKHR on x64: 0x00 sType, 0x08 pNext, 0x10 flags,
     // 0x18 hinstance, 0x20 hwnd.
     let hwnd = unsafe { create_info.add(0x20).cast::<usize>().read() };
+    if !crate::user32::linux_desktop::interactive() {
+        let known = crate::user32::IsWindow(hwnd) != 0;
+        let visible = known && crate::user32::IsWindowVisible(hwnd) != 0;
+        let browser_extent = if known && !visible {
+            None
+        } else {
+            crate::user32::linux_desktop::presentation_extent(hwnd)
+        };
+        if (!known || visible) && browser_extent.is_none() {
+            rt::log(format_args!(
+                "vkCreateWin32SurfaceKHR(hwnd 0x{hwnd:X}): rejected by isolated window lookup (known={known}, visible={visible})"
+            ));
+            return VK_ERROR_SURFACE_LOST_KHR;
+        }
+        let address = unsafe {
+            (host.get_instance_proc_addr)(instance, c"vkCreateHeadlessSurfaceEXT".as_ptr().cast())
+        };
+        if address == 0 {
+            rt::log(format_args!(
+                "vkCreateWin32SurfaceKHR(hwnd 0x{hwnd:X}): host has no headless surface entry point"
+            ));
+            return VK_ERROR_SURFACE_LOST_KHR;
+        }
+        // VkHeadlessSurfaceCreateInfoEXT contains only sType, pNext and flags.
+        let info = [1_000_256_000u64, 0, 0];
+        let create: unsafe extern "C" fn(usize, *const u64, *const u8, *mut usize) -> i32 =
+            unsafe { std::mem::transmute(address) };
+        let result = unsafe { create(instance, info.as_ptr(), std::ptr::null(), surface_out) };
+        if result == 0 && browser_extent.is_some() {
+            presentation::register_surface(unsafe { surface_out.read() }, hwnd);
+        }
+        rt::log(format_args!(
+            "vkCreateWin32SurfaceKHR(hwnd 0x{hwnd:X}, headless, browser={browser_extent:?}) -> {result}"
+        ));
+        return result;
+    }
     let Some(xid) = mead_host::linux_x11::window_xid(hwnd) else {
         rt::log(format_args!(
             "vkCreateWin32SurfaceKHR(hwnd 0x{hwnd:X}) -> no host window"

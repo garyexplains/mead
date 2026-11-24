@@ -801,6 +801,8 @@ const WM_RBUTTONUP: u32 = 0x0205;
 #[derive(Debug, Clone, Copy)]
 struct QueuedMessage {
     #[cfg(target_os = "linux")]
+    seen: u32,
+    #[cfg(target_os = "linux")]
     thread: u32,
     hwnd: usize,
     message: u32,
@@ -842,6 +844,8 @@ fn post_queued(hwnd: usize, message: u32, wp: usize, lp: isize) {
         .lock()
         .unwrap()
         .push_back(QueuedMessage {
+            #[cfg(target_os = "linux")]
+            seen: 0,
             #[cfg(target_os = "linux")]
             thread: crate::kernel32::GetCurrentThreadId(),
             hwnd,
@@ -1040,8 +1044,26 @@ mod message_time_tests {
     use super::*;
 
     #[test]
+    fn get_message_waits_for_a_thread_message_without_a_window() {
+        let (started, thread) = std::sync::mpsc::channel();
+        let (finished, result) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut buffer = [0u8; 48];
+            started.send(crate::kernel32::GetCurrentThreadId()).unwrap();
+            let status = unsafe { GetMessageW(buffer.as_mut_ptr(), usize::MAX, 0, 0) };
+            finished.send((status, u32::from_le_bytes(buffer[8..12].try_into().unwrap()))).unwrap();
+        });
+        let thread = thread.recv().unwrap();
+        let early = result.recv_timeout(std::time::Duration::from_millis(40));
+        assert_eq!(early, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+        assert_eq!(PostThreadMessageW(thread, WM_QUIT, 0, 0), 1);
+        assert_eq!(result.recv_timeout(std::time::Duration::from_secs(2)).unwrap(), (0, WM_QUIT));
+        worker.join().unwrap();
+    }
+
+    #[test]
     fn retrieval_reports_the_message_timestamp_on_its_thread() {
-        let queued = QueuedMessage { thread: 0, hwnd: 0, message: 1, wp: 0, lp: 0, time: 0xfedc_ba98 };
+        let queued = QueuedMessage { seen: 0, thread: 0, hwnd: 0, message: 1, wp: 0, lp: 0, time: 0xfedc_ba98 };
         let mut buffer = [0u8; 48];
         unsafe { fill_message_buffer(buffer.as_mut_ptr(), queued) };
         assert_eq!(u32::from_le_bytes(buffer[32..36].try_into().unwrap()), queued.time);
@@ -1420,9 +1442,20 @@ pub unsafe extern "win64" fn CreateWindowExW(
     param: usize,
 ) -> usize {
     #[cfg(target_os = "linux")]
-    if !linux_desktop::interactive() {
-        rt::set_guest_last_error(5);
-        return 0;
+    let interactive = linux_desktop::interactive();
+    #[cfg(target_os = "linux")]
+    if !interactive && style & 0x1000_0000 != 0 {
+        // A child can carry WS_VISIBLE under a hidden window on its own
+        // desktop. The ancestor keeps it hidden and no host window is made.
+        let hidden_local_parent = style & WS_CHILD != 0
+            && parent != 0
+            && parent != GetDesktopWindow()
+            && IsWindow(parent) != 0
+            && IsWindowVisible(parent) == 0;
+        if !hidden_local_parent {
+            rt::set_guest_last_error(5);
+            return 0;
+        }
     }
     let class = unsafe { find_class(class_name) };
     let Some(class) = class else {
@@ -1639,7 +1672,7 @@ pub unsafe extern "win64" fn CreateWindowExW(
     // The winit event-target class creates a message-only window (0x0 size);
     // those have no host representation.
     #[cfg(target_os = "linux")]
-    if style & WS_CHILD == 0 && parent != HWND_MESSAGE && class.name != "Winit Thread Event Target" {
+    if interactive && style & WS_CHILD == 0 && parent != HWND_MESSAGE && class.name != "Winit Thread Event Target" {
         let mut windows = WINDOWS.lock().unwrap();
         let Some(entry) = windows.iter_mut().find(|entry| entry.hwnd == window && !entry.destroying)
         else {
@@ -1773,6 +1806,10 @@ pub extern "win64" fn DestroyWindow(window: usize) -> i32 {
 
 /// `IsWindow` — check whether the window is live.
 pub extern "win64" fn IsWindow(window: usize) -> i32 {
+    #[cfg(target_os = "linux")]
+    if window == GetDesktopWindow() {
+        return 1;
+    }
     #[cfg(windows)]
     {
         let result = unsafe { host_is_window(window) };
@@ -1793,6 +1830,9 @@ pub extern "win64" fn IsWindowVisible(window: usize) -> i32 {
     }
     #[cfg(target_os = "linux")]
     {
+        if window == GetDesktopWindow() {
+            return 1;
+        }
         let windows = WINDOWS.lock().unwrap();
         let mut hwnd = window;
         for _ in 0..windows.len() {
@@ -1827,6 +1867,9 @@ pub extern "win64" fn ShowWindow(_window: usize, _command: i32) -> i32 {
     }
     #[cfg(target_os = "linux")]
     {
+        if !linux_desktop::interactive() && _command != 0 {
+            return 0;
+        }
         const VISIBLE: u32 = 0x1000_0000;
         let mut windows = WINDOWS.lock().unwrap();
         let Some(window) = windows.iter_mut().find(|window| window.hwnd == _window) else { return 0; };
@@ -1964,6 +2007,12 @@ fn client_screen_origin(windows: &[Window], hwnd: usize) -> Option<[i32; 2]> {
 
 /// `GetWindowRect` — keep the guest's requested geometry.
 pub unsafe extern "win64" fn GetWindowRect(_window: usize, rect: *mut u8) -> i32 {
+    #[cfg(target_os = "linux")]
+    if _window == GetDesktopWindow() {
+        let (width, height) = guest_screen_size();
+        fill_rect(rect, 0, 0, width, height);
+        return i32::from(!rect.is_null());
+    }
     #[cfg(windows)]
     {
         let result = unsafe { host_get_window_rect(_window, rect) };
@@ -1989,6 +2038,10 @@ pub unsafe extern "win64" fn GetWindowRect(_window: usize, rect: *mut u8) -> i32
 
 /// `GetClientRect` — the client area equals the synthetic window.
 pub unsafe extern "win64" fn GetClientRect(_window: usize, rect: *mut u8) -> i32 {
+    #[cfg(target_os = "linux")]
+    if _window == GetDesktopWindow() {
+        return unsafe { GetWindowRect(_window, rect) };
+    }
     #[cfg(windows)]
     {
         let result = unsafe { host_get_client_rect(_window, rect) };
@@ -2014,6 +2067,11 @@ pub unsafe extern "win64" fn GetClientRect(_window: usize, rect: *mut u8) -> i32
             fill_rect(rect, l, t, r, b);
             return i32::from(!rect.is_null());
         }
+    }
+    #[cfg(target_os = "linux")]
+    if let Some((width, height)) = linux_desktop::presentation_extent(_window) {
+        fill_rect(rect, 0, 0, width as i32, height as i32);
+        return i32::from(!rect.is_null());
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     if let Some(entry) = WINDOWS.lock().unwrap().iter()
@@ -2450,14 +2508,39 @@ pub unsafe extern "win64" fn EnumDisplaySettingsW(
             }
             dev_mode.add(64).cast::<u16>().write_unaligned(0x0401); // dmSpecVersion
             dev_mode.add(68).cast::<u16>().write_unaligned(DEV_MODE_SIZE);
-            // DM_POSITION | DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT.
-            dev_mode.add(72).cast::<u32>().write_unaligned(0x001c_0020);
+            // Include the refresh rate reported by the virtual display.
+            dev_mode.add(72).cast::<u32>().write_unaligned(0x005c_0020);
             dev_mode.add(168).cast::<u32>().write_unaligned(32);
             dev_mode.add(172).cast::<u32>().write_unaligned(width as u32);
             dev_mode.add(176).cast::<u32>().write_unaligned(height as u32);
+            dev_mode.add(184).cast::<u32>().write_unaligned(60);
         }
         1
     }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn DwmGetCompositionTimingInfo(window: usize, info: *mut u8) -> i32 {
+    const SIZE: u32 = 292;
+    const REFRESH_HZ: u64 = 60;
+    if window != 0 || info.is_null() || unsafe { info.cast::<u32>().read_unaligned() } != SIZE {
+        return 0x8007_0057u32 as i32; // E_INVALIDARG
+    }
+    let frequency = crate::host::performance_frequency() as u64;
+    let mut now = 0i64;
+    unsafe { crate::host::QueryPerformanceCounter(&mut now) };
+    let period = frequency / REFRESH_HZ;
+    let refresh = now.max(0) as u64 / period;
+    unsafe {
+        info.write_bytes(0, SIZE as usize);
+        info.cast::<u32>().write_unaligned(SIZE);
+        info.add(4).cast::<[u32; 2]>().write_unaligned([REFRESH_HZ as u32, 1]);
+        info.add(12).cast::<u64>().write_unaligned(period);
+        info.add(20).cast::<[u32; 2]>().write_unaligned([REFRESH_HZ as u32, 1]);
+        info.add(28).cast::<u64>().write_unaligned(refresh * period);
+        info.add(36).cast::<u64>().write_unaligned(refresh);
+    }
+    0
 }
 
 /// `EnumDisplayMonitors` — invoke the callback once for the one monitor.
@@ -2526,6 +2609,31 @@ pub extern "win64" fn SetProcessDPIAware() -> i32 {
     1
 }
 
+#[cfg(target_os = "linux")]
+pub extern "win64" fn WindowFromDC(dc: usize) -> usize {
+    dc_window(dc).unwrap_or(0)
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn GetDesktopWindow() -> usize {
+    0x1001_ffff
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn screen_dc_has_a_desktop_window_and_releases_normally() {
+    let screen = GetDC(0);
+    assert_ne!(screen, 0);
+    assert_eq!(WindowFromDC(screen), GetDesktopWindow());
+    assert_eq!(IsWindow(GetDesktopWindow()), 1);
+    assert_eq!(ReleaseDC(0, screen), 1);
+    assert_eq!(WindowFromDC(screen), 0);
+
+    let memory = linux_gdi::create_compatible_dc(0);
+    assert_eq!(WindowFromDC(memory), 0);
+    assert!(linux_gdi::delete_dc(memory));
+}
+
 /// `GetDC` — a synthetic device context.
 pub extern "win64" fn GetDC(_window: usize) -> usize {
     #[cfg(windows)]
@@ -2536,8 +2644,9 @@ pub extern "win64" fn GetDC(_window: usize) -> usize {
     }
     #[cfg(target_os = "linux")]
     {
-        if _window == 0 {
-            return linux_gdi::create_compatible_dc(0);
+        if _window == 0 || _window == GetDesktopWindow() {
+            let (width, height) = guest_screen_size();
+            return linux_gdi::get_desktop_dc([0, 0, width, height]);
         }
         linux_gdi::get_dc(_window).unwrap_or(0)
     }
@@ -2554,7 +2663,10 @@ pub extern "win64" fn ReleaseDC(_window: usize, _hdc: usize) -> i32 {
         return result;
     }
     #[cfg(target_os = "linux")]
-    linux_gdi::release_dc(_window, _hdc, false);
+    {
+        let window = if _window == 0 { GetDesktopWindow() } else { _window };
+        linux_gdi::release_dc(window, _hdc, false);
+    }
     #[allow(unreachable_code)]
     1
 }
@@ -3438,6 +3550,64 @@ pub extern "win64" fn DefWindowProcW(_window: usize, message: u32, wp: usize, _l
 }
 
 #[cfg(target_os = "linux")]
+fn message_owner(windows: &[Window], queued: &QueuedMessage) -> Option<u32> {
+    if queued.hwnd == 0 {
+        Some(queued.thread)
+    } else {
+        windows.iter().find(|window| window.hwnd == queued.hwnd).map(|window| window.owner_thread)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn queue_category(message: u32) -> u32 {
+    match message {
+        0x0100..=0x0109 => 0x0001, // QS_KEY
+        0x0200 => 0x0002,          // QS_MOUSEMOVE
+        0x0201..=0x020e => 0x0004, // QS_MOUSEBUTTON
+        0x0113 => 0x0010,          // QS_TIMER
+        WM_PAINT => 0x0020,
+        0x0312 => 0x0080,          // QS_HOTKEY
+        _ => 0x0108,               // QS_ALLPOSTMESSAGE | QS_POSTMESSAGE
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn message_queue_status(mask: u32, observe: bool) -> (u32, u32) {
+    let thread = crate::kernel32::GetCurrentThreadId();
+    let (mut present, mut changed) = (0, 0);
+    {
+        let windows = WINDOWS.lock().unwrap();
+        let mut queue = MESSAGE_QUEUE.lock().unwrap();
+        for message in queue.iter_mut().filter(|message| message_owner(&windows, message) == Some(thread)) {
+            let category = queue_category(message.message) & mask;
+            present |= category;
+            changed |= category & !message.seen;
+            if observe {
+                message.seen |= category;
+            }
+        }
+    }
+    const QS_PAINT: u32 = 0x0020;
+    if mask & QS_PAINT != 0 {
+        let (pending, fresh) = linux_gdi::paint_queue_status(thread, observe);
+        present |= if pending { QS_PAINT } else { 0 };
+        changed |= if fresh { QS_PAINT } else { 0 };
+    }
+    (present, changed)
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn GetQueueStatus(mask: u32) -> u32 {
+    if mask & !0x1dff != 0 {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    drain_host_events();
+    let (present, changed) = message_queue_status(mask, true);
+    (present << 16) | changed
+}
+
+#[cfg(target_os = "linux")]
 fn queued_message(hwnd: usize, min: u32, max: u32, remove: bool) -> Option<QueuedMessage> {
     let thread = crate::kernel32::GetCurrentThreadId();
     let matches_id = |id| min == 0 && max == 0 || (min..=max).contains(&id);
@@ -3445,11 +3615,7 @@ fn queued_message(hwnd: usize, min: u32, max: u32, remove: bool) -> Option<Queue
         let windows = WINDOWS.lock().unwrap();
         let mut queue = MESSAGE_QUEUE.lock().unwrap();
         if let Some(index) = queue.iter().position(|queued| {
-            let owner = if queued.hwnd == 0 {
-                Some(queued.thread)
-            } else {
-                windows.iter().find(|window| window.hwnd == queued.hwnd).map(|window| window.owner_thread)
-            };
+            let owner = message_owner(&windows, queued);
             let matches_window = match hwnd {
                 0 => true,
                 usize::MAX => queued.hwnd == 0,
@@ -3465,6 +3631,7 @@ fn queued_message(hwnd: usize, min: u32, max: u32, remove: bool) -> Option<Queue
         return None;
     }
     linux_gdi::pending_paint_for_thread(hwnd, remove, Some(thread)).map(|hwnd| QueuedMessage {
+        seen: 0,
         thread,
         hwnd,
         message: WM_PAINT,
@@ -3481,6 +3648,7 @@ pub extern "win64" fn PostThreadMessageW(thread: u32, message: u32, wp: usize, l
         return 0;
     }
     MESSAGE_QUEUE.lock().unwrap().push_back(QueuedMessage {
+        seen: 0,
         thread,
         hwnd: 0,
         message,
@@ -3495,14 +3663,35 @@ pub extern "win64" fn PostThreadMessageW(thread: u32, message: u32, wp: usize, l
 pub unsafe extern "win64" fn MsgWaitForMultipleObjects(
     count: u32, handles: *const usize, all: i32, timeout: u32, _mask: u32,
 ) -> u32 {
+    unsafe { wait_for_objects_or_messages(count, handles, timeout, _mask, u32::from(all != 0)) }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn wait_for_objects_or_messages(
+    count: u32, handles: *const usize, timeout: u32, mask: u32, flags: u32,
+) -> u32 {
+    if count > 63 || (count != 0 && handles.is_null()) || flags & !7 != 0 {
+        rt::set_guest_last_error(87);
+        return crate::sync::WAIT_FAILED;
+    }
+    const WAIT_ALL: u32 = 1;
+    const INPUT_AVAILABLE: u32 = 4;
+    let all = flags & WAIT_ALL != 0;
+    if mask == 0 && count != 0 {
+        return unsafe { crate::sync::WaitForMultipleObjects(count, handles, i32::from(all), timeout) };
+    }
     let start = std::time::Instant::now();
     loop {
         drain_host_events();
-        if count != 0 {
-            let result = unsafe { crate::sync::WaitForMultipleObjects(count, handles, all, 0) };
+        let (present, changed) = message_queue_status(mask, false);
+        let input = if flags & INPUT_AVAILABLE != 0 { present } else { changed } != 0;
+        if count != 0 && (!all || input) {
+            let result = unsafe { crate::sync::WaitForMultipleObjects(count, handles, i32::from(all), 0) };
             if result != crate::sync::WAIT_TIMEOUT { return result; }
+            if !all && input { return count; }
+        } else if input {
+            return count;
         }
-        if queued_message(0, 0, 0, false).is_some() { return count; }
         let delay = if timeout == u32::MAX {
             10
         } else {
@@ -3512,6 +3701,25 @@ pub unsafe extern "win64" fn MsgWaitForMultipleObjects(
         };
         std::thread::sleep(std::time::Duration::from_millis(delay));
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn queue_status_distinguishes_new_and_existing_messages() {
+    use std::ptr::null;
+    const POSTED: u32 = 0x0008;
+    const MESSAGE: u32 = 0x8001;
+    std::thread::spawn(|| {
+        post_queued(0, MESSAGE, 0, 0);
+        assert_eq!(GetQueueStatus(POSTED), (POSTED << 16) | POSTED);
+        assert_eq!(GetQueueStatus(POSTED), POSTED << 16);
+        unsafe {
+            assert_eq!(wait_for_objects_or_messages(0, null(), 0, POSTED, 0), crate::sync::WAIT_TIMEOUT);
+            assert_eq!(wait_for_objects_or_messages(0, null(), 0, POSTED, 4), 0);
+        }
+        assert!(queued_message(0, MESSAGE, MESSAGE, true).is_some());
+        assert_eq!(GetQueueStatus(POSTED), 0);
+    }).join().unwrap();
 }
 
 /// `PeekMessageW` — drain host events and pop one queued message without blocking.
@@ -3531,6 +3739,8 @@ pub unsafe extern "win64" fn PeekMessageW(
     #[cfg(target_os = "linux")]
     {
         drain_host_events();
+        let mask = _remove >> 16;
+        message_queue_status(if mask == 0 { 0xffff } else { mask }, true);
         let popped = queued_message(_window, _min, _max, _remove & 1 != 0);
         if let Some(queued) = popped {
             unsafe {
@@ -3549,9 +3759,7 @@ pub unsafe extern "win64" fn PeekMessageW(
 
 /// `GetMessageW` — dequeue the next message; `0` on `WM_QUIT`, `1` otherwise.
 ///
-/// On Linux the queue is mead-owned: raw X11 events are translated into
-/// guest messages first, and the call blocks (with a small sleep) while a
-/// host window exists, exactly like a real GUI message loop.
+/// On Linux, pump host events and wait for the calling thread's next message.
 pub unsafe extern "win64" fn GetMessageW(
     message: *mut u8,
     _window: usize,
@@ -3572,20 +3780,13 @@ pub unsafe extern "win64" fn GetMessageW(
         }
         loop {
             drain_host_events();
+            message_queue_status(0xffff, true);
             let popped = queued_message(_window, _min, _max, true);
             if let Some(queued) = popped {
                 unsafe {
                     fill_message_buffer(message, queued);
                 }
                 return if queued.message == WM_QUIT { 0 } else { 1 };
-            }
-            if !mead_host::linux_x11::has_guest_windows()
-                && !WINDOWS.lock().unwrap().iter().any(|window| !window.destroying)
-            {
-                // No input source is attached: report an exhausted queue the
-                // way an empty queue behaves for message-only guests.
-                rt::log(format_args!("GetMessageW -> 0 (no host window, queue empty)"));
-                return 0;
             }
             mead_host::linux_x11::pump();
             std::thread::sleep(std::time::Duration::from_millis(15));
@@ -3649,7 +3850,7 @@ pub unsafe extern "win64" fn TranslateMessage(_message: *const u8) -> i32 {
             // Deliver the translated units before later input already in the queue.
             let mut queue = MESSAGE_QUEUE.lock().unwrap();
             for &unit in ch.encode_utf16(&mut units).iter().rev() {
-                queue.push_front(QueuedMessage { thread: crate::kernel32::GetCurrentThreadId(), hwnd, message: linux_edit::WM_CHAR,
+                queue.push_front(QueuedMessage { seen: 0, thread: crate::kernel32::GetCurrentThreadId(), hwnd, message: linux_edit::WM_CHAR,
                     wp: unit as usize, lp: lp as u32 as i32 as isize,
                     time: unsafe { _message.add(0x20).cast::<u32>().read_unaligned() } });
             }
@@ -5066,6 +5267,10 @@ pub extern "win64" fn CloseClipboard() -> i32 {
 }
 
 pub extern "win64" fn EmptyClipboard() -> i32 {
+    #[cfg(target_os = "linux")]
+    if crate::kernel32::linux_jobs::restricts_ui(crate::kernel32::linux_jobs::UI_WRITE_CLIPBOARD) {
+        return 0;
+    }
     CLIPBOARD_STORE.lock().unwrap().clear();
     #[cfg(target_os = "linux")]
     CLIPBOARD_CHANGED.set(true);
@@ -5078,6 +5283,10 @@ pub extern "win64" fn EmptyClipboard() -> i32 {
 }
 
 pub extern "win64" fn IsClipboardFormatAvailable(format: u32) -> i32 {
+    #[cfg(target_os = "linux")]
+    if crate::kernel32::linux_jobs::restricts_ui(crate::kernel32::linux_jobs::UI_READ_CLIPBOARD) {
+        return 0;
+    }
     if CLIPBOARD_STORE.lock().unwrap().contains_key(&format) {
         return 1;
     }
@@ -5092,6 +5301,10 @@ pub extern "win64" fn IsClipboardFormatAvailable(format: u32) -> i32 {
 }
 
 pub unsafe extern "win64" fn SetClipboardData(format: u32, mem: usize) -> usize {
+    #[cfg(target_os = "linux")]
+    if crate::kernel32::linux_jobs::restricts_ui(crate::kernel32::linux_jobs::UI_WRITE_CLIPBOARD) {
+        return 0;
+    }
     if mem == 0 {
         return 0;
     }
@@ -5142,6 +5355,10 @@ pub unsafe extern "win64" fn SetClipboardData(format: u32, mem: usize) -> usize 
 }
 
 pub unsafe extern "win64" fn GetClipboardData(format: u32) -> usize {
+    #[cfg(target_os = "linux")]
+    if crate::kernel32::linux_jobs::restricts_ui(crate::kernel32::linux_jobs::UI_READ_CLIPBOARD) {
+        return 0;
+    }
     if let Some(bytes) = CLIPBOARD_STORE.lock().unwrap().get(&format).cloned() {
         let block = mead_rt::arena().alloc_tracked(bytes.len().max(2), 16);
         unsafe {
@@ -7110,6 +7327,10 @@ pub extern "win64" fn LockWindowUpdate(window: usize) -> i32 {
 
 #[cfg(target_os = "linux")]
 pub extern "win64" fn AddClipboardFormatListener(window: usize) -> i32 {
+    #[cfg(target_os = "linux")]
+    if crate::kernel32::linux_jobs::restricts_ui(crate::kernel32::linux_jobs::UI_READ_CLIPBOARD) {
+        return 0;
+    }
     let mut windows = WINDOWS.lock().unwrap();
     let Some(entry) = windows.iter_mut().find(|entry| entry.hwnd == window && !entry.destroying) else {
         rt::set_guest_last_error(1400);
@@ -7179,6 +7400,8 @@ pub fn decode_png_pixels(bytes: &[u8]) -> Option<(usize, usize, Vec<u32>)> {
 
 #[cfg(target_os = "linux")]
 pub(crate) mod linux_desktop;
+#[cfg(target_os = "linux")]
+pub use linux_desktop::chromium_has_software_graphics;
 #[cfg(target_os = "linux")]
 pub use linux_desktop::{
     CloseDesktop, CloseWindowStation, CreateDesktopW, CreateWindowStationW,

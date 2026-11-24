@@ -44,6 +44,8 @@ mod dwrite;
 mod winmm;
 #[cfg(target_os = "linux")]
 mod winsock;
+#[cfg(target_os = "linux")]
+mod iphlpapi;
 
 pub mod advapi32;
 
@@ -131,6 +133,14 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "waveOutGetNumDevs" => Some(fn_addr!(winmm::waveOutGetNumDevs)),
         #[cfg(target_os = "linux")]
         "waveOutOpen" => Some(fn_addr!(winmm::waveOutOpen)),
+        #[cfg(target_os = "linux")]
+        "timeGetTime" => Some(fn_addr!(winmm::timeGetTime)),
+        #[cfg(target_os = "linux")]
+        "timeBeginPeriod" => Some(fn_addr!(winmm::timeBeginPeriod)),
+        #[cfg(target_os = "linux")]
+        "timeEndPeriod" => Some(fn_addr!(winmm::timeEndPeriod)),
+        #[cfg(target_os = "linux")]
+        "CreatePipe" => Some(fn_addr!(storage::anonymous_pipe::CreatePipe)),
         // --- kernel32 -----------------------------------------------------
         "GetCurrentProcess" => Some(fn_addr!(kernel32::GetCurrentProcess)),
         #[cfg(target_os = "linux")]
@@ -138,13 +148,21 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         #[cfg(target_os = "linux")]
         "IsWow64Process2" => Some(fn_addr!(kernel32::IsWow64Process2)),
         #[cfg(target_os = "linux")]
+        "GetProcessHandleCount" => Some(fn_addr!(kernel32::GetProcessHandleCount)),
+        #[cfg(target_os = "linux")]
         "GetProcessId" => Some(fn_addr!(kernel32::GetProcessId)),
         #[cfg(target_os = "linux")]
         "ProcessIdToSessionId" => Some(fn_addr!(kernel32::ProcessIdToSessionId)),
         "GetCurrentProcessId" => Some(fn_addr!(kernel32::GetCurrentProcessId)),
         "GetCurrentThreadId" => Some(fn_addr!(kernel32::GetCurrentThreadId)),
+        #[cfg(target_os = "linux")]
+        "GetThreadId" => Some(fn_addr!(kernel32::GetThreadId)),
         "GetSystemTimeAsFileTime" => Some(fn_addr!(kernel32::GetSystemTimeAsFileTime)),
         "GetTickCount" => Some(fn_addr!(kernel32::GetTickCount)),
+        #[cfg(target_os = "linux")]
+        "QueryProcessCycleTime" => Some(fn_addr!(kernel32::QueryProcessCycleTime)),
+        #[cfg(target_os = "linux")]
+        "GetProcessTimes" => Some(fn_addr!(kernel32::GetProcessTimes)),
         "QueryPerformanceCounter" => Some(fn_addr!(kernel32::QueryPerformanceCounter)),
         "RtlCaptureContext" => Some(fn_addr!(kernel32::RtlCaptureContext)),
         #[cfg(target_os = "linux")]
@@ -172,6 +190,9 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "UnlockFile" => Some(fn_addr!(storage::file_lock::UnlockFile)),
         #[cfg(target_os = "linux")]
         "UnlockFileEx" => Some(fn_addr!(storage::file_lock::UnlockFileEx)),
+        #[cfg(target_os = "linux")]
+        "CloseHandle" => Some(fn_addr!(storage::close_guest_handle)),
+        #[cfg(not(target_os = "linux"))]
         "CloseHandle" => Some(fn_addr!(storage::CloseHandle)),
         "CreateFileA" => Some(fn_addr!(storage::CreateFileA)),
         "CreateFileW" => Some(fn_addr!(storage::CreateFileW)),
@@ -182,6 +203,10 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "FreeLibrary" => Some(fn_addr!(kernel32::FreeLibrary)),
         "DisableThreadLibraryCalls" => Some(fn_addr!(kernel32::DisableThreadLibraryCalls)),
         "GetComputerNameW" => Some(fn_addr!(kernel32::GetComputerNameW)),
+        #[cfg(target_os = "linux")]
+        "GetComputerNameExW" => Some(fn_addr!(kernel32::GetComputerNameExW)),
+        #[cfg(target_os = "linux")]
+        "GetAdaptersAddresses" => Some(fn_addr!(iphlpapi::GetAdaptersAddresses)),
         "GetConsoleMode" => Some(fn_addr!(kernel32::GetConsoleMode)),
         "GetConsoleOutputCP" => Some(fn_addr!(kernel32::GetConsoleOutputCP)),
         "GetProcessHeap" => Some(fn_addr!(kernel32::GetProcessHeap)),
@@ -233,6 +258,8 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "GetCPInfo" => Some(fn_addr!(kernel32::GetCPInfo)),
         "LCMapStringW" => Some(fn_addr!(kernel32::LCMapStringW)),
         "GetStringTypeW" => Some(fn_addr!(kernel32::GetStringTypeW)),
+        #[cfg(target_os = "linux")]
+        "VirtualProtectEx" => Some(fn_addr!(kernel32::VirtualProtectEx)),
         "VirtualProtect" => Some(fn_addr!(kernel32::VirtualProtect)),
         "VirtualQuery" => Some(fn_addr!(kernel32::VirtualQuery)),
         #[cfg(target_os = "linux")]
@@ -248,7 +275,13 @@ pub fn resolve_function(name: &str) -> Option<usize> {
             Some(fn_addr!(kernel32::RemoveVectoredExceptionHandler))
         }
         "SetThreadStackGuarantee" => Some(fn_addr!(kernel32::SetThreadStackGuarantee)),
-        "InitializeSListHead" => Some(fn_addr!(kernel32::InitializeSListHead)),
+        "InitializeSListHead" | "RtlInitializeSListHead" => Some(fn_addr!(kernel32::InitializeSListHead)),
+        #[cfg(target_arch = "x86_64")]
+        "InterlockedPushEntrySList" | "RtlInterlockedPushEntrySList" =>
+            Some(fn_addr!(kernel32::InterlockedPushEntrySList)),
+        #[cfg(target_arch = "x86_64")]
+        "InterlockedFlushSList" | "RtlInterlockedFlushSList" =>
+            Some(fn_addr!(kernel32::InterlockedFlushSList)),
         #[cfg(target_os = "linux")]
         "OpenEventW" => Some(fn_addr!(sync::OpenEventW)),
         "CreateEventW" => Some(fn_addr!(sync::CreateEventW)),
@@ -266,6 +299,12 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "CancelWaitableTimer" => Some(fn_addr!(sync::CancelWaitableTimer)),
         "WaitForSingleObject" => Some(fn_addr!(sync::WaitForSingleObject)),
         "WaitForSingleObjectEx" => Some(fn_addr!(sync::WaitForSingleObjectEx)),
+        #[cfg(target_os = "linux")]
+        "RegisterWaitForSingleObject" => Some(fn_addr!(sync::registered_wait::RegisterWaitForSingleObject)),
+        #[cfg(target_os = "linux")]
+        "UnregisterWait" => Some(fn_addr!(sync::registered_wait::UnregisterWait)),
+        #[cfg(target_os = "linux")]
+        "UnregisterWaitEx" => Some(fn_addr!(sync::registered_wait::UnregisterWaitEx)),
         "WaitForMultipleObjects" => Some(fn_addr!(sync::WaitForMultipleObjects)),
         "WaitOnAddress" => Some(fn_addr!(sync::WaitOnAddress)),
         "WakeByAddressSingle" => Some(fn_addr!(sync::WakeByAddressSingle)),
@@ -351,6 +390,8 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "ConnectNamedPipe" => Some(fn_addr!(storage::ConnectNamedPipe)),
         #[cfg(target_os = "linux")]
         "CancelIoEx" => Some(fn_addr!(storage::named_pipe::CancelIoEx)),
+        #[cfg(target_os = "linux")]
+        "GetOverlappedResult" => Some(fn_addr!(storage::GetOverlappedResult)),
         #[cfg(target_os = "linux")]
         "CancelIo" => Some(fn_addr!(storage::named_pipe::CancelIo)),
         #[cfg(target_os = "linux")]
@@ -500,6 +541,8 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         #[cfg(target_os = "linux")]
         "DwmGetColorizationColor" => Some(fn_addr!(user32::DwmGetColorizationColor)),
         #[cfg(target_os = "linux")]
+        "DwmGetCompositionTimingInfo" => Some(fn_addr!(user32::DwmGetCompositionTimingInfo)),
+        #[cfg(target_os = "linux")]
         "RemoveClipboardFormatListener" => Some(fn_addr!(user32::RemoveClipboardFormatListener)),
         #[cfg(target_os = "linux")]
         "AddClipboardFormatListener" => Some(fn_addr!(user32::AddClipboardFormatListener)),
@@ -509,6 +552,10 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "GdiAlphaBlend" | "AlphaBlend" => Some(fn_addr!(user32::linux_gdi::GdiAlphaBlend)),
         #[cfg(target_os = "linux")]
         "SetDefaultDllDirectories" => Some(fn_addr!(kernel32::SetDefaultDllDirectories)),
+        #[cfg(target_os = "linux")]
+        "AddDllDirectory" => Some(fn_addr!(kernel32::AddDllDirectory)),
+        #[cfg(target_os = "linux")]
+        "RemoveDllDirectory" => Some(fn_addr!(kernel32::RemoveDllDirectory)),
         #[cfg(target_os = "linux")]
         "AssocQueryStringW" => Some(fn_addr!(shell32::AssocQueryStringW)),
         #[cfg(target_os = "linux")]
@@ -575,9 +622,23 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "GetDateFormatW" => Some(fn_addr!(kernel32::GetDateFormatW)),
         "GetTimeFormatW" => Some(fn_addr!(kernel32::GetTimeFormatW)),
         "GetProcessMitigationPolicy" => Some(fn_addr!(kernel32::GetProcessMitigationPolicy)),
+        #[cfg(target_os = "linux")]
+        "SetProcessMitigationPolicy" => Some(fn_addr!(kernel32::SetProcessMitigationPolicy)),
         "OpenProcessToken" => Some(fn_addr!(kernel32::OpenProcessToken)),
         #[cfg(target_os = "linux")]
+        "GetUserProfileDirectoryW" => Some(fn_addr!(kernel32::GetUserProfileDirectoryW)),
+        #[cfg(target_os = "linux")]
+        "RegisterGPNotification" => Some(fn_addr!(advapi32::group_policy::RegisterGPNotification)),
+        #[cfg(target_os = "linux")]
+        "UnregisterGPNotification" => Some(fn_addr!(advapi32::group_policy::UnregisterGPNotification)),
+        #[cfg(target_os = "linux")]
+        "GetUserNameW" => Some(fn_addr!(kernel32::GetUserNameW)),
+        #[cfg(target_os = "linux")]
         "CreateRestrictedToken" => Some(fn_addr!(kernel32::linux_tokens::CreateRestrictedToken)),
+        #[cfg(target_os = "linux")]
+        "CheckTokenMembership" => Some(fn_addr!(kernel32::linux_tokens::CheckTokenMembership)),
+        #[cfg(target_os = "linux")]
+        "AdjustTokenPrivileges" => Some(fn_addr!(kernel32::linux_tokens::AdjustTokenPrivileges)),
         #[cfg(target_os = "linux")]
         "DuplicateTokenEx" => Some(fn_addr!(kernel32::linux_tokens::DuplicateTokenEx)),
         #[cfg(target_os = "linux")]
@@ -598,12 +659,20 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         #[cfg(target_os = "linux")]
         "QueryInformationJobObject" => Some(fn_addr!(kernel32::linux_jobs::QueryInformationJobObject)),
         #[cfg(target_os = "linux")]
+        "TerminateJobObject" => Some(fn_addr!(kernel32::linux_jobs::TerminateJobObject)),
+        #[cfg(target_os = "linux")]
         "SetInformationJobObject" => Some(fn_addr!(kernel32::linux_jobs::SetInformationJobObject)),
         #[cfg(target_os = "linux")]
         "CreateJobObjectW" => Some(fn_addr!(kernel32::linux_jobs::CreateJobObjectW)),
         "IsTextUnicode" => Some(fn_addr!(kernel32::IsTextUnicode)),
         "VirtualAlloc" => Some(fn_addr!(kernel32::VirtualAlloc)),
         "VirtualFree" => Some(fn_addr!(kernel32::VirtualFree)),
+        #[cfg(target_os = "linux")]
+        "VirtualAllocEx" => Some(fn_addr!(kernel32::VirtualAllocEx)),
+        #[cfg(target_os = "linux")]
+        "VirtualFreeEx" => Some(fn_addr!(kernel32::VirtualFreeEx)),
+        #[cfg(target_os = "linux")]
+        "WriteProcessMemory" => Some(fn_addr!(kernel32::WriteProcessMemory)),
         "ReadProcessMemory" => Some(fn_addr!(kernel32::ReadProcessMemory)),
         "QueueUserWorkItem" => Some(fn_addr!(kernel32::QueueUserWorkItem)),
         "CreateThread" => Some(fn_addr!(kernel32::CreateThread)),
@@ -624,7 +693,11 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "DeleteProcThreadAttributeList" => Some(fn_addr!(kernel32::DeleteProcThreadAttributeList)),
         "DuplicateHandle" => Some(fn_addr!(kernel32::DuplicateHandle)),
         #[cfg(target_os = "linux")]
+        "OpenProcess" => Some(fn_addr!(kernel32::OpenProcess)),
+        #[cfg(target_os = "linux")]
         "SetHandleInformation" => Some(fn_addr!(storage::SetHandleInformation)),
+        #[cfg(target_os = "linux")]
+        "GetHandleInformation" => Some(fn_addr!(storage::GetHandleInformation)),
         "SetErrorMode" => Some(fn_addr!(kernel32::SetErrorMode)),
         "GetErrorMode" => Some(fn_addr!(kernel32::GetErrorMode)),
         #[cfg(target_os = "linux")]
@@ -654,6 +727,8 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "SetConsoleMode" => Some(fn_addr!(kernel32::SetConsoleMode)),
         "ReadConsoleW" => Some(fn_addr!(kernel32::ReadConsoleW)),
         "GetConsoleScreenBufferInfo" => Some(fn_addr!(kernel32::GetConsoleScreenBufferInfo)),
+        #[cfg(target_os = "linux")]
+        "GetConsoleCursorInfo" => Some(fn_addr!(kernel32::GetConsoleCursorInfo)),
         "SetConsoleTextAttribute" => Some(fn_addr!(kernel32::SetConsoleTextAttribute)),
         "SetConsoleCursorPosition" => Some(fn_addr!(kernel32::SetConsoleCursorPosition)),
         "ScrollConsoleScreenBufferW" => Some(fn_addr!(kernel32::ScrollConsoleScreenBufferW)),
@@ -910,6 +985,10 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "IsProcessDPIAware" => Some(fn_addr!(user32::IsProcessDPIAware)),
         "SetProcessDPIAware" => Some(fn_addr!(user32::SetProcessDPIAware)),
         "GetDC" => Some(fn_addr!(user32::GetDC)),
+        #[cfg(target_os = "linux")]
+        "GetDesktopWindow" => Some(fn_addr!(user32::GetDesktopWindow)),
+        #[cfg(target_os = "linux")]
+        "WindowFromDC" => Some(fn_addr!(user32::WindowFromDC)),
         "ReleaseDC" => Some(fn_addr!(user32::ReleaseDC)),
         #[cfg(target_os = "linux")]
         "ChoosePixelFormat" => Some(fn_addr!(opengl::choose_pixel_format)),
@@ -1181,6 +1260,8 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         #[cfg(target_os = "linux")]
         "MsgWaitForMultipleObjects" => Some(fn_addr!(user32::MsgWaitForMultipleObjects)),
         "MsgWaitForMultipleObjectsEx" => Some(fn_addr!(sync::MsgWaitForMultipleObjectsEx)),
+        #[cfg(target_os = "linux")]
+        "GetQueueStatus" => Some(fn_addr!(user32::GetQueueStatus)),
         "GetForegroundWindow" => Some(fn_addr!(user32::GetForegroundWindow)),
         "SetForegroundWindow" => Some(fn_addr!(user32::SetForegroundWindow)),
         "GetActiveWindow" => Some(fn_addr!(user32::GetActiveWindow)),
@@ -1245,6 +1326,8 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "NtWriteFile" => Some(fn_addr!(ntdll::NtWriteFile)),
         "NtReadFile" => Some(fn_addr!(ntdll::NtReadFile)),
         "RtlGetVersion" => Some(fn_addr!(ntdll::RtlGetVersion)),
+        #[cfg(target_os = "linux")]
+        "RtlGetDeviceFamilyInfoEnum" => Some(fn_addr!(ntdll::RtlGetDeviceFamilyInfoEnum)),
         "RtlNtStatusToDosError" => Some(fn_addr!(ntdll::RtlNtStatusToDosError)),
         #[cfg(target_os = "linux")]
         "NtDeviceIoControlFile" => Some(fn_addr!(ntdll::NtDeviceIoControlFile)),
@@ -1265,13 +1348,27 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         #[cfg(target_os = "linux")]
         "GetAce" => Some(fn_addr!(advapi32::security_descriptor::GetAce)),
         "NtClose" => Some(fn_addr!(ntdll::NtClose)),
+        #[cfg(target_os = "linux")]
+        "NtOpenProcess" => Some(fn_addr!(ntdll::NtOpenProcess)),
         "NtOpenProcessToken" => Some(fn_addr!(ntdll::NtOpenProcessToken)),
+        #[cfg(target_os = "linux")]
+        "NtOpenProcessTokenEx" => Some(fn_addr!(ntdll::NtOpenProcessTokenEx)),
+        #[cfg(target_os = "linux")]
+        "NtOpenThread" => Some(fn_addr!(ntdll::NtOpenThread)),
         "NtOpenThreadToken" => Some(fn_addr!(ntdll::NtOpenThreadToken)),
+        #[cfg(target_os = "linux")]
+        "NtOpenThreadTokenEx" => Some(fn_addr!(ntdll::NtOpenThreadTokenEx)),
         "NtQueryInformationToken" => Some(fn_addr!(ntdll::NtQueryInformationToken)),
         "NtQueryInformationProcess" => Some(fn_addr!(ntdll::NtQueryInformationProcess)),
+        #[cfg(target_os = "linux")]
+        "NtSetInformationThread" => Some(fn_addr!(ntdll::NtSetInformationThread)),
         "NtSetInformationProcess" => Some(fn_addr!(ntdll::NtSetInformationProcess)),
         #[cfg(target_os = "linux")]
         "NtQueryInformationFile" => Some(fn_addr!(ntdll::NtQueryInformationFile)),
+        #[cfg(target_os = "linux")]
+        "NtMapViewOfSection" => Some(fn_addr!(ntdll::NtMapViewOfSection)),
+        #[cfg(target_os = "linux")]
+        "NtUnmapViewOfSection" => Some(fn_addr!(ntdll::NtUnmapViewOfSection)),
         #[cfg(target_os = "linux")]
         "NtQuerySection" => Some(fn_addr!(ntdll::NtQuerySection)),
         #[cfg(target_os = "linux")]
@@ -1516,6 +1613,8 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "RegGetValueW" => Some(fn_addr!(advapi32::RegGetValueW)),
         "RegDeleteValueW" => Some(fn_addr!(advapi32::RegDeleteValueW)),
         "RegCloseKey" => Some(fn_addr!(advapi32::RegCloseKey)),
+        #[cfg(target_os = "linux")]
+        "RegNotifyChangeKeyValue" => Some(fn_addr!(advapi32::RegNotifyChangeKeyValue)),
         "EventUnregister" => Some(fn_addr!(advapi32::EventUnregister)),
         "RegSetKeyValueW" => Some(fn_addr!(advapi32::RegSetKeyValueW)),
         "RegQueryInfoKeyW" => Some(fn_addr!(advapi32::RegQueryInfoKeyW)),
@@ -1536,6 +1635,8 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         #[cfg(target_os = "linux")]
         "InitializeAcl" => Some(fn_addr!(advapi32::security_descriptor::InitializeAcl)),
         #[cfg(target_os = "linux")]
+        "AddMandatoryAce" => Some(fn_addr!(advapi32::security_descriptor::AddMandatoryAce)),
+        #[cfg(target_os = "linux")]
         "InitializeSecurityDescriptor" => Some(fn_addr!(advapi32::security_descriptor::InitializeSecurityDescriptor)),
         #[cfg(target_os = "linux")]
         "SetSecurityDescriptorDacl" => Some(fn_addr!(advapi32::security_descriptor::SetSecurityDescriptorDacl)),
@@ -1551,6 +1652,10 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "CopySid" => Some(fn_addr!(advapi32::security_descriptor::CopySid)),
         #[cfg(target_os = "linux")]
         "EqualSid" => Some(fn_addr!(advapi32::security_descriptor::EqualSid)),
+        #[cfg(target_os = "linux")]
+        "SetThreadToken" => Some(fn_addr!(kernel32::linux_tokens::SetThreadToken)),
+        #[cfg(target_os = "linux")]
+        "OpenThreadToken" => Some(fn_addr!(kernel32::linux_tokens::OpenThreadToken)),
         "RevertToSelf" => Some(fn_addr!(advapi32::RevertToSelf)),
 
         // --- COM (ole) -----------------------------------------------------
@@ -1659,6 +1764,10 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         #[cfg(target_os = "linux")]
         "SHGetDesktopFolder" => Some(fn_addr!(shell32::folder::SHGetDesktopFolder)),
         "SHGetKnownFolderPath" => Some(fn_addr!(shell32::SHGetKnownFolderPath)),
+        #[cfg(target_os = "linux")]
+        "SetCurrentProcessExplicitAppUserModelID" => Some(fn_addr!(shell32::SetCurrentProcessExplicitAppUserModelID)),
+        #[cfg(target_os = "linux")]
+        "GetCurrentProcessExplicitAppUserModelID" => Some(fn_addr!(shell32::GetCurrentProcessExplicitAppUserModelID)),
         "SHCreateItemFromParsingName" => Some(fn_addr!(shell32::SHCreateItemFromParsingName)),
         "ShellAboutW" => Some(fn_addr!(shell32::ShellAboutW)),
         "DragQueryFileW" => Some(fn_addr!(shell32::DragQueryFileW)),
@@ -1770,12 +1879,22 @@ pub fn resolve_ordinal(dll: &str, ordinal: u16) -> Option<usize> {
 
 fn resolve_named_import(dll: &str, name: &str) -> Option<usize> {
     #[cfg(target_os = "linux")]
+    if let Some(address) = kernel32::resolve_main_export_for_import(dll, name) {
+        return Some(address);
+    }
+    #[cfg(target_os = "linux")]
     if dll.eq_ignore_ascii_case("ws2_32.dll") || dll.eq_ignore_ascii_case("wsock32.dll") {
         return winsock::resolve(name);
     }
     #[cfg(target_os = "linux")]
     if dll.eq_ignore_ascii_case("opengl32.dll") {
         return opengl::resolve(name);
+    }
+    #[cfg(target_os = "linux")]
+    if dll.eq_ignore_ascii_case("ntdll.dll") {
+        if let Some(address) = kernel32::builtin_ntdll_export(name) {
+            return Some(address);
+        }
     }
     resolve_function(name).or_else(|| resolve_data(dll, name))
 }
@@ -1811,6 +1930,8 @@ pub fn is_import_resolved(dll: &str, symbol: &Symbol) -> bool {
 pub fn bind_image(img: &Image<'_>, mut put: impl FnMut(u32, u64)) -> BindStatus {
     let mut status = BindStatus::default();
     for lib in img.imports() {
+        #[cfg(target_os = "linux")]
+        kernel32::register_translated_import(&lib.dll_name);
         for (i, symbol) in lib.imports.iter().enumerate() {
             let addr = match symbol {
                 Symbol::Name { name, .. } => resolve_named_import(&lib.dll_name, name)

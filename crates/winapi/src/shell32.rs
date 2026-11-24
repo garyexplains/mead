@@ -624,3 +624,36 @@ pub unsafe extern "win64" fn AssocQueryStringW(
     }
     0x8000_4003u32 as i32
 }
+#[cfg(target_os = "linux")]
+static EXPLICIT_APP_ID: std::sync::Mutex<Option<Vec<u16>>> = std::sync::Mutex::new(None);
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn SetCurrentProcessExplicitAppUserModelID(id: *const u16) -> i32 {
+    let Some(id) = (unsafe { mead_rt::wide_to_string(id) }) else { return 0x80070057u32 as i32 };
+    let units: Vec<_> = id.encode_utf16().collect();
+    if units.is_empty() || units.len() > 128 {
+        return 0x80070057u32 as i32;
+    }
+    *EXPLICIT_APP_ID.lock().unwrap() = Some(units);
+    0
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn GetCurrentProcessExplicitAppUserModelID(output: *mut *mut u16) -> i32 {
+    if output.is_null() {
+        return 0x80070057u32 as i32;
+    }
+    unsafe { output.write_unaligned(std::ptr::null_mut()) };
+    let id = EXPLICIT_APP_ID.lock().unwrap();
+    let Some(id) = id.as_ref() else { return 0x80070490u32 as i32 };
+    let buffer = crate::ole::CoTaskMemAlloc((id.len() + 1) * 2) as *mut u16;
+    if buffer.is_null() {
+        return 0x8007000eu32 as i32;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(id.as_ptr(), buffer, id.len());
+        buffer.add(id.len()).write(0);
+        output.write_unaligned(buffer);
+    }
+    0
+}

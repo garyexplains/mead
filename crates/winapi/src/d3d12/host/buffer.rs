@@ -107,13 +107,21 @@ impl HeapMemory {
         requirements: &Requirements,
         heap: u32,
     ) -> Result<Arc<Self>, i32> {
+        let query = backend().ok_or(UNSUPPORTED)?.vk.memory;
+        Self::new_on_device(device.handle, physical, requirements, heap, query)
+    }
+
+    fn new_on_device(
+        device: Handle, physical: Handle, requirements: &Requirements, heap: u32,
+        query: unsafe extern "C" fn(Handle, *mut MemoryProperties),
+    ) -> Result<Arc<Self>, i32> {
         let api = api().ok_or(UNSUPPORTED)?;
         let size = requirements.size;
         if heap != 1 && size > isize::MAX as u64 {
             return Err(OUT_OF_MEMORY);
         }
         let mut memory: MemoryProperties = unsafe { std::mem::zeroed() };
-        unsafe { (backend().ok_or(UNSUPPORTED)?.vk.memory)(physical, &mut memory) };
+        unsafe { query(physical, &mut memory) };
         let required = if heap == 1 { 1 } else { 0x6 };
         let preferred = if heap == 3 { 0x8 } else { required };
         let index = memory
@@ -135,16 +143,16 @@ impl HeapMemory {
         };
         let mut memory = Self {
             api,
-            device: device.handle,
+            device: device,
             handle: 0,
             size,
             index,
             mapped: 0,
         };
-        check(unsafe { (api.allocate)(device.handle, &info, ptr::null(), &mut memory.handle) })?;
+        check(unsafe { (api.allocate)(device, &info, ptr::null(), &mut memory.handle) })?;
         if heap != 1 {
             let mut mapping = ptr::null_mut();
-            check(unsafe { (api.map)(device.handle, memory.handle, 0, size, 0, &mut mapping) })?;
+            check(unsafe { (api.map)(device, memory.handle, 0, size, 0, &mut mapping) })?;
             memory.mapped = mapping as usize;
             unsafe { mapping.cast::<u8>().write_bytes(0, size as usize) };
         }
@@ -202,18 +210,21 @@ pub(in crate::d3d12) fn allocation_requirements(device: &Device, size: u64) -> O
 
 impl Buffer {
     fn unbound(device: &Device, size: u64) -> Result<(Self, Requirements), i32> {
+        Self::unbound_on_device(device.handle, buffer_info(size).ok_or(OUT_OF_MEMORY)?)
+    }
+
+    fn unbound_on_device(device: Handle, info: BufferInfo) -> Result<(Self, Requirements), i32> {
         let api = api().ok_or(UNSUPPORTED)?;
-        let info = buffer_info(size).ok_or(OUT_OF_MEMORY)?;
         let mut buffer = Self {
             api,
-            device: device.handle,
+            device: device,
             handle: 0,
             memory: None,
             offset: 0,
         };
-        check(unsafe { (api.create)(device.handle, &info, ptr::null(), &mut buffer.handle) })?;
+        check(unsafe { (api.create)(device, &info, ptr::null(), &mut buffer.handle) })?;
         let mut requirements = Requirements::default();
-        unsafe { (api.requirements)(device.handle, buffer.handle, &mut requirements) };
+        unsafe { (api.requirements)(device, buffer.handle, &mut requirements) };
         Ok((buffer, requirements))
     }
 
@@ -239,6 +250,16 @@ impl Buffer {
         let (buffer, requirements) = Self::unbound(device, size)?;
         let memory = HeapMemory::new(device, physical, &requirements, heap)?;
         buffer.bind(requirements, memory, 0)
+    }
+
+    pub(super) fn for_present_readback(device: Handle, physical: Handle, size: u64) -> Option<Self> {
+        let library = HostLibrary::load("libvulkan.so.1")?;
+        let query = unsafe { std::mem::transmute(library.symbol("vkGetPhysicalDeviceMemoryProperties")?) };
+        let mut info = buffer_info(size)?;
+        info.usage = 2; // VK_BUFFER_USAGE_TRANSFER_DST_BIT
+        let (buffer, requirements) = Self::unbound_on_device(device, info).ok()?;
+        let memory = HeapMemory::new_on_device(device, physical, &requirements, 3, query).ok()?;
+        buffer.bind(requirements, memory, 0).ok()
     }
 
     pub(in crate::d3d12) fn placed(

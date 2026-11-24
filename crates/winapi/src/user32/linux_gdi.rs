@@ -17,6 +17,7 @@ pub(super) struct PaintState {
     update: Option<Rect>,
     erase: bool,
     internal: bool,
+    observed: bool,
     pub(super) surface: Option<Surface>,
     pub(super) background: Option<u32>,
 }
@@ -74,6 +75,7 @@ pub(super) fn invalidate(window: &mut Window, rect: Option<Rect>, erase: bool) {
                 }),
         );
         window.paint.erase |= erase;
+        window.paint.observed = false;
     }
 }
 
@@ -94,6 +96,30 @@ pub(super) fn pending_paint(hwnd: usize, remove: bool) -> Option<usize> {
     pending_paint_for_thread(hwnd, remove, None)
 }
 
+fn paint_pending(window: &Window) -> bool {
+    !window.destroying
+        && (window.paint.internal
+            || window.paint.update.is_some()
+                && (window.ui.size != (0, 0)
+                    || window.parent.is_some()
+                        && window.style & 0x1000_0000 != 0
+                        && super::wndproc_for(window.hwnd).is_some()))
+}
+
+pub(super) fn paint_queue_status(thread: u32, observe: bool) -> (bool, bool) {
+    let (mut present, mut fresh) = (false, false);
+    for window in WINDOWS.lock().unwrap().iter_mut().filter(|window| {
+        window.owner_thread == thread && paint_pending(window)
+    }) {
+        present = true;
+        fresh |= !window.paint.observed;
+        if observe {
+            window.paint.observed = true;
+        }
+    }
+    (present, fresh)
+}
+
 pub(super) fn pending_paint_for_thread(
     hwnd: usize,
     remove: bool,
@@ -103,13 +129,7 @@ pub(super) fn pending_paint_for_thread(
     let window = windows.iter_mut().find(|window| {
         (hwnd == 0 || window.hwnd == hwnd)
             && owner.is_none_or(|thread| window.owner_thread == thread)
-            && !window.destroying
-            && (window.paint.internal
-                || window.paint.update.is_some()
-                    && (window.ui.size != (0, 0)
-                        || window.parent.is_some()
-                            && window.style & 0x1000_0000 != 0
-                            && super::wndproc_for(window.hwnd).is_some()))
+            && paint_pending(window)
     })?;
     if remove {
         window.paint.internal = false;
@@ -149,6 +169,7 @@ pub(super) fn redraw(hwnd: usize, rect: Option<Rect>, region: usize, flags: u32)
     } else if flags & 0x0002 != 0 {
         // RDW_INTERNALPAINT
         window.paint.internal = true;
+        window.paint.observed = false;
     }
     if flags & 0x0020 != 0 {
         // RDW_NOERASE
@@ -552,6 +573,12 @@ pub(super) fn get_dc(hwnd: usize) -> Option<usize> {
         .iter_mut()
         .find(|window| window.hwnd == hwnd && !window.destroying)?;
     Some(allocate_dc(window, client_rect(window), false))
+}
+
+pub(super) fn get_desktop_dc(bounds: Rect) -> usize {
+    let hdc = NEXT_HDC.fetch_add(1, Ordering::Relaxed);
+    gdi().lock().unwrap().dcs.insert(hdc, Dc::new(super::GetDesktopWindow(), bounds, false));
+    hdc
 }
 
 pub(super) fn release_dc(hwnd: usize, hdc: usize, paint: bool) -> bool {

@@ -28,10 +28,12 @@
 //! the call pushes the return address).
 
 /// Bytes needed for one shim.
-pub const SHIM_SIZE: usize = 128;
+pub const SHIM_SIZE: usize = 384;
 
 /// Number of stack arguments copied downward (args 7-12).
 const STACK_ARGS: usize = 6;
+const SAVED_XMM_OFFSET: usize = STACK_ARGS * 8;
+const STACK_FRAME: usize = SAVED_XMM_OFFSET + 10 * 16 + 8;
 
 /// Encode one Win64→SysV shim at `destination`, forwarding to `host`.
 ///
@@ -48,6 +50,29 @@ pub unsafe fn write(destination: *mut u8, host: usize) {
         cursor = end;
     };
 
+    // SysV can clobber the Win64 nonvolatile rdi, rsi, and xmm6–xmm15.
+    emit(&[0x57, 0x56]); // push rdi; push rsi
+    emit(&[0x48, 0x81, 0xEC]); // sub rsp, STACK_FRAME
+    emit(&(STACK_FRAME as u32).to_le_bytes());
+    let xmm = |register: usize, store: bool| {
+        let offset = (SAVED_XMM_OFFSET + (register - 6) * 16) as u32;
+        let mut instruction = [0xF3, 0x44, 0x0F, 0, 0, 0x24, 0, 0, 0, 0];
+        instruction[3] = if store { 0x7F } else { 0x6F }; // movdqu
+        instruction[4] = 0x84 | ((register as u8 & 7) << 3);
+        instruction[6..].copy_from_slice(&offset.to_le_bytes());
+        let skip = if register < 8 {
+            instruction[1] = 0xF3;
+            1
+        } else {
+            0
+        };
+        (instruction, skip)
+    };
+    for register in 6..16 {
+        let (instruction, skip) = xmm(register, true);
+        emit(&instruction[skip..]);
+    }
+
     // mov rdi, rcx   (SysV arg1 = Win64 arg1)
     emit(&[0x48, 0x89, 0xCF]);
     // mov rsi, rdx   (arg2)
@@ -56,46 +81,34 @@ pub unsafe fn write(destination: *mut u8, host: usize) {
     emit(&[0x4C, 0x89, 0xC2]);
     // mov rcx, r9    (arg4)
     emit(&[0x4C, 0x89, 0xC9]);
-    // sub rsp, 0x38  (six stack-arg homes; 0x38 % 16 == 8 keeps the call aligned)
-    emit(&[0x48, 0x81, 0xEC, 0x38, 0x00, 0x00, 0x00]);
-
-    // Win64 args now sit at [rsp + 0x28 + 0x38 + 8*i] for arg (5 + i):
-    //   arg5 = [rsp+0x60], arg6 = [rsp+0x68], arg7 = [rsp+0x70], ...
-    // mov r8, qword [rsp+0x60]   (SysV arg5)
-    emit(&[0x4C, 0x8B, 0x44, 0x24, 0x60]);
-    // mov r9, qword [rsp+0x68]   (SysV arg6)
-    emit(&[0x4C, 0x8B, 0x4C, 0x24, 0x68]);
+    let first_stack_arg = 0x28 + 16 + STACK_FRAME;
+    // Load Win64 stack arguments 5 and 6 into the remaining SysV registers.
+    emit(&[0x4C, 0x8B, 0x84, 0x24]);
+    emit(&(first_stack_arg as u32).to_le_bytes());
+    emit(&[0x4C, 0x8B, 0x8C, 0x24]);
+    emit(&((first_stack_arg + 8) as u32).to_le_bytes());
 
     for index in 0..STACK_ARGS {
-        // Stack args live at [E + 0x28 + 8*i] with arg5 at i=0; the copies
-        // take args 7-12, i.e. i = index + 2. Relative to rsp after the
-        // 0x38 sub: source = 0x28 + 0x38 + 8*(index + 2) = 0x70 + 8*index.
-        let source = 0x28 + 0x38 + 8 * (index + 2);
+        let source = first_stack_arg + 8 * (index + 2);
         let target = 8 * index;
         // mov rax, qword [rsp + source]
-        if source < 0x80 {
-            emit(&[0x48, 0x8B, 0x44, 0x24, source as u8]);
-        } else {
-            emit(&[0x48, 0x8B, 0x84, 0x24]);
-            emit(&(source as u32).to_le_bytes());
-        }
+        emit(&[0x48, 0x8B, 0x84, 0x24]);
+        emit(&(source as u32).to_le_bytes());
         // mov [rsp + target], rax
-        if target < 0x80 {
-            emit(&[0x48, 0x89, 0x44, 0x24, target as u8]);
-        } else {
-            emit(&[0x48, 0x89, 0x84, 0x24]);
-            emit(&(target as u32).to_le_bytes());
-        }
+        emit(&[0x48, 0x89, 0x44, 0x24, target as u8]);
     }
 
     // mov rax, host ; call rax
     emit(&[0x48, 0xB8]);
     emit(&host.to_le_bytes());
     emit(&[0xFF, 0xD0]);
-    // add rsp, 0x38
-    emit(&[0x48, 0x81, 0xC4, 0x38, 0x00, 0x00, 0x00]);
-    // ret
-    emit(&[0xC3]);
+    for register in 6..16 {
+        let (instruction, skip) = xmm(register, false);
+        emit(&instruction[skip..]);
+    }
+    emit(&[0x48, 0x81, 0xC4]); // add rsp, STACK_FRAME
+    emit(&(STACK_FRAME as u32).to_le_bytes());
+    emit(&[0x5E, 0x5F, 0xC3]); // pop rsi; pop rdi; ret
 
     std::ptr::copy_nonoverlapping(code.as_ptr(), destination, cursor);
 }
@@ -297,6 +310,39 @@ mod tests {
             );
         }
         assert_eq!(result, 0);
+    }
+
+    #[test]
+    fn preserves_win64_nonvolatile_registers() {
+        unsafe extern "C" fn clobber() {
+            unsafe {
+                std::arch::asm!(
+                    "xor edi, edi", "xor esi, esi", "pxor xmm6, xmm6", "pxor xmm15, xmm15",
+                    out("rdi") _, out("rsi") _, out("xmm6") _, out("xmm15") _,
+                );
+            }
+        }
+
+        let pool = crate::host_executable_pool(SHIM_SIZE);
+        let (di, si, xmm6, xmm15): (usize, usize, usize, usize);
+        unsafe {
+            write(pool.as_mut_ptr(), clobber as *const () as usize);
+            std::arch::asm!(
+                "sub rsp, 0x20",
+                "mov edi, 1", "mov esi, 2",
+                "mov r10d, 3", "movq xmm6, r10",
+                "mov r11d, 4", "movq xmm15, r11",
+                "call rax",
+                "movq r10, xmm6", "movq r11, xmm15",
+                "add rsp, 0x20",
+                inlateout("rax") pool.as_mut_ptr() => _,
+                lateout("rdi") di, lateout("rsi") si,
+                lateout("r10") xmm6, lateout("r11") xmm15,
+                out("xmm6") _, out("xmm15") _,
+                clobber_abi("win64"),
+            );
+        }
+        assert_eq!((di, si, xmm6, xmm15), (1, 2, 3, 4));
     }
 
     #[test]

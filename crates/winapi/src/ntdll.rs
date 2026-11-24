@@ -17,6 +17,24 @@ use mead_rt as rt;
 /// NTSTATUS: zero means success.
 pub type NtStatus = i32;
 
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn RtlGetDeviceFamilyInfoEnum(
+    version: *mut u64, family: *mut u32, form: *mut u32,
+) {
+    if !version.is_null() {
+        let winver = u64::from(crate::kernel32::GetVersion());
+        let packed = ((winver & 0xff) << 48) | (((winver >> 8) & 0xff) << 32)
+            | ((winver >> 16) << 16);
+        unsafe { version.write_unaligned(packed) };
+    }
+    if !family.is_null() {
+        unsafe { family.write_unaligned(3) }; // DEVICEFAMILYINFOENUM_DESKTOP
+    }
+    if !form.is_null() {
+        unsafe { form.write_unaligned(3) }; // DEVICEFAMILYDEVICEFORM_DESKTOP
+    }
+}
+
 pub unsafe extern "win64" fn RtlGetVersion(info: *mut u8) -> NtStatus {
     if info.is_null() {
         return STATUS_INVALID_PARAMETER;
@@ -282,18 +300,56 @@ pub unsafe extern "win64" fn NtReadFile(
 
 /// `RtlNtStatusToDosError` — map an NTSTATUS to a Win32 error code.
 pub extern "win64" fn RtlNtStatusToDosError(status: NtStatus) -> u32 {
-    match status {
-        STATUS_SUCCESS => 0,
-        STATUS_OBJECT_NAME_NOT_FOUND => 2,
-        STATUS_ACCESS_DENIED => 5,
-        STATUS_INVALID_PARAMETER => 87,
-        _ => 1, // ERROR_INVALID_FUNCTION as the generic fallback
+    let mut status = status as u32;
+    if status & 0x2000_0000 != 0 {
+        return status; // Customer-defined values are preserved.
     }
+    if status >> 28 == 0xd {
+        status &= !0x1000_0000;
+    }
+    if matches!(status >> 16, 0xc001 | 0x8007 | 0xc007) {
+        return status & 0xffff; // Embedded Win32 or legacy facility error.
+    }
+    match status {
+        0 => 0,
+        0x102 => 1460, // STATUS_TIMEOUT
+        0x103 => 997,  // STATUS_PENDING
+        0x8000_0005 => 234, // STATUS_BUFFER_OVERFLOW
+        0xc000_0001 => 31,  // STATUS_UNSUCCESSFUL
+        0xc000_0008 => 6,   // STATUS_INVALID_HANDLE
+        0xc000_000d => 87,  // STATUS_INVALID_PARAMETER
+        0xc000_0011 => 38,  // STATUS_END_OF_FILE
+        0xc000_0022 => 5,   // STATUS_ACCESS_DENIED
+        0xc000_0034 => 2,   // STATUS_OBJECT_NAME_NOT_FOUND
+        0xc000_009a => 1450, // STATUS_INSUFFICIENT_RESOURCES
+        0xc000_00b0 => 233, // STATUS_PIPE_DISCONNECTED
+        0xc000_00b1 => 232, // STATUS_PIPE_CLOSING
+        0xc000_00b2 => 535, // STATUS_PIPE_CONNECTED
+        0xc000_00b3 => 536, // STATUS_PIPE_LISTENING
+        0xc000_00b4 => 230, // STATUS_INVALID_READ_MODE
+        0xc000_00b5 => 121, // STATUS_IO_TIMEOUT
+        0xc000_0120 => 995, // STATUS_CANCELLED
+        0xc000_014b => 109, // STATUS_PIPE_BROKEN
+        _ => 317, // ERROR_MR_MID_NOT_FOUND
+    }
+}
+
+#[test]
+fn converts_native_and_embedded_pipe_errors() {
+    assert_eq!(RtlNtStatusToDosError(0xc000_014bu32 as i32), 109);
+    assert_eq!(RtlNtStatusToDosError(0xc007_0006u32 as i32), 6);
+    assert_eq!(RtlNtStatusToDosError(0xd000_0120u32 as i32), 995);
+    assert_eq!(RtlNtStatusToDosError(0xe000_0001u32 as i32), 0xe000_0001);
 }
 
 // --- cmd.exe ntdll surface --------------------------------------------------
 
 pub extern "win64" fn NtClose(handle: usize) -> NtStatus {
+    #[cfg(target_os = "linux")]
+    if crate::kernel32::strict_handle_check_enabled() {
+        let _ = crate::storage::close_guest_handle(handle);
+        return STATUS_SUCCESS;
+    }
     let _ = crate::storage::CloseHandle(handle);
     STATUS_SUCCESS
 }
@@ -316,16 +372,159 @@ pub unsafe extern "win64" fn NtOpenProcessToken(
     status
 }
 
+#[cfg(target_os = "linux")]
+unsafe fn valid_open_object_attributes(attributes: *const u8) -> bool {
+    attributes.is_null()
+        || !(unsafe { attributes.cast::<u32>().read_unaligned() } < 48
+            || unsafe { attributes.add(8).cast::<usize>().read_unaligned() } != 0
+            || unsafe { attributes.add(16).cast::<usize>().read_unaligned() } != 0
+            || unsafe { attributes.add(24).cast::<u32>().read_unaligned() } != 0
+            || unsafe { attributes.add(32).cast::<usize>().read_unaligned() } != 0
+            || unsafe { attributes.add(40).cast::<usize>().read_unaligned() } != 0)
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn NtOpenProcess(
+    output: *mut usize, access: u32, attributes: *const u8, client_id: *const usize,
+) -> NtStatus {
+    if output.is_null() || client_id.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    unsafe { output.write_unaligned(0) };
+    if !unsafe { valid_open_object_attributes(attributes) } {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let pid = unsafe { client_id.read_unaligned() };
+    let Ok(pid) = u32::try_from(pid) else { return 0xc000_000bu32 as i32 };
+    if pid == 0 {
+        return 0xc000_000bu32 as i32; // STATUS_INVALID_CID
+    }
+    match crate::kernel32::open_query_process(pid, access) {
+        Ok(handle) => {
+            unsafe { output.write_unaligned(handle) };
+            STATUS_SUCCESS
+        }
+        Err(5) => 0xc000_0022u32 as i32, // STATUS_ACCESS_DENIED
+        Err(8) => 0xc000_0017u32 as i32, // STATUS_NO_MEMORY
+        Err(_) => 0xc000_000bu32 as i32, // STATUS_INVALID_CID
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn NtOpenThread(
+    output: *mut usize, access: u32, attributes: *const u8, client_id: *const usize,
+) -> NtStatus {
+    if output.is_null() || client_id.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    unsafe { output.write_unaligned(0) };
+    if !unsafe { valid_open_object_attributes(attributes) } {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let pid = unsafe { client_id.read_unaligned() };
+    let tid = unsafe { client_id.add(1).read_unaligned() };
+    match crate::kernel32::open_child_thread(pid, tid, access) {
+        Ok(handle) => {
+            unsafe { output.write_unaligned(handle) };
+            STATUS_SUCCESS
+        }
+        Err(5) => 0xc000_0022u32 as i32, // STATUS_ACCESS_DENIED
+        Err(_) => 0xc000_000bu32 as i32, // STATUS_INVALID_CID
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn NtSetInformationThread(
+    thread: usize, class: u32, information: *const u8, length: u32,
+) -> NtStatus {
+    const THREAD_IMPERSONATION_TOKEN: u32 = 5;
+    if class != THREAD_IMPERSONATION_TOKEN {
+        return 0xc000_0003u32 as i32; // STATUS_INVALID_INFO_CLASS
+    }
+    if length as usize != std::mem::size_of::<usize>() {
+        return 0xc000_0004u32 as i32; // STATUS_INFO_LENGTH_MISMATCH
+    }
+    if information.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let thread = if thread == (-2isize) as usize { crate::kernel32::CURRENT_THREAD } else { thread };
+    let token = unsafe { information.cast::<usize>().read_unaligned() };
+    let previous = rt::guest_last_error();
+    let result = unsafe { crate::kernel32::linux_tokens::SetThreadToken(&thread, token) };
+    let status = match (result, rt::guest_last_error()) {
+        (1, _) => STATUS_SUCCESS,
+        (_, 5) => 0xc000_0022u32 as i32, // STATUS_ACCESS_DENIED
+        (_, 6) => 0xc000_0008u32 as i32, // STATUS_INVALID_HANDLE
+        (_, 50) => 0xc000_00bbu32 as i32, // STATUS_NOT_SUPPORTED
+        (_, 109) => 0xc000_014bu32 as i32, // STATUS_PIPE_BROKEN
+        (_, 1349) => 0xc000_00a8u32 as i32, // STATUS_BAD_TOKEN_TYPE
+        _ => STATUS_INVALID_PARAMETER,
+    };
+    rt::set_guest_last_error(previous);
+    status
+}
+
 pub unsafe extern "win64" fn NtOpenThreadToken(
     _thread: usize,
     _desired_access: u32,
     _open_as_self: u32,
     token_handle: *mut usize,
 ) -> NtStatus {
+    #[cfg(target_os = "linux")]
+    {
+        let previous = rt::guest_last_error();
+        let result = unsafe {
+            crate::kernel32::linux_tokens::OpenThreadToken(
+                _thread, _desired_access, _open_as_self as i32, token_handle,
+            )
+        };
+        let status = match (result, rt::guest_last_error()) {
+            (1, _) => STATUS_SUCCESS,
+            (_, 5) => 0xc000_0022u32 as i32, // STATUS_ACCESS_DENIED
+            (_, 6) => 0xc000_0008u32 as i32, // STATUS_INVALID_HANDLE
+            (_, 1008) => 0xc000_007cu32 as i32, // STATUS_NO_TOKEN
+            (_, 50) => 0xc000_00bbu32 as i32, // STATUS_NOT_SUPPORTED
+            (_, 8) => 0xc000_0017u32 as i32, // STATUS_NO_MEMORY
+            _ => STATUS_INVALID_PARAMETER,
+        };
+        rt::set_guest_last_error(previous);
+        return status;
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
     if !token_handle.is_null() {
         token_handle.write(0);
     }
     0xC000_007Cu32 as i32 // STATUS_NO_TOKEN
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn NtOpenProcessTokenEx(
+    process: usize, access: u32, attributes: u32, token: *mut usize,
+) -> NtStatus {
+    if token.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    unsafe { token.write_unaligned(0) };
+    if attributes != 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    unsafe { NtOpenProcessToken(process, access, token) }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn NtOpenThreadTokenEx(
+    thread: usize, access: u32, open_as_self: u32, attributes: u32, token: *mut usize,
+) -> NtStatus {
+    if token.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    unsafe { token.write_unaligned(0) };
+    if attributes != 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    unsafe { NtOpenThreadToken(thread, access, open_as_self, token) }
 }
 
 pub unsafe extern "win64" fn NtQueryInformationToken(
@@ -336,7 +535,7 @@ pub unsafe extern "win64" fn NtQueryInformationToken(
     return_len: *mut u32,
 ) -> NtStatus {
     #[cfg(target_os = "linux")]
-    if matches!(_info_class, 1 | 2 | 3 | 6 | 8 | 9 | 11 | 21 | 25 | 28 | 40) {
+    if matches!(_info_class, 1 | 2 | 3 | 6 | 8 | 9 | 10 | 11 | 21 | 25 | 28 | 40) {
         let previous_error = rt::guest_last_error();
         let result = unsafe { crate::kernel32::GetTokenInformation(_token, _info_class, info, info_len, return_len) };
         let status = match (result, rt::guest_last_error()) {
@@ -366,6 +565,54 @@ pub unsafe extern "win64" fn NtQueryInformationProcess(
     info_len: u32,
     return_len: *mut u32,
 ) -> NtStatus {
+    #[cfg(target_os = "linux")]
+    if _info_class == 58 { // ProcessHandleTable
+        if _process != crate::kernel32::GetCurrentProcess() {
+            return if crate::kernel32::GetProcessId(_process) == 0 {
+                0xc000_0008u32 as i32 // STATUS_INVALID_HANDLE
+            } else {
+                0xc000_0022u32 as i32 // STATUS_ACCESS_DENIED
+            };
+        }
+        if info.is_null() && info_len >= 4 {
+            return STATUS_INVALID_PARAMETER;
+        }
+        let handles = crate::kernel32::current_process_handle_table();
+        let capacity = info_len as usize / size_of::<u32>();
+        let entries = handles.len().min(capacity);
+        for (index, &handle) in handles[..entries].iter().enumerate() {
+            unsafe { info.cast::<u32>().add(index).write_unaligned(handle) };
+        }
+        if !return_len.is_null() {
+            unsafe { return_len.write_unaligned((entries * size_of::<u32>()) as u32) };
+        }
+        return STATUS_SUCCESS;
+    }
+    #[cfg(target_os = "linux")]
+    if _info_class == 0 {
+        if let Some((pid, peb, exit_status)) = crate::kernel32::child_basic_information(_process) {
+            const BASIC_INFORMATION_SIZE: u32 = 48;
+            if !return_len.is_null() {
+                unsafe { return_len.write_unaligned(BASIC_INFORMATION_SIZE) };
+            }
+            if info_len < BASIC_INFORMATION_SIZE {
+                return 0xc000_0004u32 as i32; // STATUS_INFO_LENGTH_MISMATCH
+            }
+            if info.is_null() {
+                return STATUS_INVALID_PARAMETER;
+            }
+            unsafe {
+                std::ptr::write_bytes(info, 0, BASIC_INFORMATION_SIZE as usize);
+                info.cast::<u32>().write_unaligned(exit_status);
+                info.add(8).cast::<usize>().write_unaligned(peb);
+                info.add(16).cast::<usize>().write_unaligned(1);
+                info.add(24).cast::<i32>().write_unaligned(8);
+                info.add(32).cast::<usize>().write_unaligned(pid as usize);
+                info.add(40).cast::<usize>().write_unaligned(crate::kernel32::GetCurrentProcessId() as usize);
+            }
+            return STATUS_SUCCESS;
+        }
+    }
     if !info.is_null() && info_len > 0 {
         std::ptr::write_bytes(info, 0, info_len as usize);
     }
@@ -373,6 +620,31 @@ pub unsafe extern "win64" fn NtQueryInformationProcess(
         return_len.write(info_len);
     }
     STATUS_SUCCESS
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn process_handle_table_lists_live_handles_and_reports_bytes_written() {
+    let handle = unsafe { crate::sync::CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+    assert_ne!(handle, 0);
+    let process = crate::kernel32::GetCurrentProcess();
+    let mut count = 0;
+    assert_eq!(unsafe { crate::kernel32::GetProcessHandleCount(process, &mut count) }, 1);
+    assert_ne!(count, 0);
+    let mut handles = vec![0u32; count as usize + 1000];
+    let mut returned = 0;
+    let query = |handles: &mut [u32], returned: &mut u32| unsafe {
+        NtQueryInformationProcess(
+            process, 58, handles.as_mut_ptr().cast(), size_of_val(handles) as u32, returned,
+        )
+    };
+    assert_eq!(query(&mut handles, &mut returned), STATUS_SUCCESS);
+    assert!(handles[..returned as usize / 4].contains(&(handle as u32)));
+    assert_eq!(query(&mut handles[..1], &mut returned), STATUS_SUCCESS);
+    assert_eq!(returned, 4);
+    assert_eq!(crate::storage::CloseHandle(handle), 1);
+    assert_eq!(query(&mut handles, &mut returned), STATUS_SUCCESS);
+    assert!(!handles[..returned as usize / 4].contains(&(handle as u32)));
 }
 
 pub extern "win64" fn NtSetInformationProcess(
@@ -451,7 +723,7 @@ pub unsafe extern "win64" fn NtCancelSynchronousIoFile(
 }
 
 pub extern "win64" fn RtlFreeHeap(_heap: usize, _flags: u32, _base: usize) -> u8 {
-    1
+    crate::kernel32::HeapFree(_heap, _flags, _base) as u8
 }
 
 pub unsafe extern "win64" fn RtlCreateUnicodeStringFromAsciiz(
@@ -627,6 +899,33 @@ pub unsafe extern "win64" fn NtQueryObject(
     handle: usize, class: u32, output: *mut u8, length: u32, returned: *mut u32,
 ) -> NtStatus {
     const TYPE_HEADER_SIZE: usize = 104;
+    if class == 0 {
+        const BASIC_SIZE: u32 = 56;
+        if !returned.is_null() {
+            unsafe { returned.write_unaligned(BASIC_SIZE) };
+        }
+        if length < BASIC_SIZE {
+            return 0xc000_0004u32 as i32; // STATUS_INFO_LENGTH_MISMATCH
+        }
+        if output.is_null() {
+            return STATUS_INVALID_PARAMETER;
+        }
+        let Some(access) = crate::storage::disk_handle_access(handle) else {
+            return 0xc000_0008u32 as i32; // STATUS_INVALID_HANDLE
+        };
+        let previous_error = rt::guest_last_error();
+        let mut flags = 0;
+        unsafe { crate::storage::GetHandleInformation(handle, &mut flags) };
+        rt::set_guest_last_error(previous_error);
+        unsafe {
+            output.write_bytes(0, BASIC_SIZE as usize);
+            output.cast::<u32>().write_unaligned((flags & 1) << 1); // OBJ_INHERIT
+            output.add(4).cast::<u32>().write_unaligned(access);
+            output.add(8).cast::<u32>().write_unaligned(1);
+            output.add(12).cast::<u32>().write_unaligned(1);
+        }
+        return STATUS_SUCCESS;
+    }
     if class != 2 {
         return 0xc000_0003u32 as i32; // STATUS_INVALID_INFO_CLASS
     }
@@ -662,6 +961,96 @@ pub unsafe extern "win64" fn NtQueryObject(
         }
     }
     STATUS_SUCCESS
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn nt_query_object_reports_file_access() {
+    let name = [b'N' as u16, b'U' as u16, b'L' as u16, 0];
+    unsafe {
+        let file = crate::storage::CreateFileW(name.as_ptr(), 0x8000_0000, 0, std::ptr::null(), 3, 0, 0);
+        assert_ne!(file, usize::MAX);
+        let mut output = [0u32; 14];
+        let mut required = 0;
+        assert_eq!(NtQueryObject(file, 0, output.as_mut_ptr().cast(), 55, &mut required),
+            0xc000_0004u32 as i32);
+        assert_eq!(required, 56);
+        assert_eq!(NtQueryObject(file, 0, output.as_mut_ptr().cast(), 56, &mut required), 0);
+        assert_eq!(output[1], 0x0012_0089);
+        assert_eq!(crate::storage::CloseHandle(file), 1);
+        assert_eq!(NtQueryObject(file, 0, output.as_mut_ptr().cast(), 56, &mut required),
+            0xc000_0008u32 as i32);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "win64" fn NtMapViewOfSection(
+    section: usize, process: usize, base: *mut usize, zero_bits: usize, commit: usize,
+    offset: *mut i64, view_size: *mut usize, inherit: u32, allocation: u32, protection: u32,
+) -> NtStatus {
+    if base.is_null() || view_size.is_null() || !matches!(inherit, 1 | 2) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if process != crate::kernel32::GetCurrentProcess() {
+        return 0xc000_0022u32 as i32; // STATUS_ACCESS_DENIED
+    }
+    if zero_bits != 0 || commit != 0 || allocation != 0 || unsafe { base.read_unaligned() } != 0 {
+        return 0xc000_00bbu32 as i32; // STATUS_NOT_SUPPORTED
+    }
+    let Some(size) = crate::storage::backed_section_size(section) else {
+        return 0xc000_0008u32 as i32; // STATUS_INVALID_HANDLE
+    };
+    let access = match protection {
+        2 => 4, 4 => 2, 8 => 1, 0x20 => 0x24, 0x40 => 0x22, 0x80 => 0x21,
+        _ => return 0xc000_0045u32 as i32, // STATUS_INVALID_PAGE_PROTECTION
+    };
+    let file_offset = if offset.is_null() { 0 } else { unsafe { offset.read_unaligned() } };
+    let Ok(file_offset) = usize::try_from(file_offset) else { return STATUS_INVALID_PARAMETER };
+    let file_offset = file_offset & !0xffff;
+    let available = size.saturating_sub(file_offset);
+    let requested = unsafe { view_size.read_unaligned() };
+    let length = if requested == 0 { available } else { requested };
+    let Some(rounded) = length.checked_next_multiple_of(4096) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    if length == 0 || length > available {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let previous = rt::guest_last_error();
+    let address = crate::storage::MapViewOfFile(
+        section, access, (file_offset >> 32) as u32, file_offset as u32, length,
+    );
+    let error = rt::guest_last_error();
+    rt::set_guest_last_error(previous);
+    if address == 0 {
+        return match error {
+            5 => 0xc000_0022u32 as i32,
+            6 => 0xc000_0008u32 as i32,
+            8 => 0xc000_0017u32 as i32,
+            _ => STATUS_INVALID_PARAMETER,
+        };
+    }
+    unsafe {
+        base.write_unaligned(address);
+        view_size.write_unaligned(rounded);
+        if !offset.is_null() {
+            offset.write_unaligned(file_offset as i64);
+        }
+    }
+    STATUS_SUCCESS
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn NtUnmapViewOfSection(process: usize, base: usize) -> NtStatus {
+    if process != crate::kernel32::GetCurrentProcess() {
+        return 0xc000_0022u32 as i32; // STATUS_ACCESS_DENIED
+    }
+    if crate::storage::unmap_section_view(base) {
+        STATUS_SUCCESS
+    } else {
+        0xc000_0019u32 as i32 // STATUS_NOT_MAPPED_VIEW
+    }
 }
 
 #[cfg(target_os = "linux")]

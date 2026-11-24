@@ -144,10 +144,14 @@ pub(in crate::d3d12) struct Recording {
 
 impl Recording {
     pub(in crate::d3d12) fn new(device: &Device, family: u32) -> Option<Self> {
+        Self::new_on_device(device.handle, family)
+    }
+
+    pub(super) fn new_on_device(device: Handle, family: u32) -> Option<Self> {
         let api = api()?;
         let mut recording = Self {
             api,
-            device: device.handle,
+            device,
             pool: 0,
             handle: 0,
         };
@@ -158,7 +162,7 @@ impl Recording {
             family,
         };
         unsafe {
-            if (api.create_pool)(device.handle, &pool, ptr::null(), &mut recording.pool) != 0 {
+            if (api.create_pool)(device, &pool, ptr::null(), &mut recording.pool) != 0 {
                 return None;
             }
             let allocate = AllocateInfo {
@@ -168,7 +172,7 @@ impl Recording {
                 level: 0,
                 count: 1,
             };
-            if (api.allocate)(device.handle, &allocate, &mut recording.handle) != 0 {
+            if (api.allocate)(device, &allocate, &mut recording.handle) != 0 {
                 return None;
             }
             let begin = BeginInfo {
@@ -304,6 +308,43 @@ impl Recording {
                 ptr::null(),
             );
         }
+    }
+
+    pub(super) fn copy_present_image(&self, image: Handle, buffer: Handle, width: u32, height: u32) {
+        const PRESENT: u32 = 1_000_001_002;
+        const TRANSFER_SRC: u32 = 6;
+        let barrier = |from, to, source_access, dest_access| ImageBarrier {
+            kind: 45, next: ptr::null(), source_access, dest_access,
+            old_layout: from, new_layout: to, source_queue: u32::MAX, dest_queue: u32::MAX,
+            image, range: [1, 0, 1, 0, 1],
+        };
+        let copy = ImageCopy {
+            offset: 0, row_length: 0, image_height: 0, subresource: [1, 0, 0, 1],
+            origin: [0; 3], extent: [width, height, 1],
+        };
+        unsafe {
+            (self.api.barrier)(self.handle, 0x10000, 0x1000, 0, 0, ptr::null(), 0, ptr::null(),
+                1, &barrier(PRESENT, TRANSFER_SRC, 0x10000, 0x800));
+            (self.api.download_image)(self.handle, image, TRANSFER_SRC, buffer, 1, &copy);
+            (self.api.barrier)(self.handle, 0x1000, 0x2000, 0, 0, ptr::null(), 0, ptr::null(),
+                1, &barrier(TRANSFER_SRC, PRESENT, 0x800, 0));
+        }
+        self.after_copy();
+    }
+
+    pub(super) fn submit_waiting(&self, queue: Handle, waits: &[Handle]) -> Result<(), i32> {
+        let stages = vec![0x10000u32; waits.len()]; // ALL_COMMANDS
+        let submit = SubmitInfo {
+            kind: 4, next: ptr::null(),
+            wait_count: waits.len() as u32, wait_semaphores: waits.as_ptr(), wait_stages: stages.as_ptr(),
+            command_count: 1, commands: &self.handle, signal_count: 0, signal_semaphores: ptr::null(),
+        };
+        let result = unsafe { (self.api.submit)(queue, 1, &submit, 0) };
+        if result != 0 {
+            return Err(result);
+        }
+        let result = unsafe { (self.api.wait_idle)(queue) };
+        if result == 0 { Ok(()) } else { Err(result) }
     }
 
     pub(in crate::d3d12) fn submit(&self, queue: Handle) -> bool {

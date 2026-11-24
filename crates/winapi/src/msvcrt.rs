@@ -274,6 +274,10 @@ pub unsafe extern "win64" fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32
 // ======================================================================
 
 pub unsafe extern "win64" fn malloc(size: usize) -> *mut u8 {
+    #[cfg(target_os = "linux")]
+    if crate::kernel32::has_commit_limit() {
+        return crate::kernel32::HeapAlloc(crate::kernel32::PROCESS_HEAP, 0, size.max(1)) as *mut u8;
+    }
     // Cap runaway allocations; phase 1 never reclaims (leak pool).
     const MAX_ALLOC: usize = 256 * 1024 * 1024;
     if size == 0 {
@@ -286,10 +290,12 @@ pub unsafe extern "win64" fn malloc(size: usize) -> *mut u8 {
     rt::arena().alloc_tracked(size, 16)
 }
 
-pub extern "win64" fn free(_ptr: *mut u8) {}
+pub extern "win64" fn free(_ptr: *mut u8) {
+    crate::kernel32::HeapFree(crate::kernel32::PROCESS_HEAP, 0, _ptr as usize);
+}
 
 pub extern "win64" fn _msize(pointer: usize) -> usize {
-    if let Some(size) = rt::arena().tracked_size(pointer) {
+    if let Some(size) = crate::kernel32::heap_block_size(pointer) {
         return size;
     }
     unsafe { (_errno() as *mut i32).write(22) }; // EINVAL
@@ -297,7 +303,7 @@ pub extern "win64" fn _msize(pointer: usize) -> usize {
 }
 
 /// `operator delete` — same leak-pool story.
-pub extern "win64" fn operator_delete(_ptr: *mut u8) {}
+pub extern "win64" fn operator_delete(pointer: *mut u8) { free(pointer); }
 
 pub extern "win64" fn _errno() -> usize {
     thread_local! {
@@ -789,7 +795,13 @@ pub extern "win64" fn iswxdigit(c: i32) -> i32 {
 }
 
 pub extern "win64" fn calloc(num: usize, size: usize) -> usize {
-    let total = num.saturating_mul(size);
+    let Some(total) = num.checked_mul(size) else {
+        return 0;
+    };
+    #[cfg(target_os = "linux")]
+    if crate::kernel32::has_commit_limit() {
+        return crate::kernel32::HeapAlloc(crate::kernel32::PROCESS_HEAP, 0, total);
+    }
     if total == 0 {
         return 0;
     }

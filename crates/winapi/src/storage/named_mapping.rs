@@ -113,3 +113,7 @@ pub(super) fn unmap(address: usize) -> Option<i32> {
         unsafe { munmap(address as *mut c_void, length) } == 0,
     ))
 }
+
+pub(crate) fn append_handles(handles: &mut Vec<usize>) {
+    handles.extend(MAPPINGS.lock().unwrap().keys().copied());
+}

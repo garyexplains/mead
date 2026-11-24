@@ -331,6 +331,42 @@ pub unsafe extern "win64" fn IsValidAcl(acl: *const u8) -> i32 {
     i32::from(unsafe { acl_extent(acl, usize::MAX) }.is_some())
 }
 
+pub unsafe extern "win64" fn AddMandatoryAce(
+    acl: *mut u8,
+    revision: u32,
+    flags: u32,
+    policy: u32,
+    label: *const u8,
+) -> i32 {
+    if !matches!(revision, 2 | 4) {
+        return fail(1305); // ERROR_UNKNOWN_REVISION
+    }
+    if flags & !0x1f != 0 || policy & !7 != 0 {
+        return fail(87);
+    }
+    let Some((count, used, total)) = (unsafe { acl_extent(acl, usize::MAX) }) else {
+        return fail(1336);
+    };
+    if unsafe { GetLengthSid(label) } != 12
+        || unsafe { label.cast::<[u8; 8]>().read_unaligned() } != [1, 1, 0, 0, 0, 0, 0, 16]
+    {
+        return fail(1337);
+    }
+    const ACE_SIZE: usize = 20;
+    if total - used < ACE_SIZE {
+        return fail(1344); // ERROR_ALLOTTED_SPACE_EXCEEDED
+    }
+    unsafe {
+        let ace = acl.add(used);
+        ace.cast::<[u8; 4]>().write_unaligned([0x11, flags as u8, ACE_SIZE as u8, 0]);
+        ace.add(4).cast::<u32>().write_unaligned(policy);
+        ptr::copy(label, ace.add(8), 12);
+        acl.write(acl.read().max(revision as u8));
+        acl.add(4).cast::<u16>().write_unaligned(count + 1);
+    }
+    1
+}
+
 pub unsafe extern "win64" fn GetAclInformation(
     acl: *const u8,
     output: *mut u8,
@@ -388,6 +424,23 @@ fn fail(error: u32) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mandatory_ace_stores_integrity_sid_and_policy() {
+        use super::*;
+        let mut acl = [0u8; 28];
+        let label = [1u8, 1, 0, 0, 0, 0, 0, 16, 0, 0x10, 0, 0];
+        unsafe {
+            assert_eq!(InitializeAcl(acl.as_mut_ptr(), 28, 2), 1);
+            assert_eq!(AddMandatoryAce(acl.as_mut_ptr(), 2, 0, 3, label.as_ptr()), 1);
+            let mut ace = 0;
+            assert_eq!(GetAce(acl.as_ptr(), 0, &mut ace), 1);
+            assert_eq!(ace, acl.as_ptr().add(8) as usize);
+            assert_eq!(AddMandatoryAce(acl.as_mut_ptr(), 2, 0, 1, label.as_ptr()), 0);
+        }
+        assert_eq!(&acl[8..16], &[0x11, 0, 20, 0, 3, 0, 0, 0]);
+        assert_eq!(&acl[16..], &label);
+    }
+
     use super::*;
 
     #[test]

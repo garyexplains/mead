@@ -2,7 +2,7 @@
 
 pub mod x86;
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::ffi::c_void;
 use std::io;
 use std::ptr::NonNull;
@@ -141,9 +141,38 @@ impl Drop for ExecutableMapping {
 /// It is deliberately a layout scaffold, not a full Windows process model.
 pub struct GuestThreadEnvironment(Rc<GuestThreadState>);
 
+#[repr(C)]
+struct GuestLoaderLock {
+    debug_info: usize,
+    lock_count: std::sync::atomic::AtomicI32,
+    recursion_count: std::sync::atomic::AtomicI32,
+    owner: std::sync::atomic::AtomicUsize,
+    semaphore: usize,
+    spin_count: usize,
+}
+
+static GUEST_LOADER_LOCK: GuestLoaderLock = GuestLoaderLock {
+    debug_info: 0,
+    lock_count: std::sync::atomic::AtomicI32::new(-1),
+    recursion_count: std::sync::atomic::AtomicI32::new(0),
+    owner: std::sync::atomic::AtomicUsize::new(0),
+    semaphore: 0,
+    spin_count: 0,
+};
+
+/// Publish loader ownership in the guest's RTL_CRITICAL_SECTION layout.
+pub fn set_guest_loader_lock_owned(owned: bool) {
+    use std::sync::atomic::Ordering::Release;
+    let count = i32::from(owned);
+    GUEST_LOADER_LOCK.lock_count.store(count - 1, Release);
+    GUEST_LOADER_LOCK.recursion_count.store(count, Release);
+    GUEST_LOADER_LOCK.owner.store(if owned { current_thread_id() as usize } else { 0 }, Release);
+}
+
 struct GuestThreadState {
     teb: Box<[u8]>,
-    peb: Box<[u8]>,
+    peb: Box<UnsafeCell<[u8; PAGE_SIZE]>>,
+    stack_bounds: Option<(usize, usize)>,
     _process_parameters: Box<[u8]>,
     tls_slots: Box<[Cell<usize>]>,
     tls_blocks: RefCell<Vec<Option<Box<[u8]>>>>,
@@ -195,11 +224,11 @@ impl GuestThreadEnvironment {
     /// Build TEB/PEB pages for this guest image and host thread.
     pub fn new(image_base: u64) -> Self {
         let mut teb = vec![0u8; 0x2000].into_boxed_slice();
-        let mut peb = vec![0u8; 0x1000].into_boxed_slice();
+        let mut peb = Box::new(UnsafeCell::new([0u8; PAGE_SIZE]));
         let mut process_parameters = vec![0u8; 0x440].into_boxed_slice();
         let tls_slots = vec![Cell::new(0); Self::STATIC_TLS_SLOTS].into_boxed_slice();
         let teb_ptr = teb.as_mut_ptr() as usize;
-        let peb_ptr = peb.as_mut_ptr() as usize;
+        let peb_ptr = peb.get() as usize;
         let tls_ptr = tls_slots.as_ptr() as usize;
 
         // x64 TEB layout (the offsets the guest actually reads):
@@ -208,7 +237,8 @@ impl GuestThreadEnvironment {
         //   +0x60 ProcessEnvironmentBlock, +0x68 LastErrorValue.
         // Getting these wrong makes the guest read a heap pointer as the PEB and
         // follow a garbage function pointer.
-        if let Some((limit, base)) = Self::current_stack_bounds() {
+        let stack_bounds = Self::current_stack_bounds();
+        if let Some((limit, base)) = stack_bounds {
             write_usize(&mut teb, 0x08, base);
             write_usize(&mut teb, 0x10, limit);
         }
@@ -220,17 +250,19 @@ impl GuestThreadEnvironment {
         write_usize(&mut teb, 0x60, peb_ptr);
 
         // PEB: +0x10 ImageBaseAddress, +0x18 Ldr, +0x20 ProcessParameters.
-        write_usize(&mut peb, 0x10, image_base as usize);
+        write_usize(peb.get_mut(), 0x10, image_base as usize);
         // The CRT reads ProcessParameters.Flags during normal shutdown.
         let length = (process_parameters.len() as u32).to_le_bytes();
         process_parameters[0..4].copy_from_slice(&length); // MaximumLength
         process_parameters[4..8].copy_from_slice(&length); // Length
         process_parameters[8..12].copy_from_slice(&1u32.to_le_bytes()); // Flags: normalized pointers
-        write_usize(&mut peb, 0x20, process_parameters.as_ptr() as usize);
+        write_usize(peb.get_mut(), 0x20, process_parameters.as_ptr() as usize);
+        write_usize(peb.get_mut(), 0x110, std::ptr::addr_of!(GUEST_LOADER_LOCK) as usize);
 
         Self(Rc::new(GuestThreadState {
             teb,
             peb,
+            stack_bounds,
             _process_parameters: process_parameters,
             tls_slots,
             tls_blocks: RefCell::new(vec![None; Self::STATIC_TLS_SLOTS]),
@@ -259,7 +291,24 @@ impl GuestThreadEnvironment {
 
     /// Keep the PEB allocation live for the TEB's stored pointer.
     pub fn peb_base(&self) -> usize {
-        self.0.peb.as_ptr() as usize
+        self.0.peb.get() as usize
+    }
+
+    /// The committed stack mapping for the active guest thread.
+    pub fn stack_mapping(address: usize) -> Option<(usize, usize)> {
+        let (limit, base) = ACTIVE_GUEST.with(|slot| slot.borrow().as_ref()?.stack_bounds)?;
+        if (limit..base).contains(&address) {
+            return Some((limit, base));
+        }
+        // Linux can extend the main thread's mapping on demand.
+        let marker = 0u8;
+        let current_page = (std::ptr::addr_of!(marker) as usize) & !(PAGE_SIZE - 1);
+        if !(current_page..limit).contains(&address) {
+            return None;
+        }
+        let (current_limit, current_base) = Self::current_stack_bounds()?;
+        (current_base == base && (current_limit..base).contains(&address))
+            .then_some((current_limit, base))
     }
 
     /// Install this thread's TEB as GS base and return a guard that restores
@@ -329,9 +378,10 @@ pub fn set_crash_guest_image(base: u64, size: u64) {
 
 const LIBC_SIGSEGV: i32 = 11;
 const LIBC_SIGBUS: i32 = 7;
+const LIBC_SIGILL: i32 = 4;
 const LIBC_SIGTRAP: i32 = 5;
-const LIBC_SA_SIGINFO: u64 = 4;
-const LIBC_SA_NODEFER: u64 = 0x4000_0000;
+const LIBC_SA_SIGINFO: i32 = 4;
+const LIBC_SA_NODEFER: i32 = 0x4000_0000;
 
 #[repr(C)]
 struct StackT {
@@ -363,8 +413,8 @@ const REG_RIP: usize = 16;
 #[repr(C)]
 struct SigAction {
     sa_sigaction: usize,
-    sa_mask: u64,
-    sa_flags: u64,
+    sa_mask: [u64; 16],
+    sa_flags: i32,
     sa_restorer: usize,
 }
 
@@ -410,6 +460,7 @@ pub fn install_crash_reporter() {
         action.sa_flags = LIBC_SA_SIGINFO | LIBC_SA_NODEFER;
         sigaction(LIBC_SIGSEGV, &action, std::ptr::null_mut());
         sigaction(LIBC_SIGBUS, &action, std::ptr::null_mut());
+        sigaction(LIBC_SIGILL, &action, std::ptr::null_mut());
     }
 }
 
@@ -423,10 +474,59 @@ pub fn install_breakpoint_reporter() {
     }
 }
 
+const WIN64_SERVICE_BASE: u32 = 0x4d45_0000;
+static WIN64_SERVICES: [std::sync::atomic::AtomicUsize; 64] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 64];
+
+/// Register a Win64 service handler used by the guest software interrupt.
+pub fn register_win64_service(index: usize, handler: usize) -> Option<u32> {
+    WIN64_SERVICES.get(index)?.store(handler, std::sync::atomic::Ordering::Release);
+    Some(WIN64_SERVICE_BASE + index as u32)
+}
+
+unsafe fn redirect_win64_service(signal: i32, info: *mut u8, context: *mut u8) -> bool {
+    // An int instruction targeting an unavailable IDT vector raises #GP.
+    // Linux reports a synchronous SIGSEGV. Ordinary memory faults
+    // and signals sent by another process must take the usual crash path.
+    if signal != LIBC_SIGSEGV || info.is_null() || context.is_null()
+        || unsafe { info.add(8).cast::<i32>().read_unaligned() } <= 0
+    {
+        return false;
+    }
+    let registers = unsafe { &mut (*context.cast::<UContext>()).uc_mcontext.gregs };
+    const REG_RAX: usize = 13;
+    const REG_CSGSFS: usize = 18;
+    const REG_ERROR: usize = 19;
+    const REG_TRAP: usize = 20;
+    const GENERAL_PROTECTION: u64 = 13;
+    const INT2E_IDT_ERROR: u64 = (0x2e << 3) | 2;
+    if registers[REG_CSGSFS] as u16 != 0x33
+        || registers[REG_TRAP] != GENERAL_PROTECTION
+        || registers[REG_ERROR] != INT2E_IDT_ERROR
+    {
+        return false;
+    }
+    let service = registers[REG_RAX] as u32;
+    let Some(index) = service.checked_sub(WIN64_SERVICE_BASE) else { return false };
+    let Some(handler) = WIN64_SERVICES.get(index as usize) else { return false };
+    let handler = handler.load(std::sync::atomic::Ordering::Acquire);
+    let instruction = registers[REG_RIP] as *const [u8; 2];
+    if handler == 0 || unsafe { instruction.read() } != [0xcd, 0x2e] {
+        return false;
+    }
+    // The interrupt entry has left the Win64 arguments and return address
+    // intact. Resume directly at the Rust handler using the original stack.
+    registers[REG_RIP] = handler as u64;
+    true
+}
+
 /// Signal handler: print the faulting RIP and the guest RVA, then die.
 #[unsafe(no_mangle)]
-extern "C" fn mead_crash_handler(signal: i32, _info: *mut u8, context: *mut u8) {
+extern "C" fn mead_crash_handler(signal: i32, info: *mut u8, context: *mut u8) {
     unsafe {
+        if redirect_win64_service(signal, info, context) {
+            return;
+        }
         let (rip, rsp) = if context.is_null() {
             (0, 0)
         } else {
@@ -458,6 +558,10 @@ extern "C" fn mead_crash_handler(signal: i32, _info: *mut u8, context: *mut u8) 
             "[mead] fatal signal {signal} at RIP=0x{rip:X}{}\n",
             guest_note(rip)
         ));
+        if !info.is_null() && matches!(signal, LIBC_SIGSEGV | LIBC_SIGBUS) {
+            let address = info.add(16).cast::<usize>().read_unaligned();
+            push(&format!("  fault address = 0x{address:X}\n"));
+        }
         // Register dump: the first registers usually explain the fault.
         if !context.is_null() {
             let context = context.cast::<UContext>();
@@ -470,6 +574,17 @@ extern "C" fn mead_crash_handler(signal: i32, _info: *mut u8, context: *mut u8) 
                 push(&format!("  {name} = 0x{value:X}{}\n", guest_note(value)));
             }
         }
+        drop(push);
+        libc_write(2, buffer.as_ptr(), cursor);
+        cursor = 0;
+        let mut push = |text: &str| {
+            for byte in text.bytes() {
+                if cursor < buffer.len() - 1 {
+                    buffer[cursor] = byte;
+                    cursor += 1;
+                }
+            }
+        };
         // Walk the stack for guest return addresses to reconstruct the call
         // chain that led here.
         let compat_mode = !context.is_null()
@@ -483,9 +598,16 @@ extern "C" fn mead_crash_handler(signal: i32, _info: *mut u8, context: *mut u8) 
                 }
             }
         }
-        if rsp != 0 && size > 0 && !compat_mode {
+        let stack_end = if compat_mode { None } else {
+            ACTIVE_GUEST.try_with(|active| active.try_borrow().ok()?.as_ref()?.stack_bounds)
+                .ok().flatten()
+                .filter(|&(start, end)| (start..end).contains(&(rsp as usize)))
+                .map(|(_, end)| end)
+        };
+        if let Some(end) = stack_end.filter(|_| size > 0) {
             let mut printed = 0usize;
-            for index in 0..0x800usize {
+            let count = (end - rsp as usize) / size_of::<u64>();
+            for index in 0..count.min(0x800) {
                 if printed >= 10 {
                     break;
                 }

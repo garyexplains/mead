@@ -3,7 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
-    Arc, Condvar, LazyLock, Mutex,
+    Arc, Condvar, LazyLock, Mutex, Weak,
 };
 use std::time::Duration;
 
@@ -102,6 +102,29 @@ fn post(port: &Port, packet: Packet) -> bool {
     true
 }
 
+pub(crate) struct JobNotifications {
+    port: Weak<Port>,
+    key: usize,
+}
+
+impl JobNotifications {
+    pub(crate) fn new(handle: usize, key: usize) -> Option<Self> {
+        let handles = HANDLES.lock().unwrap();
+        Some(Self { port: Arc::downgrade(handles.ports.get(&handle)?), key })
+    }
+
+    pub(crate) fn send(&self, message: u32, pid: u32) {
+        if let Some(port) = self.port.upgrade() {
+            post(&port, Packet {
+                key: self.key,
+                overlapped: pid as usize,
+                status: 0,
+                bytes: message,
+            });
+        }
+    }
+}
+
 pub(crate) fn complete_file(file: usize, bytes: usize, overlapped: *mut u8) {
     complete_file_status(file, bytes, overlapped, 0);
 }
@@ -117,6 +140,11 @@ pub(crate) fn complete_file_status(file: usize, bytes: usize, overlapped: *mut u
         return;
     };
     if let Some(port) = handles.ports.get(&port) {
+        if status != 0 && std::env::var_os("MEAD_TRACE_ISOLATED_CHILD").is_some() {
+            rt::log(format_args!(
+                "I/O completion file={file:#x}, key={key:#x}, overlapped={overlapped:p}, status={status:#x}"
+            ));
+        }
         post(
             port,
             Packet {
@@ -211,11 +239,7 @@ pub unsafe extern "win64" fn GetQueuedCompletionStatus(
     }) {
         Ok(_) if status == 0 => 1,
         Ok(_) => {
-            rt::set_guest_last_error(match status {
-                0xc000_0120 => 995, // STATUS_CANCELLED
-                0xc000_014b => 109, // STATUS_PIPE_BROKEN
-                _ => 31,
-            });
+            rt::set_guest_last_error(crate::ntdll::RtlNtStatusToDosError(status as i32));
             0
         }
         Err(error) => {
@@ -276,4 +300,8 @@ mod tests {
         assert_eq!(dequeue(port, 0, 1, |_, _| unreachable!()), Err(258));
         assert_eq!(close(port), Some(1));
     }
+}
+
+pub(crate) fn append_handles(handles: &mut Vec<usize>) {
+    handles.extend(HANDLES.lock().unwrap().ports.keys().copied());
 }

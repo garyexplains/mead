@@ -134,11 +134,13 @@ fn with_loader<T>(run: impl FnOnce() -> T) -> T {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
+            mead_host::linux::set_guest_loader_lock_owned(false);
             HAS_LOADER.set(false);
         }
     }
     let _guard = LOADER.lock().unwrap();
     HAS_LOADER.set(true);
+    mead_host::linux::set_guest_loader_lock_owned(true);
     let _reset = Reset;
     run()
 }
@@ -211,6 +213,10 @@ fn map(name: &str, imported: bool) -> Option<usize> {
     }
 
     let path = resolve_guest_dll_path(name)?;
+    if super::BINARY_SIGNATURE.load(Ordering::Acquire) & 1 != 0 {
+        rt::log(format_args!("Binary signature policy blocked DLL {}", path.display()));
+        return None;
+    }
     let bytes = std::fs::read(&path).ok()?;
     let image = Image::parse(&bytes).ok()?;
     if image.coff.machine != Machine::X64 || !image.optional.is_pe32plus {
@@ -442,6 +448,20 @@ fn unload(base: usize, rollback: bool) {
 
 pub(super) fn free(base: usize) {
     with_loader(|| unload(base, false));
+}
+
+pub(super) fn retain(base: usize, flags: u32) -> bool {
+    with_loader(|| {
+        let mut modules = GUEST_DLL_MODULES.lock().unwrap();
+        let Some(module) = modules.get_mut(&base) else { return false };
+        if flags & 2 == 0 { // GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT
+            module.ref_count = module.ref_count.saturating_add(1);
+        }
+        if flags & 1 != 0 { // GET_MODULE_HANDLE_EX_FLAG_PIN
+            module.linux.pinned = true;
+        }
+        true
+    })
 }
 
 pub(super) fn install_worker_tls(environment: &GuestThreadEnvironment) -> std::io::Result<()> {

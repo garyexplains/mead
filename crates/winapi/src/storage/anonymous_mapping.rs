@@ -8,6 +8,7 @@ use std::{
 };
 
 unsafe extern "C" {
+    fn fcntl(fd: i32, command: i32, ...) -> i32;
     fn memfd_create(name: *const i8, flags: u32) -> i32;
     fn mmap(
         address: *mut c_void,
@@ -21,13 +22,21 @@ unsafe extern "C" {
 }
 
 pub(super) fn create(length: usize) -> io::Result<File> {
-    let fd = unsafe { memfd_create(c"mead-section".as_ptr(), 1) }; // MFD_CLOEXEC
+    let fd = unsafe { memfd_create(c"mead-section".as_ptr(), 3) }; // CLOEXEC | ALLOW_SEALING
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
     let file = unsafe { File::from_raw_fd(fd) };
     file.set_len(length as u64)?;
+    if unsafe { fcntl(file.as_raw_fd(), 1033, 7) } == -1 { // F_ADD_SEALS: SEAL | SHRINK | GROW
+        return Err(io::Error::last_os_error());
+    }
     Ok(file)
+}
+
+pub(super) fn has_fixed_length(fd: &std::os::fd::OwnedFd) -> bool {
+    let seals = unsafe { fcntl(fd.as_raw_fd(), 1034) }; // F_GET_SEALS
+    seals >= 0 && seals & 6 == 6
 }
 
 pub(super) fn view(

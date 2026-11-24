@@ -36,6 +36,10 @@ pub unsafe extern "win64" fn GetModuleHandleW(module_name: *const u16) -> usize 
         if let Some(guest_dll) = crate::kernel32::find_loaded_guest_dll(&name) {
             return guest_dll;
         }
+        #[cfg(target_os = "linux")]
+        if let Some(module) = crate::kernel32::translated_module_handle(&name) {
+            return module;
+        }
         let lower = name.to_ascii_lowercase();
         let file = lower.rsplit(['\\', '/']).next().unwrap_or(&lower);
         let stem = file.strip_suffix(".dll").unwrap_or(file);

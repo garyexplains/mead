@@ -4,6 +4,7 @@ mod descriptors;
 mod fence;
 mod graphics;
 mod host;
+pub(crate) use host::read_present_image;
 pub(crate) mod indirect_shader;
 mod object;
 mod pipeline;

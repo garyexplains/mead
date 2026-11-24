@@ -137,6 +137,46 @@ extern "win64" fn socket(af: i32, kind: i32, protocol: i32) -> usize {
     fd as isize as usize
 }
 
+extern "win64" fn WSASocketW(
+    af: i32, kind: i32, protocol: i32, provider: *const u8, group: u32, flags: u32,
+) -> usize {
+    const OVERLAPPED: u32 = 1;
+    const NO_HANDLE_INHERIT: u32 = 0x80;
+    if !provider.is_null() || group != 0 || flags & !(OVERLAPPED | NO_HANDLE_INHERIT) != 0 {
+        failed(10022);
+        return usize::MAX;
+    }
+    socket(af, kind, protocol)
+}
+
+extern "win64" fn WSACreateEvent() -> usize {
+    let event = unsafe { crate::sync::CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+    if event == 0 {
+        LAST_ERROR.set(mead_rt::guest_last_error() as i32);
+    }
+    event
+}
+
+extern "win64" fn WSAResetEvent(event: usize) -> i32 {
+    let result = crate::sync::ResetEvent(event);
+    if result == 0 {
+        LAST_ERROR.set(mead_rt::guest_last_error() as i32);
+    }
+    result
+}
+
+extern "win64" fn WSACloseEvent(event: usize) -> i32 {
+    if !crate::sync::contains_handle(event) {
+        LAST_ERROR.set(6);
+        return 0;
+    }
+    let result = crate::storage::CloseHandle(event);
+    if result == 0 {
+        LAST_ERROR.set(mead_rt::guest_last_error() as i32);
+    }
+    result
+}
+
 extern "win64" fn closesocket(fd: usize) -> i32 {
     if !forget(fd) {
         return failed(10038);
@@ -354,6 +394,25 @@ unsafe extern "win64" fn gethostname(name: *mut u8, length: i32) -> i32 {
     }
     result(unsafe { host_gethostname(name, length as usize) })
 }
+
+unsafe extern "win64" fn GetHostNameW(name: *mut u16, length: i32) -> i32 {
+    if name.is_null() || length <= 0 {
+        return failed(10014);
+    }
+    let mut bytes = [0u8; 256];
+    if unsafe { gethostname(bytes.as_mut_ptr(), bytes.len() as i32) } != 0 {
+        return -1;
+    }
+    let end = bytes.iter().position(|&byte| byte == 0).unwrap_or(bytes.len());
+    let hostname = String::from_utf8_lossy(&bytes[..end]);
+    if hostname.encode_utf16().count() >= length as usize {
+        return failed(10014);
+    }
+    for (index, unit) in hostname.encode_utf16().chain([0]).enumerate() {
+        unsafe { name.add(index).write_unaligned(unit) };
+    }
+    0
+}
 unsafe extern "win64" fn gethostbyname(name: *const u8) -> *mut c_void {
     let entry = unsafe { host_gethostbyname(name) };
     if entry.is_null() {
@@ -387,6 +446,7 @@ pub(crate) fn resolve(name: &str) -> Option<usize> {
                 $(stringify!($export) => Some($export as *const () as usize),)*
                 "ntohs" => Some(htons as *const () as usize),
                 "ntohl" => Some(htonl as *const () as usize),
+                "WSASocketA" => Some(WSASocketW as *const () as usize),
                 _ => None,
             }
         };
@@ -395,6 +455,10 @@ pub(crate) fn resolve(name: &str) -> Option<usize> {
         WSAStartup,
         WSACleanup,
         WSAGetLastError,
+        WSASocketW,
+        WSACreateEvent,
+        WSAResetEvent,
+        WSACloseEvent,
         WSAAsyncSelect,
         WSAEventSelect,
         WSAEnumNetworkEvents,
@@ -415,6 +479,7 @@ pub(crate) fn resolve(name: &str) -> Option<usize> {
         htonl,
         htons,
         gethostname,
+        GetHostNameW,
         gethostbyname,
         getservbyname,
         inet_addr,

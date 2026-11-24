@@ -16,10 +16,13 @@ use mead_winapi::kernel32::{
 use mead_host::linux::{ExecutableMapping, GuestThreadEnvironment};
 
 pub fn run(image_path: &Path, guest_args: &[String]) -> i32 {
-    if let Err(error) = mead_winapi::kernel32::linux_startup_gate::wait() {
-        eprintln!("error: isolated child bootstrap did not resume: {error}");
-        return 1;
-    }
+    let pending = match mead_winapi::kernel32::linux_startup_gate::prepare() {
+        Ok(pending) => pending,
+        Err(error) => {
+            eprintln!("error: isolated child bootstrap failed: {error}");
+            return 1;
+        }
+    };
 
     let (host_image_path, guest_image_path) = match mead_winapi::storage::initialize_drives(image_path) {
         Ok(path) => path,
@@ -47,7 +50,17 @@ pub fn run(image_path: &Path, guest_args: &[String]) -> i32 {
     };
 
     if matches!(image.coff.machine, mead_pe::Machine::X86) && !image.optional.is_pe32plus {
+        if mead_winapi::kernel32::has_commit_limit() {
+            eprintln!("error: process memory limits require the x64 virtual memory backend");
+            return 3;
+        }
         install_guest_string_resources(image_path, &image);
+        if let Some(pending) = pending {
+            if let Err(error) = pending.wait(0) {
+                eprintln!("error: isolated child did not resume: {error}");
+                return 1;
+            }
+        }
         return crate::run_x86::run(&image, guest_image_path, guest_args);
     }
     if !matches!(image.coff.machine, mead_pe::Machine::X64) || !image.optional.is_pe32plus {
@@ -62,6 +75,7 @@ pub fn run(image_path: &Path, guest_args: &[String]) -> i32 {
         mead_winapi::storage::prepare_xnview_environment();
     }
 
+    mead_winapi::version::set_version_image(image_path);
     mead_winapi::version::set_version_resource(
         image
             .resources()
@@ -106,6 +120,9 @@ pub fn run(image_path: &Path, guest_args: &[String]) -> i32 {
     }
     rt::set_guest_image_base(actual_base);
     rt::set_guest_image_size(image.optional.size_of_image as u64);
+    if let Some(exports) = image.exports() {
+        mead_winapi::kernel32::register_main_exports(image_path, exports);
+    }
     mead_host::linux::install_crash_reporter();
     mead_host::linux::install_breakpoint_reporter();
     mead_host::linux::set_crash_guest_image(actual_base, image.optional.size_of_image as u64);
@@ -126,11 +143,18 @@ pub fn run(image_path: &Path, guest_args: &[String]) -> i32 {
             unsafe { mead_host::linux::arm_guest_watchpoints(actual_base, &rvas) };
         }
     }
-    rt::set_guest_args(
-        std::iter::once(guest_image_path)
-            .chain(guest_args.iter().cloned())
-            .collect(),
-    );
+    let mut arguments: Vec<_> = std::iter::once(guest_image_path)
+        .chain(guest_args.iter().cloned()).collect();
+    if !guest_args.iter().any(|arg| {
+        matches!(arg.split('=').next(), Some("--type" | "--use-gl" | "--use-angle" | "--disable-gpu"
+            | "--disable-software-rasterizer"))
+    }) && mead_winapi::user32::chromium_has_software_graphics(image_path)
+    {
+        rt::log(format_args!("Using bundled SwiftShader for Chromium graphics on Linux"));
+        let delimiter = arguments.iter().position(|arg| arg == "--").unwrap_or(arguments.len());
+        arguments.splice(delimiter..delimiter, ["--use-gl=angle".into(), "--use-angle=swiftshader".into()]);
+    }
+    rt::set_guest_args(arguments);
 
     let tls = match unsafe { StaticTls::prepare(&image, &mapped, actual_base as usize, 0) } {
         Ok(tls) => tls,
@@ -149,7 +173,7 @@ pub fn run(image_path: &Path, guest_args: &[String]) -> i32 {
         std::thread::Builder::new()
             .name("mead-linux-guest".to_string())
             .stack_size(64 * 1024 * 1024)
-            .spawn_scoped(scope, || {
+            .spawn_scoped(scope, move || {
                 let teb = GuestThreadEnvironment::new(actual_base);
                 if let Some(tls) = &tls {
                     if let Err(err) = tls.install(&teb) {
@@ -164,6 +188,17 @@ pub fn run(image_path: &Path, guest_args: &[String]) -> i32 {
                         return 3;
                     }
                 };
+
+                if let Some(pending) = pending {
+                    let startup_image = unsafe { std::slice::from_raw_parts_mut(actual_base as *mut u8, size) };
+                    let result = unsafe {
+                        pending.wait_with_image(teb.peb_base(), startup_image, &image.sections)
+                    };
+                    if let Err(error) = result {
+                        eprintln!("error: isolated child did not resume: {error}");
+                        return 1;
+                    }
+                }
 
                 let _trap_pool = match with_dll_initialization(|| {
                     let write = |rva: u32, value: u64| {
@@ -187,6 +222,15 @@ pub fn run(image_path: &Path, guest_args: &[String]) -> i32 {
                         return 3;
                     }
                 };
+
+                if let Err(error) = unsafe {
+                    mead_winapi::kernel32::protect_main_image(
+                        actual_base as usize, size, image.optional.size_of_headers as usize, &image.sections,
+                    )
+                } {
+                    rt::log(format_args!("Could not apply main image section protections: {error}"));
+                    return 3;
+                }
 
                 rt::log(format_args!(
                     "entering guest entry at 0x{entry_va:X} with Win64 ABI and mead TEB"

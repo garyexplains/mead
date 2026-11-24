@@ -20,6 +20,38 @@ struct PipeHandle {
 static HANDLES: LazyLock<Mutex<HashMap<usize, PipeHandle>>> = LazyLock::new(Default::default);
 static NEXT: AtomicUsize = AtomicUsize::new(0x6200_0000);
 
+pub unsafe extern "win64" fn CreatePipe(
+    reader: *mut usize, writer: *mut usize, attributes: *const u8, _size: u32,
+) -> i32 {
+    let result = if reader.is_null() || writer.is_null() {
+        Err(87)
+    } else if attributes.is_null() {
+        create(false)
+    } else {
+        let size = unsafe { attributes.cast::<u32>().read_unaligned() };
+        if size < 24 {
+            Err(87)
+        } else if unsafe { attributes.add(8).cast::<usize>().read_unaligned() } != 0 {
+            Err(50)
+        } else {
+            create(unsafe { attributes.add(16).cast::<i32>().read_unaligned() } != 0)
+        }
+    };
+    match result {
+        Ok((read_handle, write_handle)) => {
+            unsafe {
+                reader.write_unaligned(read_handle);
+                writer.write_unaligned(write_handle);
+            }
+            1
+        }
+        Err(error) => {
+            mead_rt::set_guest_last_error(error);
+            0
+        }
+    }
+}
+
 pub fn create(inherit: bool) -> Result<(usize, usize), u32> {
     let (reader, writer) = io::pipe().map_err(|error| super::file_error(&error))?;
     let read_handle = NEXT.fetch_add(2, Ordering::Relaxed);
@@ -64,6 +96,10 @@ pub fn set_flags(handle: usize, mask: u32, flags: u32) -> Result<(), u32> {
     Ok(())
 }
 
+pub fn flags(handle: usize) -> Option<u32> {
+    HANDLES.lock().unwrap().get(&handle).map(|pipe| pipe.flags)
+}
+
 pub fn read(handle: usize, buffer: &mut [u8]) -> Option<Result<usize, u32>> {
     let end = get(handle)?;
     Some(match end.as_ref() {
@@ -99,7 +135,11 @@ mod tests {
 
     #[test]
     fn pipe_transfers_bytes_and_signals_writer_close() {
-        let (reader, writer) = create(false).unwrap();
+        let (mut reader, mut writer) = (0, 0);
+        let attributes = [24usize, 0, 1];
+        assert_eq!(unsafe { CreatePipe(&mut reader, &mut writer, attributes.as_ptr().cast(), 0) }, 1);
+        assert_eq!(flags(reader), Some(1));
+        assert_eq!(super::super::GetFileType(writer), 3);
         assert_eq!(write(writer, b"abc"), Some(Ok(3)));
         let mut output = [0; 4];
         assert_eq!(read(reader, &mut output), Some(Ok(3)));
@@ -111,4 +151,8 @@ mod tests {
         assert_eq!(read(reader, &mut output), Some(Err(109)));
         assert_eq!(close(reader), Some(1));
     }
+}
+
+pub(crate) fn append_handles(handles: &mut Vec<usize>) {
+    handles.extend(HANDLES.lock().unwrap().keys().copied());
 }

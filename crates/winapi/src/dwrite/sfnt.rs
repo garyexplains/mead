@@ -16,6 +16,62 @@ fn table<'a>(bytes: &'a [u8], tag: &[u8; 4]) -> Option<&'a [u8]> {
     sfnt_data(bytes, u32::from_le_bytes(*tag))
 }
 
+pub(super) fn metadata(bytes: &[u8]) -> Option<mead_host::linux_canvas::InstalledFont> {
+    if font_type(bytes) > 2 || metrics(bytes).is_none() {
+        return None;
+    }
+    let names = table(bytes, b"name")?;
+    let count = usize::from(u16_at(names, 2)?);
+    let start = usize::from(u16_at(names, 4)?);
+    let records = names.get(6..6 + 12 * count)?;
+    let read_name = |id| {
+        records
+            .chunks_exact(12)
+            .filter_map(|record| {
+                if u16_at(record, 6)? != id {
+                    return None;
+                }
+                let platform = u16_at(record, 0)?;
+                let language = u16_at(record, 4)?;
+                let offset = start + usize::from(u16_at(record, 10)?);
+                let size = usize::from(u16_at(record, 8)?);
+                let data = names.get(offset..offset + size)?;
+                let (rank, value) = match platform {
+                    0 | 3 if size % 2 == 0 => {
+                        let words = data
+                            .chunks_exact(2)
+                            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+                            .collect::<Vec<_>>();
+                        (
+                            u8::from(language != 0x0409),
+                            String::from_utf16(&words).ok()?,
+                        )
+                    }
+                    1 if data.is_ascii() => (2, String::from_utf8(data.to_vec()).ok()?),
+                    _ => return None,
+                };
+                (!value.is_empty()).then_some((rank, value))
+            })
+            .min_by_key(|(rank, _)| *rank)
+            .map(|(_, value)| value)
+    };
+    let family = read_name(16).or_else(|| read_name(1))?;
+    let full_name = read_name(4).unwrap_or_else(|| family.clone());
+    let style = read_name(17)
+        .or_else(|| read_name(2))
+        .unwrap_or_else(|| "Regular".into());
+    let flags = table(bytes, b"OS/2")
+        .and_then(|os2| u16_at(os2, 62))
+        .unwrap_or(0);
+    Some(mead_host::linux_canvas::InstalledFont {
+        family,
+        full_name,
+        style,
+        bold: flags & 32 != 0,
+        italic: flags & 1 != 0,
+    })
+}
+
 pub(super) fn metrics(bytes: &[u8]) -> Option<[u16; 10]> {
     let head = table(bytes, b"head")?;
     let hhea = table(bytes, b"hhea")?;
@@ -153,7 +209,7 @@ fn advance_and_bearing(header: &[u8], data: &[u8], glyph: usize) -> Option<(u32,
     Some((advance, bearing))
 }
 
-pub(super) fn design_metrics(bytes: &[u8], glyph: u16) -> Option<[i32; 7]> {
+pub(super) fn glyph_record(bytes: &[u8], glyph: u16) -> Option<&[u8]> {
     if glyph >= glyph_count(bytes) {
         return None;
     }
@@ -166,7 +222,12 @@ pub(super) fn design_metrics(bytes: &[u8], glyph: u16) -> Option<[i32; 7]> {
         1 => Some(u32_at(loca, index * 4)? as usize),
         _ => None,
     };
-    let record = glyf.get(offset(glyph)?..offset(glyph + 1)?)?;
+    glyf.get(offset(glyph)?..offset(glyph + 1)?)
+}
+
+pub(super) fn design_metrics(bytes: &[u8], glyph: u16) -> Option<[i32; 7]> {
+    let record = glyph_record(bytes, glyph)?;
+    let glyph = usize::from(glyph);
     let (width, height, ymax) = if record.is_empty() {
         (0, 0, 0)
     } else {

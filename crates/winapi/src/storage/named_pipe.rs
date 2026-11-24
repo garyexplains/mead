@@ -10,7 +10,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
-    Arc, LazyLock, Mutex, OnceLock,
+    Arc, LazyLock, Mutex, OnceLock, Weak,
 };
 
 pub(super) mod overlapped;
@@ -19,12 +19,21 @@ static NEXT: AtomicUsize = AtomicUsize::new(0x6100_0000);
 static PIPES: LazyLock<Mutex<HashMap<usize, Arc<Pipe>>>> = LazyLock::new(Default::default);
 
 struct Server {
-    socket: UnixListener,
-    path: PathBuf,
+    listener: Arc<BoundListener>,
     overlapped: bool,
 }
 
-impl Drop for Server {
+struct BoundListener {
+    socket: UnixListener,
+    path: PathBuf,
+    instances: u32,
+    overlapped: bool,
+}
+
+static LISTENERS: LazyLock<Mutex<HashMap<PathBuf, Weak<BoundListener>>>> =
+    LazyLock::new(Default::default);
+
+impl Drop for BoundListener {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
     }
@@ -78,6 +87,32 @@ pub fn is_pipe_path(path: &str) -> bool {
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"\\.\pipe\"))
 }
 
+/// Accept a self-relative descriptor with no owner, group or DACL and a
+/// single mandatory label for untrusted integrity with no policy bits.
+/// This label imposes no access checks beyond the private socket namespace.
+pub(super) unsafe fn uses_default_access(descriptor: *const u8) -> bool {
+    let header = unsafe { std::slice::from_raw_parts(descriptor, 20) };
+    const HEADER: [u8; 20] = [
+        1, 0, 0x10, 0x80, // Revision, SE_SELF_RELATIVE | SE_SACL_PRESENT
+        0, 0, 0, 0, // Owner
+        0, 0, 0, 0, // Group
+        20, 0, 0, 0, // SACL offset
+        0, 0, 0, 0, // DACL
+    ];
+    if header != HEADER {
+        return false;
+    }
+    const LABEL: [u8; 28] = [
+        2, 0, 28, 0, 1, 0, 0, 0, // ACL header
+        0x11, 0, 20, 0, 0, 0, 0, 0, // SYSTEM_MANDATORY_LABEL_ACE, policy zero
+        1, 1, 0, 0, 0, 0, 0, 16, 0, 0, 0, 0, // S-1-16-0
+    ];
+    let acl = unsafe { descriptor.add(20) };
+    let acl_header = unsafe { std::slice::from_raw_parts(acl, 8) };
+    acl_header == &LABEL[..8]
+        && unsafe { std::slice::from_raw_parts(acl.add(8), 20) == &LABEL[8..] }
+}
+
 fn socket_path(path: &str, messages: bool) -> io::Result<PathBuf> {
     use std::fmt::Write;
     if !is_pipe_path(path) || path.len() <= 9 {
@@ -98,13 +133,29 @@ pub fn create(path: &str, open_mode: u32, mode: u32, instances: u32) -> usize {
         return usize::MAX;
     }
     let messages = mode & 4 != 0;
+    let overlapped = open_mode & OVERLAPPED != 0;
     let socket = socket_path(path, messages).and_then(|path| {
-        let socket = UnixListener::bind(&path)?;
-        let server = Server { socket, path, overlapped: open_mode & OVERLAPPED != 0 };
-        if server.overlapped {
-            server.socket.set_nonblocking(true)?;
+        let mut listeners = LISTENERS.lock().unwrap();
+        if let Some(listener) = listeners.get(&path).and_then(Weak::upgrade) {
+            if open_mode & 0x0008_0000 != 0 {
+                return Err(io::ErrorKind::PermissionDenied.into()); // FILE_FLAG_FIRST_PIPE_INSTANCE
+            }
+            if !overlapped || !listener.overlapped || instances != listener.instances {
+                return Err(io::ErrorKind::AddrInUse.into());
+            }
+            if instances != 255 && Arc::strong_count(&listener) > instances as usize {
+                return Err(io::ErrorKind::AddrInUse.into());
+            }
+            return Ok(Server { listener, overlapped });
         }
-        Ok(server)
+        listeners.retain(|_, listener| listener.strong_count() != 0);
+        let socket = UnixListener::bind(&path)?;
+        let listener = Arc::new(BoundListener { socket, path: path.clone(), instances, overlapped });
+        if overlapped {
+            listener.socket.set_nonblocking(true)?;
+        }
+        listeners.insert(path, Arc::downgrade(&listener));
+        Ok(Server { listener, overlapped })
     });
     match socket {
         Ok(server) => push(Pipe {
@@ -151,8 +202,7 @@ pub fn open(path: &str) -> usize {
 
 pub fn connect(handle: usize, overlapped: usize) -> i32 {
     if overlapped != 0 {
-        rt::set_guest_last_error(50);
-        return 0;
+        return unsafe { overlapped::connect(handle, overlapped as *mut u8) };
     }
     let Some(pipe) = get(handle) else {
         rt::set_guest_last_error(6);
@@ -166,7 +216,7 @@ pub fn connect(handle: usize, overlapped: usize) -> i32 {
         rt::set_guest_last_error(535);
         return 0;
     }
-    match server.socket.accept().and_then(|(stream, _)| {
+    match server.listener.socket.accept().and_then(|(stream, _)| {
         stream.set_nonblocking(pipe.nonblocking.load(Ordering::Relaxed))?;
         Connection::new(stream)
     }) {
@@ -202,7 +252,7 @@ pub fn set_mode(handle: usize, mode: u32) -> i32 {
     let result = if let Some(connection) = pipe.connection.get() {
         connection.control.set_nonblocking(nonblocking)
     } else if let Some(server) = &pipe.server {
-        server.socket.set_nonblocking(nonblocking || server.overlapped)
+        server.listener.socket.set_nonblocking(nonblocking || server.overlapped)
     } else {
         Ok(())
     };
@@ -232,6 +282,28 @@ pub(super) fn export_client(handle: usize) -> io::Result<OwnedFd> {
     }
     let connection = pipe.connection.get().ok_or(io::ErrorKind::NotConnected)?;
     Ok(connection.control.try_clone()?.into())
+}
+
+pub(crate) fn export_connected(handle: usize) -> io::Result<OwnedFd> {
+    let pipe = get(handle).ok_or(io::ErrorKind::NotFound)?;
+    if pipe.messages || pipe.nonblocking.load(Ordering::Relaxed) {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    let connection = pipe.connection.get().ok_or(io::ErrorKind::NotConnected)?;
+    Ok(connection.control.try_clone()?.into())
+}
+
+pub(crate) fn receive_connected(fd: OwnedFd) -> io::Result<usize> {
+    let stream = UnixStream::from(fd);
+    stream.peer_addr()?;
+    Ok(push(Pipe {
+        server: None,
+        connection: OnceLock::from(Connection::new(stream)?),
+        messages: false,
+        read_messages: AtomicBool::new(false),
+        nonblocking: AtomicBool::new(false),
+        closed: AtomicBool::new(false),
+    }))
 }
 
 pub(super) fn restore_client(handle: usize, descriptor: OwnedFd) -> bool {
@@ -441,6 +513,44 @@ mod tests {
     }
 
     #[test]
+    fn overlapped_pipe_instances_share_a_listener_and_complete_independently() {
+        use crate::sync::io_completion::{CreateIoCompletionPort, GetQueuedCompletionStatus};
+        let path = r"\\.\pipe\mead-overlapped-instance-test";
+        let first = create(path, 0x4000_0003, 0, 2);
+        let second = create(path, 0x4000_0003, 0, 2);
+        assert_ne!(first, usize::MAX);
+        assert_ne!(second, usize::MAX);
+        assert_eq!(create(path, 0x4000_0003, 0, 2), usize::MAX);
+        assert_eq!(rt::guest_last_error(), 231);
+        let port = CreateIoCompletionPort(first, 0, 1, 0);
+        assert_ne!(port, 0);
+        assert_eq!(CreateIoCompletionPort(second, port, 2, 0), port);
+        let mut first_connect = [0usize; 4];
+        let mut second_connect = [0usize; 4];
+        for (server, operation) in [(first, &mut first_connect), (second, &mut second_connect)] {
+            assert_eq!(connect(server, operation.as_mut_ptr() as usize), 0);
+            assert_eq!(rt::guest_last_error(), 997);
+        }
+        let client = open(path);
+        assert_ne!(client, usize::MAX);
+        let (mut bytes, mut key, mut completed) = (0, 0, 0);
+        let mut dequeue = || unsafe {
+            let result = GetQueuedCompletionStatus(port, &mut bytes, &mut key, &mut completed, 2000);
+            (result, key)
+        };
+        let (result, connected) = dequeue();
+        assert_eq!(result, 1);
+        assert!(matches!(connected, 1 | 2));
+        let pending = if connected == 1 { second } else { first };
+        assert_eq!(CancelIoEx(pending, 0), 1);
+        assert_eq!(dequeue(), (0, 3 - connected));
+        assert_eq!(rt::guest_last_error(), 995);
+        for handle in [first, second, client, port] {
+            assert_eq!(crate::storage::CloseHandle(handle), 1);
+        }
+    }
+
+    #[test]
     fn message_pipe_reports_remaining_bytes() {
         let (left, right) = UnixStream::pair().unwrap();
         let linked = |stream| {
@@ -464,4 +574,8 @@ mod tests {
         assert!(close(client));
         assert!(close(server));
     }
+}
+
+pub(crate) fn append_handles(handles: &mut Vec<usize>) {
+    handles.extend(PIPES.lock().unwrap().keys().copied());
 }

@@ -1,5 +1,5 @@
 //! Overlapped guest byte-pipe operations backed by nonblocking socket calls.
-use super::{get, Pipe};
+use super::{get, Connection, Pipe};
 use mead_rt as rt;
 use std::{
     collections::HashMap,
@@ -7,7 +7,7 @@ use std::{
     os::fd::AsRawFd,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc, LazyLock, Mutex,
+        Arc, Condvar, LazyLock, Mutex,
     },
 };
 
@@ -32,6 +32,11 @@ struct PollFd {
 enum Direction {
     Read,
     Write,
+    Connect,
+}
+
+impl Direction {
+    const ALL: [Self; 3] = [Self::Read, Self::Write, Self::Connect];
 }
 
 struct Request {
@@ -44,20 +49,28 @@ struct Request {
 }
 type Key = (usize, Direction);
 static REQUESTS: LazyLock<Mutex<HashMap<Key, Request>>> = LazyLock::new(Default::default);
+static COMPLETED: Condvar = Condvar::new();
 static NEXT: AtomicUsize = AtomicUsize::new(1);
-
-fn result_error(status: usize) -> u32 {
-    match status {
-        STATUS_CANCELLED => 995,
-        STATUS_PIPE_BROKEN => 109,
-        STATUS_INSUFFICIENT_RESOURCES => 8,
-        _ => 31,
-    }
-}
 
 unsafe fn attempt(request: &mut Request, fd: i32, direction: Direction) -> Option<usize> {
     if request.length == 0 {
-        return Some(0);
+        if direction == Direction::Write {
+            return Some(0);
+        }
+        // A zero-byte overlapped read is a readiness probe. Leave the
+        // byte queued for the following read and report EOF separately.
+        let mut byte = 0u8;
+        loop {
+            match unsafe { recv(fd, &mut byte, 1, 0x42) } { // MSG_PEEK | MSG_DONTWAIT
+                1 => return Some(0),
+                0 => return Some(STATUS_PIPE_BROKEN),
+                _ => match io::Error::last_os_error().kind() {
+                    io::ErrorKind::Interrupted => continue,
+                    io::ErrorKind::WouldBlock => return None,
+                    _ => return Some(STATUS_PIPE_BROKEN),
+                },
+            }
+        }
     }
     loop {
         let remaining = request.length - request.transferred;
@@ -66,6 +79,7 @@ unsafe fn attempt(request: &mut Request, fd: i32, direction: Direction) -> Optio
             match direction {
                 Direction::Read => recv(fd, pointer, remaining, 0x40), // MSG_DONTWAIT
                 Direction::Write => send(fd, pointer, remaining, 0x4040), // Also MSG_NOSIGNAL
+                Direction::Connect => unreachable!(),
             }
         };
         match count {
@@ -104,13 +118,45 @@ unsafe fn finish(handle: usize, request: Request, status: usize) {
     if event != 0 {
         crate::sync::SetEvent(event);
     }
+    COMPLETED.notify_all();
+}
+
+pub(in crate::storage) unsafe fn result(
+    handle: usize, overlapped: *const u8, count: *mut u32, wait: bool,
+) -> i32 {
+    let mut requests = REQUESTS.lock().unwrap();
+    let pending = |requests: &HashMap<Key, Request>| {
+        Direction::ALL.into_iter().any(|direction| {
+            requests.get(&(handle, direction))
+                .is_some_and(|request| request.overlapped == overlapped as usize)
+        })
+    };
+    if wait {
+        requests = COMPLETED.wait_while(requests, |requests| pending(requests)).unwrap();
+    }
+    let status = unsafe { overlapped.cast::<usize>().read_unaligned() };
+    if pending(&requests) || status == STATUS_PENDING {
+        rt::set_guest_last_error(996); // ERROR_IO_INCOMPLETE
+        return 0;
+    }
+    let transferred = unsafe { overlapped.add(8).cast::<usize>().read_unaligned() };
+    unsafe { count.write_unaligned(transferred as u32) };
+    if status as i32 >= 0 {
+        return 1;
+    }
+    rt::set_guest_last_error(crate::ntdll::RtlNtStatusToDosError(status as i32));
+    0
 }
 
 fn worker(key: Key, id: usize, pipe: Arc<Pipe>) {
-    let fd = pipe.connection.get().unwrap().control.as_raw_fd();
+    let fd = if key.1 == Direction::Connect {
+        pipe.server.as_ref().unwrap().listener.socket.as_raw_fd()
+    } else {
+        pipe.connection.get().unwrap().control.as_raw_fd()
+    };
     let mut poll_fd = PollFd {
         fd,
-        events: if key.1 == Direction::Read { 1 } else { 4 },
+        events: if key.1 == Direction::Write { 4 } else { 1 },
         returned: 0,
     };
     loop {
@@ -120,7 +166,15 @@ fn worker(key: Key, id: usize, pipe: Arc<Pipe>) {
             return;
         };
         let status = if ready > 0 {
-            unsafe { attempt(request, fd, key.1) }
+            if key.1 == Direction::Connect {
+                match accept(&pipe) {
+                    Ok(()) => Some(0),
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => None,
+                    Err(_) => Some(STATUS_PIPE_BROKEN),
+                }
+            } else {
+                unsafe { attempt(request, fd, key.1) }
+            }
         } else if ready < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
             Some(STATUS_PIPE_BROKEN)
         } else {
@@ -131,6 +185,81 @@ fn worker(key: Key, id: usize, pipe: Arc<Pipe>) {
             return;
         }
     }
+}
+
+fn accept(pipe: &Pipe) -> io::Result<()> {
+    let server = pipe.server.as_ref().unwrap();
+    loop {
+        match server.listener.socket.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(pipe.nonblocking.load(Ordering::Relaxed))?;
+                return pipe.connection.set(Connection::new(stream)?)
+                    .map_err(|_| io::ErrorKind::AlreadyExists.into());
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+pub(super) unsafe fn connect(handle: usize, overlapped: *mut u8) -> i32 {
+    let Some(pipe) = get(handle) else {
+        rt::set_guest_last_error(6);
+        return 0;
+    };
+    let mut requests = REQUESTS.lock().unwrap();
+    if pipe.closed.load(Ordering::Acquire) || pipe.server.as_ref().is_none_or(|server| !server.overlapped) {
+        rt::set_guest_last_error(6);
+        return 0;
+    }
+    let key = (handle, Direction::Connect);
+    if requests.contains_key(&key)
+        || requests.values().any(|request| request.overlapped == overlapped as usize)
+    {
+        rt::set_guest_last_error(170);
+        return 0;
+    }
+    if pipe.connection.get().is_some() {
+        rt::set_guest_last_error(535);
+        return 0;
+    }
+    match accept(&pipe) {
+        Ok(()) => {
+            rt::set_guest_last_error(535); // Client connected before ConnectNamedPipe.
+            return 0;
+        }
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+        Err(error) => {
+            rt::set_guest_last_error(super::super::file_error(&error));
+            return 0;
+        }
+    }
+    let event = unsafe { overlapped.add(24).cast::<usize>().read_unaligned() } & !1;
+    if event != 0 {
+        crate::sync::ResetEvent(event);
+    }
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let request = Request {
+        id,
+        thread: crate::kernel32::GetCurrentThreadId(),
+        overlapped: overlapped as usize,
+        buffer: 0,
+        length: 0,
+        transferred: 0,
+    };
+    unsafe {
+        overlapped.cast::<usize>().write_unaligned(STATUS_PENDING);
+        overlapped.add(8).cast::<usize>().write_unaligned(0);
+    }
+    requests.insert(key, request);
+    if std::thread::Builder::new().spawn(move || worker(key, id, pipe)).is_err() {
+        requests.remove(&key);
+        unsafe { overlapped.cast::<usize>().write_unaligned(STATUS_INSUFFICIENT_RESOURCES) };
+        rt::set_guest_last_error(8);
+        return 0;
+    }
+    rt::set_guest_last_error(997);
+    0
 }
 
 unsafe fn submit(
@@ -187,7 +316,7 @@ unsafe fn submit(
                     .cast::<usize>()
                     .write_unaligned(request.transferred);
             }
-            rt::set_guest_last_error(result_error(status));
+            rt::set_guest_last_error(crate::ntdll::RtlNtStatusToDosError(status as i32));
             return 0;
         }
         if !count.is_null() {
@@ -267,7 +396,7 @@ pub(in crate::storage) unsafe fn write(
 pub(super) fn cancel(handle: usize, overlapped: usize, thread: Option<u32>) -> bool {
     let mut requests = REQUESTS.lock().unwrap();
     let mut cancelled = false;
-    for direction in [Direction::Read, Direction::Write] {
+    for direction in Direction::ALL {
         let key = (handle, direction);
         if requests.get(&key).is_some_and(|request| {
             (overlapped == 0 || request.overlapped == overlapped)
@@ -308,9 +437,19 @@ mod tests {
         let state = operation.as_mut_ptr().cast();
         let (mut count, mut key, mut completed) = (0, 0, 0);
         unsafe {
-            assert_eq!(read(pipe, buffer.as_mut_ptr(), 8, &mut count, state), 0);
+            assert_eq!(read(pipe, buffer.as_mut_ptr(), 0, &mut count, state), 0);
             assert_eq!(rt::guest_last_error(), 997);
+            assert_eq!(crate::storage::GetOverlappedResult(pipe, state, &mut count, 0), 0);
+            assert_eq!(rt::guest_last_error(), 996);
             writer.write_all(b"mojo").unwrap();
+            assert_eq!(crate::storage::GetOverlappedResult(pipe, state, &mut count, 1), 1);
+            assert_eq!(count, 0);
+            assert_eq!(
+                GetQueuedCompletionStatus(port, &mut count, &mut key, &mut completed, 2000),
+                1
+            );
+            assert_eq!((count, key, completed), (0, 31, state as usize));
+            assert_eq!(read(pipe, buffer.as_mut_ptr(), 8, &mut count, state), 1);
             assert_eq!(
                 GetQueuedCompletionStatus(port, &mut count, &mut key, &mut completed, 2000),
                 1
@@ -327,6 +466,15 @@ mod tests {
             );
             assert_eq!(rt::guest_last_error(), 995);
             assert_eq!((count, key, completed), (0, 31, state as usize));
+
+            assert_eq!(read(pipe, buffer.as_mut_ptr(), 0, &mut count, state), 0);
+            assert_eq!(rt::guest_last_error(), 997);
+            drop(writer);
+            assert_eq!(
+                GetQueuedCompletionStatus(port, &mut count, &mut key, &mut completed, 2000),
+                0
+            );
+            assert_eq!(rt::guest_last_error(), 109);
         }
         assert_eq!(crate::storage::CloseHandle(pipe), 1);
         assert_eq!(crate::storage::CloseHandle(port), 1);

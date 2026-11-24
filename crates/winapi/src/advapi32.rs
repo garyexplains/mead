@@ -4,6 +4,8 @@
 
 #[cfg(target_os = "linux")]
 mod registry_file;
+#[cfg(target_os = "linux")]
+pub(crate) mod group_policy;
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
@@ -13,7 +15,7 @@ use mead_rt as rt;
 /// Base handle for open registry keys allocated by mead.
 const REG_KEY_BASE: usize = 0x8001_0000;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct RegValue {
     kind: u32,
     bytes: Vec<u8>,
@@ -483,6 +485,73 @@ pub extern "win64" fn RegCloseKey(handle: usize) -> i32 {
     0 // ERROR_SUCCESS
 }
 
+#[cfg(target_os = "linux")]
+fn registry_watch_snapshot(
+    path: &str, recursive: bool, filter: u32,
+) -> Result<(bool, Registry), i32> {
+    registry_file::access(false, |store| {
+        let mut snapshot = Registry::new();
+        for (key, values) in store.iter() {
+            let child = key.strip_prefix(path).and_then(|suffix| suffix.strip_prefix('\\'));
+            let direct_child = child.is_some_and(|suffix| !suffix.contains('\\'));
+            let watch_values = filter & 4 != 0 && (key == path || recursive && child.is_some());
+            let watch_names = filter & 1 != 0 && (direct_child || recursive && child.is_some());
+            if watch_values || watch_names {
+                snapshot.insert(key.clone(), if watch_values { values.clone() } else { HashMap::new() });
+            }
+        }
+        Ok((store.contains_key(path), snapshot))
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn RegNotifyChangeKeyValue(
+    key: usize, subtree: i32, filter: u32, event: usize, asynchronous: i32,
+) -> i32 {
+    const THREAD_AGNOSTIC: u32 = 0x1000_0000;
+    const SUPPORTED: u32 = 1 | 4; // Names and value changes
+    if filter & SUPPORTED == 0 || filter & !(SUPPORTED | THREAD_AGNOSTIC) != 0 {
+        return 87;
+    }
+    let predefined = matches!(key as u32, 0x8000_0000..=0x8000_0003)
+        && (key == key as u32 as usize || key == key as u32 as i32 as isize as usize);
+    if !predefined && !OPEN_KEYS.lock().unwrap().contains_key(&key) {
+        return 6;
+    }
+    let path = resolve_key_path(key, std::ptr::null());
+    let snapshot = match registry_watch_snapshot(&path, subtree != 0, filter) {
+        Ok(snapshot) => snapshot,
+        Err(error) => return error,
+    };
+    let wait = move || loop {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if !predefined && !OPEN_KEYS.lock().unwrap().contains_key(&key) {
+            return 0;
+        }
+        match registry_watch_snapshot(&path, subtree != 0, filter) {
+            Ok(current) if current == snapshot => {}
+            Ok(_) => return 0,
+            Err(error) => return error,
+        }
+    };
+    if asynchronous == 0 {
+        return wait();
+    }
+    let event = match crate::sync::duplicate_event_for_signal(event) {
+        Ok(event) => event,
+        Err(error) => return error as i32,
+    };
+    if std::thread::Builder::new().name("mead-registry-watch".into()).spawn(move || {
+        let _ = wait();
+        crate::sync::SetEvent(event);
+        crate::storage::CloseHandle(event);
+    }).is_err() {
+        crate::storage::CloseHandle(event);
+        return 8;
+    }
+    0
+}
+
 pub extern "win64" fn EventUnregister(_reg_handle: usize) -> i32 {
     0
 }
@@ -698,6 +767,9 @@ pub unsafe extern "win64" fn GetSecurityDescriptorOwner(
 }
 
 pub extern "win64" fn RevertToSelf() -> i32 {
+    #[cfg(target_os = "linux")]
+    return unsafe { crate::kernel32::linux_tokens::SetThreadToken(std::ptr::null(), 0) };
+    #[cfg(not(target_os = "linux"))]
     1
 }
 
@@ -757,6 +829,11 @@ pub unsafe extern "win64" fn GetSidSubAuthority(sid: *mut u8, index: u32) -> *mu
 static TOKEN_OBJECT_POLICY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 
 #[cfg(target_os = "linux")]
+pub(crate) fn append_handles(handles: &mut Vec<usize>) {
+    handles.extend(OPEN_KEYS.lock().unwrap().keys().copied());
+}
+
+#[cfg(target_os = "linux")]
 pub unsafe extern "win64" fn SetSecurityInfo(
     handle: usize,
     kind: u32,
@@ -766,7 +843,15 @@ pub unsafe extern "win64" fn SetSecurityInfo(
     _dacl: *const u8,
     sacl: *const u8,
 ) -> u32 {
+    if kind == 7 && information == 0x10 {
+        return unsafe { crate::user32::linux_desktop::set_label(handle, sacl) };
+    }
     if kind != 6 || information != 0x10 {
+        if std::env::var_os("MEAD_TRACE_ISOLATED_CHILD").is_some() {
+            rt::log(format_args!(
+                "SetSecurityInfo(handle={handle:#x}, type={kind}, information={information:#x}) -> ERROR_NOT_SUPPORTED"
+            ));
+        }
         return 50;
     }
     let Some(token) = crate::kernel32::process_token(handle) else {
@@ -863,7 +948,7 @@ pub unsafe extern "win64" fn GetSecurityInfo(
         }
     }
     if let Some(status) = unsafe {
-        crate::user32::linux_desktop::get_security(handle, kind, information, dacl, descriptor)
+        crate::user32::linux_desktop::get_security(handle, kind, information, dacl, sacl, descriptor)
     } {
         return status;
     }

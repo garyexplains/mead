@@ -317,3 +317,20 @@ impl Drop for Device {
         }
     }
 }
+
+/// Read a presentable image into host-visible memory before handing it to WSI.
+/// None denotes a setup failure before consuming the caller's semaphores.
+pub(crate) unsafe fn read_present_image(
+    device: usize, physical: usize, queue: usize, family: u32, image: usize,
+    width: u32, height: u32, waits: &[usize],
+) -> Option<Result<Vec<u32>, i32>> {
+    let pixels = (width as usize).checked_mul(height as usize)?;
+    let buffer = buffer::Buffer::for_present_readback(device, physical, (pixels as u64).checked_mul(4)?)?;
+    let mapping = buffer.mapping()?.cast::<u32>();
+    let recording = command::Recording::new_on_device(device, family)?;
+    recording.copy_present_image(image, buffer.handle, width, height);
+    if !recording.close() { return None; }
+    Some(recording.submit_waiting(queue, waits).map(|()| {
+        unsafe { std::slice::from_raw_parts(mapping, pixels) }.to_vec()
+    }))
+}

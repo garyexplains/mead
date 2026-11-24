@@ -12,6 +12,10 @@ use mead_rt as rt;
 #[cfg(target_os = "linux")]
 mod named_event;
 #[cfg(target_os = "linux")]
+mod shared_event;
+#[cfg(target_os = "linux")]
+mod shared_mutex;
+#[cfg(target_os = "linux")]
 pub(crate) mod io_completion;
 
 /// `WAIT_OBJECT_0`
@@ -312,6 +316,10 @@ enum KernelObject {
     Event { manual_reset: bool, signaled: bool },
     #[cfg(target_os = "linux")]
     NamedEvent(named_event::Event),
+    #[cfg(target_os = "linux")]
+    SharedEvent(shared_event::Event),
+    #[cfg(target_os = "linux")]
+    SharedMutex(shared_mutex::Mutex),
     Semaphore { count: i32, maximum: i32 },
     /// A mutex; phase 1 treats the guest thread as the only owner.
     Mutex {
@@ -369,6 +377,36 @@ static OBJECTS: std::sync::LazyLock<std::sync::Mutex<ObjectTable>> =
     std::sync::LazyLock::new(Default::default);
 
 #[cfg(target_os = "linux")]
+pub(crate) fn append_handles(handles: &mut Vec<usize>) {
+    handles.extend(OBJECTS.lock().unwrap().handles.keys().copied());
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn contains_handle(handle: usize) -> bool {
+    OBJECTS.lock().unwrap().handles.contains_key(&handle)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) mod registered_wait;
+
+#[cfg(target_os = "linux")]
+pub(crate) fn duplicate_event_for_signal(handle: usize) -> Result<usize, u32> {
+    let mut table = OBJECTS.lock().unwrap();
+    let id = *table.handles.get(&handle).ok_or(6u32)?;
+    let (object, references) = table.objects.get_mut(&id).ok_or(6u32)?;
+    match object {
+        KernelObject::Event { .. } | KernelObject::NamedEvent(_) => {}
+        KernelObject::SharedEvent(event) if event.access & shared_event::MODIFY != 0 => {}
+        KernelObject::SharedEvent(_) => return Err(5),
+        _ => return Err(6),
+    }
+    *references += 1;
+    let duplicate = next_handle();
+    table.handles.insert(duplicate, id);
+    Ok(duplicate)
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn duplicate_sync_handle(handle: usize) -> Option<usize> {
     let mut table = OBJECTS.lock().unwrap();
     let id = *table.handles.get(&handle)?;
@@ -376,6 +414,59 @@ pub(crate) fn duplicate_sync_handle(handle: usize) -> Option<usize> {
     table.objects.get_mut(&id)?.1 += 1;
     table.handles.insert(duplicate, id);
     Some(duplicate)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn export_event(
+    handle: usize, access: u32, same_access: bool,
+) -> Result<(std::os::fd::OwnedFd, u32), u32> {
+    let mut table = OBJECTS.lock().unwrap();
+    let object = table.get_mut(&handle).ok_or(6u32)?;
+    if !same_access && access & !shared_event::EVENT_RIGHTS != 0 {
+        return Err(5);
+    }
+    if let KernelObject::Event { manual_reset, signaled } = object {
+        let event = shared_event::Event::create(*manual_reset, *signaled)
+            .map_err(|error| crate::storage::file_error(&error))?;
+        *object = KernelObject::SharedEvent(event);
+    }
+    let KernelObject::SharedEvent(event) = object else { return Err(50) };
+    let access = if same_access { event.access } else { access };
+    if access & !event.access != 0 {
+        return Err(5);
+    }
+    let fd = event.export().map_err(|error| crate::storage::file_error(&error))?;
+    Ok((fd, access))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn restore_event(fd: std::os::fd::OwnedFd, access: u32) -> std::io::Result<usize> {
+    let event = shared_event::Event::restore(fd, access)?;
+    let handle = next_handle();
+    OBJECTS.lock().unwrap().insert(handle, KernelObject::SharedEvent(event));
+    Ok(handle)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn export_mutex(
+    handle: usize, access: u32, same_access: bool,
+) -> Result<(std::os::fd::OwnedFd, u32), u32> {
+    let table = OBJECTS.lock().unwrap();
+    let Some(KernelObject::SharedMutex(mutex)) = table.get(&handle) else { return Err(50) };
+    let access = if same_access { mutex.access } else { access };
+    if access & !mutex.access != 0 {
+        return Err(5);
+    }
+    let fd = mutex.export().map_err(|error| crate::storage::file_error(&error))?;
+    Ok((fd, access))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn restore_mutex(fd: std::os::fd::OwnedFd, access: u32) -> std::io::Result<usize> {
+    let mutex = shared_mutex::Mutex::restore(fd, access)?;
+    let handle = next_handle();
+    OBJECTS.lock().unwrap().insert(handle, KernelObject::SharedMutex(mutex));
+    Ok(handle)
 }
 
 #[cfg(not(windows))]
@@ -507,6 +598,8 @@ pub extern "win64" fn SetEvent(handle: usize) -> i32 {
         }
         #[cfg(target_os = "linux")]
         KernelObject::NamedEvent(event) => i32::from(event.set(true)),
+        #[cfg(target_os = "linux")]
+        KernelObject::SharedEvent(event) => event.set(true),
         _ => 0,
     }) {
         Some(1) => {
@@ -535,6 +628,8 @@ pub extern "win64" fn ResetEvent(handle: usize) -> i32 {
         }
         #[cfg(target_os = "linux")]
         KernelObject::NamedEvent(event) => i32::from(event.set(false)),
+        #[cfg(target_os = "linux")]
+        KernelObject::SharedEvent(event) => event.set(false),
         _ => 0,
     }) {
         Some(result) => result,
@@ -587,6 +682,20 @@ fn open_mutex(table: &mut ObjectTable, name: &str) -> Option<usize> {
 #[cfg(not(windows))]
 fn create_mutex(initial_owner: i32, name: Option<String>) -> usize {
     let name = name.filter(|name| !name.is_empty());
+    #[cfg(target_os = "linux")]
+    if name.is_none() {
+        let mutex = match shared_mutex::Mutex::create(initial_owner != 0) {
+            Ok(mutex) => mutex,
+            Err(error) => {
+                rt::set_guest_last_error(crate::storage::file_error(&error));
+                return 0;
+            }
+        };
+        let handle = next_handle();
+        OBJECTS.lock().unwrap().insert(handle, KernelObject::SharedMutex(mutex));
+        rt::set_guest_last_error(0);
+        return handle;
+    }
     let mut table = OBJECTS.lock().unwrap();
     if let Some(handle) = name.as_deref().and_then(|name| open_mutex(&mut table, name)) {
         rt::set_guest_last_error(183);
@@ -622,8 +731,24 @@ pub extern "win64" fn ReleaseMutex(handle: usize) -> i32 {
             *owned = false;
             1
         }
+        #[cfg(target_os = "linux")]
+        KernelObject::SharedMutex(mutex) => {
+            if mutex.access & 1 == 0 {
+                rt::set_guest_last_error(5);
+                0
+            } else if mutex.release() {
+                1
+            } else {
+                rt::set_guest_last_error(288); // ERROR_NOT_OWNER
+                0
+            }
+        }
         _ => 0,
     }) {
+        Some(1) => {
+            OBJECT_CHANGED.notify_all();
+            1
+        }
         Some(result) => result,
         None => {
             rt::set_guest_last_error(6);
@@ -790,6 +915,10 @@ fn signaled(object: &KernelObject) -> bool {
         KernelObject::Event { signaled, .. } => *signaled,
         #[cfg(target_os = "linux")]
         KernelObject::NamedEvent(event) => event.signaled(false),
+        #[cfg(target_os = "linux")]
+        KernelObject::SharedEvent(event) => event.signaled(false),
+        #[cfg(target_os = "linux")]
+        KernelObject::SharedMutex(_) => false, // Acquired by wait_objects.
         KernelObject::Semaphore { count, .. } => *count > 0,
         // Phase 1: the guest thread always owns mutexes, so waiting succeeds.
         KernelObject::Mutex { .. } => true,
@@ -828,6 +957,8 @@ fn consume_signal(object: &mut KernelObject) -> bool {
         }
         #[cfg(target_os = "linux")]
         KernelObject::NamedEvent(event) => event.signaled(true),
+        #[cfg(target_os = "linux")]
+        KernelObject::SharedEvent(event) => event.signaled(true),
         KernelObject::Semaphore { count, .. } if *count > 0 => {
             *count -= 1;
             true
@@ -838,6 +969,11 @@ fn consume_signal(object: &mut KernelObject) -> bool {
 
 #[cfg(not(windows))]
 fn wait_objects(handles: &[usize], wait_all: bool, timeout_ms: u32) -> u32 {
+    #[cfg(target_os = "linux")]
+    if !handles.iter().copied().all(crate::kernel32::child_thread_can_wait) {
+        rt::set_guest_last_error(5); // ERROR_ACCESS_DENIED
+        return WAIT_FAILED;
+    }
     let start = Instant::now();
     let timeout = (timeout_ms != WAIT_INFINITE)
         .then(|| Duration::from_millis(u64::from(timeout_ms)));
@@ -847,17 +983,45 @@ fn wait_objects(handles: &[usize], wait_all: bool, timeout_ms: u32) -> u32 {
             rt::set_guest_last_error(6); // ERROR_INVALID_HANDLE
             return WAIT_FAILED;
         }
-        if wait_all {
+        #[cfg(target_os = "linux")]
+        if handles.iter().any(|handle| {
+            match objects.get(handle) {
+                Some(KernelObject::SharedEvent(event)) => event.access & shared_event::WAIT == 0,
+                Some(KernelObject::SharedMutex(mutex)) => mutex.access & shared_mutex::WAIT == 0,
+                _ => false,
+            }
+        }) {
+            rt::set_guest_last_error(5);
+            return WAIT_FAILED;
+        }
+        #[cfg(target_os = "linux")]
+        if wait_all && handles.len() > 1 && handles.iter().any(|handle| {
+            matches!(objects.get(handle), Some(KernelObject::SharedMutex(_)))
+        }) {
+            rt::set_guest_last_error(50);
+            return WAIT_FAILED;
+        }
+        if wait_all && handles.len() > 1 {
             if handles.iter().all(|handle| signaled(objects.get(handle).unwrap())) {
                 for handle in handles {
                     consume_signal(objects.get_mut(handle).unwrap());
                 }
                 return WAIT_OBJECT_0;
             }
-        } else if let Some(index) = handles.iter().position(|handle| {
-            consume_signal(objects.get_mut(handle).unwrap())
-        }) {
-            return WAIT_OBJECT_0 + index as u32;
+        } else {
+            for (index, handle) in handles.iter().enumerate() {
+                let object = objects.get_mut(handle).unwrap();
+                #[cfg(target_os = "linux")]
+                if let KernelObject::SharedMutex(mutex) = object {
+                    if let Some(abandoned) = mutex.acquire() {
+                        return if abandoned { 0x80 } else { WAIT_OBJECT_0 } + index as u32;
+                    }
+                    continue;
+                }
+                if consume_signal(object) {
+                    return WAIT_OBJECT_0 + index as u32;
+                }
+            }
         }
 
         let remaining = timeout.map(|timeout| timeout.saturating_sub(start.elapsed()));
@@ -873,7 +1037,7 @@ fn wait_objects(handles: &[usize], wait_all: bool, timeout_ms: u32) -> u32 {
             }
         }).min();
         #[cfg(target_os = "linux")]
-        let timer = if handles.iter().any(|handle| matches!(objects.get(handle), Some(KernelObject::NamedEvent(_)))) {
+        let timer = if handles.iter().any(|handle| matches!(objects.get(handle), Some(KernelObject::NamedEvent(_) | KernelObject::SharedEvent(_) | KernelObject::SharedMutex(_)))) {
             Some(timer.map_or(MAX_UNSIGNALED_SLEEP, |delay| delay.min(MAX_UNSIGNALED_SLEEP)))
         } else {
             timer
@@ -979,8 +1143,8 @@ pub unsafe extern "win64" fn MsgWaitForMultipleObjectsEx(
         };
     }
     #[cfg(target_os = "linux")]
-    if _wake_mask != 0 && _flags & 1 == 0 {
-        return unsafe { crate::user32::MsgWaitForMultipleObjects(count, handles, 0, timeout_ms, _wake_mask) };
+    if _wake_mask != 0 {
+        return unsafe { crate::user32::wait_for_objects_or_messages(count, handles, timeout_ms, _wake_mask, _flags) };
     }
     #[cfg(not(windows))]
     {

@@ -54,18 +54,30 @@ pub fn guest_image_size() -> u64 {
     GUEST_IMAGE_SIZE.load(Ordering::SeqCst) as u64
 }
 
-/// Guest-visible per-thread-ish error code (Win32 `GetLastError` bookkeeping;
-/// phase 1 keeps one process-wide slot).
-static GUEST_LAST_ERROR: AtomicU32 = AtomicU32::new(0);
+thread_local! {
+    // Each guest thread executes on its own host thread.
+    static GUEST_LAST_ERROR: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
 
 /// Record a guest Win32 error code (e.g. from a failing stub).
 pub fn set_guest_last_error(code: u32) {
-    GUEST_LAST_ERROR.store(code, Ordering::SeqCst);
+    GUEST_LAST_ERROR.set(code);
 }
 
 /// The stored Win32 error code (0 = success).
 pub fn guest_last_error() -> u32 {
-    GUEST_LAST_ERROR.load(Ordering::SeqCst)
+    GUEST_LAST_ERROR.get()
+}
+
+#[test]
+fn guest_last_error_is_independent_on_each_thread() {
+    set_guest_last_error(535);
+    std::thread::spawn(|| {
+        assert_eq!(guest_last_error(), 0);
+        set_guest_last_error(2);
+        assert_eq!(guest_last_error(), 2);
+    }).join().unwrap();
+    assert_eq!(guest_last_error(), 535);
 }
 
 static QUIET: LazyLock<bool> =

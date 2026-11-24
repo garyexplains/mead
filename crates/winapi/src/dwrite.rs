@@ -1,5 +1,7 @@
 //! DirectWrite's Win64 COM interfaces over Mead's installed SFNT fonts.
-use crate::user32::linux_fonts::{Font, fonts};
+use crate::user32::linux_fonts::{Font as InstalledFile, fonts};
+use mead_host::linux_canvas::InstalledFont;
+use std::sync::Arc;
 use std::{
     ptr,
     sync::{
@@ -9,6 +11,8 @@ use std::{
 };
 
 mod sfnt;
+mod outline;
+use outline::outline;
 
 const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
 const E_NOINTERFACE: i32 = 0x8000_4002u32 as i32;
@@ -56,6 +60,10 @@ const FACE: u128 = guid(
     0x4d43,
     [0xbf, 0xa9, 0xd2, 0x59, 0x84, 0xf5, 0x38, 0x49],
 );
+const FILE: u128 = guid(0x739d886a, 0xcef5, 0x47dc, [0x87, 0x69, 0x1a, 0x8b, 0x41, 0xbe, 0xbb, 0xb0]);
+const LOADER: u128 = guid(0x727cad4e, 0xd6af, 0x4c9e, [0x8a, 8, 0xd6, 0x95, 0xb1, 0x1c, 0xaa, 0x49]);
+const LOCAL_LOADER: u128 = guid(0xb2d9f3ec, 0xc9fe, 0x4a11, [0xa2, 0xec, 0xd8, 0x62, 8, 0xf7, 0xc0, 0xa2]);
+const STREAM: u128 = guid(0x6d4865fe, 0x0ab8, 0x4d91, [0x8f, 0x62, 0x5d, 0xd6, 0xbe, 0x34, 0xa3, 0xe0]);
 const DWRITE_E_FILEFORMAT: i32 = 0x8898_5000u32 as i32;
 const STRINGS: u128 = guid(
     0x08256209,
@@ -74,38 +82,64 @@ struct Vtable<const N: usize>([*const (); N]);
 // These arrays hold immutable pointers to Win64 ABI functions.
 unsafe impl<const N: usize> Sync for Vtable<N> {}
 macro_rules! vtable {
-    ($name:ident, $count:expr; $($method:ident),* $(,)?) => {
-        static $name: Vtable<$count> = Vtable([
+    ($visibility:vis $name:ident, $count:expr; $($method:ident),* $(,)?) => {
+        $visibility static $name: Vtable<$count> = Vtable([
             query as *const (), add_ref as *const (), release as *const (),
             $($method as *const (),)*
         ]);
     };
 }
 
-struct FontFamily {
-    name: &'static str,
-    fonts: Vec<&'static Font>,
+mod format;
+mod raster;
+use raster::glyph_analysis;
+mod custom;
+use custom::{custom_collection, custom_file, register_collection, register_file, unregister_collection, unregister_file};
+use format::text_format;
+
+enum Font {
+    Installed(&'static InstalledFile),
+    Memory(InstalledFont, Arc<[u8]>),
 }
 
-fn families() -> &'static [FontFamily] {
-    static CACHE: OnceLock<Vec<FontFamily>> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        let mut families: Vec<FontFamily> = Vec::new();
-        for font in fonts() {
-            let name = font.metadata.family.as_str();
-            match families
-                .iter_mut()
-                .find(|family| family.name.eq_ignore_ascii_case(name))
-            {
-                Some(family) => family.fonts.push(font),
-                None => families.push(FontFamily {
-                    name,
-                    fonts: vec![font],
-                }),
-            }
+impl Font {
+    fn metadata(&self) -> &InstalledFont {
+        match self {
+            Self::Installed(font) => &font.metadata,
+            Self::Memory(metadata, _) => metadata,
         }
-        families
-    })
+    }
+
+    fn bytes(&self) -> std::io::Result<Arc<[u8]>> {
+        match self {
+            Self::Installed(font) => std::fs::read(&font.path).map(Arc::from),
+            Self::Memory(_, bytes) => Ok(bytes.clone()),
+        }
+    }
+}
+
+struct FontFamily {
+    name: String,
+    fonts: Vec<Arc<Font>>,
+}
+
+type Families = Arc<[Arc<FontFamily>]>;
+
+fn group_families(fonts: impl IntoIterator<Item = Arc<Font>>) -> Families {
+    let mut families: Vec<FontFamily> = Vec::new();
+    for font in fonts {
+        let name = font.metadata().family.as_str();
+        match families.iter_mut().find(|family| family.name.eq_ignore_ascii_case(name)) {
+            Some(family) => family.fonts.push(font),
+            None => families.push(FontFamily { name: name.to_owned(), fonts: vec![font] }),
+        }
+    }
+    families.into_iter().map(Arc::new).collect()
+}
+
+fn families() -> &'static Families {
+    static CACHE: OnceLock<Families> = OnceLock::new();
+    CACHE.get_or_init(|| group_families(fonts().iter().map(|font| Arc::new(Font::Installed(font)))))
 }
 
 #[derive(Clone, Copy)]
@@ -118,13 +152,19 @@ struct RenderingParams {
 }
 
 enum Payload {
-    Factory,
-    Collection,
-    Family(&'static FontFamily),
-    List(&'static FontFamily, Vec<&'static Font>),
-    Font(&'static FontFamily, &'static Font),
-    Face(&'static FontFamily, &'static Font, Vec<u8>),
-    Strings(&'static str),
+    File(Arc<Font>, Vec<u16>),
+    Loader,
+    MemoryLoader(Arc<Font>),
+    Stream(Arc<[u8]>, u64),
+    Factory(custom::Loaders),
+    Format(format::TextFormat),
+    GlyphAnalysis(raster::Analysis),
+    Collection(Families),
+    Family(Families, Arc<FontFamily>),
+    List(Families, Arc<FontFamily>, Vec<Arc<Font>>),
+    Font(Families, Arc<FontFamily>, Arc<Font>),
+    Face(Arc<Font>, Arc<[u8]>),
+    Strings(String),
     Params(RenderingParams),
 }
 
@@ -138,9 +178,15 @@ pub(crate) struct Object {
 impl Payload {
     fn interface(&self) -> (u128, *const *const ()) {
         match self {
-            Self::Factory => (FACTORY, FACTORY_VTABLE.0.as_ptr()),
-            Self::Collection => (COLLECTION, COLLECTION_VTABLE.0.as_ptr()),
-            Self::Family(_) => (FAMILY, FAMILY_VTABLE.0.as_ptr()),
+            Self::File(..) => (FILE, FILE_VTABLE.0.as_ptr()),
+            Self::MemoryLoader(_) => (LOADER, LOADER_VTABLE.0.as_ptr()),
+            Self::Loader => (LOCAL_LOADER, LOADER_VTABLE.0.as_ptr()),
+            Self::Stream(..) => (STREAM, STREAM_VTABLE.0.as_ptr()),
+            Self::GlyphAnalysis(_) => (raster::IID, raster::VTABLE.0.as_ptr()),
+            Self::Format(_) => (format::IID, format::TEXT_FORMAT_VTABLE.0.as_ptr()),
+            Self::Factory(_) => (FACTORY, FACTORY_VTABLE.0.as_ptr()),
+            Self::Collection(_) => (COLLECTION, COLLECTION_VTABLE.0.as_ptr()),
+            Self::Family(..) => (FAMILY, FAMILY_VTABLE.0.as_ptr()),
             Self::List(..) => (LIST, LIST_VTABLE.0.as_ptr()),
             Self::Font(..) => (FONT, FONT_VTABLE.0.as_ptr()),
             Self::Face(..) => (FACE, FACE_VTABLE.0.as_ptr()),
@@ -171,7 +217,12 @@ unsafe extern "win64" fn query(this: *mut Object, iid: *const u128, out: *mut *m
     unsafe { out.write_unaligned(ptr::null_mut()) };
     let iid = unsafe { iid.read_unaligned() };
     let (own, _) = unsafe { (*this).payload.interface() };
-    if iid != UNKNOWN && iid != own && !(own == FAMILY && iid == LIST) {
+    if iid != UNKNOWN && iid != own && !(own == FAMILY && iid == LIST)
+        && !(own == LOCAL_LOADER && iid == LOADER)
+    {
+        if std::env::var_os("MEAD_TRACE_ISOLATED_CHILD").is_some() {
+            mead_rt::log(format_args!("DirectWrite QueryInterface({own:032x}, {iid:032x}) unavailable"));
+        }
         return E_NOINTERFACE;
     }
     unsafe {
@@ -206,10 +257,14 @@ pub(crate) unsafe extern "win64" fn DWriteCreateFactory(
     if kind > 1 || iid.is_null() {
         return E_INVALIDARG;
     }
-    if !matches!(unsafe { iid.read_unaligned() }, FACTORY | UNKNOWN) {
+    let requested = unsafe { iid.read_unaligned() };
+    if std::env::var_os("MEAD_TRACE_ISOLATED_CHILD").is_some() {
+        mead_rt::log(format_args!("DWriteCreateFactory(kind={kind}, iid={requested:032x})"));
+    }
+    if !matches!(requested, FACTORY | UNKNOWN) {
         return E_NOINTERFACE;
     }
-    unsafe { create(out, Payload::Factory) }
+    unsafe { create(out, Payload::Factory(custom::Loaders::default())) }
 }
 
 unsafe extern "win64" fn system_collection(
@@ -217,39 +272,40 @@ unsafe extern "win64" fn system_collection(
     out: *mut *mut Object,
     _refresh: i32,
 ) -> i32 {
-    unsafe { create(out, Payload::Collection) }
+    unsafe { create(out, Payload::Collection(families().clone())) }
 }
 
-unsafe extern "win64" fn family_count(_this: *mut Object) -> u32 {
-    families().len() as u32
+unsafe fn collection_families<'a>(this: *mut Object) -> &'a Families {
+    let Payload::Collection(families) = (unsafe { &(*this).payload }) else { unreachable!() };
+    families
 }
 
-unsafe extern "win64" fn family_at(_this: *mut Object, index: u32, out: *mut *mut Object) -> i32 {
+unsafe extern "win64" fn family_count(this: *mut Object) -> u32 {
+    unsafe { collection_families(this) }.len() as u32
+}
+
+unsafe extern "win64" fn family_at(this: *mut Object, index: u32, out: *mut *mut Object) -> i32 {
     if out.is_null() {
         return E_INVALIDARG;
     }
     unsafe { out.write_unaligned(ptr::null_mut()) };
-    let Some(family) = families().get(index as usize) else {
-        return E_INVALIDARG;
-    };
-    unsafe { create(out, Payload::Family(family)) }
+    let families = unsafe { collection_families(this) };
+    let Some(family) = families.get(index as usize) else { return E_INVALIDARG };
+    unsafe { create(out, Payload::Family(families.clone(), family.clone())) }
 }
 
 unsafe extern "win64" fn find_family(
-    _this: *mut Object,
-    name: *const u16,
-    index: *mut u32,
-    exists: *mut i32,
+    this: *mut Object, name: *const u16, index: *mut u32, exists: *mut i32,
 ) -> i32 {
     if index.is_null() || exists.is_null() || name.is_null() {
         return E_INVALIDARG;
     }
-    let name = unsafe { mead_rt::wide_to_string(name) }
-        .unwrap_or_default()
-        .to_lowercase();
-    let found = families()
-        .iter()
-        .position(|family| family.name.to_lowercase() == name);
+    let name = unsafe { mead_rt::wide_to_string(name) }.unwrap_or_default().to_lowercase();
+    let families = unsafe { collection_families(this) };
+    let found = families.iter().position(|family| family.name.to_lowercase() == name);
+    if std::env::var_os("MEAD_TRACE_ISOLATED_CHILD").is_some() {
+        mead_rt::log(format_args!("DirectWrite FindFamilyName({name:?}) -> {found:?} among {} families", families.len()));
+    }
     unsafe {
         index.write_unaligned(found.map_or(u32::MAX, |value| value as u32));
         exists.write_unaligned(i32::from(found.is_some()));
@@ -257,20 +313,20 @@ unsafe extern "win64" fn find_family(
     0
 }
 
-unsafe fn family_fonts<'a>(this: *const Object) -> (&'static FontFamily, &'a [&'static Font]) {
+unsafe fn family_fonts<'a>(this: *const Object) -> (&'a Families, &'a Arc<FontFamily>, &'a [Arc<Font>]) {
     match unsafe { &(*this).payload } {
-        Payload::Family(family) => (family, &family.fonts),
-        Payload::List(family, fonts) => (family, fonts),
+        Payload::Family(families, family) => (families, family, &family.fonts),
+        Payload::List(families, family, fonts) => (families, family, fonts),
         _ => unreachable!(),
     }
 }
 
-unsafe extern "win64" fn parent_collection(_this: *mut Object, out: *mut *mut Object) -> i32 {
-    unsafe { create(out, Payload::Collection) }
+unsafe extern "win64" fn parent_collection(this: *mut Object, out: *mut *mut Object) -> i32 {
+    unsafe { create(out, Payload::Collection(family_fonts(this).0.clone())) }
 }
 
 unsafe extern "win64" fn font_count(this: *mut Object) -> u32 {
-    unsafe { family_fonts(this).1.len() as u32 }
+    unsafe { family_fonts(this).2.len() as u32 }
 }
 
 unsafe extern "win64" fn font_at(this: *mut Object, index: u32, out: *mut *mut Object) -> i32 {
@@ -278,25 +334,25 @@ unsafe extern "win64" fn font_at(this: *mut Object, index: u32, out: *mut *mut O
         return E_INVALIDARG;
     }
     unsafe { out.write_unaligned(ptr::null_mut()) };
-    let (family, fonts) = unsafe { family_fonts(this) };
+    let (families, family, fonts) = unsafe { family_fonts(this) };
     let Some(font) = fonts.get(index as usize) else {
         return E_INVALIDARG;
     };
-    unsafe { create(out, Payload::Font(family, font)) }
+    unsafe { create(out, Payload::Font(families.clone(), family.clone(), font.clone())) }
 }
 
 unsafe extern "win64" fn family_names(this: *mut Object, out: *mut *mut Object) -> i32 {
-    unsafe { create(out, Payload::Strings(family_fonts(this).0.name)) }
+    unsafe { create(out, Payload::Strings(family_fonts(this).1.name.clone())) }
 }
 
 fn weight(font: &Font) -> u32 {
-    if font.metadata.bold { 700 } else { 400 }
+    if font.metadata().bold { 700 } else { 400 }
 }
 
 fn style(font: &Font) -> u32 {
-    if font.metadata.style.to_ascii_lowercase().contains("oblique") {
+    if font.metadata().style.to_ascii_lowercase().contains("oblique") {
         1
-    } else if font.metadata.italic {
+    } else if font.metadata().italic {
         2
     } else {
         0
@@ -321,14 +377,14 @@ unsafe extern "win64" fn first_font(
         return E_INVALIDARG;
     }
     unsafe { out.write_unaligned(ptr::null_mut()) };
-    let (family, fonts) = unsafe { family_fonts(this) };
+    let (families, family, fonts) = unsafe { family_fonts(this) };
     let Some(font) = fonts
         .iter()
         .min_by_key(|font| match_key(font, requested_weight, requested_style))
     else {
         return E_INVALIDARG;
     };
-    unsafe { create(out, Payload::Font(family, font)) }
+    unsafe { create(out, Payload::Font(families.clone(), family.clone(), font.clone())) }
 }
 
 unsafe extern "win64" fn matching_fonts(
@@ -338,36 +394,35 @@ unsafe extern "win64" fn matching_fonts(
     requested_style: u32,
     out: *mut *mut Object,
 ) -> i32 {
-    let (family, fonts) = unsafe { family_fonts(this) };
+    let (families, family, fonts) = unsafe { family_fonts(this) };
     let mut fonts = fonts.to_vec();
     fonts.sort_by_key(|font| match_key(font, requested_weight, requested_style));
-    unsafe { create(out, Payload::List(family, fonts)) }
+    unsafe { create(out, Payload::List(families.clone(), family.clone(), fonts)) }
 }
 
-unsafe fn font_payload(this: *mut Object) -> (&'static FontFamily, &'static Font) {
-    let Payload::Font(family, font) = (unsafe { &(*this).payload }) else {
-        unreachable!()
-    };
-    (family, font)
+unsafe fn font_payload<'a>(this: *mut Object) -> &'a Arc<Font> {
+    let Payload::Font(_, _, font) = (unsafe { &(*this).payload }) else { unreachable!() };
+    font
 }
 
 unsafe extern "win64" fn font_family(this: *mut Object, out: *mut *mut Object) -> i32 {
-    unsafe { create(out, Payload::Family(font_payload(this).0)) }
+    let Payload::Font(families, family, _) = (unsafe { &(*this).payload }) else { unreachable!() };
+    unsafe { create(out, Payload::Family(families.clone(), family.clone())) }
 }
 unsafe extern "win64" fn font_weight(this: *mut Object) -> u32 {
-    weight(unsafe { font_payload(this).1 })
+    weight(unsafe { font_payload(this) })
 }
 unsafe extern "win64" fn font_stretch(_this: *mut Object) -> u32 {
     5
 }
 unsafe extern "win64" fn font_style(this: *mut Object) -> u32 {
-    style(unsafe { font_payload(this).1 })
+    style(unsafe { font_payload(this) })
 }
 unsafe extern "win64" fn font_flags(_this: *mut Object) -> u32 {
     0
 }
 unsafe extern "win64" fn face_names(this: *mut Object, out: *mut *mut Object) -> i32 {
-    unsafe { create(out, Payload::Strings(&font_payload(this).1.metadata.style)) }
+    unsafe { create(out, Payload::Strings(font_payload(this).metadata().style.clone())) }
 }
 unsafe extern "win64" fn informational(
     this: *mut Object,
@@ -378,18 +433,18 @@ unsafe extern "win64" fn informational(
     if out.is_null() || exists.is_null() {
         return E_INVALIDARG;
     }
-    let font = unsafe { font_payload(this).1 };
+    let font = unsafe { font_payload(this) };
     let value = match id {
-        11 | 13 | 19 => Some(font.metadata.family.as_str()),
-        12 | 14 => Some(font.metadata.style.as_str()),
-        16 => Some(font.metadata.full_name.as_str()),
+        11 | 13 | 19 => Some(font.metadata().family.as_str()),
+        12 | 14 => Some(font.metadata().style.as_str()),
+        16 => Some(font.metadata().full_name.as_str()),
         _ => None,
     };
     unsafe {
         out.write_unaligned(ptr::null_mut());
         exists.write_unaligned(i32::from(value.is_some()));
     }
-    value.map_or(0, |value| unsafe { create(out, Payload::Strings(value)) })
+    value.map_or(0, |value| unsafe { create(out, Payload::Strings(value.to_owned())) })
 }
 
 unsafe extern "win64" fn string_count(_this: *mut Object) -> u32 {
@@ -414,7 +469,7 @@ unsafe extern "win64" fn find_locale(
     0
 }
 
-unsafe fn string_value(this: *mut Object) -> &'static str {
+unsafe fn string_value<'a>(this: *mut Object) -> &'a str {
     let Payload::Strings(value) = (unsafe { &(*this).payload }) else {
         unreachable!()
     };
@@ -520,31 +575,23 @@ macro_rules! unsupported {
     ($name:ident($($arg:ident: $ty:ty),* $(,)?) -> object) => {
         unsafe extern "win64" fn $name(_this: *mut Object, $($arg:$ty,)* out: *mut *mut Object) -> i32 {
             if !out.is_null() { unsafe { out.write_unaligned(ptr::null_mut()) }; }
+            trace_unsupported(stringify!($name));
             E_NOTIMPL
         }
     };
     ($name:ident($($arg:ident: $ty:ty),* $(,)?)) => {
-        unsafe extern "win64" fn $name(_this: *mut Object, $($arg:$ty),*) -> i32 { E_NOTIMPL }
+        unsafe extern "win64" fn $name(_this: *mut Object, $($arg:$ty),*) -> i32 {
+            trace_unsupported(stringify!($name));
+            E_NOTIMPL
+        }
     };
 }
-unsupported!(custom_collection(_loader: usize, _key: usize, _size: u32) -> object);
-unsupported!(loader(_loader: usize));
-unsupported!(file_reference(_path: usize, _time: usize) -> object);
-unsupported!(custom_file(_key: usize, _size: u32, _loader: usize) -> object);
-unsupported!(
-    create_face(_kind: u32, _count: u32, _files: usize, _index: u32, _simulations: u32) -> object
-);
-unsupported!(
-    text_format(
-        _name: usize,
-        _collection: usize,
-        _weight: u32,
-        _style: u32,
-        _stretch: u32,
-        _size: f32,
-        _locale: usize,
-    ) -> object
-);
+
+fn trace_unsupported(method: &str) {
+    if std::env::var_os("MEAD_TRACE_ISOLATED_CHILD").is_some() {
+        mead_rt::log(format_args!("DirectWrite method unavailable: {method}"));
+    }
+}
 unsupported!(new_object() -> object);
 unsupported!(
     text_layout(_text: usize, _count: u32, _format: usize, _width: f32, _height: f32) -> object
@@ -563,23 +610,12 @@ unsupported!(
 );
 unsupported!(from_object(_source: usize) -> object);
 unsupported!(substitution(_method: u32, _locale: usize, _override: i32) -> object);
-unsupported!(
-    glyph_analysis(
-        _run: usize,
-        _dpi: f32,
-        _transform: usize,
-        _render: u32,
-        _measure: u32,
-        _x: f32,
-        _y: f32,
-    ) -> object
-);
 unsafe extern "win64" fn has_character(this: *mut Object, codepoint: u32, out: *mut i32) -> i32 {
     if out.is_null() {
         return E_INVALIDARG;
     }
-    let font = unsafe { font_payload(this).1 };
-    let Ok(bytes) = std::fs::read(&font.path) else {
+    let font = unsafe { font_payload(this) };
+    let Ok(bytes) = font.bytes() else {
         unsafe { out.write_unaligned(0) };
         return DWRITE_E_FILEFORMAT;
     };
@@ -589,8 +625,8 @@ unsafe extern "win64" fn has_character(this: *mut Object, codepoint: u32, out: *
 
 unsafe extern "win64" fn metrics(this: *mut Object, out: *mut [u16; 10]) {
     if !out.is_null() {
-        let font = unsafe { font_payload(this).1 };
-        let metrics = std::fs::read(&font.path)
+        let font = unsafe { font_payload(this) };
+        let metrics = font.bytes()
             .ok()
             .and_then(|bytes| sfnt::metrics(&bytes));
         unsafe { out.write_unaligned(metrics.unwrap_or_default()) };
@@ -602,14 +638,48 @@ unsafe extern "win64" fn font_face(this: *mut Object, out: *mut *mut Object) -> 
         return E_INVALIDARG;
     }
     unsafe { out.write_unaligned(ptr::null_mut()) };
-    let (family, font) = unsafe { font_payload(this) };
-    let Ok(bytes) = std::fs::read(&font.path) else {
+    let font = unsafe { font_payload(this) };
+    let Ok(bytes) = font.bytes() else {
         return DWRITE_E_FILEFORMAT;
     };
     if sfnt::font_type(&bytes) == 6 {
         return DWRITE_E_FILEFORMAT;
     }
-    unsafe { create(out, Payload::Face(family, font, bytes)) }
+    unsafe { create(out, Payload::Face(font.clone(), bytes)) }
+}
+
+unsafe extern "win64" fn create_face(
+    _this: *mut Object,
+    kind: u32,
+    count: u32,
+    files: *const *mut Object,
+    index: u32,
+    simulations: u32,
+    out: *mut *mut Object,
+) -> i32 {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    unsafe { out.write_unaligned(ptr::null_mut()) };
+    if count == 0 || files.is_null() || kind > 7 || simulations & !3 != 0 {
+        return E_INVALIDARG;
+    }
+    if count != 1 || index != 0 || simulations != 0 {
+        return E_NOTIMPL;
+    }
+    let file = unsafe { files.read_unaligned() };
+    if file.is_null() || unsafe { (*file).vtable } != FILE_VTABLE.0.as_ptr() {
+        return E_INVALIDARG;
+    }
+    let Payload::File(font, _) = (unsafe { &(*file).payload }) else { unreachable!() };
+    let Ok(bytes) = font.bytes() else {
+        return DWRITE_E_FILEFORMAT;
+    };
+    let actual = sfnt::font_type(&bytes);
+    if actual != kind || actual > 2 {
+        return DWRITE_E_FILEFORMAT;
+    }
+    unsafe { create(out, Payload::Face(font.clone(), bytes)) }
 }
 
 unsafe fn face_bytes<'a>(this: &'a Object) -> &'a [u8] {
@@ -696,7 +766,7 @@ unsafe extern "win64" fn release_font_table(this: *mut Object, context: usize) {
 }
 
 unsafe extern "win64" fn font_from_face(
-    _this: *mut Object,
+    this: *mut Object,
     face: *mut Object,
     out: *mut *mut Object,
 ) -> i32 {
@@ -707,13 +777,194 @@ unsafe extern "win64" fn font_from_face(
     if face.is_null() || unsafe { (*face).vtable } != FACE_VTABLE.0.as_ptr() {
         return E_INVALIDARG;
     }
-    let Payload::Face(family, font, _) = (unsafe { &(*face).payload }) else {
-        unreachable!()
+    let Payload::Face(font, _) = (unsafe { &(*face).payload }) else { unreachable!() };
+    let families = unsafe { collection_families(this) };
+    let Some(family) = families.iter().find(|family| family.fonts.iter().any(|entry| {
+        match (&**entry, &**font) {
+            (Font::Installed(a), Font::Installed(b)) => ptr::eq(*a, *b),
+            _ => Arc::ptr_eq(entry, font),
+        }
+    })) else {
+        return 0x8898_5002u32 as i32; // DWRITE_E_NOFONT
     };
-    unsafe { create(out, Payload::Font(family, font)) }
+    unsafe { create(out, Payload::Font(families.clone(), family.clone(), font.clone())) }
 }
 
-unsupported!(get_files(_count: *mut u32, _files: *mut *mut Object));
+unsafe extern "win64" fn get_files(this: *mut Object, count: *mut u32, files: *mut *mut Object) -> i32 {
+    if count.is_null() {
+        return E_INVALIDARG;
+    }
+    let capacity = unsafe { count.read_unaligned() };
+    unsafe { count.write_unaligned(1) };
+    if files.is_null() {
+        return 0;
+    }
+    if capacity < 1 {
+        return E_INSUFFICIENT_BUFFER;
+    }
+    let Payload::Face(font, _) = (unsafe { &(*this).payload }) else { return E_INVALIDARG };
+    unsafe { create_file(font.clone(), files) }
+}
+
+fn font_path(font: &InstalledFile) -> String {
+    format!(r"C:\Windows\Fonts\{}", font.filename)
+}
+
+fn find_file(path: &str) -> Option<&'static InstalledFile> {
+    fonts().iter().find(|font| font_path(font).eq_ignore_ascii_case(path))
+}
+
+unsafe fn create_file(font: Arc<Font>, out: *mut *mut Object) -> i32 {
+    let key = match &*font {
+        Font::Installed(file) => font_path(file).encode_utf16().chain([0]).collect(),
+        Font::Memory(_, _) => vec![0],
+    };
+    unsafe { create(out, Payload::File(font, key)) }
+}
+
+unsafe extern "win64" fn file_reference(
+    _this: *mut Object, path: *const u16, _time: *const u64, out: *mut *mut Object,
+) -> i32 {
+    if out.is_null() { return E_INVALIDARG; }
+    unsafe { out.write_unaligned(ptr::null_mut()) };
+    let Some(font) = (unsafe { mead_rt::wide_to_string(path) }).as_deref().and_then(find_file)
+        else { return 0x8007_0002u32 as i32 };
+    unsafe { create_file(Arc::new(Font::Installed(font)), out) }
+}
+
+unsafe extern "win64" fn reference_key(
+    this: *mut Object, key: *mut *const u16, size: *mut u32,
+) -> i32 {
+    if key.is_null() || size.is_null() { return E_INVALIDARG; }
+    let Payload::File(_, units) = (unsafe { &(*this).payload }) else { return E_INVALIDARG };
+    unsafe {
+        key.write_unaligned(units.as_ptr());
+        size.write_unaligned((units.len() * 2) as u32);
+    }
+    0
+}
+
+unsafe extern "win64" fn file_loader(this: *mut Object, out: *mut *mut Object) -> i32 {
+    let Payload::File(font, _) = (unsafe { &(*this).payload }) else { unreachable!() };
+    let loader = match &**font {
+        Font::Installed(_) => Payload::Loader,
+        Font::Memory(..) => Payload::MemoryLoader(font.clone()),
+    };
+    unsafe { create(out, loader) }
+}
+
+unsafe extern "win64" fn analyze_file(
+    this: *mut Object, supported: *mut i32, file_type: *mut u32, face_type: *mut u32, count: *mut u32,
+) -> i32 {
+    if supported.is_null() || file_type.is_null() || face_type.is_null() || count.is_null() {
+        return E_INVALIDARG;
+    }
+    let Payload::File(font, _) = (unsafe { &(*this).payload }) else { return E_INVALIDARG };
+    let Ok(bytes) = font.bytes() else { return DWRITE_E_FILEFORMAT };
+    let kind = sfnt::font_type(&bytes);
+    let faces = match kind {
+        0 | 1 => 1,
+        2 => bytes.get(8..12).map_or(0, |bytes| u32::from_be_bytes(bytes.try_into().unwrap())),
+        _ => 0,
+    };
+    unsafe {
+        supported.write_unaligned(i32::from(faces != 0));
+        file_type.write_unaligned(if faces == 0 { 0 } else { kind + 1 });
+        face_type.write_unaligned(kind);
+        count.write_unaligned(faces);
+    }
+    0
+}
+
+unsafe fn key_font(key: *const u8, size: u32) -> Option<&'static InstalledFile> {
+    if key.is_null() || !(2..=4096).contains(&size) || size % 2 != 0 { return None; }
+    let bytes = unsafe { std::slice::from_raw_parts(key, size as usize) };
+    let units: Vec<_> = bytes.chunks_exact(2)
+        .map(|unit| u16::from_le_bytes([unit[0], unit[1]])).collect();
+    let units = units.strip_suffix(&[0])?;
+    find_file(&String::from_utf16(units).ok()?)
+}
+
+unsafe extern "win64" fn path_length(
+    _this: *mut Object, key: *const u8, size: u32, length: *mut u32,
+) -> i32 {
+    if length.is_null() || unsafe { key_font(key, size) }.is_none() { return E_INVALIDARG; }
+    unsafe { length.write_unaligned(size / 2 - 1) };
+    0
+}
+
+unsafe extern "win64" fn path_from_key(
+    _this: *mut Object, key: *const u8, size: u32, path: *mut u16, length: u32,
+) -> i32 {
+    if path.is_null() || unsafe { key_font(key, size) }.is_none() { return E_INVALIDARG; }
+    if length < size / 2 { return E_INSUFFICIENT_BUFFER; }
+    unsafe { ptr::copy(key, path.cast(), size as usize) };
+    0
+}
+
+fn last_write(font: &InstalledFile) -> u64 {
+    std::fs::metadata(&font.path).and_then(|metadata| metadata.modified()).ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |time| 116_444_736_000_000_000 + (time.as_nanos() / 100) as u64)
+}
+
+unsafe extern "win64" fn last_write_from_key(
+    _this: *mut Object, key: *const u8, size: u32, time: *mut u64,
+) -> i32 {
+    if time.is_null() { return E_INVALIDARG; }
+    let Some(font) = (unsafe { key_font(key, size) }) else { return E_INVALIDARG };
+    unsafe { time.write_unaligned(last_write(font)) };
+    0
+}
+
+unsafe extern "win64" fn create_stream(
+    this: *mut Object, key: *const u8, size: u32, out: *mut *mut Object,
+) -> i32 {
+    if out.is_null() { return E_INVALIDARG; }
+    unsafe { out.write_unaligned(ptr::null_mut()) };
+    if let Payload::MemoryLoader(font) = unsafe { &(*this).payload } {
+        if key.is_null() || size != 2 || unsafe { key.cast::<u16>().read_unaligned() } != 0 {
+            return E_INVALIDARG;
+        }
+        let Ok(bytes) = font.bytes() else { return DWRITE_E_FILEFORMAT };
+        return unsafe { create(out, Payload::Stream(bytes, 0)) };
+    }
+    let Some(font) = (unsafe { key_font(key, size) }) else { return E_INVALIDARG };
+    let Ok(bytes) = std::fs::read(&font.path) else { return DWRITE_E_FILEFORMAT };
+    unsafe { create(out, Payload::Stream(bytes.into(), last_write(font))) }
+}
+
+unsafe extern "win64" fn read_fragment(
+    this: *mut Object, start: *mut *const u8, offset: u64, size: u64, context: *mut *mut Object,
+) -> i32 {
+    if start.is_null() || context.is_null() { return E_INVALIDARG; }
+    let Payload::Stream(bytes, _) = (unsafe { &(*this).payload }) else { return E_INVALIDARG };
+    if offset.checked_add(size).is_none_or(|end| end > bytes.len() as u64) { return E_INVALIDARG; }
+    unsafe {
+        add_ref(this);
+        start.write_unaligned(bytes.as_ptr().add(offset as usize));
+        context.write_unaligned(this);
+    }
+    0
+}
+
+unsafe extern "win64" fn release_fragment(this: *mut Object, context: *mut Object) {
+    if this == context { unsafe { release(this) }; }
+}
+
+unsafe extern "win64" fn stream_size(this: *mut Object, size: *mut u64) -> i32 {
+    if size.is_null() { return E_INVALIDARG; }
+    let Payload::Stream(bytes, _) = (unsafe { &(*this).payload }) else { return E_INVALIDARG };
+    unsafe { size.write_unaligned(bytes.len() as u64) };
+    0
+}
+
+unsafe extern "win64" fn stream_last_write(this: *mut Object, time: *mut u64) -> i32 {
+    if time.is_null() { return E_INVALIDARG; }
+    let Payload::Stream(_, last_write) = (unsafe { &(*this).payload }) else { return E_INVALIDARG };
+    unsafe { time.write_unaligned(*last_write) };
+    0
+}
 unsafe extern "win64" fn design_metrics(
     this: *mut Object,
     glyphs: *const u16,
@@ -741,37 +992,82 @@ unsafe extern "win64" fn design_metrics(
     0
 }
 
-unsupported!(
-    outline(
-        _em: f32,
-        _glyphs: *const u16,
-        _advances: *const f32,
-        _offsets: usize,
-        _count: u32,
-        _sideways: i32,
-        _rtl: i32,
-        _sink: usize,
-    )
-);
 unsupported!(recommended_mode(_em: f32, _dpi: f32, _measure: u32, _params: usize, _out: *mut u32));
-unsupported!(gdi_metrics(_em: f32, _dpi: f32, _transform: usize, _out: *mut u8));
-unsupported!(
-    gdi_glyph_metrics(
-        _em: f32,
-        _dpi: f32,
-        _transform: usize,
-        _natural: i32,
-        _glyphs: *const u16,
-        _count: u32,
-        _out: *mut u8,
-        _sideways: i32,
-    )
-);
+fn pixel_aligned_metric(value: i32, scale: f32) -> i32 {
+    let rounded = (value as f32 * scale + 0.5).floor();
+    (rounded / scale + 0.5).floor() as i32
+}
 
-vtable!(FACTORY_VTABLE, 24; system_collection, custom_collection, loader, loader,
+fn metric_scale(em: f32, pixels_per_dip: f32, units: u16) -> Option<f32> {
+    let scale = em * pixels_per_dip / f32::from(units);
+    (em > 0.0 && pixels_per_dip > 0.0 && scale.is_finite() && scale > 0.0).then_some(scale)
+}
+
+unsafe extern "win64" fn gdi_metrics(
+    this: *mut Object, em: f32, pixels_per_dip: f32, transform: *const [f32; 6],
+    out: *mut [u16; 10],
+) -> i32 {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    let bytes = unsafe { face_bytes(&*this) };
+    let Some(mut metrics) = sfnt::metrics(bytes) else { return DWRITE_E_FILEFORMAT };
+    let vertical_scale = if transform.is_null() {
+        1.0
+    } else {
+        let m22 = unsafe { transform.read_unaligned() }[3];
+        if m22 == 0.0 { 1.0 } else { m22.abs() }
+    };
+    let Some(scale) = metric_scale(em, pixels_per_dip * vertical_scale, metrics[0]) else {
+        unsafe { out.write_unaligned([0; 10]) };
+        return E_INVALIDARG;
+    };
+    for (index, metric) in metrics.iter_mut().enumerate().skip(1) {
+        let value = if matches!(index, 3 | 6 | 8) {
+            i32::from(*metric as i16)
+        } else {
+            i32::from(*metric)
+        };
+        *metric = pixel_aligned_metric(value, scale) as u16;
+    }
+    unsafe { out.write_unaligned(metrics) };
+    0
+}
+
+unsafe extern "win64" fn gdi_glyph_metrics(
+    this: *mut Object, em: f32, pixels_per_dip: f32, _transform: *const [f32; 6],
+    natural: i32, glyphs: *const u16, count: u32, out: *mut [i32; 7], sideways: i32,
+) -> i32 {
+    if count == 0 {
+        return 0;
+    }
+    let bytes = unsafe { face_bytes(&*this) };
+    let Some([units, ..]) = sfnt::metrics(bytes) else { return DWRITE_E_FILEFORMAT };
+    let Some(scale) = metric_scale(em, pixels_per_dip, units) else { return E_INVALIDARG };
+    let result = unsafe { design_metrics(this, glyphs, count, out, sideways) };
+    if result < 0 {
+        return result;
+    }
+    for index in 0..count as usize {
+        let destination = unsafe { out.add(index) };
+        let mut glyph = unsafe { destination.read_unaligned() };
+        for (index, metric) in glyph.iter_mut().enumerate() {
+            if index != 1 || natural == 0 {
+                *metric = pixel_aligned_metric(*metric, scale);
+            }
+        }
+        unsafe { destination.write_unaligned(glyph) };
+    }
+    0
+}
+
+vtable!(FACTORY_VTABLE, 24; system_collection, custom_collection, register_collection, unregister_collection,
     file_reference, custom_file, create_face, default_params, monitor_params, custom_params,
-    loader, loader, text_format, new_object, new_object, text_layout, gdi_layout, from_object,
+    register_file, unregister_file, text_format, new_object, new_object, text_layout, gdi_layout, from_object,
     new_object, substitution, glyph_analysis);
+vtable!(FILE_VTABLE, 6; reference_key, file_loader, analyze_file);
+vtable!(LOADER_VTABLE, 7; create_stream, path_length, path_from_key, last_write_from_key);
+vtable!(STREAM_VTABLE, 7; read_fragment, release_fragment, stream_size, stream_last_write);
 vtable!(COLLECTION_VTABLE, 7; family_count, family_at, find_family, font_from_face);
 vtable!(FAMILY_VTABLE, 9; parent_collection, font_count, font_at, family_names, first_font, matching_fonts);
 vtable!(LIST_VTABLE, 6; parent_collection, font_count, font_at);
@@ -786,6 +1082,21 @@ vtable!(PARAMS_VTABLE, 8; gamma, contrast, cleartype, geometry, mode);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn font_stream_keeps_fragments_alive_until_released() {
+        unsafe {
+            let mut stream = ptr::null_mut();
+            assert_eq!(create(&mut stream, Payload::Stream(Arc::from([1, 2, 3]), 17)), 0);
+            let mut start = ptr::null();
+            let mut fragment = ptr::null_mut();
+            assert!(read_fragment(stream, &mut start, u64::MAX, 2, &mut fragment) < 0);
+            assert_eq!(read_fragment(stream, &mut start, 1, 2, &mut fragment), 0);
+            assert_eq!(release(stream), 1);
+            assert_eq!(std::slice::from_raw_parts(start, 2), &[2, 3]);
+            release_fragment(stream, fragment);
+        }
+    }
 
     #[test]
     fn factory_and_localized_strings_follow_the_guest_com_abi() {
@@ -807,7 +1118,7 @@ mod tests {
             assert!(same.is_null());
 
             let mut names = ptr::null_mut();
-            assert_eq!(create(&mut names, Payload::Strings("Font 🎨")), 0);
+            assert_eq!(create(&mut names, Payload::Strings("Font 🎨".into())), 0);
             let mut length = 0;
             assert_eq!(value_length(names, 0, &mut length), 0);
             assert_eq!(length, 7);
