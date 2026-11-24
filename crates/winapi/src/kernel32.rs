@@ -846,6 +846,35 @@ pub(crate) fn guest_dll_range(address: usize) -> Option<(usize, usize)> {
     })
 }
 
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn K32EnumProcessModules(
+    process: usize, output: *mut usize, capacity: u32, needed: *mut u32,
+) -> i32 {
+    if needed.is_null() || (output.is_null() && capacity != 0) {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    let pid = GetProcessId(process);
+    if pid == 0 {
+        return 0;
+    }
+    if pid != GetCurrentProcessId() || is_query_process_handle(process) {
+        rt::set_guest_last_error(5);
+        return 0;
+    }
+    let mut modules: Vec<_> = GUEST_DLL_MODULES.lock().unwrap().keys().copied().collect();
+    modules.sort_unstable();
+    let main = rt::guest_image_base() as usize;
+    let loaded = (main != 0).then_some(main).into_iter().chain(modules.iter().copied());
+    let width = std::mem::size_of::<usize>();
+    let total = (modules.len() + usize::from(main != 0)) * width;
+    unsafe { needed.write_unaligned(total as u32) };
+    for (index, handle) in loaded.take(capacity as usize / width).enumerate() {
+        unsafe { output.add(index).write_unaligned(handle) };
+    }
+    1
+}
+
 pub fn get_guest_dll_path(module: usize) -> Option<String> {
     let modules = GUEST_DLL_MODULES.lock().unwrap();
     modules
@@ -3323,7 +3352,30 @@ pub unsafe extern "win64" fn CreateProcessW(
             crate::linux_named_objects::inherit(&mut command);
             crate::storage::drives::inherit(&mut command);
             command.env(GUEST_PARENT_ENV, GetCurrentProcessId().to_string());
-            if let Err(error) = crate::storage::inherited_files::pass(&mut command, _inherit_handles != 0) {
+            let handle_list = if _creation_flags & 0x0008_0000 != 0 {
+                if _startup_info.is_null()
+                    || unsafe { _startup_info.cast::<u32>().read_unaligned() } < 112
+                {
+                    rt::set_guest_last_error(87);
+                    return 0;
+                }
+                let list = unsafe { _startup_info.add(104).cast::<usize>().read_unaligned() };
+                if list == 0 {
+                    None
+                } else {
+                    let lists = PROCESS_HANDLE_LISTS.lock().unwrap();
+                    let Some(handles) = lists.get(&list) else {
+                        rt::set_guest_last_error(87);
+                        return 0;
+                    };
+                    handles.clone()
+                }
+            } else {
+                None
+            };
+            if let Err(error) = crate::storage::inherited_files::pass(
+                &mut command, _inherit_handles != 0, handle_list.as_deref(),
+            ) {
                 rt::set_guest_last_error(crate::storage::file_error(&error));
                 return 0;
             }
@@ -3787,16 +3839,39 @@ pub unsafe extern "win64" fn GetExitCodeProcess(process: usize, exit_code: *mut 
     1
 }
 
+#[cfg(target_os = "linux")]
+static PROCESS_HANDLE_LISTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<usize, Option<Vec<usize>>>>,
+> = std::sync::LazyLock::new(Default::default);
+
 pub unsafe extern "win64" fn InitializeProcThreadAttributeList(
     _list: *mut u8,
     _count: u32,
     _flags: u32,
     size: *mut usize,
 ) -> i32 {
+    #[cfg(target_os = "linux")]
+    {
+        if size.is_null() || _count == 0 || _flags != 0 {
+            rt::set_guest_last_error(87);
+            return 0;
+        }
+        let required = 32 + 24 * _count as usize;
+        let capacity = if _list.is_null() { 0 } else { unsafe { size.read_unaligned() } };
+        unsafe { size.write_unaligned(required) };
+        if capacity < required {
+            rt::set_guest_last_error(122);
+            return 0;
+        }
+        PROCESS_HANDLE_LISTS.lock().unwrap().insert(_list as usize, None);
+        return 1;
+    }
+    #[cfg(not(target_os = "linux"))]
     if !size.is_null() {
         size.write(64);
     }
-    1
+    #[cfg(not(target_os = "linux"))]
+    return 1;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3809,10 +3884,35 @@ pub extern "win64" fn UpdateProcThreadAttribute(
     _prev_value: *mut u8,
     _return_size: *mut usize,
 ) -> i32 {
+    #[cfg(target_os = "linux")]
+    if _attribute == 0x0002_0002 {
+        let width = std::mem::size_of::<usize>();
+        if _value.is_null() || _size == 0 || _size % width != 0 || _size / width > 65_536
+            || _flags != 0 || !_prev_value.is_null() || !_return_size.is_null()
+        {
+            rt::set_guest_last_error(87);
+            return 0;
+        }
+        let mut attributes = PROCESS_HANDLE_LISTS.lock().unwrap();
+        let Some(list) = attributes.get_mut(&(_list as usize)) else {
+            rt::set_guest_last_error(87);
+            return 0;
+        };
+        if list.is_some() {
+            rt::set_guest_last_error(183);
+            return 0;
+        }
+        *list = Some((0.._size / width).map(|index| {
+            unsafe { _value.cast::<usize>().add(index).read_unaligned() }
+        }).collect());
+    }
     1
 }
 
-pub extern "win64" fn DeleteProcThreadAttributeList(_list: *mut u8) {}
+pub extern "win64" fn DeleteProcThreadAttributeList(_list: *mut u8) {
+    #[cfg(target_os = "linux")]
+    PROCESS_HANDLE_LISTS.lock().unwrap().remove(&(_list as usize));
+}
 
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "win64" fn CreateProcessAsUserW(
@@ -4626,14 +4726,14 @@ pub unsafe extern "win64" fn VirtualQuery(address: usize, buffer: *mut u8, lengt
         return MBI_SIZE;
     }
     #[cfg(target_os = "linux")]
-    if let Some((base, size)) = crate::storage::query_file_view(address) {
+    if let Some((base, size, protection)) = crate::storage::query_file_view(address) {
         let page = base.max(address & !0xfff);
         buffer.cast::<usize>().write_unaligned(page);
         buffer.add(8).cast::<usize>().write_unaligned(base);
-        buffer.add(16).cast::<u32>().write_unaligned(4);
+        buffer.add(16).cast::<u32>().write_unaligned(protection);
         buffer.add(24).cast::<usize>().write_unaligned(size - (page - base));
         buffer.add(32).cast::<u32>().write_unaligned(0x1000); // MEM_COMMIT
-        buffer.add(36).cast::<u32>().write_unaligned(4);
+        buffer.add(36).cast::<u32>().write_unaligned(protection);
         buffer.add(40).cast::<u32>().write_unaligned(0x40000); // MEM_MAPPED
         return MBI_SIZE;
     }

@@ -202,6 +202,8 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "GetModuleHandleA" => Some(fn_addr!(kernel32::GetModuleHandleA)),
         "GetModuleHandleExW" => Some(fn_addr!(kernel32::GetModuleHandleExW)),
         "GetModuleHandleExA" => Some(fn_addr!(kernel32::GetModuleHandleExA)),
+        #[cfg(target_os = "linux")]
+        "K32EnumProcessModules" | "EnumProcessModules" => Some(fn_addr!(kernel32::K32EnumProcessModules)),
         "FlsAlloc" => Some(fn_addr!(kernel32::FlsAlloc)),
         "FlsFree" => Some(fn_addr!(kernel32::FlsFree)),
         "FlsSetValue" => Some(fn_addr!(kernel32::FlsSetValue)),
@@ -603,6 +605,8 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "UpdateProcThreadAttribute" => Some(fn_addr!(kernel32::UpdateProcThreadAttribute)),
         "DeleteProcThreadAttributeList" => Some(fn_addr!(kernel32::DeleteProcThreadAttributeList)),
         "DuplicateHandle" => Some(fn_addr!(kernel32::DuplicateHandle)),
+        #[cfg(target_os = "linux")]
+        "SetHandleInformation" => Some(fn_addr!(storage::SetHandleInformation)),
         "SetErrorMode" => Some(fn_addr!(kernel32::SetErrorMode)),
         "GetErrorMode" => Some(fn_addr!(kernel32::GetErrorMode)),
         #[cfg(target_os = "linux")]

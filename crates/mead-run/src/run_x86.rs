@@ -2140,15 +2140,7 @@ unsafe fn dispatch(
                     }
                 }
             }
-            "SetHandleInformation" => {
-                match f::anonymous_pipe::set_flags(a[0] as usize, a[1], a[2]) {
-                    Ok(()) => (3, 1),
-                    Err(error) => {
-                        mead_rt::set_guest_last_error(error);
-                        (3, 0)
-                    }
-                }
-            }
+            "SetHandleInformation" => (3, f::SetHandleInformation(a[0] as usize, a[1], a[2]) as u32),
             "CreateNamedPipeW" => {
                 let path = unsafe { mead_rt::wide_to_string(a[0] as *const u16) }.unwrap_or_default();
                 (8, f::named_pipe::create(&path, a[1], a[2], a[3]) as u32)

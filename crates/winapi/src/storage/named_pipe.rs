@@ -214,8 +214,51 @@ pub fn contains(handle: usize) -> bool {
     get(handle).is_some()
 }
 
+pub(super) fn inheritable(handle: usize) -> bool {
+    get(handle).is_some_and(|pipe| {
+        pipe.server.is_none() && !pipe.messages && pipe.connection.get().is_some()
+    })
+}
+
+pub(super) fn export_client(handle: usize) -> io::Result<OwnedFd> {
+    let pipe = get(handle).ok_or(io::ErrorKind::NotFound)?;
+    if pipe.server.is_some() || pipe.messages {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    let connection = pipe.connection.get().ok_or(io::ErrorKind::NotConnected)?;
+    Ok(connection.control.try_clone()?.into())
+}
+
+pub(super) fn restore_client(handle: usize, descriptor: OwnedFd) -> bool {
+    if !(0x6100_0000..0x6200_0000).contains(&handle) {
+        return false;
+    }
+    let stream = UnixStream::from(descriptor);
+    if stream.peer_addr().is_err() {
+        return false;
+    }
+    let Ok(connection) = Connection::new(stream) else { return false };
+    let mut pipes = PIPES.lock().unwrap();
+    if pipes.contains_key(&handle) {
+        return false;
+    }
+    pipes.insert(handle, Arc::new(Pipe {
+        server: None,
+        connection: OnceLock::from(connection),
+        messages: false,
+        read_messages: AtomicBool::new(false),
+        nonblocking: AtomicBool::new(false),
+    }));
+    NEXT.fetch_max(handle + 1, Ordering::Relaxed);
+    true
+}
+
 pub fn close(handle: usize) -> bool {
-    PIPES.lock().unwrap().remove(&handle).is_some()
+    let closed = PIPES.lock().unwrap().remove(&handle).is_some();
+    if closed {
+        super::inherited_files::forget(handle);
+    }
+    closed
 }
 
 pub fn read(handle: usize, buffer: &mut [u8]) -> Option<Result<(usize, bool), u32>> {
@@ -272,6 +315,65 @@ pub fn write(handle: usize, buffer: &[u8]) -> Option<Result<usize, u32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connected_client_handle_survives_recursive_launch() {
+        const CHILD: &str = "MEAD_TEST_INHERITED_PIPE_HANDLE";
+        const SECTION: &str = "MEAD_TEST_INHERITED_SECTION_HANDLE";
+        const EXCLUDED: &str = "MEAD_TEST_EXCLUDED_SECTION_HANDLE";
+        if let Ok(handle) = std::env::var(CHILD) {
+            super::super::restore_inherited_files();
+            let handle = handle.parse().unwrap();
+            let section = std::env::var(SECTION).unwrap().parse().unwrap();
+            let excluded = std::env::var(EXCLUDED).unwrap().parse().unwrap();
+            let view = super::super::MapViewOfFile(section, 4, 0, 0, 4096);
+            assert_ne!(view, 0);
+            assert_eq!(unsafe { (view as *const u8).read() }, 73);
+            assert_eq!(super::super::MapViewOfFile(section, 2, 0, 0, 4096), 0);
+            assert_eq!(rt::guest_last_error(), 5);
+            assert_eq!(super::super::MapViewOfFile(excluded, 4, 0, 0, 4096), 0);
+            assert_eq!(super::super::UnmapViewOfFile(view), 1);
+            assert_eq!(super::super::CloseHandle(section), 1);
+            assert_eq!(write(handle, b"child"), Some(Ok(5)));
+            assert!(close(handle));
+            return;
+        }
+        let path = r"\\.\pipe\mead-inherited-client-test";
+        let server = create(path, 3, 0, 1);
+        assert_ne!(server, usize::MAX);
+        let client = open(path);
+        assert_ne!(client, usize::MAX);
+        assert_eq!(connect(server, 0), 1);
+        assert_eq!(super::super::SetHandleInformation(client, 1, 1), 1);
+
+        let source = unsafe {
+            super::super::CreateFileMappingW(usize::MAX, std::ptr::null(), 4, 0, 4096, std::ptr::null())
+        };
+        assert_ne!(source, 0);
+        let view = super::super::MapViewOfFile(source, 2, 0, 0, 4096);
+        assert_ne!(view, 0);
+        unsafe { (view as *mut u8).write(73) };
+        let section = super::super::duplicate_file_mapping(source, 5, false, true).unwrap().unwrap();
+        assert_eq!(super::super::SetHandleInformation(source, 1, 1), 1);
+
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "storage::named_pipe::tests::connected_client_handle_survives_recursive_launch"])
+            .env(CHILD, client.to_string())
+            .env(SECTION, section.to_string())
+            .env(EXCLUDED, source.to_string());
+        super::super::inherited_files::pass(&mut command, true, Some(&[client, section])).unwrap();
+        assert!(command.status().unwrap().success());
+
+        let mut buffer = [0; 5];
+        assert_eq!(read(server, &mut buffer), Some(Ok((5, false))));
+        assert_eq!(&buffer, b"child");
+        assert_eq!(super::super::UnmapViewOfFile(view), 1);
+        assert_eq!(super::super::CloseHandle(section), 1);
+        assert_eq!(super::super::CloseHandle(source), 1);
+        assert!(close(client));
+        assert!(close(server));
+    }
 
     #[test]
     fn overlapped_server_accepts_a_client_that_connected_first() {

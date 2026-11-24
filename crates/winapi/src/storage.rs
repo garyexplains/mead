@@ -17,6 +17,8 @@ pub(crate) mod named_mapping;
 #[cfg(target_os = "linux")]
 pub mod named_pipe;
 #[cfg(target_os = "linux")]
+mod anonymous_mapping;
+#[cfg(target_os = "linux")]
 pub mod anonymous_pipe;
 #[cfg(target_os = "linux")]
 pub(crate) mod nt_directory;
@@ -241,7 +243,15 @@ pub unsafe extern "win64" fn CreateFileW(
     let path = rt::wide_to_string(name).unwrap_or_default();
     #[cfg(target_os = "linux")]
     if named_pipe::is_pipe_path(&path) {
-        return named_pipe::open(&path);
+        let handle = named_pipe::open(&path);
+        if handle != usize::MAX && !_security_attributes.is_null()
+            && unsafe { _security_attributes.cast::<u32>().read_unaligned() } >= 24
+            && unsafe { _security_attributes.add(16).cast::<i32>().read_unaligned() } != 0
+            && named_pipe::inheritable(handle)
+        {
+            inherited_files::mark(handle);
+        }
+        return handle;
     }
     if path.is_empty() {
         rt::set_guest_last_error(123); // ERROR_ENVVAR_NOT_FOUND
@@ -614,6 +624,8 @@ pub extern "win64" fn CloseHandle(handle: usize) -> i32 {
     if named_mapping::close(handle) || named_pipe::close(handle) { return 1; }
     if (0x6500_0000..0x6600_0000).contains(&handle) {
         let closed = FILE_MAPPINGS.lock().unwrap().remove(&handle).is_some();
+        #[cfg(target_os = "linux")]
+        inherited_files::forget(handle);
         if !closed {
             rt::set_guest_last_error(6);
         }
@@ -684,6 +696,29 @@ pub unsafe extern "win64" fn CreateNamedPipeW(
 #[cfg(target_os = "linux")]
 pub extern "win64" fn ConnectNamedPipe(handle: usize, overlapped: usize) -> i32 {
     named_pipe::connect(handle, overlapped)
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn SetHandleInformation(handle: usize, mask: u32, flags: u32) -> i32 {
+    let result = match anonymous_pipe::set_flags(handle, mask, flags) {
+        Err(6) if mask & !1 != 0 => Err(87),
+        Err(6) if named_pipe::inheritable(handle) || section_inheritable(handle)
+            || with_file(handle, |file| matches!(file, HostFile::Disk { .. })).unwrap_or(false) =>
+        {
+            if mask & 1 != 0 {
+                inherited_files::set_inherit(handle, flags & 1 != 0);
+            }
+            Ok(())
+        }
+        result => result,
+    };
+    match result {
+        Ok(()) => 1,
+        Err(error) => {
+            rt::set_guest_last_error(error);
+            0
+        }
+    }
 }
 
 pub extern "win64" fn GetFileType(handle: usize) -> u32 {
@@ -1461,11 +1496,13 @@ pub unsafe extern "win64" fn SetCurrentDirectoryW(path: *const u16) -> i32 {
 
 /// Memory-mapped file backing: maps `file_handle` into an arena buffer so
 /// `MapViewOfFile` returns a direct pointer to the file's contents.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct FileMapping {
     base: usize,
     size: usize,
     access: u32,
+    #[cfg(target_os = "linux")]
+    backing: Option<std::sync::Arc<std::fs::File>>,
 }
 
 static FILE_MAPPINGS: std::sync::LazyLock<
@@ -1478,12 +1515,52 @@ pub(crate) fn file_mapping_size(handle: usize) -> Option<usize> {
 }
 
 #[cfg(target_os = "linux")]
+fn section_inheritable(handle: usize) -> bool {
+    FILE_MAPPINGS.lock().unwrap().get(&handle).is_some_and(|mapping| mapping.backing.is_some())
+}
+
+#[cfg(target_os = "linux")]
+fn export_section(handle: usize) -> std::io::Result<(std::os::fd::OwnedFd, u32)> {
+    use std::os::fd::AsRawFd;
+    let mappings = FILE_MAPPINGS.lock().unwrap();
+    let mapping = mappings.get(&handle).ok_or(std::io::ErrorKind::NotFound)?;
+    let backing = mapping.backing.as_ref().ok_or(std::io::ErrorKind::Unsupported)?;
+    let file = if mapping.access & 2 == 0 {
+        std::fs::File::open(format!("/proc/self/fd/{}", backing.as_raw_fd()))?
+    } else {
+        backing.try_clone()?
+    };
+    Ok((file.into(), mapping.access))
+}
+
+#[cfg(target_os = "linux")]
+fn restore_section(handle: usize, descriptor: std::os::fd::OwnedFd, access: u32) -> bool {
+    use std::sync::atomic::Ordering;
+    if !(0x6500_0000..0x6600_0000).contains(&handle) || access & !0x1f != 0 {
+        return false;
+    }
+    let file = std::fs::File::from(descriptor);
+    let Ok(metadata) = file.metadata() else { return false };
+    let Ok(size) = usize::try_from(metadata.len()) else { return false };
+    if !metadata.is_file() || size == 0 {
+        return false;
+    }
+    let mut mappings = FILE_MAPPINGS.lock().unwrap();
+    if mappings.contains_key(&handle) {
+        return false;
+    }
+    mappings.insert(handle, FileMapping { base: 0, size, access, backing: Some(file.into()) });
+    NEXT_MAP_HANDLE.fetch_max(handle + 1, Ordering::Relaxed);
+    true
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn duplicate_file_mapping(
     handle: usize, desired: u32, same_access: bool, inherit: bool,
 ) -> Option<Result<usize, u32>> {
     let mut mappings = FILE_MAPPINGS.lock().unwrap();
-    let mut mapping = *mappings.get(&handle)?;
-    if inherit {
+    let mut mapping = mappings.get(&handle)?.clone();
+    if inherit && mapping.backing.is_none() {
         return Some(Err(50));
     }
     if !same_access {
@@ -1494,21 +1571,23 @@ pub(crate) fn duplicate_file_mapping(
     }
     let duplicate = NEXT_MAP_HANDLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     mappings.insert(duplicate, mapping);
+    drop(mappings);
+    if inherit { inherited_files::mark(duplicate); }
     Some(Ok(duplicate))
 }
 
 #[cfg(target_os = "linux")]
 static FILE_VIEWS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<usize, (usize, usize)>>,
+    std::sync::Mutex<std::collections::HashMap<usize, (usize, usize, Option<u32>)>>,
 > = std::sync::LazyLock::new(Default::default);
 
 #[cfg(target_os = "linux")]
-pub(crate) fn query_file_view(address: usize) -> Option<(usize, usize)> {
+pub(crate) fn query_file_view(address: usize) -> Option<(usize, usize, u32)> {
     let views = FILE_VIEWS.lock().unwrap();
-    views.iter().filter_map(|(&base, &(size, _))| {
+    views.iter().filter_map(|(&base, &(size, _, protection))| {
         let offset = address.checked_sub(base)?;
-        (offset < size).then_some((base, size))
-    }).max_by_key(|&(base, _)| base)
+        (offset < size).then_some((base, size, protection.unwrap_or(4)))
+    }).max_by_key(|&(base, ..)| base)
 }
 
 static NEXT_MAP_HANDLE: std::sync::atomic::AtomicUsize =
@@ -1531,6 +1610,30 @@ pub unsafe extern "win64" fn CreateFileMappingW(
         }
         return named_mapping::create(&name, requested);
     }
+    let access = match _protect & 0xff {
+        2 => 5,
+        0x20 => 0xd,
+        _ => 0x1f,
+    };
+    #[cfg(target_os = "linux")]
+    if file_handle == usize::MAX {
+        if requested == 0 {
+            rt::set_guest_last_error(87);
+            return 0;
+        }
+        let backing = match anonymous_mapping::create(requested) {
+            Ok(file) => file,
+            Err(error) => {
+                rt::set_guest_last_error(file_error(&error));
+                return 0;
+            }
+        };
+        let handle = NEXT_MAP_HANDLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        FILE_MAPPINGS.lock().unwrap().insert(handle, FileMapping {
+            base: 0, size: requested, access, backing: Some(backing.into()),
+        });
+        return handle;
+    }
     let mut contents = Vec::new();
     let _ = with_file(file_handle, |host| {
         if let HostFile::Disk { file, .. } = host {
@@ -1551,11 +1654,9 @@ pub unsafe extern "win64" fn CreateFileMappingW(
         .insert(map_handle, FileMapping {
             base: ptr as usize,
             size: alloc_len,
-            access: match _protect & 0xff {
-                2 => 5,       // SECTION_QUERY | SECTION_MAP_READ
-                0x20 => 0xd,  // plus SECTION_MAP_EXECUTE
-                _ => 0x1f,
-            },
+            access,
+            #[cfg(target_os = "linux")]
+            backing: None,
         });
     map_handle
 }
@@ -1573,14 +1674,17 @@ pub extern "win64" fn MapViewOfFile(
         return result;
     }
     let mappings = FILE_MAPPINGS.lock().unwrap();
-    let Some(&FileMapping { base, size, access }) = mappings.get(&mapping_handle) else {
+    let Some(mapping) = mappings.get(&mapping_handle) else {
         rt::set_guest_last_error(6);
         return 0;
     };
+    let (base, size, access) = (mapping.base, mapping.size, mapping.access);
     let required = if _desired_access & 0x000f_001f == 0x000f_001f {
         0x1f
     } else {
-        (_desired_access & 6) | if _desired_access & 0x20 != 0 { 8 } else { 0 }
+        (_desired_access & 6)
+            | if _desired_access & 1 != 0 { 4 } else { 0 }
+            | if _desired_access & 0x20 != 0 { 8 } else { 0 }
     };
     if required & !access != 0 {
         rt::set_guest_last_error(5);
@@ -1595,12 +1699,24 @@ pub extern "win64" fn MapViewOfFile(
     let mapped_size = if _bytes_to_map != 0 { _bytes_to_map } else { available };
     let address = base + offset as usize;
     #[cfg(target_os = "linux")]
-    {
+    let address = {
+        let (address, protection) = if let Some(backing) = &mapping.backing {
+            match anonymous_mapping::view(backing, offset, mapped_size, _desired_access) {
+                Ok((address, protection)) => (address, Some(protection)),
+                Err(error) => {
+                    rt::set_guest_last_error(file_error(&error));
+                    return 0;
+                }
+            }
+        } else {
+            (address, None)
+        };
         let mut views = FILE_VIEWS.lock().unwrap();
-        let view = views.entry(address).or_insert((mapped_size, 0));
+        let view = views.entry(address).or_insert((mapped_size, 0, protection));
         view.0 = view.0.max(mapped_size);
         view.1 += 1;
-    }
+        address
+    };
     #[cfg(not(target_os = "linux"))]
     let _ = mapped_size;
     address
@@ -1612,7 +1728,7 @@ pub unsafe extern "win64" fn ImageNtHeader(base: *const u8) -> *const u8 {
     let length = if base_addr == rt::guest_image_base() as usize && !base.is_null() {
         rt::guest_image_size() as usize
     } else {
-        FILE_VIEWS.lock().unwrap().get(&base_addr).map_or(0, |&(size, _)| size)
+        FILE_VIEWS.lock().unwrap().get(&base_addr).map_or(0, |&(size, _, _)| size)
     };
     if length < 64 || unsafe { base.cast::<u16>().read_unaligned() } != 0x5a4d {
         return std::ptr::null();
@@ -1634,7 +1750,11 @@ pub extern "win64" fn UnmapViewOfFile(_base_address: usize) -> i32 {
     #[cfg(target_os = "linux")]
     {
         let mut views = FILE_VIEWS.lock().unwrap();
-        if let Some((_, count)) = views.get_mut(&_base_address) {
+        if let Some((size, count, protection)) = views.get_mut(&_base_address) {
+            if protection.is_some() && !anonymous_mapping::unmap(_base_address, *size) {
+                rt::set_guest_last_error(487);
+                return 0;
+            }
             *count -= 1;
             if *count == 0 {
                 views.remove(&_base_address);
@@ -2430,7 +2550,7 @@ pub(crate) mod inherited_files {
     use super::{HostFile, FILES, FILE_HANDLE_BASE};
     use std::collections::BTreeSet;
     use std::io;
-    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::process::CommandExt;
     use std::sync::Mutex;
 
@@ -2448,22 +2568,54 @@ pub(crate) mod inherited_files {
         HANDLES.lock().unwrap().insert(handle);
     }
 
+    pub(super) fn set_inherit(handle: usize, inherit: bool) {
+        let mut handles = HANDLES.lock().unwrap();
+        if inherit {
+            handles.insert(handle);
+        } else {
+            handles.remove(&handle);
+        }
+    }
+
     pub(super) fn forget(handle: usize) {
         HANDLES.lock().unwrap().remove(&handle);
     }
 
-    pub(crate) fn pass(command: &mut std::process::Command, inherit: bool) -> io::Result<()> {
+    pub(crate) fn pass(
+        command: &mut std::process::Command, inherit: bool, selected: Option<&[usize]>,
+    ) -> io::Result<()> {
         command.env_remove(ENV);
-        if !inherit { return Ok(()); }
+        if !inherit {
+            return if selected.is_some() { Err(io::ErrorKind::InvalidInput.into()) } else { Ok(()) };
+        }
         let handles = HANDLES.lock().unwrap();
+        let selected = match selected {
+            Some(selected) => {
+                if selected.iter().any(|handle| !handles.contains(handle)) {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+                selected.iter().copied().collect()
+            }
+            None => handles.clone(),
+        };
         let files = FILES.lock().unwrap();
-        let mut descriptors = Vec::new();
+        let mut descriptors: Vec<OwnedFd> = Vec::new();
         let mut exported = Vec::new();
-        for &handle in handles.iter() {
+        for &handle in &selected {
             if let Some(Some(HostFile::Disk { file, .. })) = files.get(handle - FILE_HANDLE_BASE) {
                 let descriptor = file.try_clone()?;
                 exported.push(format!("{handle}:{}", descriptor.as_raw_fd()));
+                descriptors.push(descriptor.into());
+            } else if super::section_inheritable(handle) {
+                let (descriptor, access) = super::export_section(handle)?;
+                exported.push(format!("s{handle}.{access}:{}", descriptor.as_raw_fd()));
                 descriptors.push(descriptor);
+            } else if super::named_pipe::contains(handle) {
+                let descriptor = super::named_pipe::export_client(handle)?;
+                exported.push(format!("p{handle}:{}", descriptor.as_raw_fd()));
+                descriptors.push(descriptor);
+            } else {
+                return Err(io::ErrorKind::NotFound.into());
             }
         }
         if !descriptors.is_empty() {
@@ -2486,13 +2638,24 @@ pub(crate) mod inherited_files {
         let Ok(entries) = std::env::var(ENV) else { return };
         let mut files = FILES.lock().unwrap();
         let mut seen = BTreeSet::new();
+        let mut inherited = Vec::new();
         for entry in entries.split(',') {
             let Some((handle, fd)) = entry.split_once(':') else { continue };
+            let pipe = handle.starts_with('p');
+            let (handle, section_access) = if let Some(section) = handle.strip_prefix('s') {
+                let Some((handle, access)) = section.split_once('.') else { continue };
+                let Ok(access) = access.parse::<u32>() else { continue };
+                (handle, Some(access))
+            } else {
+                (handle.strip_prefix('p').unwrap_or(handle), None)
+            };
             let (Ok(handle), Ok(fd)) = (handle.parse::<usize>(), fd.parse::<i32>()) else {
                 continue;
             };
-            if !(FILE_HANDLE_BASE..=FILE_HANDLE_BASE + 65_535).contains(&handle)
-                || fd < 3 || !seen.insert(fd)
+            let valid = if pipe { (0x6100_0000..0x6200_0000).contains(&handle) }
+                else if section_access.is_some() { (0x6500_0000..0x6600_0000).contains(&handle) }
+                else { (FILE_HANDLE_BASE..=FILE_HANDLE_BASE + 65_535).contains(&handle) };
+            if !valid || fd < 3 || !seen.insert(fd)
             {
                 continue;
             }
@@ -2500,7 +2663,20 @@ pub(crate) mod inherited_files {
             if flags < 0 || flags & FD_CLOEXEC != 0 || unsafe { fcntl(fd, F_SETFD, FD_CLOEXEC) } < 0 {
                 continue;
             }
-            let file = unsafe { std::fs::File::from_raw_fd(fd) };
+            let descriptor = unsafe { OwnedFd::from_raw_fd(fd) };
+            if pipe {
+                if super::named_pipe::restore_client(handle, descriptor) {
+                    inherited.push(handle);
+                }
+                continue;
+            }
+            if let Some(access) = section_access {
+                if super::restore_section(handle, descriptor, access) {
+                    inherited.push(handle);
+                }
+                continue;
+            }
+            let file = std::fs::File::from(descriptor);
             let path = std::fs::read_link(format!("/proc/self/fd/{fd}"))
                 .ok().and_then(|path| super::dos_path(&path)).unwrap_or_default();
             let index = handle - FILE_HANDLE_BASE;
@@ -2509,13 +2685,9 @@ pub(crate) mod inherited_files {
             }
             if files[index].is_none() {
                 files[index] = Some(HostFile::Disk { file, path, delete_on_close: false });
+                inherited.push(handle);
             }
         }
-        drop(files);
-        // An inherited handle is itself inheritable by further child guests.
-        let files = FILES.lock().unwrap();
-        let inherited: Vec<_> = files.iter().enumerate()
-            .filter_map(|(index, file)| file.as_ref().map(|_| FILE_HANDLE_BASE + index)).collect();
         drop(files);
         HANDLES.lock().unwrap().extend(inherited);
     }
