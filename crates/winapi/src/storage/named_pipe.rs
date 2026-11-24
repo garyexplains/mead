@@ -13,6 +13,8 @@ use std::sync::{
     Arc, LazyLock, Mutex, OnceLock,
 };
 
+pub(super) mod overlapped;
+
 static NEXT: AtomicUsize = AtomicUsize::new(0x6100_0000);
 static PIPES: LazyLock<Mutex<HashMap<usize, Arc<Pipe>>>> = LazyLock::new(Default::default);
 
@@ -45,6 +47,7 @@ struct Pipe {
     messages: bool,
     read_messages: AtomicBool,
     nonblocking: AtomicBool,
+    closed: AtomicBool,
 }
 
 impl Connection {
@@ -110,6 +113,7 @@ pub fn create(path: &str, open_mode: u32, mode: u32, instances: u32) -> usize {
             messages,
             read_messages: AtomicBool::new(mode & 2 != 0),
             nonblocking: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
         }),
         Err(error) => {
             rt::set_guest_last_error(if error.kind() == io::ErrorKind::AddrInUse {
@@ -137,6 +141,7 @@ pub fn open(path: &str) -> usize {
                 messages,
                 read_messages: AtomicBool::new(false),
                 nonblocking: AtomicBool::new(false),
+                closed: AtomicBool::new(false),
             });
         }
     }
@@ -248,17 +253,48 @@ pub(super) fn restore_client(handle: usize, descriptor: OwnedFd) -> bool {
         messages: false,
         read_messages: AtomicBool::new(false),
         nonblocking: AtomicBool::new(false),
+        closed: AtomicBool::new(false),
     }));
     NEXT.fetch_max(handle + 1, Ordering::Relaxed);
     true
 }
 
 pub fn close(handle: usize) -> bool {
-    let closed = PIPES.lock().unwrap().remove(&handle).is_some();
-    if closed {
+    let pipe = PIPES.lock().unwrap().remove(&handle);
+    if let Some(pipe) = pipe {
+        pipe.closed.store(true, Ordering::Release);
+        overlapped::cancel(handle, 0, None);
         super::inherited_files::forget(handle);
+        true
+    } else {
+        false
     }
-    closed
+}
+
+pub(super) fn completion_capable(handle: usize) -> bool {
+    get(handle).is_some_and(|pipe| !pipe.messages)
+}
+
+pub extern "win64" fn CancelIo(handle: usize) -> i32 {
+    if !contains(handle) && !super::can_complete_io(handle) {
+        rt::set_guest_last_error(6);
+        return 0;
+    }
+    overlapped::cancel(handle, 0, Some(crate::kernel32::GetCurrentThreadId()));
+    1
+}
+
+pub extern "win64" fn CancelIoEx(handle: usize, overlapped: usize) -> i32 {
+    if !contains(handle) && !super::can_complete_io(handle) {
+        rt::set_guest_last_error(6);
+        return 0;
+    }
+    if overlapped::cancel(handle, overlapped, None) {
+        1
+    } else {
+        rt::set_guest_last_error(1168);
+        0
+    }
 }
 
 pub fn read(handle: usize, buffer: &mut [u8]) -> Option<Result<(usize, bool), u32>> {
@@ -414,6 +450,7 @@ mod tests {
                 messages: true,
                 read_messages: AtomicBool::new(true),
                 nonblocking: AtomicBool::new(false),
+                closed: AtomicBool::new(false),
             })
         };
         let server = linked(left);

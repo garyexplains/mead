@@ -465,7 +465,9 @@ pub(crate) fn launch_isolated(
     arguments: &[String],
     station: &str,
     desktop: &str,
-) -> Result<std::process::Child, u32> {
+    suspended: bool,
+    objects: Vec<(usize, u32, std::os::fd::OwnedFd)>,
+) -> Result<(std::process::Child, Option<crate::kernel32::linux_startup_gate::Gate>), u32> {
     use std::io::{BufRead, BufReader};
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
@@ -525,6 +527,14 @@ pub(crate) fn launch_isolated(
         "--info-fd",
         "2",
     ]);
+    let (mut gate, stdin) = if suspended || !objects.is_empty() {
+        let (gate, stdin) = crate::kernel32::linux_startup_gate::Gate::new()
+            .map_err(|error| crate::storage::file_error(&error))?;
+        command.args(["--setenv", crate::kernel32::linux_startup_gate::ENV, "1"]);
+        (Some(gate), stdin)
+    } else {
+        (None, Stdio::null())
+    };
     command
         .arg("--ro-bind")
         .arg(launcher)
@@ -535,7 +545,7 @@ pub(crate) fn launch_isolated(
         .args(["--chdir", "/image", "--", "/mead", "run"])
         .arg(&guest_image)
         .args(arguments)
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
 
@@ -568,10 +578,23 @@ pub(crate) fn launch_isolated(
         let _ = child.wait();
         return Err(50);
     }
+    if let Some(channel) = &mut gate {
+        let sent = objects.into_iter().try_for_each(|(handle, access, descriptor)| {
+            channel.send_object(handle, access, descriptor)
+        }).and_then(|()| if suspended { Ok(()) } else { channel.release() });
+        if let Err(error) = sent {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(crate::storage::file_error(&error));
+        }
+        if !suspended {
+            gate = None;
+        }
+    }
     std::thread::spawn(move || {
         let _ = std::io::copy(&mut diagnostics, &mut std::io::sink());
     });
-    Ok(child)
+    Ok((child, gate))
 }
 
 #[cfg(test)]

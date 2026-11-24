@@ -103,6 +103,10 @@ fn post(port: &Port, packet: Packet) -> bool {
 }
 
 pub(crate) fn complete_file(file: usize, bytes: usize, overlapped: *mut u8) {
+    complete_file_status(file, bytes, overlapped, 0);
+}
+
+pub(crate) fn complete_file_status(file: usize, bytes: usize, overlapped: *mut u8, status: usize) {
     if overlapped.is_null()
         || unsafe { overlapped.add(24).cast::<usize>().read_unaligned() } & 1 != 0
     {
@@ -118,7 +122,7 @@ pub(crate) fn complete_file(file: usize, bytes: usize, overlapped: *mut u8) {
             Packet {
                 key,
                 overlapped: overlapped as usize,
-                status: 0,
+                status,
                 bytes: bytes as u32,
             },
         );
@@ -198,12 +202,22 @@ pub unsafe extern "win64" fn GetQueuedCompletionStatus(
         return 0;
     }
     unsafe { overlapped.write_unaligned(0) };
+    let mut status = 0;
     match dequeue(handle, timeout, 1, |_, packet| unsafe {
+        status = packet.status;
         bytes.write_unaligned(packet.bytes);
         key.write_unaligned(packet.key);
         overlapped.write_unaligned(packet.overlapped);
     }) {
-        Ok(_) => 1,
+        Ok(_) if status == 0 => 1,
+        Ok(_) => {
+            rt::set_guest_last_error(match status {
+                0xc000_0120 => 995, // STATUS_CANCELLED
+                0xc000_014b => 109, // STATUS_PIPE_BROKEN
+                _ => 31,
+            });
+            0
+        }
         Err(error) => {
             rt::set_guest_last_error(error);
             0

@@ -415,6 +415,9 @@ pub unsafe extern "win64" fn ReadFile(
     // directly so guest diagnostics (panic messages) reach the terminal.
     #[cfg(target_os = "linux")]
     if named_pipe::contains(handle) {
+        if !overlapped.is_null() {
+            return unsafe { named_pipe::overlapped::read(handle, buffer, bytes, read, overlapped) };
+        }
         if buffer.is_null() && bytes != 0 {
             rt::set_guest_last_error(87);
             return 0;
@@ -517,6 +520,9 @@ pub unsafe extern "win64" fn WriteFile(
     // Console pseudo-handles bypass the file table.
     #[cfg(target_os = "linux")]
     if named_pipe::contains(handle) {
+        if !overlapped.is_null() {
+            return unsafe { named_pipe::overlapped::write(handle, buffer, bytes, written, overlapped) };
+        }
         if buffer.is_null() && bytes != 0 {
             rt::set_guest_last_error(87);
             return 0;
@@ -601,11 +607,16 @@ fn pipe_io_result(result: Result<usize, u32>, transferred: *mut u32) -> i32 {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn can_complete_io(handle: usize) -> bool {
-    with_file(handle, |file| matches!(file, HostFile::Disk { .. })).unwrap_or(false)
+    named_pipe::completion_capable(handle) || with_file(handle, |file| matches!(file, HostFile::Disk { .. })).unwrap_or(false)
 }
 
 /// `CloseHandle` — close a guest file handle.
 pub extern "win64" fn CloseHandle(handle: usize) -> i32 {
+    #[cfg(target_os = "linux")]
+    if named_pipe::close(handle) {
+        crate::sync::io_completion::close(handle);
+        return 1;
+    }
     #[cfg(target_os = "linux")]
     if let Some(result) = crate::kernel32::linux_jobs::close(handle) {
         return result;
@@ -625,7 +636,7 @@ pub extern "win64" fn CloseHandle(handle: usize) -> i32 {
     #[cfg(target_os = "linux")]
     if let Some(result) = anonymous_pipe::close(handle) { return result; }
     #[cfg(target_os = "linux")]
-    if named_mapping::close(handle) || named_pipe::close(handle) { return 1; }
+    if named_mapping::close(handle) { return 1; }
     if (0x6500_0000..0x6600_0000).contains(&handle) {
         let closed = FILE_MAPPINGS.lock().unwrap().remove(&handle).is_some();
         #[cfg(target_os = "linux")]
@@ -2583,6 +2594,35 @@ pub(crate) mod inherited_files {
 
     pub(super) fn forget(handle: usize) {
         HANDLES.lock().unwrap().remove(&handle);
+    }
+
+    pub(crate) fn export_isolated(selected: &[usize]) -> io::Result<Vec<(usize, u32, OwnedFd)>> {
+        if selected.is_empty() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let handles = HANDLES.lock().unwrap();
+        let selected: BTreeSet<_> = selected.iter().copied().collect();
+        selected.into_iter().map(|handle| {
+            if !handles.contains(&handle) {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            if super::section_inheritable(handle) {
+                let (descriptor, access) = super::export_section(handle)?;
+                Ok((handle, access, descriptor))
+            } else if super::named_pipe::inheritable(handle) {
+                Ok((handle, u32::MAX, super::named_pipe::export_client(handle)?))
+            } else {
+                Err(io::ErrorKind::Unsupported.into())
+            }
+        }).collect()
+    }
+
+    pub(crate) fn restore_isolated(handle: usize, access: u32, descriptor: OwnedFd) -> bool {
+        if access == u32::MAX {
+            super::named_pipe::restore_client(handle, descriptor)
+        } else {
+            super::restore_section(handle, descriptor, access)
+        }
     }
 
     pub(crate) fn pass(

@@ -350,6 +350,10 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         #[cfg(target_os = "linux")]
         "ConnectNamedPipe" => Some(fn_addr!(storage::ConnectNamedPipe)),
         #[cfg(target_os = "linux")]
+        "CancelIoEx" => Some(fn_addr!(storage::named_pipe::CancelIoEx)),
+        #[cfg(target_os = "linux")]
+        "CancelIo" => Some(fn_addr!(storage::named_pipe::CancelIo)),
+        #[cfg(target_os = "linux")]
         "BCryptOpenAlgorithmProvider" => Some(fn_addr!(bcrypt::BCryptOpenAlgorithmProvider)),
         #[cfg(target_os = "linux")]
         "BCryptGetProperty" => Some(fn_addr!(bcrypt::BCryptGetProperty)),

@@ -16,6 +16,11 @@ use mead_winapi::kernel32::{
 use mead_host::linux::{ExecutableMapping, GuestThreadEnvironment};
 
 pub fn run(image_path: &Path, guest_args: &[String]) -> i32 {
+    if let Err(error) = mead_winapi::kernel32::linux_startup_gate::wait() {
+        eprintln!("error: isolated child bootstrap did not resume: {error}");
+        return 1;
+    }
+
     let (host_image_path, guest_image_path) = match mead_winapi::storage::initialize_drives(image_path) {
         Ok(path) => path,
         Err(error) => {

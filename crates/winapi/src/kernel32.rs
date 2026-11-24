@@ -358,9 +358,40 @@ pub extern "win64" fn UnhandledExceptionFilter(_info: *mut u8) -> i32 {
 
 pub extern "win64" fn TerminateProcess(_handle: usize, exit_code: u32) -> i32 {
     #[cfg(target_os = "linux")]
-    if is_query_process_handle(_handle) {
-        rt::set_guest_last_error(if GetProcessId(_handle) == 0 { 6 } else { 5 });
-        return 0;
+    if _handle != GetCurrentProcess() {
+        let process = CHILD_EXIT_CODES.lock().unwrap().get(&_handle).cloned();
+        let Some(process) = process else {
+            rt::set_guest_last_error(6);
+            return 0;
+        };
+        if is_query_process_handle(_handle) {
+            rt::set_guest_last_error(5);
+            return 0;
+        }
+        if process.pid != GetCurrentProcessId() {
+            let Some(child) = process.child else {
+                rt::set_guest_last_error(5);
+                return 0;
+            };
+            let mut child = child.lock().unwrap();
+            match child.process.try_wait() {
+                Ok(None) => {}
+                Ok(Some(_)) => {
+                    rt::set_guest_last_error(5);
+                    return 0;
+                }
+                Err(error) => {
+                    rt::set_guest_last_error(crate::storage::file_error(&error));
+                    return 0;
+                }
+            }
+            if let Err(error) = child.process.kill() {
+                rt::set_guest_last_error(crate::storage::file_error(&error));
+                return 0;
+            }
+            child.termination_code = Some(exit_code);
+            return 1;
+        }
     }
     rt::log(format_args!("TerminateProcess(code={exit_code})"));
     rt::set_guest_exit_code(exit_code as i64);
@@ -3193,11 +3224,24 @@ pub extern "win64" fn CloseThreadpoolTimer(_pti: usize) {}
 struct GuestProcess {
     pid: u32,
     exit_code: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    #[cfg(target_os = "linux")]
+    child: Option<std::sync::Arc<std::sync::Mutex<ChildProcess>>>,
+}
+
+#[cfg(target_os = "linux")]
+struct ChildProcess {
+    process: std::process::Child,
+    termination_code: Option<u32>,
 }
 
 impl GuestProcess {
     fn new(pid: u32, code: u32) -> Self {
-        Self { pid, exit_code: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(code)) }
+        Self {
+            pid,
+            exit_code: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(code)),
+            #[cfg(target_os = "linux")]
+            child: None,
+        }
     }
 }
 
@@ -3345,19 +3389,54 @@ pub unsafe extern "win64" fn CreateProcessW(
     #[cfg(not(target_os = "linux"))]
     let isolated: Option<(String, String)> = None;
 
-    let mut child = if let Some((station, desktop)) = isolated {
+    #[cfg(target_os = "linux")]
+    let mut startup_gate = None;
+    let child = if let Some((station, desktop)) = isolated {
         #[cfg(target_os = "linux")]
         {
-            // Start with a private prefix and no host handles. Extended startup
-            // attributes, suspension and custom environment need broker support.
-            if _inherit_handles != 0 || _creation_flags & (4 | 0x0008_0000) != 0
-                || !_environment.is_null() || !current_dir.is_null()
-            {
+            if !_environment.is_null() || !current_dir.is_null() {
                 rt::set_guest_last_error(50);
                 return 0;
             }
-            match crate::user32::linux_desktop::launch_isolated(&mead_exe, &target, child_args, &station, &desktop) {
-                Ok(child) => child,
+            let attributes = if _creation_flags & 0x0008_0000 != 0 {
+                match unsafe { process_startup_attributes(_startup_info) } {
+                    Ok(Some(attributes)) if !attributes.other => attributes,
+                    Ok(None) => ProcessAttributes::default(),
+                    Ok(Some(_)) => {
+                        rt::set_guest_last_error(50);
+                        return 0;
+                    }
+                    Err(error) => {
+                        rt::set_guest_last_error(error);
+                        return 0;
+                    }
+                }
+            } else {
+                ProcessAttributes::default()
+            };
+            let objects = match (attributes.handles, _inherit_handles != 0) {
+                (None, false) => Vec::new(),
+                (Some(handles), true) => {
+                    match crate::storage::inherited_files::export_isolated(&handles) {
+                        Ok(objects) => objects,
+                        Err(error) => {
+                            rt::set_guest_last_error(crate::storage::file_error(&error));
+                            return 0;
+                        }
+                    }
+                }
+                _ => {
+                    rt::set_guest_last_error(50);
+                    return 0;
+                }
+            };
+            match crate::user32::linux_desktop::launch_isolated(
+                &mead_exe, &target, child_args, &station, &desktop, _creation_flags & 4 != 0, objects,
+            ) {
+                Ok((child, gate)) => {
+                    startup_gate = gate;
+                    child
+                }
                 Err(error) => {
                     rt::set_guest_last_error(error);
                     return 0;
@@ -3378,22 +3457,12 @@ pub unsafe extern "win64" fn CreateProcessW(
             crate::storage::drives::inherit(&mut command);
             command.env(GUEST_PARENT_ENV, GetCurrentProcessId().to_string());
             let handle_list = if _creation_flags & 0x0008_0000 != 0 {
-                if _startup_info.is_null()
-                    || unsafe { _startup_info.cast::<u32>().read_unaligned() } < 112
-                {
-                    rt::set_guest_last_error(87);
-                    return 0;
-                }
-                let list = unsafe { _startup_info.add(104).cast::<usize>().read_unaligned() };
-                if list == 0 {
-                    None
-                } else {
-                    let lists = PROCESS_HANDLE_LISTS.lock().unwrap();
-                    let Some(handles) = lists.get(&list) else {
-                        rt::set_guest_last_error(87);
+                match unsafe { process_startup_attributes(_startup_info) } {
+                    Ok(attributes) => attributes.and_then(|attributes| attributes.handles),
+                    Err(error) => {
+                        rt::set_guest_last_error(error);
                         return 0;
-                    };
-                    handles.clone()
+                    }
                 }
             } else {
                 None
@@ -3428,13 +3497,42 @@ pub unsafe extern "win64" fn CreateProcessW(
     let (h_process, h_thread) = {
         let process = crate::sync::CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
         let thread = crate::sync::CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
-        let status = GuestProcess::new(child_pid, 259); // STILL_ACTIVE
+        let child = std::sync::Arc::new(std::sync::Mutex::new(ChildProcess {
+            process: child, termination_code: None,
+        }));
+        let mut status = GuestProcess::new(child_pid, 259); // STILL_ACTIVE
+        status.child = Some(child.clone());
         CHILD_EXIT_CODES.lock().unwrap().insert(process, status.clone());
+        THREAD_EXIT_CODES.lock().unwrap().insert(thread, 259);
+        let startup_gate = startup_gate.map(|gate| {
+            let gate = std::sync::Arc::new(std::sync::Mutex::new(Some(gate)));
+            SUSPENDED_CHILDREN.lock().unwrap().insert(thread, gate.clone());
+            gate
+        });
         let signal = crate::sync::duplicate_sync_handle(process).unwrap();
+        let thread_signal = crate::sync::duplicate_sync_handle(thread).unwrap();
         std::thread::spawn(move || {
-            let code = child.wait().ok().and_then(|status| status.code()).unwrap_or(1) as u32;
+            let code = loop {
+                {
+                    let mut child = child.lock().unwrap();
+                    match child.process.try_wait() {
+                        Ok(Some(result)) => break child.termination_code.unwrap_or_else(|| result.code().unwrap_or(1) as u32),
+                        Err(error) if error.kind() != std::io::ErrorKind::Interrupted => break 1,
+                        _ => {}
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            };
+            if let Some(gate) = startup_gate {
+                gate.lock().unwrap().take();
+                SUSPENDED_CHILDREN.lock().unwrap().remove(&thread);
+            }
+            if let Some(status) = THREAD_EXIT_CODES.lock().unwrap().get_mut(&thread) {
+                *status = code;
+            }
             status.exit_code.store(code, std::sync::atomic::Ordering::Release);
-            crate::sync::SetEvent(thread);
+            crate::sync::SetEvent(thread_signal);
+            crate::storage::CloseHandle(thread_signal);
             crate::sync::SetEvent(signal);
             crate::storage::CloseHandle(signal);
         });
@@ -3442,7 +3540,7 @@ pub unsafe extern "win64" fn CreateProcessW(
     };
     #[cfg(not(target_os = "linux"))]
     let (h_process, h_thread) = {
-        let exit_code = child.wait().ok().and_then(|s| s.code()).unwrap_or(1) as u32;
+        let exit_code = { let mut child = child; child.wait() }.ok().and_then(|s| s.code()).unwrap_or(1) as u32;
         let process = crate::sync::CreateEventW(std::ptr::null(), 1, 1, std::ptr::null());
         CHILD_EXIT_CODES.lock().unwrap().insert(process, GuestProcess::new(child_pid, exit_code));
         (process, CURRENT_THREAD)
@@ -3467,6 +3565,9 @@ pub extern "win64" fn IsTextUnicode(_buffer: *const u8, _size: i32, _result: *mu
 }
 
 // --- cmd.exe kernel32 / console / process / memory / environment surface ----
+
+#[cfg(target_os = "linux")]
+pub mod linux_startup_gate;
 
 #[cfg(target_os = "linux")]
 mod linux_virtual_memory;
@@ -3536,6 +3637,13 @@ static THREAD_EXIT_CODES: std::sync::LazyLock<
 type ThreadStart = std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>;
 
 #[cfg(target_os = "linux")]
+type ChildStartupGate = std::sync::Arc<std::sync::Mutex<Option<linux_startup_gate::Gate>>>;
+
+#[cfg(target_os = "linux")]
+static SUSPENDED_CHILDREN: std::sync::Mutex<std::collections::BTreeMap<usize, ChildStartupGate>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(target_os = "linux")]
 static SUSPENDED_THREADS: std::sync::Mutex<std::collections::BTreeMap<usize, ThreadStart>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
@@ -3566,6 +3674,8 @@ pub(crate) fn forget_thread_handle(handle: usize) {
     THREAD_EXIT_CODES.lock().unwrap().remove(&handle);
     #[cfg(target_os = "linux")]
     SUSPENDED_THREADS.lock().unwrap().remove(&handle);
+    #[cfg(target_os = "linux")]
+    SUSPENDED_CHILDREN.lock().unwrap().remove(&handle);
 }
 
 /// `CreateThread` — spawn a real host thread that executes the guest's
@@ -3742,6 +3852,15 @@ pub extern "win64" fn ResumeThread(thread: usize) -> u32 {
             rt::set_guest_last_error(6); // ERROR_INVALID_HANDLE
             return u32::MAX;
         }
+        let child_gate = SUSPENDED_CHILDREN.lock().unwrap().get(&thread).cloned();
+        if let Some(gate) = child_gate {
+            let Some(mut gate) = gate.lock().unwrap().take() else { return 0 };
+            if let Err(error) = gate.release() {
+                rt::set_guest_last_error(crate::storage::file_error(&error));
+                return u32::MAX;
+            }
+            return 1;
+        }
         let Some(gate) = SUSPENDED_THREADS.lock().unwrap().remove(&thread) else {
             return 0;
         };
@@ -3865,9 +3984,28 @@ pub unsafe extern "win64" fn GetExitCodeProcess(process: usize, exit_code: *mut 
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Clone, Default)]
+struct ProcessAttributes {
+    handles: Option<Vec<usize>>,
+    other: bool,
+}
+
+#[cfg(target_os = "linux")]
 static PROCESS_HANDLE_LISTS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<usize, Option<Vec<usize>>>>,
+    std::sync::Mutex<std::collections::HashMap<usize, ProcessAttributes>>,
 > = std::sync::LazyLock::new(Default::default);
+
+#[cfg(target_os = "linux")]
+unsafe fn process_startup_attributes(startup: *const u8) -> Result<Option<ProcessAttributes>, u32> {
+    if startup.is_null() || unsafe { startup.cast::<u32>().read_unaligned() } < 112 {
+        return Err(87);
+    }
+    let list = unsafe { startup.add(104).cast::<usize>().read_unaligned() };
+    if list == 0 {
+        return Ok(None);
+    }
+    PROCESS_HANDLE_LISTS.lock().unwrap().get(&list).cloned().map(Some).ok_or(87)
+}
 
 pub unsafe extern "win64" fn InitializeProcThreadAttributeList(
     _list: *mut u8,
@@ -3888,7 +4026,7 @@ pub unsafe extern "win64" fn InitializeProcThreadAttributeList(
             rt::set_guest_last_error(122);
             return 0;
         }
-        PROCESS_HANDLE_LISTS.lock().unwrap().insert(_list as usize, None);
+        PROCESS_HANDLE_LISTS.lock().unwrap().insert(_list as usize, ProcessAttributes::default());
         return 1;
     }
     #[cfg(not(target_os = "linux"))]
@@ -3923,13 +4061,19 @@ pub extern "win64" fn UpdateProcThreadAttribute(
             rt::set_guest_last_error(87);
             return 0;
         };
-        if list.is_some() {
+        if list.handles.is_some() {
             rt::set_guest_last_error(183);
             return 0;
         }
-        *list = Some((0.._size / width).map(|index| {
+        list.handles = Some((0.._size / width).map(|index| {
             unsafe { _value.cast::<usize>().add(index).read_unaligned() }
         }).collect());
+    }
+    #[cfg(target_os = "linux")]
+    if _attribute != 0x0002_0002 {
+        if let Some(list) = PROCESS_HANDLE_LISTS.lock().unwrap().get_mut(&(_list as usize)) {
+            list.other = true;
+        }
     }
     1
 }
@@ -3961,6 +4105,9 @@ pub unsafe extern "win64" fn CreateProcessAsUserW(
         };
         if linux_tokens::is_restricted(&token) {
             // Token restrictions cannot currently be applied by the child launcher.
+            rt::log(format_args!(
+                "CreateProcessAsUserW: restricted launch unavailable (flags={creation_flags:#x}, inherit_handles={inherit_handles})"
+            ));
             rt::set_guest_last_error(50);
             return 0;
         }
@@ -5028,6 +5175,23 @@ pub unsafe extern "win64" fn GlobalMemoryStatusEx(output: *mut u8) -> i32 {
 #[cfg(all(test, target_os = "linux"))]
 mod process_query_handle_tests {
     use super::*;
+
+    #[test]
+    fn terminate_process_signals_only_the_requested_child() {
+        let process = std::process::Command::new("/bin/sleep").arg("5").spawn().unwrap();
+        let mut entry = GuestProcess::new(process.id(), 259);
+        let child = std::sync::Arc::new(std::sync::Mutex::new(ChildProcess {
+            process, termination_code: None,
+        }));
+        entry.child = Some(child.clone());
+        let handle = unsafe { crate::sync::CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        CHILD_EXIT_CODES.lock().unwrap().insert(handle, entry);
+        assert_eq!(TerminateProcess(handle, 42), 1);
+        let mut child = child.lock().unwrap();
+        assert_eq!(child.termination_code, Some(42));
+        assert!(!child.process.wait().unwrap().success());
+        assert_eq!(crate::storage::CloseHandle(handle), 1);
+    }
 
     #[test]
     fn duplicates_current_process_with_query_only_access() {
