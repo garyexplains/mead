@@ -276,6 +276,57 @@ pub unsafe extern "win64" fn GetSecurityDescriptorGroup(
     unsafe { get_sid(base, group, defaulted, 1) }
 }
 
+pub unsafe extern "win64" fn InitializeSecurityDescriptor(base: *mut u8, revision: u32) -> i32 {
+    if base.is_null() {
+        return fail(87);
+    }
+    if revision != 1 {
+        return fail(1305);
+    }
+    unsafe {
+        base.write_bytes(0, 40);
+        base.write(1);
+    }
+    1
+}
+
+pub unsafe extern "win64" fn SetSecurityDescriptorDacl(
+    base: *mut u8,
+    present: i32,
+    acl: *const u8,
+    defaulted: i32,
+) -> i32 {
+    let Some(descriptor) = (unsafe { Descriptor::read(base) }) else {
+        return fail(1338);
+    };
+    if descriptor.control & SELF_RELATIVE != 0 {
+        return fail(1338);
+    }
+    let mut control = descriptor.control & !(DACL_PRESENT | (DACL_PRESENT << 1));
+    if present != 0 {
+        control |= DACL_PRESENT;
+        if defaulted != 0 {
+            control |= DACL_PRESENT << 1;
+        }
+        unsafe { base.add(32).cast::<*const u8>().write_unaligned(acl) };
+    }
+    unsafe { base.add(2).cast::<u16>().write_unaligned(control) };
+    1
+}
+
+pub unsafe extern "win64" fn InitializeAcl(acl: *mut u8, length: u32, revision: u32) -> i32 {
+    if acl.is_null() || !(8..=65535).contains(&length) {
+        return fail(87);
+    }
+    if !(2..=4).contains(&revision) {
+        return fail(1305); // ERROR_UNKNOWN_REVISION
+    }
+    let length = (length & !3) as u16;
+    let [lo, hi] = length.to_le_bytes();
+    unsafe { acl.cast::<[u8; 8]>().write_unaligned([revision as u8, 0, lo, hi, 0, 0, 0, 0]) };
+    1
+}
+
 pub unsafe extern "win64" fn IsValidAcl(acl: *const u8) -> i32 {
     i32::from(unsafe { acl_extent(acl, usize::MAX) }.is_some())
 }

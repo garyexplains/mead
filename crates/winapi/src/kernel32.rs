@@ -357,6 +357,11 @@ pub extern "win64" fn UnhandledExceptionFilter(_info: *mut u8) -> i32 {
 }
 
 pub extern "win64" fn TerminateProcess(_handle: usize, exit_code: u32) -> i32 {
+    #[cfg(target_os = "linux")]
+    if is_query_process_handle(_handle) {
+        rt::set_guest_last_error(if GetProcessId(_handle) == 0 { 6 } else { 5 });
+        return 0;
+    }
     rt::log(format_args!("TerminateProcess(code={exit_code})"));
     rt::set_guest_exit_code(exit_code as i64);
     #[cfg(target_os = "linux")]
@@ -736,7 +741,7 @@ fn mead_module(name: &str) -> bool {
     ) || stem.starts_with("api-ms-win-core-")
         || stem.starts_with("api-ms-win-crt-")
         || file == "vulkan-1.dll"
-        || matches!(stem, "d3d12" | "dxgi" | "d3dcompiler_47")
+        || matches!(stem, "d3d12" | "dxgi" | "d3dcompiler_47" | "dwrite")
         || (stem == "opengl32" && crate::opengl::available())
 }
 
@@ -3147,6 +3152,44 @@ static CHILD_EXIT_CODES: std::sync::LazyLock<
 > = std::sync::LazyLock::new(Default::default);
 
 #[cfg(target_os = "linux")]
+const QUERY_PROCESS_HANDLE_BASE: usize = 0x6900_0000;
+
+#[cfg(target_os = "linux")]
+fn is_query_process_handle(handle: usize) -> bool {
+    (QUERY_PROCESS_HANDLE_BASE..0x6a00_0000).contains(&handle)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn close_query_process_handle(handle: usize) -> Option<i32> {
+    if !is_query_process_handle(handle) {
+        return None;
+    }
+    let closed = CHILD_EXIT_CODES.lock().unwrap().remove(&handle).is_some();
+    if !closed {
+        rt::set_guest_last_error(6);
+    }
+    Some(i32::from(closed))
+}
+
+#[cfg(target_os = "linux")]
+fn duplicate_query_process(source: usize) -> Option<usize> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(QUERY_PROCESS_HANDLE_BASE);
+    let mut processes = CHILD_EXIT_CODES.lock().unwrap();
+    let process = if source == GetCurrentProcess() {
+        GuestProcess::new(GetCurrentProcessId(), 259)
+    } else {
+        processes.get(&source)?.clone()
+    };
+    let handle = NEXT.fetch_add(1, Ordering::Relaxed);
+    if !is_query_process_handle(handle) {
+        return None;
+    }
+    processes.insert(handle, process);
+    Some(handle)
+}
+
+#[cfg(target_os = "linux")]
 const GUEST_PARENT_ENV: &str = "MEAD_GUEST_PARENT_PID";
 
 fn split_windows_cmdline(cmdline: &str) -> Vec<String> {
@@ -3390,6 +3433,14 @@ pub unsafe extern "win64" fn ReadProcessMemory(
     size: usize,
     number_of_bytes_read: *mut usize,
 ) -> i32 {
+    #[cfg(target_os = "linux")]
+    if is_query_process_handle(_process) {
+        if !number_of_bytes_read.is_null() {
+            unsafe { number_of_bytes_read.write_unaligned(0) };
+        }
+        rt::set_guest_last_error(if GetProcessId(_process) == 0 { 6 } else { 5 });
+        return 0;
+    }
     if base_address.is_null() || buffer.is_null() {
         return 0;
     }
@@ -3636,7 +3687,7 @@ pub unsafe extern "win64" fn OpenProcess(_access: u32, inherit: i32, pid: u32) -
     }
     let existing = {
         let statuses = CHILD_EXIT_CODES.lock().unwrap();
-        statuses.iter().find(|(_, process)| process.pid == pid)
+        statuses.iter().find(|(handle, process)| !is_query_process_handle(**handle) && process.pid == pid)
             .map(|(&handle, process)| (handle, process.clone()))
     };
     if let Some((handle, process)) = existing {
@@ -3710,6 +3761,20 @@ pub(crate) fn forget_child_process_handle(handle: usize) {
 }
 
 pub unsafe extern "win64" fn GetExitCodeProcess(process: usize, exit_code: *mut u32) -> i32 {
+    #[cfg(target_os = "linux")]
+    if is_query_process_handle(process) {
+        if exit_code.is_null() {
+            rt::set_guest_last_error(87);
+            return 0;
+        }
+        let processes = CHILD_EXIT_CODES.lock().unwrap();
+        let Some(status) = processes.get(&process) else {
+            rt::set_guest_last_error(6);
+            return 0;
+        };
+        unsafe { exit_code.write_unaligned(status.exit_code.load(std::sync::atomic::Ordering::Acquire)) };
+        return 1;
+    }
     if !exit_code.is_null() {
         let code = CHILD_EXIT_CODES
             .lock()
@@ -3790,6 +3855,69 @@ pub unsafe extern "win64" fn DuplicateHandle(
     {
         const CLOSE_SOURCE: u32 = 1;
         const SAME_ACCESS: u32 = 2;
+        if source_handle == GetCurrentProcess()
+            && _source_process == GetCurrentProcess()
+            && _target_process == GetCurrentProcess()
+            && _options == SAME_ACCESS
+            && _inherit_handle == 0
+            && !target_handle.is_null()
+        {
+            let handle = unsafe { OpenProcess(0x001f_ffff, 0, GetCurrentProcessId()) };
+            if handle == 0 {
+                return 0;
+            }
+            unsafe { target_handle.write_unaligned(handle) };
+            return 1;
+        }
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        if _source_process == GetCurrentProcess()
+            && _target_process == GetCurrentProcess()
+            && _inherit_handle == 0
+            && _options & !(CLOSE_SOURCE | SAME_ACCESS) == 0
+            && ((_options & SAME_ACCESS == 0 && _desired_access == PROCESS_QUERY_LIMITED_INFORMATION)
+                || (_options & SAME_ACCESS != 0 && is_query_process_handle(source_handle)))
+            && (source_handle == GetCurrentProcess()
+                || CHILD_EXIT_CODES.lock().unwrap().contains_key(&source_handle)
+                || is_query_process_handle(source_handle))
+        {
+            if target_handle.is_null() {
+                rt::set_guest_last_error(87);
+                return 0;
+            }
+            let duplicate = duplicate_query_process(source_handle);
+            if _options & CLOSE_SOURCE != 0 && source_handle != GetCurrentProcess() {
+                crate::storage::CloseHandle(source_handle);
+            }
+            if let Some(handle) = duplicate {
+                unsafe { target_handle.write_unaligned(handle) };
+                return 1;
+            }
+            rt::set_guest_last_error(6);
+            return 0;
+        }
+        if _source_process == GetCurrentProcess()
+            && _target_process == GetCurrentProcess()
+            && _options & !(CLOSE_SOURCE | SAME_ACCESS) == 0
+            && !target_handle.is_null()
+        {
+            if let Some(result) = crate::storage::duplicate_file_mapping(
+                source_handle, _desired_access, _options & SAME_ACCESS != 0, _inherit_handle != 0,
+            ) {
+                if _options & CLOSE_SOURCE != 0 {
+                    crate::storage::CloseHandle(source_handle);
+                }
+                return match result {
+                    Ok(handle) => {
+                        unsafe { target_handle.write_unaligned(handle) };
+                        1
+                    }
+                    Err(error) => {
+                        rt::set_guest_last_error(error);
+                        0
+                    }
+                };
+            }
+        }
         if _source_process != GetCurrentProcess() || _target_process != GetCurrentProcess()
             || _options & !(CLOSE_SOURCE | SAME_ACCESS) != 0
             || (_options & SAME_ACCESS == 0 && _desired_access != 0)
@@ -3846,8 +3974,29 @@ pub unsafe extern "win64" fn DuplicateHandle(
     }
 }
 
-pub extern "win64" fn SetErrorMode(_mode: u32) -> u32 {
-    0
+static PROCESS_ERROR_MODE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub extern "win64" fn SetErrorMode(mode: u32) -> u32 {
+    use std::sync::atomic::Ordering::Relaxed;
+    PROCESS_ERROR_MODE.try_update(Relaxed, Relaxed, |previous| {
+        // SEM_NOALIGNMENTFAULTEXCEPT remains set once enabled.
+        Some((mode & 0x8007) | (previous & 4))
+    }).unwrap()
+}
+
+pub extern "win64" fn GetErrorMode() -> u32 {
+    PROCESS_ERROR_MODE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn GetPackageFamilyName(process: usize, length: *mut u32, _name: *mut u16) -> i32 {
+    if length.is_null() {
+        return 87;
+    }
+    if GetProcessId(process) == 0 {
+        return 6;
+    }
+    15700 // APPMODEL_ERROR_NO_PACKAGE
 }
 
 pub extern "win64" fn GetThreadLocale() -> u32 {
@@ -4476,6 +4625,18 @@ pub unsafe extern "win64" fn VirtualQuery(address: usize, buffer: *mut u8, lengt
         buffer.add(0x28).cast::<u32>().write_unaligned(0x20000); // MEM_PRIVATE
         return MBI_SIZE;
     }
+    #[cfg(target_os = "linux")]
+    if let Some((base, size)) = crate::storage::query_file_view(address) {
+        let page = base.max(address & !0xfff);
+        buffer.cast::<usize>().write_unaligned(page);
+        buffer.add(8).cast::<usize>().write_unaligned(base);
+        buffer.add(16).cast::<u32>().write_unaligned(4);
+        buffer.add(24).cast::<usize>().write_unaligned(size - (page - base));
+        buffer.add(32).cast::<u32>().write_unaligned(0x1000); // MEM_COMMIT
+        buffer.add(36).cast::<u32>().write_unaligned(4);
+        buffer.add(40).cast::<u32>().write_unaligned(0x40000); // MEM_MAPPED
+        return MBI_SIZE;
+    }
     let page_base = address & !0xFFFusize;
     let alloc_base = (mead_rt::guest_image_base() as usize).max(page_base);
     buffer.cast::<usize>().write_unaligned(page_base); // BaseAddress
@@ -4691,4 +4852,26 @@ pub unsafe extern "win64" fn GlobalMemoryStatusEx(output: *mut u8) -> i32 {
         output.add(8).cast::<[u64; 7]>().write_unaligned(fields);
     }
     1
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod process_query_handle_tests {
+    use super::*;
+
+    #[test]
+    fn duplicates_current_process_with_query_only_access() {
+        let current = GetCurrentProcess();
+        let mut query = 0;
+        assert_eq!(unsafe { DuplicateHandle(current, current, current, &mut query, 0x1000, 0, 0) }, 1);
+        assert_ne!(query, current);
+        assert_eq!(GetProcessId(query), GetCurrentProcessId());
+        assert_eq!(TerminateProcess(query, 1), 0);
+        assert_eq!(rt::guest_last_error(), 5);
+
+        let mut duplicate = 0;
+        assert_eq!(unsafe { DuplicateHandle(current, query, current, &mut duplicate, 0, 0, 3) }, 1);
+        assert_eq!(GetProcessId(query), 0);
+        assert_eq!(GetProcessId(duplicate), GetCurrentProcessId());
+        assert_eq!(crate::storage::CloseHandle(duplicate), 1);
+    }
 }

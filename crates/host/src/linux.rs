@@ -180,6 +180,18 @@ impl GuestThreadEnvironment {
         });
     }
 
+    fn current_stack_bounds() -> Option<(usize, usize)> {
+        let marker = 0u8;
+        let address = std::ptr::addr_of!(marker) as usize;
+        let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+        maps.lines().find_map(|line| {
+            let (start, end) = line.split_ascii_whitespace().next()?.split_once('-')?;
+            let start = usize::from_str_radix(start, 16).ok()?;
+            let end = usize::from_str_radix(end, 16).ok()?;
+            (start <= address && address < end).then_some((start, end))
+        })
+    }
+
     /// Build TEB/PEB pages for this guest image and host thread.
     pub fn new(image_base: u64) -> Self {
         let mut teb = vec![0u8; 0x2000].into_boxed_slice();
@@ -189,7 +201,6 @@ impl GuestThreadEnvironment {
         let teb_ptr = teb.as_mut_ptr() as usize;
         let peb_ptr = peb.as_mut_ptr() as usize;
         let tls_ptr = tls_slots.as_ptr() as usize;
-        let teb_len = teb.len();
 
         // x64 TEB layout (the offsets the guest actually reads):
         //   +0x00 ExceptionList, +0x08 StackBase, +0x10 StackLimit,
@@ -197,8 +208,10 @@ impl GuestThreadEnvironment {
         //   +0x60 ProcessEnvironmentBlock, +0x68 LastErrorValue.
         // Getting these wrong makes the guest read a heap pointer as the PEB and
         // follow a garbage function pointer.
-        write_usize(&mut teb, 0x08, teb_ptr + teb_len);
-        write_usize(&mut teb, 0x10, teb_ptr);
+        if let Some((limit, base)) = Self::current_stack_bounds() {
+            write_usize(&mut teb, 0x08, base);
+            write_usize(&mut teb, 0x10, limit);
+        }
         write_usize(&mut teb, 0x28, 0); // security cookie: guest CRT fills it
         write_usize(&mut teb, 0x30, teb_ptr);
         write_usize(&mut teb, 0x40, std::process::id() as usize);
@@ -785,6 +798,16 @@ pub fn exit_guest_worker(code: u32) -> bool {
 #[cfg(test)]
 mod guest_thread_tests {
     use super::GuestThreadEnvironment;
+
+    #[test]
+    fn teb_stack_bounds_include_the_running_thread_stack() {
+        let marker = 0u8;
+        let address = std::ptr::addr_of!(marker) as usize;
+        let environment = GuestThreadEnvironment::new(0x140000000);
+        let teb = environment.teb_base() as *const usize;
+        let (base, limit) = unsafe { (teb.add(1).read(), teb.add(2).read()) };
+        assert!(limit <= address && address < base);
+    }
 
     #[test]
     fn active_teb_exposes_independent_static_tls_slots() {

@@ -39,6 +39,8 @@ mod d3d12;
 #[cfg(target_os = "linux")]
 mod d3dcompiler;
 #[cfg(target_os = "linux")]
+mod dwrite;
+#[cfg(target_os = "linux")]
 mod winmm;
 #[cfg(target_os = "linux")]
 mod winsock;
@@ -342,6 +344,10 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "QueryPerformanceFrequency" => Some(fn_addr!(kernel32::QueryPerformanceFrequency)),
         "GetFileType" => Some(fn_addr!(storage::GetFileType)),
         #[cfg(target_os = "linux")]
+        "CreateNamedPipeW" => Some(fn_addr!(storage::CreateNamedPipeW)),
+        #[cfg(target_os = "linux")]
+        "ConnectNamedPipe" => Some(fn_addr!(storage::ConnectNamedPipe)),
+        #[cfg(target_os = "linux")]
         "BCryptOpenAlgorithmProvider" => Some(fn_addr!(bcrypt::BCryptOpenAlgorithmProvider)),
         #[cfg(target_os = "linux")]
         "BCryptGetProperty" => Some(fn_addr!(bcrypt::BCryptGetProperty)),
@@ -598,6 +604,9 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "DeleteProcThreadAttributeList" => Some(fn_addr!(kernel32::DeleteProcThreadAttributeList)),
         "DuplicateHandle" => Some(fn_addr!(kernel32::DuplicateHandle)),
         "SetErrorMode" => Some(fn_addr!(kernel32::SetErrorMode)),
+        "GetErrorMode" => Some(fn_addr!(kernel32::GetErrorMode)),
+        #[cfg(target_os = "linux")]
+        "GetPackageFamilyName" => Some(fn_addr!(kernel32::GetPackageFamilyName)),
         "GetThreadLocale" => Some(fn_addr!(kernel32::GetThreadLocale)),
         "SetThreadLocale" => Some(fn_addr!(kernel32::SetThreadLocale)),
         "GetUserDefaultLCID" => Some(fn_addr!(kernel32::GetUserDefaultLCID)),
@@ -1131,6 +1140,8 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "ImageList_GetIconSize" => Some(fn_addr!(user32::ImageList_GetIconSize)),
         "GetDpiForMonitor" => Some(fn_addr!(user32::GetDpiForMonitor)),
         #[cfg(target_os = "linux")]
+        "DWriteCreateFactory" => Some(fn_addr!(dwrite::DWriteCreateFactory)),
+        #[cfg(target_os = "linux")]
         "SetProcessDpiAwareness" => Some(fn_addr!(user32::SetProcessDpiAwareness)),
         "DefWindowProcW" => Some(fn_addr!(user32::DefWindowProcW)),
         "RegisterWindowMessageA" => Some(fn_addr!(user32::RegisterWindowMessageA)),
@@ -1239,6 +1250,8 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "NtSetInformationProcess" => Some(fn_addr!(ntdll::NtSetInformationProcess)),
         #[cfg(target_os = "linux")]
         "NtQueryInformationFile" => Some(fn_addr!(ntdll::NtQueryInformationFile)),
+        #[cfg(target_os = "linux")]
+        "NtQuerySection" => Some(fn_addr!(ntdll::NtQuerySection)),
         #[cfg(target_os = "linux")]
         "NtQueryDirectoryFile" => Some(fn_addr!(ntdll::NtQueryDirectoryFile)),
         #[cfg(target_os = "linux")]
@@ -1497,6 +1510,12 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         #[cfg(target_os = "linux")]
         "IsValidAcl" => Some(fn_addr!(advapi32::security_descriptor::IsValidAcl)),
         #[cfg(target_os = "linux")]
+        "InitializeAcl" => Some(fn_addr!(advapi32::security_descriptor::InitializeAcl)),
+        #[cfg(target_os = "linux")]
+        "InitializeSecurityDescriptor" => Some(fn_addr!(advapi32::security_descriptor::InitializeSecurityDescriptor)),
+        #[cfg(target_os = "linux")]
+        "SetSecurityDescriptorDacl" => Some(fn_addr!(advapi32::security_descriptor::SetSecurityDescriptorDacl)),
+        #[cfg(target_os = "linux")]
         "BuildTrusteeWithSidW" => Some(fn_addr!(advapi32::security_descriptor::BuildTrusteeWithSidW)),
         #[cfg(target_os = "linux")]
         "SetEntriesInAclW" => Some(fn_addr!(advapi32::security_descriptor::SetEntriesInAclW)),
@@ -1564,6 +1583,8 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "WindowsDeleteString" => Some(fn_addr!(ole::WindowsDeleteString)),
         "WindowsGetStringRawBuffer" => Some(fn_addr!(ole::WindowsGetStringRawBuffer)),
         "RoGetActivationFactory" => Some(fn_addr!(ole::RoGetActivationFactory)),
+        #[cfg(target_os = "linux")]
+        "RoActivateInstance" => Some(fn_addr!(ole::RoActivateInstance)),
         "SetRestrictedErrorInfo" => Some(fn_addr!(ole::SetRestrictedErrorInfo)),
         "RoGetMatchingRestrictedErrorInfo" => Some(fn_addr!(ole::RoGetMatchingRestrictedErrorInfo)),
         "DelayLoadFailureHook" => Some(fn_addr!(ole::DelayLoadFailureHook)),

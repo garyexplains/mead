@@ -9,11 +9,13 @@ const PAGE: usize = 4096;
 const GRANULARITY: usize = 65536;
 const MEM_COMMIT: u32 = 0x1000;
 const MEM_RESERVE: u32 = 0x2000;
+const MEM_RESET: u32 = 0x80000;
 const MEM_DECOMMIT: u32 = 0x4000;
 const MEM_RELEASE: u32 = 0x8000;
 const MAP_PRIVATE_ANONYMOUS: i32 = 0x22;
 const MAP_FIXED_NOREPLACE: i32 = 0x100000;
 const MADV_DONTNEED: i32 = 4;
+const MADV_FREE: i32 = 8;
 
 unsafe extern "C" {
     fn mmap(
@@ -70,9 +72,34 @@ fn pages(base: usize, allocation: &Allocation, span: &Range<usize>) -> Option<Ra
 }
 
 pub(super) fn allocate(address: usize, size: usize, kind: u32, flags: u32) -> usize {
+    let result = allocate_impl(address, size, kind, flags);
+    if std::env::var_os("MEAD_TRACE_VIRTUAL_MEMORY").is_some() {
+        mead_rt::log(format_args!(
+            "VirtualAlloc(address={address:#x}, size={size:#x}, type={kind:#x}, protect={flags:#x}) -> {result:#x}"
+        ));
+    }
+    result
+}
+
+fn allocate_impl(address: usize, size: usize, kind: u32, flags: u32) -> usize {
     let Some(prot) = protection(flags) else {
         return error(87);
     };
+    if kind == MEM_RESET {
+        let Some(span) = page_span(address, size, PAGE) else {
+            return error(87);
+        };
+        let allocations = ALLOCATIONS.lock().unwrap();
+        let Some((&base, allocation)) = allocations.range(..=span.start).next_back() else {
+            return error(487);
+        };
+        if pages(base, allocation, &span).is_none()
+            || unsafe { madvise(span.start as *mut c_void, span.len(), MADV_FREE) } != 0
+        {
+            return error(487);
+        }
+        return span.start;
+    }
     if kind == 0 || kind & !(MEM_COMMIT | MEM_RESERVE) != 0 {
         return error(87);
     }
@@ -88,23 +115,11 @@ pub(super) fn allocate(address: usize, size: usize, kind: u32, flags: u32) -> us
         let Some(indices) = pages(base, allocation, &span) else {
             return error(487);
         };
-        let mut index = indices.start;
-        while index < indices.end {
-            if allocation.pages[index] != 0 {
-                index += 1;
-                continue;
-            }
-            let count = allocation.pages[index..indices.end]
-                .iter()
-                .take_while(|&&page| page == 0)
-                .count();
-            let page = base + index * PAGE;
-            if unsafe { mprotect(page as *mut c_void, count * PAGE, prot) } != 0 {
-                return error(8);
-            }
-            allocation.pages[index..index + count].fill(flags);
-            index += count;
+        // Recommitting updates protection and preserves the existing contents.
+        if unsafe { mprotect(span.start as *mut c_void, span.len(), prot) } != 0 {
+            return error(8);
         }
+        allocation.pages[indices].fill(flags);
         return span.start;
     }
 
@@ -255,10 +270,14 @@ mod tests {
         let mut old = 0;
         assert_eq!(protect(base, 1, 0x20, &mut old), Some(1));
         assert_eq!(old, 4);
-        assert_eq!(allocate(base, PAGE, MEM_COMMIT, 4), base);
         let function: extern "win64" fn() -> u32 = unsafe { std::mem::transmute(base) };
         assert_eq!(function(), 42);
         assert_eq!(query(base), Some((base, base, 4, PAGE, 0x20)));
+        assert_eq!(allocate(base, PAGE, MEM_COMMIT, 4), base);
+        assert_eq!(query(base), Some((base, base, 4, PAGE, 4)));
+        assert_eq!(unsafe { (base as *mut u8).replace(1) }, code[0]);
+        assert_eq!(allocate(base, PAGE, MEM_RESET, 4), base);
+        assert_eq!(query(base), Some((base, base, 4, PAGE, 4)));
         assert_eq!(free(base, PAGE, MEM_DECOMMIT), 1);
         assert_eq!(allocate(base, PAGE, MEM_COMMIT, 4), base);
         assert_eq!(unsafe { (base as *const u8).read() }, 0);

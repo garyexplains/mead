@@ -19,6 +19,7 @@ static PIPES: LazyLock<Mutex<HashMap<usize, Arc<Pipe>>>> = LazyLock::new(Default
 struct Server {
     socket: UnixListener,
     path: PathBuf,
+    overlapped: bool,
 }
 
 impl Drop for Server {
@@ -89,14 +90,18 @@ fn socket_path(path: &str, messages: bool) -> io::Result<PathBuf> {
 
 pub fn create(path: &str, open_mode: u32, mode: u32, instances: u32) -> usize {
     const OVERLAPPED: u32 = 0x4000_0000;
-    if open_mode & 3 != 3 || open_mode & OVERLAPPED != 0 || instances == 0 || mode & 1 != 0 {
+    if open_mode & 3 != 3 || instances == 0 || mode & 1 != 0 {
         rt::set_guest_last_error(50);
         return usize::MAX;
     }
     let messages = mode & 4 != 0;
     let socket = socket_path(path, messages).and_then(|path| {
         let socket = UnixListener::bind(&path)?;
-        Ok(Server { socket, path })
+        let server = Server { socket, path, overlapped: open_mode & OVERLAPPED != 0 };
+        if server.overlapped {
+            server.socket.set_nonblocking(true)?;
+        }
+        Ok(server)
     });
     match socket {
         Ok(server) => push(Pipe {
@@ -160,7 +165,14 @@ pub fn connect(handle: usize, overlapped: usize) -> i32 {
         stream.set_nonblocking(pipe.nonblocking.load(Ordering::Relaxed))?;
         Connection::new(stream)
     }) {
-        Ok(connection) => i32::from(pipe.connection.set(connection).is_ok()),
+        Ok(connection) => {
+            if pipe.connection.set(connection).is_err() || server.overlapped {
+                rt::set_guest_last_error(535); // ERROR_PIPE_CONNECTED
+                0
+            } else {
+                1
+            }
+        }
         Err(error) => {
             rt::set_guest_last_error(if error.kind() == io::ErrorKind::WouldBlock {
                 536
@@ -185,7 +197,7 @@ pub fn set_mode(handle: usize, mode: u32) -> i32 {
     let result = if let Some(connection) = pipe.connection.get() {
         connection.control.set_nonblocking(nonblocking)
     } else if let Some(server) = &pipe.server {
-        server.socket.set_nonblocking(nonblocking)
+        server.socket.set_nonblocking(nonblocking || server.overlapped)
     } else {
         Ok(())
     };
@@ -260,6 +272,23 @@ pub fn write(handle: usize, buffer: &[u8]) -> Option<Result<usize, u32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlapped_server_accepts_a_client_that_connected_first() {
+        let path = r"\\.\pipe\mead-overlapped-connect-test";
+        let server = create(path, 0x4000_0003, 0, 1);
+        assert_ne!(server, usize::MAX, "last error {}", rt::guest_last_error());
+        let client = open(path);
+        assert_ne!(client, usize::MAX);
+        assert_eq!(connect(server, 0), 0);
+        assert_eq!(rt::guest_last_error(), 535);
+        assert_eq!(write(client, b"a"), Some(Ok(1)));
+        let mut buffer = [0; 1];
+        assert_eq!(read(server, &mut buffer), Some(Ok((1, false))));
+        assert_eq!(&buffer, b"a");
+        assert!(close(client));
+        assert!(close(server));
+    }
 
     #[test]
     fn message_pipe_reports_remaining_bytes() {

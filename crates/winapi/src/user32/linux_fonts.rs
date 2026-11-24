@@ -10,7 +10,7 @@ const DIRECTORY: &str = r"C:\Windows\Fonts";
 pub(crate) struct Font {
     pub metadata: InstalledFont,
     pub filename: String,
-    path: PathBuf,
+    pub(crate) path: PathBuf,
 }
 
 pub(crate) fn fonts() -> &'static [Font] {
@@ -249,7 +249,7 @@ pub unsafe extern "win64" fn GetFontData(
     count as u32
 }
 
-fn sfnt_data(bytes: &[u8], table: u32) -> Option<&[u8]> {
+pub(crate) fn sfnt_data(bytes: &[u8], table: u32) -> Option<&[u8]> {
     if table == 0 || table.to_le_bytes() == *b"ttcf" {
         return Some(bytes);
     }

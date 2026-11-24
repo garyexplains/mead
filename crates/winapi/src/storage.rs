@@ -597,6 +597,10 @@ pub(crate) fn can_complete_io(handle: usize) -> bool {
 /// `CloseHandle` — close a guest file handle.
 pub extern "win64" fn CloseHandle(handle: usize) -> i32 {
     #[cfg(target_os = "linux")]
+    if let Some(result) = crate::kernel32::close_query_process_handle(handle) {
+        return result;
+    }
+    #[cfg(target_os = "linux")]
     if let Some(result) = crate::sync::io_completion::close(handle) {
         return result;
     }
@@ -652,7 +656,41 @@ pub extern "win64" fn CloseHandle(handle: usize) -> i32 {
 }
 
 /// `GetFileType` — disk for files, character for the console.
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn CreateNamedPipeW(
+    name: *const u16,
+    open_mode: u32,
+    pipe_mode: u32,
+    max_instances: u32,
+    _out_buffer: u32,
+    _in_buffer: u32,
+    _timeout: u32,
+    attributes: *const u8,
+) -> usize {
+    if !attributes.is_null()
+        && (unsafe { attributes.cast::<u32>().read_unaligned() } < 24
+            || unsafe { attributes.add(8).cast::<usize>().read_unaligned() } != 0)
+    {
+        rt::set_guest_last_error(50);
+        return usize::MAX;
+    }
+    let Some(path) = (unsafe { rt::wide_to_string(name) }) else {
+        rt::set_guest_last_error(87);
+        return usize::MAX;
+    };
+    named_pipe::create(&path, open_mode, pipe_mode, max_instances)
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn ConnectNamedPipe(handle: usize, overlapped: usize) -> i32 {
+    named_pipe::connect(handle, overlapped)
+}
+
 pub extern "win64" fn GetFileType(handle: usize) -> u32 {
+    #[cfg(target_os = "linux")]
+    if named_pipe::contains(handle) {
+        return 3; // FILE_TYPE_PIPE
+    }
     #[cfg(target_os = "linux")]
     if with_file(handle, |file| matches!(file, HostFile::Disk { path, .. } if path == "NUL")).unwrap_or(false) {
         return 2; // FILE_TYPE_CHAR
@@ -738,6 +776,50 @@ fn filetime(metadata: &std::fs::Metadata) -> (u32, u32) {
     const TICKS_1601_TO_1970: u64 = 116_444_736_000_000_000;
     let ticks = TICKS_1601_TO_1970 + (modified.as_nanos() / 100) as u64;
     ((ticks & 0xFFFF_FFFF) as u32, (ticks >> 32) as u32)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn nt_file_all_information(handle: usize, output: &mut [u8]) -> (i32, usize) {
+    use std::{io::Seek, os::unix::fs::MetadataExt};
+
+    const NAME_OFFSET: usize = 96;
+    const FIXED_SIZE: usize = NAME_OFFSET + 4;
+    if output.len() < FIXED_SIZE {
+        return (0xc000_0004u32 as i32, 0); // STATUS_INFO_LENGTH_MISMATCH
+    }
+    with_file(handle, |host| {
+        let HostFile::Disk { file, path, delete_on_close } = host else {
+            return (0xc000_0008u32 as i32, 0);
+        };
+        let Ok(metadata) = file.metadata() else {
+            return (0xc000_0001u32 as i32, 0);
+        };
+        let name: Vec<_> = path.encode_utf16().collect();
+        let available = (output.len() - FIXED_SIZE) / 2;
+        let written = FIXED_SIZE + 2 * available.min(name.len());
+        output[..written].fill(0);
+        let (low, high) = filetime(&metadata);
+        let time = (u64::from(low) | u64::from(high) << 32).to_le_bytes();
+        for field in output[..32].chunks_exact_mut(8) {
+            field.copy_from_slice(&time);
+        }
+        let is_directory = metadata.is_dir();
+        let attributes = if is_directory { 0x10u32 } else { 0x80 };
+        output[32..36].copy_from_slice(&attributes.to_le_bytes());
+        output[40..48].copy_from_slice(&(metadata.blocks() * 512).to_le_bytes());
+        output[48..56].copy_from_slice(&metadata.len().to_le_bytes());
+        output[56..60].copy_from_slice(&(metadata.nlink() as u32).to_le_bytes());
+        output[60] = u8::from(*delete_on_close);
+        output[61] = u8::from(is_directory);
+        output[64..72].copy_from_slice(&metadata.ino().to_le_bytes());
+        output[80..88].copy_from_slice(&file.stream_position().unwrap_or(0).to_le_bytes());
+        output[NAME_OFFSET..FIXED_SIZE].copy_from_slice(&((name.len() * 2) as u32).to_le_bytes());
+        for (slot, unit) in output[FIXED_SIZE..written].chunks_exact_mut(2).zip(name.iter()) {
+            slot.copy_from_slice(&unit.to_le_bytes());
+        }
+        let status = if available < name.len() { 0x8000_0005u32 as i32 } else { 0 };
+        (status, written)
+    }).unwrap_or((0xc000_0008u32 as i32, 0))
 }
 
 /// `GetFileInformationByHandleEx` — only the file-name and standard-info
@@ -1379,14 +1461,55 @@ pub unsafe extern "win64" fn SetCurrentDirectoryW(path: *const u16) -> i32 {
 
 /// Memory-mapped file backing: maps `file_handle` into an arena buffer so
 /// `MapViewOfFile` returns a direct pointer to the file's contents.
+#[derive(Clone, Copy)]
+struct FileMapping {
+    base: usize,
+    size: usize,
+    access: u32,
+}
+
 static FILE_MAPPINGS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<usize, (usize, usize)>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    std::sync::Mutex<std::collections::HashMap<usize, FileMapping>>,
+> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(target_os = "linux")]
+pub(crate) fn file_mapping_size(handle: usize) -> Option<usize> {
+    FILE_MAPPINGS.lock().unwrap().get(&handle).map(|mapping| mapping.size)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn duplicate_file_mapping(
+    handle: usize, desired: u32, same_access: bool, inherit: bool,
+) -> Option<Result<usize, u32>> {
+    let mut mappings = FILE_MAPPINGS.lock().unwrap();
+    let mut mapping = *mappings.get(&handle)?;
+    if inherit {
+        return Some(Err(50));
+    }
+    if !same_access {
+        if desired & !mapping.access != 0 {
+            return Some(Err(5));
+        }
+        mapping.access = desired;
+    }
+    let duplicate = NEXT_MAP_HANDLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    mappings.insert(duplicate, mapping);
+    Some(Ok(duplicate))
+}
 
 #[cfg(target_os = "linux")]
 static FILE_VIEWS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<usize, (usize, usize)>>,
 > = std::sync::LazyLock::new(Default::default);
+
+#[cfg(target_os = "linux")]
+pub(crate) fn query_file_view(address: usize) -> Option<(usize, usize)> {
+    let views = FILE_VIEWS.lock().unwrap();
+    views.iter().filter_map(|(&base, &(size, _))| {
+        let offset = address.checked_sub(base)?;
+        (offset < size).then_some((base, size))
+    }).max_by_key(|&(base, _)| base)
+}
 
 static NEXT_MAP_HANDLE: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0x6500_0000);
@@ -1417,7 +1540,7 @@ pub unsafe extern "win64" fn CreateFileMappingW(
         }
     });
     let alloc_len = contents.len().max(requested).max(4096);
-    let ptr = rt::arena().alloc_tracked(alloc_len, 16);
+    let ptr = rt::arena().alloc_tracked(alloc_len, if cfg!(target_os = "linux") { 65536 } else { 16 });
     if !contents.is_empty() {
         std::ptr::copy_nonoverlapping(contents.as_ptr(), ptr, contents.len());
     }
@@ -1425,7 +1548,15 @@ pub unsafe extern "win64" fn CreateFileMappingW(
     FILE_MAPPINGS
         .lock()
         .unwrap()
-        .insert(map_handle, (ptr as usize, alloc_len));
+        .insert(map_handle, FileMapping {
+            base: ptr as usize,
+            size: alloc_len,
+            access: match _protect & 0xff {
+                2 => 5,       // SECTION_QUERY | SECTION_MAP_READ
+                0x20 => 0xd,  // plus SECTION_MAP_EXECUTE
+                _ => 0x1f,
+            },
+        });
     map_handle
 }
 
@@ -1442,10 +1573,19 @@ pub extern "win64" fn MapViewOfFile(
         return result;
     }
     let mappings = FILE_MAPPINGS.lock().unwrap();
-    let Some(&(base, size)) = mappings.get(&mapping_handle) else {
+    let Some(&FileMapping { base, size, access }) = mappings.get(&mapping_handle) else {
         rt::set_guest_last_error(6);
         return 0;
     };
+    let required = if _desired_access & 0x000f_001f == 0x000f_001f {
+        0x1f
+    } else {
+        (_desired_access & 6) | if _desired_access & 0x20 != 0 { 8 } else { 0 }
+    };
+    if required & !access != 0 {
+        rt::set_guest_last_error(5);
+        return 0;
+    }
     let offset = (u64::from(_offset_high) << 32) | u64::from(offset_low);
     if offset >= size as u64 || _bytes_to_map > size - offset as usize {
         rt::set_guest_last_error(87);
@@ -2109,6 +2249,30 @@ mod tests {
         assert_eq!(GetFileType(mead_console::HSTD_OUTPUT), 2);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn duplicated_section_keeps_backing_and_limits_view_access() {
+        let source = unsafe { CreateFileMappingW(usize::MAX, std::ptr::null(), 4, 0, 4096, std::ptr::null()) };
+        assert_ne!(source, 0);
+        let duplicate = duplicate_file_mapping(source, 5, false, false).unwrap().unwrap();
+        assert_ne!(source, duplicate);
+        assert_eq!(MapViewOfFile(duplicate, 2, 0, 0, 0), 0);
+        assert_eq!(rt::guest_last_error(), 5);
+        assert_eq!(CloseHandle(source), 1);
+        assert_eq!(file_mapping_size(duplicate), Some(4096));
+        let view = MapViewOfFile(duplicate, 4, 0, 0, 0);
+        assert_ne!(view, 0);
+        let mut information = [0u8; 48];
+        assert_eq!(
+            unsafe { crate::kernel32::VirtualQuery(view, information.as_mut_ptr(), information.len()) },
+            48
+        );
+        assert_eq!(u64::from_le_bytes(information[24..32].try_into().unwrap()), 4096);
+        assert_eq!(u32::from_le_bytes(information[40..44].try_into().unwrap()), 0x40000);
+        assert_eq!(UnmapViewOfFile(view), 1);
+        assert_eq!(CloseHandle(duplicate), 1);
+    }
+
     #[test]
     fn file_round_trip_uses_the_host_filesystem() {
         let path = std::env::temp_dir().join("mead-storage-test.bin");
@@ -2144,6 +2308,15 @@ mod tests {
         assert_eq!(unsafe { GetFileInformationByHandleEx(handle, 1, info.as_mut_ptr(), 24) }, 1);
         assert_eq!(u64::from_le_bytes(info[8..16].try_into().unwrap()), 4);
         assert_eq!(info[24..], [0xab; 16]);
+        #[cfg(target_os = "linux")]
+        {
+            let mut all = [0xab; 104];
+            let (status, used) = nt_file_all_information(handle, &mut all);
+            assert_eq!(status as u32, 0x8000_0005); // The fixed fields fit.
+            assert_eq!(used, all.len());
+            assert_eq!(u64::from_le_bytes(all[48..56].try_into().unwrap()), 4);
+            assert!(u32::from_le_bytes(all[96..100].try_into().unwrap()) > 4);
+        }
         let mut overlapped = [0u64, 0, 1, 0]; // Read from offset one.
         let mut data = [0u8; 2];
         let mut read = 0;

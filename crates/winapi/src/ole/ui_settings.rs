@@ -190,7 +190,7 @@ unsafe extern "win64" fn trust_level(_: usize, output: *mut i32) -> i32 {
     write(output, 0)
 }
 
-unsafe extern "win64" fn activate(_: usize, output: *mut usize) -> i32 {
+pub(super) unsafe extern "win64" fn activate(_: usize, output: *mut usize) -> i32 {
     write(output, settings())
 }
 

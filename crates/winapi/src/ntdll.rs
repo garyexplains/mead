@@ -584,6 +584,16 @@ pub unsafe extern "win64" fn NtQueryInformationFile(
     length: u32,
     information_class: u32,
 ) -> NtStatus {
+    if information_class == 18 { // FileAllInformation
+        let (status, transferred) = if information.is_null() {
+            (STATUS_INVALID_PARAMETER, 0)
+        } else {
+            let output = unsafe { std::slice::from_raw_parts_mut(information, length as usize) };
+            crate::storage::nt_file_all_information(file, output)
+        };
+        unsafe { write_io_status(io_status, status, transferred) };
+        return status;
+    }
     let (class, size) = match information_class {
         4 => (0, 40), // FileBasicInformation
         5 => (1, 24), // FileStandardInformation
@@ -609,6 +619,32 @@ pub unsafe extern "win64" fn NtQueryInformationFile(
     unsafe { write_io_status(io_status, status, transferred) };
     rt::set_guest_last_error(previous_error);
     status
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn NtQuerySection(
+    section: usize, class: u32, output: *mut u8, length: usize, returned: *mut usize,
+) -> NtStatus {
+    const BASIC_SIZE: usize = 24;
+    if class != 0 {
+        return 0xc000_0003_u32 as i32; // STATUS_INVALID_INFO_CLASS
+    }
+    let Some(size) = crate::storage::file_mapping_size(section) else {
+        return 0xc000_0008_u32 as i32; // STATUS_INVALID_HANDLE
+    };
+    if !returned.is_null() {
+        unsafe { returned.write_unaligned(BASIC_SIZE) };
+    }
+    if length < BASIC_SIZE {
+        return 0xc000_0004_u32 as i32; // STATUS_INFO_LENGTH_MISMATCH
+    }
+    if output.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    unsafe {
+        output.cast::<[u64; 3]>().write_unaligned([0, 0x0800_0000, size as u64]);
+    }
+    STATUS_SUCCESS
 }
 
 #[cfg(target_os = "linux")]

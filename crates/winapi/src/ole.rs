@@ -678,6 +678,21 @@ pub unsafe extern "win64" fn RoGetActivationFactory(
     0x8004_0154u32 as i32 // REGDB_E_CLASSNOTREG (triggers classic Win32 fallback in Notepad)
 }
 
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn RoActivateInstance(class_id: usize, instance: *mut usize) -> i32 {
+    if instance.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    unsafe { instance.write_unaligned(0) };
+    let mut length = 0;
+    let data = unsafe { WindowsGetStringRawBuffer(class_id, &mut length) };
+    let name = unsafe { std::slice::from_raw_parts(data, length as usize) };
+    if ui_settings::is_class(name) {
+        return unsafe { ui_settings::activate(0, instance) };
+    }
+    0x8004_0154u32 as i32 // REGDB_E_CLASSNOTREG
+}
+
 pub extern "win64" fn SetRestrictedErrorInfo(_err: usize) -> i32 {
     0
 }
