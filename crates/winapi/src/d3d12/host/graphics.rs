@@ -27,8 +27,10 @@ struct Api {
     bind: unsafe extern "C" fn(Handle, u32, Handle),
     viewport: unsafe extern "C" fn(Handle, u32, u32, *const [f32; 6]),
     scissor: unsafe extern "C" fn(Handle, u32, u32, *const Rect),
+    blend_constants: unsafe extern "C" fn(Handle, *const [f32; 4]),
     vertices: unsafe extern "C" fn(Handle, u32, u32, *const Handle, *const u64),
     indices: unsafe extern "C" fn(Handle, Handle, u64, u32),
+    draw: unsafe extern "C" fn(Handle, u32, u32, u32, u32),
     draw_indexed: unsafe extern "C" fn(Handle, u32, u32, u32, i32, u32),
 }
 
@@ -55,8 +57,10 @@ fn api() -> Option<&'static Api> {
             bind: load!("vkCmdBindPipeline"),
             viewport: load!("vkCmdSetViewport"),
             scissor: load!("vkCmdSetScissor"),
+            blend_constants: load!("vkCmdSetBlendConstants"),
             vertices: load!("vkCmdBindVertexBuffers"),
             indices: load!("vkCmdBindIndexBuffer"),
+            draw: load!("vkCmdDraw"),
             draw_indexed: load!("vkCmdDrawIndexed"),
         })
     })
@@ -244,12 +248,14 @@ struct PipelineInfo {
 pub(in crate::d3d12) struct Config<'a> {
     pub layout: Handle,
     pub format: u32,
+    pub samples: u32,
     pub vertex: &'a [u32],
     pub fragment: &'a [u32],
     pub attributes: &'a [[u32; 4]],
     pub stride: u32,
     pub blend: [u32; 8],
     pub topology: u32,
+    pub primitive_restart: bool,
     pub cull: u32,
     pub front: u32,
     pub sample_mask: u32,
@@ -263,7 +269,7 @@ pub(in crate::d3d12) struct Pipeline {
 }
 
 impl Pipeline {
-    pub fn new(device: &Device, config: &Config<'_>) -> Option<Self> {
+    pub fn new(device: &Device, config: &Config<'_>, cache: Handle) -> Option<Self> {
         let api = api()?;
         let device = device.handle;
         let mut pipeline = Self {
@@ -293,7 +299,7 @@ impl Pipeline {
             next: ptr::null(),
             flags: 0,
             attachment_count: 1,
-            attachments: &[0, config.format, 1, 0, 0, 2, 1, 1, 1],
+            attachments: &[0, config.format, config.samples, 0, 0, 2, 1, 1, 1],
             subpass_count: 1,
             subpasses: &subpass,
             dependency_count: dependencies.len() as u32,
@@ -347,7 +353,7 @@ impl Pipeline {
             next: ptr::null(),
             flags: 0,
             topology: config.topology,
-            restart: 0,
+            restart: u32::from(config.primitive_restart),
         };
         let viewport = ViewState {
             kind: 22,
@@ -377,7 +383,7 @@ impl Pipeline {
             kind: 24,
             next: ptr::null(),
             flags: 0,
-            samples: 1,
+            samples: config.samples,
             shading: 0,
             min_shading: 0.0,
             sample_mask: &config.sample_mask,
@@ -394,12 +400,12 @@ impl Pipeline {
             attachments: &config.blend,
             constants: [0.0; 4],
         };
-        let dynamic_states = [0u32, 1];
+        let dynamic_states = [0u32, 1, 4];
         let dynamic = ArrayState {
             kind: 27,
             next: ptr::null(),
             flags: 0,
-            count: 2,
+            count: dynamic_states.len() as u32,
             values: dynamic_states.as_ptr().cast(),
         };
         let info = PipelineInfo {
@@ -424,39 +430,18 @@ impl Pipeline {
             base_index: -1,
         };
         let result =
-            unsafe { (api.pipeline)(device, 0, 1, &info, ptr::null(), &mut pipeline.handle) };
+            unsafe { (api.pipeline)(device, cache, 1, &info, ptr::null(), &mut pipeline.handle) };
         for stage in &stages {
             unsafe { (api.destroy_shader)(device, stage.module, ptr::null()) };
         }
         (result == 0).then_some(pipeline)
     }
 
-    pub fn framebuffer(&self, view: ImageView, size: [u32; 2]) -> Option<Framebuffer> {
-        let info = FramebufferInfo {
-            kind: 37,
-            next: ptr::null(),
-            flags: 0,
-            pass: self.pass,
-            count: 1,
-            attachments: &view.handle,
-            width: size[0],
-            height: size[1],
-            layers: 1,
-        };
-        let mut handle = 0;
-        if unsafe { (self.api.framebuffer)(self.device, &info, ptr::null(), &mut handle) } != 0 {
-            return None;
-        }
-        Some(Framebuffer {
-            api: self.api,
-            device: self.device,
-            handle,
-            size,
-            _view: view,
-        })
+    pub fn framebuffer(&self, view: ImageView, size: [u32; 2], layers: u32) -> Option<Framebuffer> {
+        Framebuffer::new(self.api, self.device, self.pass, view, size, layers)
     }
 
-    pub fn draw_indexed(&self, commands: Handle, target: &Framebuffer, draw: &IndexedDraw) {
+    pub fn draw(&self, commands: Handle, target: &Framebuffer, draw: &Draw) {
         let [x, y, width, height, min_depth, max_depth] = draw.viewport;
         let viewport = [x, y + height, width, -height, min_depth, max_depth];
         let begin = Begin {
@@ -476,16 +461,16 @@ impl Pipeline {
             (self.api.bind)(commands, 0, self.handle);
             (self.api.viewport)(commands, 0, 1, &viewport);
             (self.api.scissor)(commands, 0, 1, &draw.scissor);
+            (self.api.blend_constants)(commands, &draw.blend_constants);
             (self.api.vertices)(commands, 0, 1, &draw.vertices.0, &draw.vertices.1);
-            (self.api.indices)(commands, draw.indices.0, draw.indices.1, draw.indices.2);
-            (self.api.draw_indexed)(
-                commands,
-                draw.count,
-                draw.instances,
-                draw.first,
-                draw.base,
-                draw.first_instance,
-            );
+            if let Some((buffer, offset, index_type, base)) = draw.indices {
+                (self.api.indices)(commands, buffer, offset, index_type);
+                (self.api.draw_indexed)(
+                    commands, draw.count, draw.instances, draw.first, base, draw.first_instance,
+                );
+            } else {
+                (self.api.draw)(commands, draw.count, draw.instances, draw.first, draw.first_instance);
+            }
             (self.api.end)(commands);
         }
     }
@@ -504,15 +489,15 @@ impl Drop for Pipeline {
     }
 }
 
-pub(in crate::d3d12) struct IndexedDraw {
+pub(in crate::d3d12) struct Draw {
     pub viewport: [f32; 6],
     pub scissor: Rect,
+    pub blend_constants: [f32; 4],
     pub vertices: (Handle, u64),
-    pub indices: (Handle, u64, u32),
+    pub indices: Option<(Handle, u64, u32, i32)>,
     pub count: u32,
     pub instances: u32,
     pub first: u32,
-    pub base: i32,
     pub first_instance: u32,
 }
 
@@ -522,6 +507,89 @@ pub(in crate::d3d12) struct Framebuffer {
     handle: Handle,
     size: [u32; 2],
     _view: ImageView,
+}
+
+impl Framebuffer {
+    fn new(api: &'static Api, device: Handle, pass: Handle, view: ImageView, size: [u32; 2], layers: u32) -> Option<Self> {
+        let info = FramebufferInfo {
+            kind: 37,
+            next: ptr::null(),
+            flags: 0,
+            pass,
+            count: 1,
+            attachments: &view.handle,
+            width: size[0],
+            height: size[1],
+            layers,
+        };
+        let mut handle = 0;
+        if unsafe { (api.framebuffer)(device, &info, ptr::null(), &mut handle) } != 0 {
+            return None;
+        }
+        Some(Framebuffer {
+            api,
+            device,
+            handle,
+            size,
+            _view: view,
+        })
+    }
+
+}
+
+pub(in crate::d3d12) struct ClearPass {
+    api: &'static Api,
+    device: Handle,
+    pass: Handle,
+    frame: Option<Framebuffer>,
+}
+
+impl ClearPass {
+    pub fn new(device: &Device, format: u32, view: ImageView, size: [u32; 2], layers: u32, samples: u32) -> Option<Self> {
+        let api = api()?;
+        let device = device.handle;
+        let subpass = Subpass {
+            flags: 0, bind_point: 0, input_count: 0, inputs: ptr::null(),
+            color_count: 1, colors: &[0, 2], resolves: ptr::null(), depth: ptr::null(),
+            preserve_count: 0, preserves: ptr::null(),
+        };
+        let dependencies = [
+            [u32::MAX, 0, 0x10000, 0x400, 0x18000, 0x180, 0],
+            [0, u32::MAX, 0x400, 0x10000, 0x100, 0x18000, 0],
+        ];
+        let info = RenderPass {
+            kind: 38, next: ptr::null(), flags: 0, attachment_count: 1,
+            attachments: &[0, format, samples, 1, 0, 2, 1, 1, 1], // CLEAR, STORE, GENERAL -> GENERAL
+            subpass_count: 1, subpasses: &subpass,
+            dependency_count: dependencies.len() as u32, dependencies: dependencies.as_ptr(),
+        };
+        let mut pass = 0;
+        if unsafe { (api.render_pass)(device, &info, ptr::null(), &mut pass) } != 0 {
+            return None;
+        }
+        let mut clear = Self { api, device, pass, frame: None };
+        clear.frame = Some(Framebuffer::new(api, device, pass, view, size, layers)?);
+        Some(clear)
+    }
+
+    pub fn clear(&self, commands: Handle, area: Rect, color: &[f32; 4]) {
+        let begin = Begin {
+            kind: 43, next: ptr::null(), pass: self.pass,
+            framebuffer: self.frame.as_ref().unwrap().handle, area,
+            clear_count: 1, clears: color.as_ptr().cast(),
+        };
+        unsafe {
+            (self.api.begin)(commands, &begin, 0);
+            (self.api.end)(commands);
+        }
+    }
+}
+
+impl Drop for ClearPass {
+    fn drop(&mut self) {
+        drop(self.frame.take());
+        unsafe { (self.api.destroy_render_pass)(self.device, self.pass, ptr::null()) };
+    }
 }
 
 impl Drop for Framebuffer {

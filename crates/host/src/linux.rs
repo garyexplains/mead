@@ -189,6 +189,12 @@ impl GuestThreadEnvironment {
         ACTIVE_GUEST.with(|active| active.borrow().is_some())
     }
 
+    pub fn active_peb_base() -> usize {
+        ACTIVE_GUEST.with(|active| {
+            active.borrow().as_ref().map_or(0, |guest| guest.peb.get() as usize)
+        })
+    }
+
     pub fn install_active_tls(index: usize, template: &[u8], zero_fill: usize) -> io::Result<()> {
         ACTIVE_GUEST.with(|active| {
             let active = active.borrow();

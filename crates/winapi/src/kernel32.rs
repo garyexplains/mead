@@ -3,8 +3,6 @@
 //!
 //! Rationale notes, quickly:
 //! * `GetCurrentProcess` â€” real pseudo-handle `(HANDLE)-1`.
-//! * `RtlCaptureContext` / unwind helpers â€” only reachable on the crash path;
-//!   no-ops until the crash-reporting milestone.
 //! * exception filter APIs â€” existing-filter indirection, staged to "none".
 
 use crate::host;
@@ -309,6 +307,19 @@ struct ProcessTimes {
 #[cfg(target_os = "linux")]
 fn read_process_times(pid: u32) -> Option<ProcessTimes> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_task_times(&stat)
+}
+
+#[cfg(target_os = "linux")]
+fn read_thread_times(tid: u32) -> Option<ProcessTimes> {
+    let stat = std::fs::read_to_string(format!("/proc/self/task/{tid}/stat"))
+        .or_else(|_| std::fs::read_to_string(format!("/proc/{tid}/task/{tid}/stat")))
+        .ok()?;
+    parse_task_times(&stat)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_task_times(stat: &str) -> Option<ProcessTimes> {
     // A command name can contain spaces and parentheses.
     let mut fields = stat.rsplit_once(')')?.1.split_ascii_whitespace().skip(11);
     Some(ProcessTimes {
@@ -354,8 +365,92 @@ fn process_tick_rate() -> u64 {
 }
 
 #[cfg(target_os = "linux")]
+fn cpu_ticks_to_filetime(ticks: u64) -> u64 {
+    (u128::from(ticks) * 10_000_000 / u128::from(process_tick_rate()))
+        .try_into().unwrap_or(u64::MAX)
+}
+
+#[cfg(target_os = "linux")]
+fn system_cpu_ticks(stat: &str) -> Option<[u64; 3]> {
+    let mut fields = stat.lines().next()?.split_ascii_whitespace();
+    if fields.next()? != "cpu" {
+        return None;
+    }
+    let mut ticks = [0u64; 7];
+    for (index, count) in ticks.iter_mut().enumerate() {
+        match fields.next() {
+            Some(value) => *count = value.parse().ok()?,
+            None if index >= 4 => break,
+            None => return None,
+        }
+    }
+    let [user, nice, system, idle, io_wait, irq, softirq] = ticks;
+    let idle = idle.checked_add(io_wait)?;
+    let kernel = idle.checked_add(system)?.checked_add(irq)?.checked_add(softirq)?;
+    Some([idle, kernel, user.checked_add(nice)?])
+}
+
+pub unsafe extern "win64" fn GetSystemTimes(idle: *mut u64, kernel: *mut u64, user: *mut u64) -> i32 {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            #[link_name = "GetSystemTimes"]
+            fn host_get_system_times(idle: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+        }
+        let status = unsafe { host_get_system_times(idle, kernel, user) };
+        if status == 0 {
+            rt::set_guest_last_error(std::io::Error::last_os_error().raw_os_error().unwrap_or(1) as u32);
+        }
+        status
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Some(ticks) = std::fs::read_to_string("/proc/stat").ok().as_deref().and_then(system_cpu_ticks) else {
+            rt::set_guest_last_error(5);
+            return 0;
+        };
+        for (out, ticks) in [idle, kernel, user].into_iter().zip(ticks) {
+            if !out.is_null() {
+                unsafe { out.write_unaligned(cpu_ticks_to_filetime(ticks)) };
+            }
+        }
+        1
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (idle, kernel, user);
+        rt::set_guest_last_error(120);
+        0
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn system_times_include_idle_in_kernel_and_accept_optional_outputs() {
+    assert_eq!(system_cpu_ticks("cpu 10 2 3 4 5 6 7 8 9 10\ncpu0 0 0 0 0"), Some([9, 25, 12]));
+    assert_eq!(system_cpu_ticks("cpu 10 2 3 4"), Some([4, 7, 12]));
+    assert_eq!(system_cpu_ticks("cpu0 10 2 3 4"), None);
+    let (mut idle, mut kernel) = (0, 0);
+    assert_eq!(unsafe { GetSystemTimes(&mut idle, &mut kernel, std::ptr::null_mut()) }, 1);
+    assert!(kernel >= idle && idle > 0);
+}
+
+#[cfg(target_os = "linux")]
 pub unsafe extern "win64" fn GetProcessTimes(
     process: usize, creation: *mut u64, exit: *mut u64, kernel: *mut u64, user: *mut u64,
+) -> i32 {
+    if [creation, exit, kernel, user].iter().any(|pointer| pointer.is_null()) {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    let Some(times) = process_times(process) else { return 0 };
+    unsafe { write_task_times(times, creation, exit, kernel, user) }
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn write_task_times(
+    times: ProcessTimes, creation: *mut u64, exit: *mut u64, kernel: *mut u64, user: *mut u64,
 ) -> i32 {
     const UNITS_PER_SECOND: u64 = 10_000_000;
     const WINDOWS_EPOCH_OFFSET: u64 = 11_644_473_600;
@@ -363,25 +458,62 @@ pub unsafe extern "win64" fn GetProcessTimes(
         let stat = std::fs::read_to_string("/proc/stat").ok()?;
         stat.lines().find_map(|line| line.strip_prefix("btime ")?.parse::<u64>().ok())
     });
-    if [creation, exit, kernel, user].iter().any(|pointer| pointer.is_null()) {
-        rt::set_guest_last_error(87);
-        return 0;
-    }
-    let Some(times) = process_times(process) else { return 0 };
     let Some(boot) = *BOOT_TIME else {
         rt::set_guest_last_error(5);
         return 0;
     };
-    let to_filetime = |ticks: u64| {
-        (u128::from(ticks) * u128::from(UNITS_PER_SECOND) / u128::from(process_tick_rate())) as u64
-    };
     unsafe {
-        creation.write_unaligned((boot + WINDOWS_EPOCH_OFFSET) * UNITS_PER_SECOND + to_filetime(times.start));
+        creation.write_unaligned((boot + WINDOWS_EPOCH_OFFSET) * UNITS_PER_SECOND + cpu_ticks_to_filetime(times.start));
         exit.write_unaligned(times.exit);
-        kernel.write_unaligned(to_filetime(times.kernel));
-        user.write_unaligned(to_filetime(times.user));
+        kernel.write_unaligned(cpu_ticks_to_filetime(times.kernel));
+        user.write_unaligned(cpu_ticks_to_filetime(times.user));
     }
     1
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn GetThreadTimes(
+    thread: usize, creation: *mut u64, exit: *mut u64, kernel: *mut u64, user: *mut u64,
+) -> i32 {
+    if [creation, exit, kernel, user].iter().any(|pointer| pointer.is_null()) {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    let Some(times) = thread_times(thread) else { return 0 };
+    unsafe { write_task_times(times, creation, exit, kernel, user) }
+}
+
+#[cfg(target_os = "linux")]
+fn thread_times(thread: usize) -> Option<ProcessTimes> {
+    let times = if thread == CURRENT_THREAD {
+        read_thread_times(GetCurrentThreadId())
+    } else if let Some(record) = child_thread_handle(thread) {
+        if record.access & THREAD_QUERY_ACCESS == 0 {
+            rt::set_guest_last_error(5);
+            return None;
+        }
+        let mut times = record.thread.times.lock().unwrap();
+        if times.is_none_or(|times| times.exit == 0) {
+            if let Some(sample) = read_thread_times(record.thread.id) {
+                *times = Some(sample);
+            }
+        }
+        *times
+    } else {
+        rt::set_guest_last_error(6);
+        return None;
+    };
+    if times.is_none() {
+        rt::set_guest_last_error(5);
+    }
+    times
+}
+
+#[cfg(target_os = "linux")]
+fn completed_thread_times(tid: u32) -> Option<ProcessTimes> {
+    let mut times = read_thread_times(tid)?;
+    unsafe { host::GetSystemTimeAsFileTime(&mut times.exit) };
+    Some(times)
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -398,13 +530,30 @@ fn current_process_times_use_windows_filetime() {
 
 #[cfg(target_os = "linux")]
 pub unsafe extern "win64" fn QueryProcessCycleTime(process: usize, output: *mut u64) -> i32 {
-    use std::sync::LazyLock;
-
     if output.is_null() {
         rt::set_guest_last_error(87);
         return 0;
     }
     let Some(times) = process_times(process) else { return 0 };
+    unsafe { output.write_unaligned(task_cycle_estimate(times)) };
+    1
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn QueryThreadCycleTime(thread: usize, output: *mut u64) -> i32 {
+    if output.is_null() {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    let Some(times) = thread_times(thread) else { return 0 };
+    unsafe { output.write_unaligned(task_cycle_estimate(times)) };
+    1
+}
+
+#[cfg(target_os = "linux")]
+fn task_cycle_estimate(times: ProcessTimes) -> u64 {
+    use std::sync::LazyLock;
+
     let cpu_ticks = times.user.saturating_add(times.kernel);
     static CLOCK_RATES: LazyLock<(u64, u64)> = LazyLock::new(|| {
         let tick_rate = process_tick_rate();
@@ -424,8 +573,7 @@ pub unsafe extern "win64" fn QueryProcessCycleTime(process: usize, output: *mut 
     // Linux exposes accumulated CPU time, so estimate cycles using the
     // invariant TSC rate when the processor supplies it.
     let cycles = u128::from(cpu_ticks) * u128::from(cycle_rate) / u128::from(tick_rate);
-    unsafe { output.write_unaligned(cycles.min(u128::from(u64::MAX)) as u64) };
-    1
+    cycles.min(u128::from(u64::MAX)) as u64
 }
 
 pub unsafe extern "win64" fn GetSystemTimeAsFileTime(out: *mut u64) {
@@ -442,8 +590,83 @@ pub unsafe extern "win64" fn QueryPerformanceCounter(out: *mut i64) -> i32 {
     unsafe { host::QueryPerformanceCounter(out) }
 }
 
-/// Unwind machinery for crash paths; a no-op until crash reporting exists.
-pub extern "win64" fn RtlCaptureContext(_context: *mut u8) {}
+/// Capture the caller's registers in a 16-byte-aligned AMD64 CONTEXT record.
+#[unsafe(naked)]
+pub unsafe extern "win64" fn RtlCaptureContext(_context: *mut u8) {
+    // Enter directly so the recorded registers precede any compiler prologue.
+    std::arch::naked_asm!(
+        "mov [rcx + 0x78], rax",
+        "mov [rcx + 0x80], rcx",
+        "mov [rcx + 0x88], rdx",
+        "mov [rcx + 0x90], rbx",
+        "lea rax, [rsp + 8]",
+        "mov [rcx + 0x98], rax",
+        "mov [rcx + 0xa0], rbp",
+        "mov [rcx + 0xa8], rsi",
+        "mov [rcx + 0xb0], rdi",
+        "mov [rcx + 0xb8], r8",
+        "mov [rcx + 0xc0], r9",
+        "mov [rcx + 0xc8], r10",
+        "mov [rcx + 0xd0], r11",
+        "mov [rcx + 0xd8], r12",
+        "mov [rcx + 0xe0], r13",
+        "mov [rcx + 0xe8], r14",
+        "mov [rcx + 0xf0], r15",
+        "mov rax, [rsp]",
+        "mov [rcx + 0xf8], rax",
+        "pushfq",
+        "pop rax",
+        "mov [rcx + 0x44], eax",
+        "mov word ptr [rcx + 0x38], cs",
+        "mov word ptr [rcx + 0x3a], ds",
+        "mov word ptr [rcx + 0x3c], es",
+        "mov word ptr [rcx + 0x3e], fs",
+        "mov word ptr [rcx + 0x40], gs",
+        "mov word ptr [rcx + 0x42], ss",
+        "stmxcsr [rcx + 0x34]",
+        "fxsave [rcx + 0x100]",
+        // CONTEXT_AMD64 | CONTROL | INTEGER | SEGMENTS | FLOATING_POINT.
+        "mov dword ptr [rcx + 0x30], 0x0010000f",
+        "ret",
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn capture_context_reports_caller_registers() {
+    #[repr(align(16))]
+    struct Context([u8; 0x4d0]);
+
+    let mut context = Context([0; 0x4d0]);
+    let address = context.0.as_mut_ptr();
+    let rip: usize;
+    let rsp: usize;
+    unsafe {
+        std::arch::asm!(
+            "sub rsp, 32",
+            "call {capture}",
+            "2:",
+            "lea rdx, [rip + 2b]",
+            "mov r8, rsp",
+            "add rsp, 32",
+            capture = sym RtlCaptureContext,
+            in("rcx") address,
+            inlateout("rdx") 0x1234_5678_9abc_def0u64 => rip,
+            lateout("r8") rsp,
+            clobber_abi("win64"),
+        );
+    }
+
+    let word = |offset| u32::from_le_bytes(context.0[offset..offset + 4].try_into().unwrap());
+    let quad = |offset| u64::from_le_bytes(context.0[offset..offset + 8].try_into().unwrap());
+    assert_eq!(word(0x30), 0x0010_000f);
+    assert_eq!(word(0x34), word(0x118));
+    assert_ne!(word(0x44) & 2, 0);
+    assert_eq!(quad(0x80), address as u64);
+    assert_eq!(quad(0x88), 0x1234_5678_9abc_def0);
+    assert_eq!(quad(0x98), rsp as u64);
+    assert_eq!(quad(0xf8), rip as u64);
+}
 
 /// Look up unwind metadata registered by a guest JIT.
 pub extern "win64" fn RtlLookupFunctionEntry(
@@ -554,6 +777,24 @@ pub unsafe extern "win64" fn DeviceIoControl(
     _returned: *mut u32,
     _overlapped: *mut u8,
 ) -> i32 {
+    if crate::storage::supports_file_control(code) {
+        if !_overlapped.is_null() {
+            rt::set_guest_last_error(50);
+            return 0;
+        }
+        let result = unsafe { crate::storage::file_control(_handle, code, _in_buf, _in_size, _out_buf, _out_size) };
+        let (success, bytes) = match result {
+            Ok(bytes) => (1, bytes),
+            Err((code, bytes)) => {
+                rt::set_guest_last_error(code);
+                (0, bytes)
+            }
+        };
+        if !_returned.is_null() {
+            unsafe { _returned.write_unaligned(bytes) };
+        }
+        return success;
+    }
     rt::set_guest_last_error(1); // ERROR_INVALID_FUNCTION
     rt::log(format_args!(
         "DeviceIoControl(code=0x{code:X}) -> not implemented (diskless runtime)"
@@ -911,8 +1152,10 @@ fn mead_module(name: &str) -> bool {
             | "user32"
             | "ntdll"
             | "shcore"
+            | "shlwapi"
             | "ole32"
             | "oleaut32"
+            | "propsys"
             | "uxtheme"
             | "dwmapi"
             | "gdi32"
@@ -929,10 +1172,12 @@ fn mead_module(name: &str) -> bool {
             | "wsock32"
             | "bcryptprimitives"
             | "winhttp"
+            | "powrprof"
+            | "psapi"
     ) || stem.starts_with("api-ms-win-core-")
         || stem.starts_with("api-ms-win-crt-")
         || file == "vulkan-1.dll"
-        || matches!(stem, "d3d12" | "dxgi" | "d3dcompiler_47" | "dwrite")
+        || matches!(stem, "d3d11" | "d3d12" | "dcomp" | "dxgi" | "d3dcompiler_47" | "dwrite")
         || (stem == "opengl32" && crate::opengl::available())
 }
 
@@ -1324,6 +1569,7 @@ pub fn load_or_find_guest_dll(name: &str) -> Option<usize> {
         },
     );
 
+    crate::resources::install_module_resources(actual_base, img.resources());
     let status = crate::bind_image(&img, |rva, value| unsafe {
         ((actual_base + rva as usize) as *mut u64).write(value);
     });
@@ -1357,6 +1603,7 @@ pub fn load_or_find_guest_dll(name: &str) -> Option<usize> {
         ));
         if ok == 0 {
             GUEST_DLL_MODULES.lock().unwrap().remove(&actual_base);
+            crate::resources::remove_module_resources(actual_base);
             return None;
         }
     }
@@ -1614,6 +1861,7 @@ pub extern "win64" fn FreeLibrary(_module: usize) -> i32 {
                 } else {
                     let entry_rva = m.entry_rva;
                     modules.remove(&_module);
+                    crate::resources::remove_module_resources(_module);
                     (entry_rva != 0).then_some(_module + entry_rva as usize)
                 }
             } else {
@@ -1701,6 +1949,74 @@ pub extern "win64" fn GlobalAlloc(_flags: u32, bytes: usize) -> usize {
     HeapAlloc(PROCESS_HEAP, 0, bytes)
 }
 
+/// Resize a guest global-memory block while respecting fixed-address requests.
+pub extern "win64" fn GlobalReAlloc(pointer: usize, bytes: usize, flags: u32) -> usize {
+    const MOVEABLE: u32 = 2;
+    const ZERO_INIT: u32 = 0x40;
+    let Some(old) = heap_block_size(pointer) else {
+        rt::set_guest_last_error(6);
+        return 0;
+    };
+    if flags & !(MOVEABLE | ZERO_INIT) != 0 || bytes == 0 {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    if old == bytes || rt::arena().shrink_tracked(pointer, bytes) {
+        return pointer;
+    }
+    if flags & MOVEABLE == 0 || bytes > isize::MAX as usize - 16 {
+        rt::set_guest_last_error(8);
+        return 0;
+    }
+    let resized = HeapReAlloc(PROCESS_HEAP, 0, pointer, bytes);
+    if resized == 0 {
+        rt::set_guest_last_error(8);
+    }
+    resized
+}
+
+#[cfg(test)]
+#[test]
+fn global_realloc_preserves_fixed_addresses_and_zeroes_relocated_growth() {
+    let block = GlobalAlloc(0, 4);
+    assert_ne!(block, 0);
+    assert_eq!(GlobalHandle(block), block);
+    assert_eq!(GlobalFlags(block), 0);
+    unsafe { (block as *mut u32).write_unaligned(0x4433_2211) };
+    assert_eq!(GlobalReAlloc(block, 2, 0), block);
+    assert_eq!(GlobalSize(block), 2);
+    assert_eq!(GlobalReAlloc(block, 8, 0), 0);
+    assert_eq!(GlobalSize(block), 2);
+    let larger = GlobalReAlloc(block, 8, 0x42);
+    assert_ne!(larger, 0);
+    assert_eq!(GlobalSize(block), 0);
+    assert_eq!(GlobalSize(larger), 8);
+    assert_eq!(
+        unsafe { (larger as *const [u8; 8]).read_unaligned() },
+        [0x11, 0x22, 0, 0, 0, 0, 0, 0],
+    );
+    assert_eq!(GlobalFree(larger), 0);
+    assert_eq!(GlobalFlags(larger), 0x8000);
+    assert_eq!(GlobalHandle(larger), 0);
+}
+
+/// Return the handle corresponding to a fixed global-memory pointer.
+pub extern "win64" fn GlobalHandle(pointer: usize) -> usize {
+    if heap_block_size(pointer).is_none() {
+        rt::set_guest_last_error(6); // ERROR_INVALID_HANDLE
+        return 0;
+    }
+    pointer
+}
+
+/// Fixed global-memory blocks have no lock count or movable allocation flags.
+pub extern "win64" fn GlobalFlags(handle: usize) -> u32 {
+    if GlobalHandle(handle) == 0 {
+        return 0x8000; // GMEM_INVALID_HANDLE
+    }
+    0
+}
+
 /// `GlobalLock` — the block address itself (no locking state).
 pub extern "win64" fn GlobalLock(pointer: usize) -> usize {
     pointer
@@ -1716,8 +2032,9 @@ pub extern "win64" fn GlobalSize(pointer: usize) -> usize {
     heap_block_size(pointer).unwrap_or(0)
 }
 
-pub extern "win64" fn GlobalFree(_pointer: usize) -> usize {
-    HeapFree(PROCESS_HEAP, 0, _pointer);
+pub extern "win64" fn GlobalFree(pointer: usize) -> usize {
+    HeapFree(PROCESS_HEAP, 0, pointer);
+    mead_rt::arena().forget_tracked(pointer);
     0
 }
 
@@ -1796,7 +2113,7 @@ pub unsafe extern "win64" fn QueryPerformanceFrequency(frequency: *mut i64) -> i
         return 0;
     }
     // crate::host exposes the same constant used by QueryPerformanceCounter.
-    frequency.write(crate::host::performance_frequency());
+    frequency.write_unaligned(crate::host::performance_frequency());
     1
 }
 
@@ -1904,6 +2221,11 @@ pub unsafe extern "win64" fn GetProcAddress(module: usize, procedure: *const u8)
                 "GetProcAddress(vulkan!{name}) -> 0 (guest fallback expected)"
             ));
             return 0;
+        }
+        Some(dll) => {
+            if let Some(address) = crate::ole::resolve_propsys_export(&dll, &name) {
+                return address;
+            }
         }
         _ => {}
     }
@@ -2300,16 +2622,8 @@ pub unsafe extern "win64" fn GetTempPath2W(buffer_length: u32, buffer: *mut u16)
     result
 }
 
-/// `SetThreadDescription(thread, description)` — Windows 10+ thread naming.
-///
-/// Thread descriptions are display metadata mead does not persist; the call
-/// still reports success because guests treat failure as fatal during startup.
-pub extern "win64" fn SetThreadDescription(_thread: usize, _description: *const u16) -> i32 {
-    rt::log(format_args!(
-        "SetThreadDescription(thread=0x{_thread:X}) -> S_OK"
-    ));
-    0 // S_OK
-}
+mod thread_description;
+pub use thread_description::{GetThreadDescription, SetThreadDescription};
 
 /// Resolve a guest DOS path into an absolute `C:\...` path without requiring
 /// the leaf (which may be a wildcard like `*` or a not-yet-created file) to exist.
@@ -2505,8 +2819,11 @@ pub extern "win64" fn HeapReAlloc(heap: usize, _flags: u32, pointer: usize, byte
     new_block
 }
 
-/// `HeapFree` — the leak pool never reclaims, so this always succeeds.
+/// Release an owned heap allocation or accept a pointer from the legacy arena.
 pub extern "win64" fn HeapFree(_heap: usize, _flags: u32, _pointer: usize) -> i32 {
+    if crate::ntdll::free_unicode_buffer(_pointer) {
+        return 1;
+    }
     #[cfg(target_os = "linux")]
     if has_commit_limit() {
         linux_virtual_memory::heap_free(_pointer);
@@ -3097,31 +3414,40 @@ pub unsafe extern "win64" fn MultiByteToWideChar(
 }
 
 pub unsafe extern "win64" fn LoadStringW(
-    _instance: usize,
+    instance: usize,
     id: u32,
     buffer: *mut u16,
     max: i32,
 ) -> i32 {
-    crate::resources::load_string(id, buffer, max)
+    crate::resources::load_string(instance, id, buffer, max)
+}
+
+pub unsafe extern "win64" fn LoadStringA(instance: usize, id: u32, buffer: *mut u8, max: i32) -> i32 {
+    unsafe { crate::resources::load_string_ansi(instance, id, buffer, max) }
 }
 
 /// `FindResourceW` — look up a resource leaf in the guest's `.rsrc` directory by `(type, id_or_name)`.
 pub unsafe extern "win64" fn FindResourceW(
-    _module: usize,
+    module: usize,
     name: *const u16,
     kind: *const u16,
 ) -> usize {
-    let kind_id = kind as usize;
-    if kind_id <= 0xFFFF {
-        if let Some((ptr, _size)) =
-            crate::resources::find_resource_by_name_or_id(kind_id as u32, name)
-        {
-            rt::set_guest_last_error(0);
-            return ptr as usize;
-        }
+    unsafe { FindResourceExW(module, kind, name, 0) }
+}
+
+pub unsafe extern "win64" fn FindResourceA(module: usize, name: *const u8, kind: *const u8) -> usize {
+    unsafe { FindResourceExA(module, kind, name, 0) }
+}
+
+pub unsafe extern "win64" fn FindResourceExA(
+    module: usize, kind: *const u8, name: *const u8, language: u16,
+) -> usize {
+    use crate::resources::with_ansi_resource_name;
+    unsafe {
+        with_ansi_resource_name(kind, |kind| {
+            with_ansi_resource_name(name, |name| FindResourceExW(module, kind, name, language))
+        })
     }
-    rt::set_guest_last_error(1814); // ERROR_RESOURCE_NAME_NOT_FOUND
-    0
 }
 
 /// `LoadResource` — return the arena-backed resource block pointer from `FindResourceW`.
@@ -3144,9 +3470,18 @@ pub unsafe extern "win64" fn FindResourceExW(
     module: usize,
     kind: *const u16,
     name: *const u16,
-    _language: u16,
+    language: u16,
 ) -> usize {
-    FindResourceW(module, name, kind)
+    match unsafe { crate::resources::find_resource_with_language(module, kind, name, language) } {
+        Ok((ptr, _)) => {
+            rt::set_guest_last_error(0);
+            ptr as usize
+        }
+        Err(error) => {
+            rt::set_guest_last_error(error);
+            0
+        }
+    }
 }
 
 pub unsafe extern "win64" fn GetModuleFileNameA(module: usize, buffer: *mut u8, size: u32) -> u32 {
@@ -3289,7 +3624,10 @@ pub unsafe extern "win64" fn OutputDebugStringW(msg: *const u16) {
     rt::log(format_args!("OutputDebugStringW({text:?})"));
 }
 
-pub extern "win64" fn DebugBreak() {}
+#[unsafe(naked)]
+pub extern "win64" fn DebugBreak() {
+    std::arch::naked_asm!("int3", "ret");
+}
 
 pub extern "win64" fn GetUserDefaultUILanguage() -> u16 {
     0x0409 // en-US
@@ -3346,7 +3684,7 @@ pub unsafe extern "win64" fn GetThreadPreferredUILanguages(
 
 #[cfg(target_os = "linux")]
 pub extern "win64" fn IsValidLocale(locale: u32, flags: u32) -> i32 {
-    i32::from(matches!(locale, 0x007f | 0x0400 | 0x0409 | 0x0800) && flags & !3 == 0)
+    i32::from(supported_locale(ConvertDefaultLocale(locale)) && flags & !3 == 0)
 }
 
 pub unsafe extern "win64" fn GetLocaleInfoW(
@@ -3668,12 +4006,15 @@ pub unsafe extern "win64" fn GetUserProfileDirectoryW(
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) const GUEST_PROFILE_USER: &str = "Default";
+
+#[cfg(target_os = "linux")]
 pub unsafe extern "win64" fn GetUserNameW(output: *mut u16, size: *mut u32) -> i32 {
     if size.is_null() {
         rt::set_guest_last_error(87);
         return 0;
     }
-    unsafe { copy_profile_string("Default", output, size) }
+    unsafe { copy_profile_string(GUEST_PROFILE_USER, output, size) }
 }
 
 #[cfg(target_os = "linux")]
@@ -3738,25 +4079,19 @@ pub unsafe extern "win64" fn GetTokenInformation(
     1
 }
 
-pub extern "win64" fn CreateThreadpoolTimer(_pfnti: usize, _pv: usize, _pcbe: usize) -> usize {
-    0x2_0070
-}
-
-pub extern "win64" fn SetThreadpoolTimer(
-    _pti: usize,
-    _pft_due_time: *const u8,
-    _ms_period: u32,
-    _ms_window_length: u32,
-) {
-}
-
-pub extern "win64" fn WaitForThreadpoolTimerCallbacks(_pti: usize, _cancel_pending: i32) {}
-
-pub extern "win64" fn CloseThreadpoolTimer(_pti: usize) {}
+mod threadpool_timer;
+pub use threadpool_timer::{
+    CloseThreadpoolTimer, CreateThreadpoolTimer, IsThreadpoolTimerSet, SetThreadpoolTimer,
+    SetThreadpoolTimerEx, WaitForThreadpoolTimerCallbacks, create_threadpool_timer,
+};
 
 #[derive(Clone)]
 struct GuestProcess {
     pid: u32,
+    #[cfg(target_os = "linux")]
+    image_name: Option<std::sync::Arc<str>>,
+    #[cfg(target_os = "linux")]
+    command_line: Option<std::sync::Arc<str>>,
     exit_code: std::sync::Arc<std::sync::atomic::AtomicU32>,
     #[cfg(target_os = "linux")]
     child: Option<std::sync::Arc<std::sync::Mutex<ChildProcess>>>,
@@ -3778,6 +4113,10 @@ impl GuestProcess {
     fn new(pid: u32, code: u32) -> Self {
         Self {
             pid,
+            #[cfg(target_os = "linux")]
+            image_name: None,
+            #[cfg(target_os = "linux")]
+            command_line: None,
             exit_code: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(code)),
             #[cfg(target_os = "linux")]
             child: None,
@@ -4091,11 +4430,12 @@ unsafe fn create_process(
         }
     } else {
         let mut command = std::process::Command::new(mead_exe);
-        command.arg("run").arg(target).args(child_args);
+        command.arg("run").arg(&target).args(child_args);
         #[cfg(target_os = "linux")]
         {
             crate::linux_named_objects::inherit(&mut command);
             crate::storage::drives::inherit(&mut command);
+            affinity::inherit_process_affinity(&mut command, false);
             command.env(GUEST_PARENT_ENV, GetCurrentProcessId().to_string());
             command.env_remove(linux_startup_gate::ENV);
             let handle_list = if _creation_flags & 0x0008_0000 != 0 {
@@ -4209,12 +4549,25 @@ unsafe fn create_process(
         let process = crate::sync::CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
         let thread = crate::sync::CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
         let mut status = GuestProcess::new(child_pid, 259); // STILL_ACTIVE
+        status.image_name = Some(std::sync::Arc::from(
+            crate::storage::dos_path(&target).unwrap_or_else(|| target_exe.clone()),
+        ));
+        status.command_line = Some(std::sync::Arc::from(if line.is_empty() {
+            quote_command_line_arguments(&[target_exe.clone()])
+        } else {
+            line
+        }));
         status.child = Some(child.clone());
         status.peb = child_peb;
         let child_thread = std::sync::Arc::new(ChildThread {
+            process_id: child_pid,
+            times: std::sync::Mutex::new(read_thread_times(child_pid)),
+            description: None,
             id: child_pid,
             exit_code: status.exit_code.clone(),
+            finished: std::sync::atomic::AtomicBool::new(false),
             startup_gate: std::sync::Mutex::new(startup_gate),
+            local_start: None,
         });
         let times = status.times.clone();
         status.primary_thread = Some(child_thread.clone());
@@ -4228,6 +4581,9 @@ unsafe fn create_process(
                     let mut child = child.lock().unwrap();
                     if let Some(sample) = read_process_times(child_pid) {
                         *times.lock().unwrap() = Some(sample);
+                    }
+                    if let Some(sample) = read_thread_times(child_pid) {
+                        *child_thread.times.lock().unwrap() = Some(sample);
                     }
                     match child.process.try_wait() {
                         Ok(Some(result)) => {
@@ -4245,6 +4601,10 @@ unsafe fn create_process(
             if let Some(sample) = times.lock().unwrap().as_mut() {
                 unsafe { host::GetSystemTimeAsFileTime(&mut sample.exit) };
             }
+            if let Some(sample) = child_thread.times.lock().unwrap().as_mut() {
+                unsafe { host::GetSystemTimeAsFileTime(&mut sample.exit) };
+            }
+            child_thread.finished.store(true, std::sync::atomic::Ordering::Release);
             child_thread.exit_code.store(code, std::sync::atomic::Ordering::Release);
             linux_jobs::child_exited(&child);
             crate::sync::SetEvent(thread_signal);
@@ -4276,8 +4636,68 @@ unsafe fn create_process(
     1
 }
 
-pub extern "win64" fn IsTextUnicode(_buffer: *const u8, _size: i32, _result: *mut i32) -> i32 {
-    0
+pub unsafe extern "win64" fn IsTextUnicode(buffer: *const u8, size: i32, result: *mut i32) -> i32 {
+    let requested = if result.is_null() { -1 } else { unsafe { result.read_unaligned() } };
+    let mut detected = 0;
+    if !buffer.is_null() && size >= 2 {
+        let count = (size as usize / 2).min(256);
+        let bytes = unsafe { std::slice::from_raw_parts(buffer, count * 2) };
+        let words = bytes.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]]));
+        let first = words.clone().next().unwrap();
+        let mut ascii = true;
+        let mut reverse_ascii = true;
+        let mut variation = [0u32; 2];
+        let mut previous = [0u8; 2];
+        for (index, word) in words.enumerate() {
+            if word == 0 && index * 2 + 2 == size as usize {
+                break;
+            }
+            let [low, high] = word.to_le_bytes();
+            ascii &= high == 0 && low.is_ascii();
+            reverse_ascii &= low == 0 && high.is_ascii();
+            variation[0] += u32::from(low.abs_diff(previous[0]));
+            variation[1] += u32::from(high.abs_diff(previous[1]));
+            previous = [low, high];
+            if matches!(word, 9 | 10 | 13 | 32 | 0x3000) { detected |= 0x0004; }
+            if matches!(word.swap_bytes(), 9 | 10 | 13 | 32 | 0x3000) { detected |= 0x0040; }
+            if matches!(word, 0 | 0x0a0d | 0xffff) || (index != 0 && word == 0xfffe) {
+                detected |= 0x0100;
+            }
+            if low == 0 || high == 0 { detected |= 0x1000; }
+        }
+        if variation[0] != 0 && ascii { detected |= 0x0001; }
+        if variation[1] != 0 && reverse_ascii { detected |= 0x0010; }
+        // Compare variation in the two byte lanes. Require a clear difference
+        // before reporting statistical evidence for either byte order.
+        if variation[0] > variation[1] * 3 { detected |= 0x0002; }
+        if variation[1] > variation[0] * 3 { detected |= 0x0020; }
+        if first == 0xfeff { detected |= 0x0008; }
+        if first == 0xfffe { detected |= 0x0080; }
+        if size % 2 != 0 { detected |= 0x0200; }
+    }
+    detected &= requested;
+    if !result.is_null() {
+        unsafe { result.write_unaligned(detected) };
+    }
+    i32::from(detected & 0x0ff0 == 0 && detected & 0xf00f != 0)
+}
+
+#[cfg(test)]
+#[test]
+fn is_text_unicode_reports_requested_byte_order_and_length_tests() {
+    let little = [0xff, 0xfe, b'A', 0, 0, 0];
+    let big = [0xfe, 0xff, 0, b'A', 0, 0];
+    let mut flags = 0x0288;
+    assert_eq!(unsafe { IsTextUnicode(little.as_ptr(), 6, &mut flags) }, 1);
+    assert_eq!(flags, 0x0008);
+    flags = 0x0288;
+    assert_eq!(unsafe { IsTextUnicode(big.as_ptr(), 6, &mut flags) }, 0);
+    assert_eq!(flags, 0x0080);
+    flags = 0x0288;
+    assert_eq!(unsafe { IsTextUnicode(little.as_ptr(), 5, &mut flags) }, 0);
+    assert_eq!(flags, 0x0208);
+    assert_eq!(unsafe { IsTextUnicode(b"abcd".as_ptr(), 4, std::ptr::null_mut()) }, 0);
+    assert_eq!(unsafe { IsTextUnicode(little.as_ptr(), 6, std::ptr::null_mut()) }, 1);
 }
 
 // --- cmd.exe kernel32 / console / process / memory / environment surface ----
@@ -4459,7 +4879,7 @@ pub unsafe extern "win64" fn ReadProcessMemory(
 }
 
 struct ThreadStatus {
-    id: u32,
+    description: thread_description::Description,
     exit_code: u32,
 }
 
@@ -4472,9 +4892,14 @@ type ThreadStart = std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>;
 
 #[cfg(target_os = "linux")]
 struct ChildThread {
+    process_id: u32,
+    times: std::sync::Mutex<Option<ProcessTimes>>,
+    description: Option<thread_description::Description>,
     id: u32,
     exit_code: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    finished: std::sync::atomic::AtomicBool,
     startup_gate: std::sync::Mutex<Option<linux_startup_gate::Gate>>,
+    local_start: Option<ThreadStart>,
 }
 
 #[cfg(target_os = "linux")]
@@ -4505,22 +4930,29 @@ pub(crate) fn child_thread_can_wait(handle: usize) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-pub extern "win64" fn GetThreadId(handle: usize) -> u32 {
-    if handle == GetCurrentThread() {
-        return GetCurrentThreadId();
+fn thread_identity(handle: usize) -> Option<(u32, u32)> {
+    if handle == CURRENT_THREAD {
+        return Some((GetCurrentProcessId(), GetCurrentThreadId()));
     }
     if let Some(record) = child_thread_handle(handle) {
         if record.access & THREAD_QUERY_ACCESS != 0 {
-            return record.thread.id;
+            return Some((record.thread.process_id, record.thread.id));
         }
         rt::set_guest_last_error(5);
-        return 0;
-    }
-    if let Some(status) = THREAD_EXIT_CODES.lock().unwrap().get(&handle) {
-        return status.id;
+        return None;
     }
     rt::set_guest_last_error(6);
-    0
+    None
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn GetThreadId(handle: usize) -> u32 {
+    thread_identity(handle).map_or(0, |(_, tid)| tid)
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn GetProcessIdOfThread(handle: usize) -> u32 {
+    thread_identity(handle).map_or(0, |(pid, _)| pid)
 }
 
 #[cfg(target_os = "linux")]
@@ -4528,11 +4960,17 @@ pub(crate) fn open_child_thread(pid: usize, tid: usize, access: u32) -> Result<u
     if access & !THREAD_ALL_ACCESS != 0 {
         return Err(5);
     }
+    if tid == GetCurrentThreadId() as usize && (pid == 0 || pid == GetCurrentProcessId() as usize) {
+        return duplicate_current_thread(access);
+    }
     let mut threads = CHILD_THREADS.lock().unwrap();
-    let (&source, record) = threads.iter().find(|(_, record)| {
-        tid == record.thread.id as usize && (pid == 0 || pid == tid)
-            && access & !record.access == 0
-    }).ok_or(87u32)?;
+    let mut candidates = threads.iter().filter(|(_, record)| {
+        tid == record.thread.id as usize && (pid == 0 || pid == record.thread.process_id as usize)
+    }).peekable();
+    if candidates.peek().is_none() {
+        return Err(87);
+    }
+    let (&source, record) = candidates.find(|(_, record)| access & !record.access == 0).ok_or(5u32)?;
     let thread = record.thread.clone();
     let handle = crate::sync::duplicate_sync_handle(source).ok_or(6u32)?;
     threads.insert(handle, ChildThreadHandle { thread, access });
@@ -4549,6 +4987,10 @@ struct CurrentThreadObject {
 #[cfg(target_os = "linux")]
 impl Drop for CurrentThreadObject {
     fn drop(&mut self) {
+        if let Some(times) = completed_thread_times(self.state.id) {
+            *self.state.times.lock().unwrap() = Some(times);
+        }
+        self.state.finished.store(true, std::sync::atomic::Ordering::Release);
         self.state.exit_code.store(self.exit_status.get(), std::sync::atomic::Ordering::Release);
         crate::sync::SetEvent(self.signal);
         crate::storage::CloseHandle(self.signal);
@@ -4572,9 +5014,14 @@ fn duplicate_current_thread(access: u32) -> Result<usize, u32> {
             signal: unsafe { crate::sync::CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) },
             exit_status: std::cell::Cell::new(0),
             state: std::sync::Arc::new(ChildThread {
+                process_id: GetCurrentProcessId(),
+                times: std::sync::Mutex::new(read_thread_times(GetCurrentThreadId())),
+                description: Some(thread_description::current()),
                 id: GetCurrentThreadId(),
                 exit_code: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(259)),
+                finished: std::sync::atomic::AtomicBool::new(false),
                 startup_gate: std::sync::Mutex::new(None),
+                local_start: None,
             }),
         });
         let handle = crate::sync::duplicate_sync_handle(object.signal).ok_or(8u32)?;
@@ -4600,16 +5047,77 @@ fn duplicated_current_thread_is_a_real_waitable_handle() {
     let (handle, tid) = recv.recv().unwrap();
     assert_ne!(handle, CURRENT_THREAD);
     assert_eq!(GetThreadId(handle), tid);
+    let pid = GetCurrentProcessId();
+    assert_eq!(GetProcessIdOfThread(handle), pid);
+    assert_eq!(GetProcessIdOfThread(GetCurrentThread()), pid);
+    assert_eq!(GetProcessIdOfThread(0), 0);
+    assert_eq!(rt::guest_last_error(), 6);
+    let opened = OpenThread(0x0010_0040, 0, tid);
+    assert_ne!(opened, 0);
+    assert_ne!(opened, handle);
+    assert_eq!(GetThreadId(opened), tid);
+    assert_eq!(OpenThread(0x0010_0040, 0, 0), 0);
+    assert_eq!(rt::guest_last_error(), 87);
+    let current = OpenThread(0x0800, 0, GetCurrentThreadId());
+    assert_ne!(current, 0);
+    assert_eq!(GetThreadId(current), GetCurrentThreadId());
+    assert_eq!(crate::storage::CloseHandle(current), 1);
+    let wait_only = open_child_thread(pid as usize, tid as usize, 0x0010_0000).unwrap();
+    assert_eq!(GetProcessIdOfThread(wait_only), 0);
+    assert_eq!(rt::guest_last_error(), 5);
+    assert_eq!(crate::storage::CloseHandle(wait_only), 1);
+    let query = |handle| {
+        let (mut created, mut exited, mut kernel, mut user) = (0, 0, 0, 0);
+        assert_eq!(unsafe { GetThreadTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) }, 1);
+        (created, exited, kernel, user)
+    };
+    let (creation, exit, _, _) = query(handle);
+    assert_ne!(creation, 0);
+    assert_eq!(exit, 0);
+    assert_ne!(query(GetCurrentThread()).0, 0);
     assert_eq!(crate::sync::WaitForSingleObject(handle, 0), 0x102);
     release.send(()).unwrap();
     worker.join().unwrap();
     assert_eq!(crate::sync::WaitForSingleObject(handle, 0), 0);
+    assert_eq!(crate::sync::WaitForSingleObject(opened, 0), 0);
+    assert_eq!(crate::storage::CloseHandle(opened), 1);
+    let (created, exited, _, _) = query(handle);
+    let mut cycles = u64::MAX;
+    assert_eq!(unsafe { QueryThreadCycleTime(handle, &mut cycles) }, 1);
+    let final_cycles = cycles;
+    assert_ne!(final_cycles, u64::MAX);
+    assert_eq!(unsafe { QueryThreadCycleTime(handle, &mut cycles) }, 1);
+    assert_eq!(cycles, final_cycles);
+    assert_eq!(unsafe { QueryThreadCycleTime(0, &mut cycles) }, 0);
+    assert_eq!(rt::guest_last_error(), 6);
+    assert_eq!(creation, created);
+    assert!(exited >= created);
     assert_eq!(crate::storage::CloseHandle(handle), 1);
 }
 
-#[cfg(target_os = "linux")]
-static SUSPENDED_THREADS: std::sync::Mutex<std::collections::BTreeMap<usize, ThreadStart>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn open_thread_reopens_suspended_worker_after_original_handle_closes() {
+    extern "win64" fn worker(parameter: usize) -> u32 {
+        parameter as u32
+    }
+    let mut tid = 0;
+    let original = unsafe {
+        CreateThread(std::ptr::null(), 0, worker as *const () as usize, 42, 4, &mut tid)
+    };
+    assert_ne!(original, 0);
+    assert_ne!(tid, 0);
+    assert_eq!(crate::storage::CloseHandle(original), 1);
+    let reopened = OpenThread(0x0010_0042, 0, tid);
+    assert_ne!(reopened, 0);
+    assert_eq!(GetThreadId(reopened), tid);
+    assert_eq!(ResumeThread(reopened), 1);
+    assert_eq!(crate::sync::WaitForSingleObject(reopened, 5000), 0);
+    let mut exit_code = 0;
+    assert_eq!(unsafe { GetExitCodeThread(reopened, &mut exit_code) }, 1);
+    assert_eq!(exit_code, 42);
+    assert_eq!(crate::storage::CloseHandle(reopened), 1);
+}
 
 #[cfg(target_os = "linux")]
 static LINUX_TLS_TEMPLATE: std::sync::OnceLock<StaticTls> = std::sync::OnceLock::new();
@@ -4637,8 +5145,6 @@ pub fn notify_linux_exe_tls(reason: u32) {
 pub(crate) fn forget_thread_handle(handle: usize) {
     THREAD_EXIT_CODES.lock().unwrap().remove(&handle);
     #[cfg(target_os = "linux")]
-    SUSPENDED_THREADS.lock().unwrap().remove(&handle);
-    #[cfg(target_os = "linux")]
     CHILD_THREADS.lock().unwrap().remove(&handle);
 }
 
@@ -4663,13 +5169,16 @@ pub unsafe extern "win64" fn CreateThread(
     if h_thread == 0 {
         return 0;
     }
-    THREAD_EXIT_CODES.lock().unwrap().insert(h_thread, ThreadStatus { id: 0, exit_code: 259 });
+    let description = thread_description::Description::default();
+    #[cfg(not(target_os = "linux"))]
+    THREAD_EXIT_CODES.lock().unwrap().insert(h_thread, ThreadStatus {
+        description: description.clone(),
+        exit_code: 259,
+    });
 
     #[cfg(target_os = "linux")]
     let start_gate = if creation_flags & 4 != 0 { // CREATE_SUSPENDED
-        let gate = ThreadStart::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
-        SUSPENDED_THREADS.lock().unwrap().insert(h_thread, gate.clone());
-        Some(gate)
+        Some(ThreadStart::new((std::sync::Mutex::new(false), std::sync::Condvar::new())))
     } else {
         None
     };
@@ -4680,6 +5189,7 @@ pub unsafe extern "win64" fn CreateThread(
         .stack_size(stack_size.max(4 * 1024 * 1024));
 
     let spawn_res = builder.spawn(move || {
+        thread_description::install(description);
         #[cfg(windows)]
         install_guest_static_tls_on_worker_thread();
 
@@ -4705,8 +5215,38 @@ pub unsafe extern "win64" fn CreateThread(
         };
 
         let tid = GetCurrentThreadId();
-        if let Some(status) = THREAD_EXIT_CODES.lock().unwrap().get_mut(&h_thread) {
-            status.id = tid;
+        #[cfg(target_os = "linux")]
+        {
+            let Some(signal) = crate::sync::duplicate_sync_handle(h_thread) else {
+                let _ = tid_tx.send(Err(8));
+                return;
+            };
+            let state = std::sync::Arc::new(ChildThread {
+                process_id: GetCurrentProcessId(),
+                times: std::sync::Mutex::new(read_thread_times(tid)),
+                description: Some(thread_description::current()),
+                id: tid,
+                exit_code: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(259)),
+                finished: std::sync::atomic::AtomicBool::new(false),
+                startup_gate: std::sync::Mutex::new(None),
+                local_start: start_gate.clone(),
+            });
+            {
+                let mut handles = CHILD_THREADS.lock().unwrap();
+                for handle in [h_thread, signal] {
+                    handles.insert(handle, ChildThreadHandle {
+                        thread: state.clone(),
+                        access: THREAD_ALL_ACCESS,
+                    });
+                }
+            }
+            CURRENT_THREAD_OBJECT.with(|slot| {
+                *slot.borrow_mut() = Some(CurrentThreadObject {
+                    signal,
+                    exit_status: std::cell::Cell::new(0),
+                    state,
+                });
+            });
         }
         let _ = tid_tx.send(Ok(tid));
 
@@ -4736,8 +5276,8 @@ pub unsafe extern "win64" fn CreateThread(
                 object.exit_status.set(code);
             }
         });
-        let mut exit_codes = THREAD_EXIT_CODES.lock().unwrap();
-        if let Some(status) = exit_codes.get_mut(&h_thread) {
+        #[cfg(not(target_os = "linux"))]
+        if let Some(status) = THREAD_EXIT_CODES.lock().unwrap().get_mut(&h_thread) {
             status.exit_code = code;
             crate::sync::SetEvent(h_thread);
         }
@@ -4811,20 +5351,128 @@ pub extern "win64" fn SwitchToThread() -> i32 {
     1
 }
 
-pub extern "win64" fn SetThreadPriority(_thread: usize, _priority: i32) -> i32 {
-    1
+#[cfg(target_os = "linux")]
+mod thread_priority;
+
+#[cfg(target_os = "linux")]
+pub(crate) fn process_priority_class(process: usize) -> Option<(u8, u32)> {
+    let pid = GetProcessId(process);
+    if pid == 0 {
+        return None;
+    }
+    let nice = match thread_priority::host_nice(pid) {
+        Ok(nice) => nice,
+        Err(error) => {
+            rt::set_guest_last_error(error);
+            return None;
+        }
+    };
+    let policy = unsafe { libc::sched_getscheduler(pid as libc::pid_t) };
+    Some(match (policy, nice) {
+        (libc::SCHED_FIFO | libc::SCHED_RR, _) => (4, 0x100), // REALTIME_PRIORITY_CLASS
+        (libc::SCHED_IDLE, _) | (_, 15..) => (1, 0x40), // IDLE_PRIORITY_CLASS
+        (_, ..=-8) => (3, 0x80), // HIGH_PRIORITY_CLASS
+        (_, -7..=-3) => (6, 0x8000), // ABOVE_NORMAL_PRIORITY_CLASS
+        (_, 3..=14) => (5, 0x4000), // BELOW_NORMAL_PRIORITY_CLASS
+        _ => (2, 0x20), // NORMAL_PRIORITY_CLASS
+    })
 }
 
-pub extern "win64" fn GetThreadPriority(_thread: usize) -> i32 {
-    0 // THREAD_PRIORITY_NORMAL
+#[cfg(target_os = "linux")]
+pub extern "win64" fn GetPriorityClass(process: usize) -> u32 {
+    process_priority_class(process).map_or(0, |(_, class)| class)
 }
 
-pub extern "win64" fn OpenThread(
-    _desired_access: u32,
-    _inherit_handle: i32,
-    _thread_id: u32,
-) -> usize {
-    CURRENT_THREAD
+#[cfg(target_os = "linux")]
+pub extern "win64" fn SetPriorityClass(process: usize, class: u32) -> i32 {
+    let nice = match class {
+        0x40 => 19,
+        0x4000 => 5,
+        0x20 => 0,
+        0x8000 => -5,
+        0x80 => -10,
+        0x100 | 0x10_0000 | 0x20_0000 => {
+            rt::set_guest_last_error(50); // ERROR_NOT_SUPPORTED
+            return 0;
+        }
+        _ => {
+            rt::set_guest_last_error(87);
+            return 0;
+        }
+    };
+    if process != GetCurrentProcess() {
+        if GetProcessId(process) != 0 {
+            rt::set_guest_last_error(5); // No verified PROCESS_SET_INFORMATION access.
+        }
+        return 0;
+    }
+    let Some((_, current)) = process_priority_class(process) else { return 0 };
+    if current == class {
+        return 1;
+    }
+    let pid = GetCurrentProcessId();
+    let policy = unsafe { libc::sched_getscheduler(pid as libc::pid_t) };
+    if !matches!(policy, libc::SCHED_OTHER | libc::SCHED_BATCH) {
+        rt::set_guest_last_error(50);
+        return 0;
+    }
+    match thread_priority::set_host_nice(pid, nice) {
+        Ok(()) => 1,
+        Err(error) => {
+            rt::set_guest_last_error(error);
+            0
+        }
+    }
+}
+
+pub extern "win64" fn SetThreadPriority(thread: usize, priority: i32) -> i32 {
+    #[cfg(target_os = "linux")]
+    { thread_priority::set(thread, priority) }
+    #[cfg(not(target_os = "linux"))]
+    { let _ = (thread, priority); 1 }
+}
+
+pub extern "win64" fn GetThreadPriority(thread: usize) -> i32 {
+    #[cfg(target_os = "linux")]
+    { thread_priority::get(thread) }
+    #[cfg(not(target_os = "linux"))]
+    { let _ = thread; 0 }
+}
+
+pub extern "win64" fn OpenThread(access: u32, inherit: i32, tid: u32) -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        if inherit != 0 {
+            rt::set_guest_last_error(50); // ERROR_NOT_SUPPORTED
+            return 0;
+        }
+        match open_child_thread(0, tid as usize, access) {
+            Ok(handle) => handle,
+            Err(error) => {
+                rt::set_guest_last_error(error);
+                0
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            #[link_name = "OpenThread"]
+            fn host_open_thread(access: u32, inherit: i32, tid: u32) -> usize;
+        }
+        let handle = unsafe { host_open_thread(access, inherit, tid) };
+        if handle == 0 {
+            rt::set_guest_last_error(std::io::Error::last_os_error().raw_os_error().unwrap_or(1) as u32);
+        }
+        handle
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = (access, inherit, tid);
+        rt::set_guest_last_error(120);
+        0
+    }
 }
 
 pub extern "win64" fn ResumeThread(thread: usize) -> u32 {
@@ -4834,6 +5482,15 @@ pub extern "win64" fn ResumeThread(thread: usize) -> u32 {
             if child.access & 2 == 0 {
                 rt::set_guest_last_error(5);
                 return u32::MAX;
+            }
+            if let Some((ready, changed)) = child.thread.local_start.as_deref() {
+                let mut ready = ready.lock().unwrap();
+                if *ready {
+                    return 0;
+                }
+                *ready = true;
+                changed.notify_one();
+                return 1;
             }
             let mut gate = child.thread.startup_gate.lock().unwrap();
             let Some(gate) = gate.as_mut().filter(|gate| gate.is_suspended()) else {
@@ -4846,16 +5503,8 @@ pub extern "win64" fn ResumeThread(thread: usize) -> u32 {
             }
             return 1;
         }
-        if !THREAD_EXIT_CODES.lock().unwrap().contains_key(&thread) {
-            rt::set_guest_last_error(6); // ERROR_INVALID_HANDLE
-            return u32::MAX;
-        }
-        let Some(gate) = SUSPENDED_THREADS.lock().unwrap().remove(&thread) else {
-            return 0;
-        };
-        *gate.0.lock().unwrap() = true;
-        gate.1.notify_one();
-        1
+        rt::set_guest_last_error(6);
+        u32::MAX
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -4957,6 +5606,138 @@ pub extern "win64" fn GetProcessId(process: usize) -> u32 {
     }
     rt::set_guest_last_error(6);
     0
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn process_image_name(handle: usize, flags: u32) -> Result<String, u32> {
+    if flags > 1 {
+        return Err(87);
+    }
+    let path = if handle == GetCurrentProcess() || handle == usize::MAX {
+        guest_module_filename(0)
+    } else {
+        let processes = CHILD_EXIT_CODES.lock().unwrap();
+        let process = processes.get(&handle).ok_or(6u32)?;
+        if process.pid == GetCurrentProcessId() {
+            guest_module_filename(0)
+        } else {
+            process.image_name.as_deref().ok_or(50u32)?.to_owned()
+        }
+    };
+    if path.is_empty() {
+        return Err(2);
+    }
+    if flags == 0 {
+        return Ok(path);
+    }
+    if path.as_bytes().get(1..3) == Some(b":\\") {
+        return Ok(format!(r"\??\{path}"));
+    }
+    Err(50)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn process_command_line(handle: usize) -> Result<String, u32> {
+    if handle == GetCurrentProcess() || handle == usize::MAX {
+        return Ok(build_command_line_string());
+    }
+    let processes = CHILD_EXIT_CODES.lock().unwrap();
+    let process = processes.get(&handle).ok_or(6u32)?;
+    if process.pid == GetCurrentProcessId() {
+        return Ok(build_command_line_string());
+    }
+    process.command_line.as_deref().map(str::to_owned).ok_or(50)
+}
+
+#[cfg(target_os = "linux")]
+macro_rules! query_process_image {
+    ($name:ident, $unit:ty, $encode:expr) => {
+        pub unsafe extern "win64" fn $name(
+            process: usize, flags: u32, output: *mut $unit, size: *mut u32,
+        ) -> i32 {
+            if size.is_null() || output.is_null() {
+                rt::set_guest_last_error(87);
+                return 0;
+            }
+            let path = match process_image_name(process, flags) {
+                Ok(path) => path,
+                Err(error) => {
+                    rt::set_guest_last_error(error);
+                    return 0;
+                }
+            };
+            let units: Vec<$unit> = ($encode)(path);
+            if units.len() >= unsafe { size.read_unaligned() } as usize {
+                rt::set_guest_last_error(122);
+                return 0;
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(units.as_ptr(), output, units.len());
+                output.add(units.len()).write_unaligned(0);
+                size.write_unaligned(units.len() as u32);
+            }
+            1
+        }
+    };
+}
+
+#[cfg(target_os = "linux")]
+query_process_image!(QueryFullProcessImageNameW, u16, |path: String| path.encode_utf16().collect());
+#[cfg(target_os = "linux")]
+query_process_image!(QueryFullProcessImageNameA, u8, String::into_bytes);
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn GetProcessImageFileNameW(process: usize, out: *mut u16, mut size: u32) -> u32 {
+    if unsafe { QueryFullProcessImageNameW(process, 1, out, &mut size) } == 0 { 0 } else { size }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn GetProcessImageFileNameA(process: usize, out: *mut u8, mut size: u32) -> u32 {
+    if unsafe { QueryFullProcessImageNameA(process, 1, out, &mut size) } == 0 { 0 } else { size }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn query_process_image_uses_the_guest_executable_and_preserves_short_buffers() {
+    let handle = unsafe { crate::sync::CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+    let mut process = GuestProcess::new(u32::MAX, 0);
+    process.image_name = Some(std::sync::Arc::from(r"D:\Guest App.exe"));
+    let line = r#""D:\Guest App.exe" "two words""#;
+    process.command_line = Some(std::sync::Arc::from(line));
+    CHILD_EXIT_CODES.lock().unwrap().insert(handle, process);
+    let mut output = [u16::MAX; 32];
+    let mut size = 4;
+    assert_eq!(unsafe { QueryFullProcessImageNameW(handle, 0, output.as_mut_ptr(), &mut size) }, 0);
+    assert_eq!(rt::guest_last_error(), 122);
+    assert_eq!(size, 4);
+    assert_eq!(output, [u16::MAX; 32]);
+    size = 32;
+    assert_eq!(unsafe { QueryFullProcessImageNameW(handle, 1, output.as_mut_ptr(), &mut size) }, 1);
+    assert_eq!(String::from_utf16(&output[..size as usize]).unwrap(), r"\??\D:\Guest App.exe");
+    assert_eq!(output[size as usize], 0);
+    assert_eq!(unsafe { GetProcessImageFileNameW(handle, output.as_mut_ptr(), 32) }, size);
+    let mut returned = 0;
+    assert_eq!(unsafe {
+        crate::ntdll::NtQueryInformationProcess(handle, 43, std::ptr::null_mut(), 0, &mut returned)
+    }, 0xc000_0004u32 as i32);
+    let mut native = vec![0u8; returned as usize];
+    assert_eq!(unsafe {
+        crate::ntdll::NtQueryInformationProcess(handle, 43, native.as_mut_ptr(), returned, &mut returned)
+    }, 0);
+    let pointer = usize::from_le_bytes(native[8..16].try_into().unwrap());
+    assert_eq!(pointer, native.as_ptr() as usize + 16);
+    let expected: Vec<u8> = r"D:\Guest App.exe".encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+    assert_eq!(&native[16..], expected.as_slice());
+    assert_eq!(unsafe {
+        crate::ntdll::NtQueryInformationProcess(handle, 60, std::ptr::null_mut(), 0, &mut returned)
+    }, 0xc000_0004u32 as i32);
+    let mut command = vec![0; returned as usize];
+    assert_eq!(unsafe {
+        crate::ntdll::NtQueryInformationProcess(handle, 60, command.as_mut_ptr(), returned, &mut returned)
+    }, 0);
+    let expected: Vec<u8> = line.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+    assert_eq!(&command[16..], expected.as_slice());
+    assert_eq!(crate::storage::CloseHandle(handle), 1);
 }
 
 #[cfg(target_os = "linux")]
@@ -5210,6 +5991,29 @@ pub unsafe extern "win64" fn DuplicateHandle(
     {
         const CLOSE_SOURCE: u32 = 1;
         const SAME_ACCESS: u32 = 2;
+        if crate::d3d12::is_shared_handle(source_handle) {
+            if _source_process != GetCurrentProcess() || _target_process != GetCurrentProcess()
+                || _inherit_handle != 0 || _options & !(CLOSE_SOURCE | SAME_ACCESS) != 0
+            {
+                rt::set_guest_last_error(50);
+                return 0;
+            }
+            if target_handle.is_null() && _options & CLOSE_SOURCE != 0 {
+                return crate::storage::CloseHandle(source_handle);
+            }
+            let result = if target_handle.is_null() {
+                Err(87)
+            } else {
+                crate::d3d12::duplicate_shared_handle(source_handle, _desired_access, _options & SAME_ACCESS != 0)
+            };
+            if _options & CLOSE_SOURCE != 0 {
+                crate::storage::CloseHandle(source_handle);
+            }
+            return memory_result(result.map(|handle| {
+                unsafe { target_handle.write_unaligned(handle) };
+                1
+            }));
+        }
         if source_handle == CURRENT_THREAD || source_handle == usize::MAX - 1 {
             if _source_process == GetCurrentProcess() && _target_process == GetCurrentProcess()
                 && _options & !(CLOSE_SOURCE | SAME_ACCESS) == 0 && _inherit_handle == 0
@@ -5283,8 +6087,8 @@ pub unsafe extern "win64" fn DuplicateHandle(
                     let fd = crate::storage::named_pipe::export_connected(source_handle)
                         .map_err(|error| crate::storage::file_error(&error))?;
                     (fd, linux_startup_gate::PIPE_TAG)
-                } else if let Some(fd) = same.then(|| crate::storage::export_disk_file(source_handle).ok()).flatten() {
-                    (fd, linux_startup_gate::FILE_TAG)
+                } else if let Some((fd, mode)) = same.then(|| crate::storage::export_disk_file(source_handle).ok()).flatten() {
+                    (fd, linux_startup_gate::disk_file_tag(mode))
                 } else {
                     if child_thread_handle(source_handle).is_some()
                         || CHILD_EXIT_CODES.lock().unwrap().contains_key(&source_handle)
@@ -5301,7 +6105,7 @@ pub unsafe extern "win64" fn DuplicateHandle(
                     }
                 };
                 let handle = gate.duplicate_object(access, fd)?;
-                if matches!(access, linux_startup_gate::PIPE_TAG | linux_startup_gate::FILE_TAG)
+                if (access == linux_startup_gate::PIPE_TAG || linux_startup_gate::is_disk_file_tag(access))
                     && std::env::var_os("MEAD_TRACE_ISOLATED_CHILD").is_some()
                 {
                     rt::log(format_args!(
@@ -5495,6 +6299,28 @@ pub extern "win64" fn GetErrorMode() -> u32 {
     PROCESS_ERROR_MODE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+fn thread_mode_to_win32(mode: u32) -> u32 {
+    ((mode & 0x30) >> 4) | ((mode & 0x40) << 9)
+}
+
+pub extern "win64" fn GetThreadErrorMode() -> u32 {
+    thread_mode_to_win32(crate::ntdll::RtlGetThreadErrorMode())
+}
+
+pub unsafe extern "win64" fn SetThreadErrorMode(mode: u32, old: *mut u32) -> i32 {
+    if mode & !0x8003 != 0 {
+        rt::set_guest_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    let native = ((mode & 3) << 4) | ((mode & 0x8000) >> 9);
+    let mut previous = 0;
+    unsafe { crate::ntdll::RtlSetThreadErrorMode(native, &mut previous) };
+    if !old.is_null() {
+        unsafe { old.write_unaligned(thread_mode_to_win32(previous)) };
+    }
+    1
+}
+
 #[cfg(target_os = "linux")]
 pub extern "win64" fn GetPackageFamilyName(process: usize, length: *mut u32, _name: *mut u16) -> i32 {
     if length.is_null() {
@@ -5506,16 +6332,58 @@ pub extern "win64" fn GetPackageFamilyName(process: usize, length: *mut u32, _na
     15700 // APPMODEL_ERROR_NO_PACKAGE
 }
 
-pub extern "win64" fn GetThreadLocale() -> u32 {
-    0x0409 // en-US
+const DEFAULT_LCID: u32 = 0x0409;
+const INVARIANT_LCID: u32 = 0x007f;
+
+thread_local! {
+    static THREAD_LOCALE: std::cell::Cell<u32> = const { std::cell::Cell::new(DEFAULT_LCID) };
 }
 
-pub extern "win64" fn SetThreadLocale(_locale: u32) -> i32 {
+fn supported_locale(locale: u32) -> bool {
+    matches!(locale, DEFAULT_LCID | INVARIANT_LCID)
+}
+
+pub extern "win64" fn ConvertDefaultLocale(locale: u32) -> u32 {
+    match locale {
+        // Neutral, user/system default, and custom default aliases share
+        // Mead's default locale.
+        0x0000 | 0x0400 | 0x0800 | 0x0c00 | 0x1000 | 0x1400 => GetUserDefaultLCID(),
+        _ => locale,
+    }
+}
+
+pub extern "win64" fn GetThreadLocale() -> u32 {
+    THREAD_LOCALE.with(std::cell::Cell::get)
+}
+
+pub extern "win64" fn SetThreadLocale(locale: u32) -> i32 {
+    let locale = ConvertDefaultLocale(locale);
+    if !supported_locale(locale) {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    THREAD_LOCALE.with(|current| current.set(locale));
     1
 }
 
 pub extern "win64" fn GetUserDefaultLCID() -> u32 {
-    0x0409 // en-US
+    DEFAULT_LCID
+}
+
+#[cfg(test)]
+#[test]
+fn thread_locale_tracks_overrides_without_changing_other_threads() {
+    std::thread::spawn(|| {
+        assert_eq!(GetThreadLocale(), GetUserDefaultLCID());
+        assert_ne!(SetThreadLocale(INVARIANT_LCID), 0);
+        assert_eq!(GetThreadLocale(), INVARIANT_LCID);
+        assert_eq!(SetThreadLocale(u32::MAX), 0);
+        assert_eq!(rt::guest_last_error(), 87);
+        assert_eq!(GetThreadLocale(), INVARIANT_LCID);
+        assert_eq!(std::thread::spawn(|| GetThreadLocale()).join().unwrap(), DEFAULT_LCID);
+        assert_ne!(SetThreadLocale(0x0800), 0);
+        assert_eq!(GetThreadLocale(), DEFAULT_LCID);
+    }).join().unwrap();
 }
 
 pub extern "win64" fn GetUserDefaultLangID() -> u16 {
@@ -5585,9 +6453,9 @@ pub unsafe extern "win64" fn GetNumaHighestNodeNumber(highest_node: *mut u32) ->
     1
 }
 
+#[cfg(not(target_os = "linux"))]
 pub unsafe extern "win64" fn GetNumaNodeProcessorMaskEx(
-    _node: u16,
-    processor_mask: *mut u8,
+    _node: u16, processor_mask: *mut u8,
 ) -> i32 {
     if !processor_mask.is_null() {
         std::ptr::write_bytes(processor_mask, 0, 16);
@@ -5596,9 +6464,29 @@ pub unsafe extern "win64" fn GetNumaNodeProcessorMaskEx(
     1
 }
 
+#[cfg(target_os = "linux")]
+mod affinity;
+#[cfg(target_os = "linux")]
+pub(crate) use affinity::{inherit_process_affinity, native_processor_records};
+#[cfg(target_os = "linux")]
+pub use affinity::{
+    GetActiveProcessorCount, GetActiveProcessorCount32, GetActiveProcessorGroupCount,
+    GetCurrentProcessorNumber, GetCurrentProcessorNumber32, GetCurrentProcessorNumberEx,
+    GetCurrentProcessorNumberEx32, GetNumaNodeProcessorMask, GetNumaNodeProcessorMask32,
+    GetNumaNodeProcessorMaskEx, GetNumaNodeProcessorMaskEx32, GetNumaProcessorNode,
+    GetNumaProcessorNode32, GetNumaProcessorNodeEx, GetNumaProcessorNodeEx32,
+    GetProcessAffinityMask, GetProcessAffinityMask32,
+    GetProcessGroupAffinity, GetLogicalProcessorInformation, GetLogicalProcessorInformation32,
+    GetLogicalProcessorInformationEx, GetLogicalProcessorInformationEx32,
+    SetProcessAffinityMask, SetProcessAffinityMask32,
+    GetThreadGroupAffinity, GetThreadGroupAffinity32,
+    SetThreadAffinityMask, SetThreadAffinityMask32,
+    SetThreadGroupAffinity, SetThreadGroupAffinity32,
+};
+
+#[cfg(not(target_os = "linux"))]
 pub unsafe extern "win64" fn GetThreadGroupAffinity(
-    _thread: usize,
-    group_affinity: *mut u8,
+    _thread: usize, group_affinity: *mut u8,
 ) -> i32 {
     if !group_affinity.is_null() {
         std::ptr::write_bytes(group_affinity, 0, 16);
@@ -5792,76 +6680,130 @@ pub extern "win64" fn TlsGetValue(index: u32) -> usize {
 
 /// Critical section helpers used by MSVC CRT startup and locks.
 pub unsafe extern "win64" fn InitializeCriticalSection(cs: *mut u8) {
-    if !cs.is_null() {
-        std::ptr::write_bytes(cs, 0, 40);
-    }
+    unsafe { InitializeCriticalSectionAndSpinCount(cs, 0) };
 }
 
 pub unsafe extern "win64" fn InitializeCriticalSectionAndSpinCount(
     cs: *mut u8,
-    _spin_count: u32,
+    spin_count: u32,
 ) -> i32 {
     if !cs.is_null() {
-        std::ptr::write_bytes(cs, 0, 40);
+        unsafe {
+            cs.write_bytes(0, 40);
+            cs.add(8).cast::<i32>().write_unaligned(-1);
+            set_critical_section_spin_count(cs, spin_count, false);
+        }
     }
     1
 }
 
 pub unsafe extern "win64" fn InitializeCriticalSectionEx(
     cs: *mut u8,
-    _spin_count: u32,
+    spin_count: u32,
     _flags: u32,
 ) -> i32 {
-    if !cs.is_null() {
-        std::ptr::write_bytes(cs, 0, 40);
-    }
-    1
+    unsafe { InitializeCriticalSectionAndSpinCount(cs, spin_count) }
 }
 
-#[cfg(target_os = "linux")]
+static CRITICAL_SECTION_SPINS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<usize, u32>>,
+> = std::sync::LazyLock::new(Default::default);
+
+pub unsafe fn set_critical_section_spin_count(cs: *mut u8, count: u32, pe32: bool) -> u32 {
+    if cs.is_null() {
+        return 0;
+    }
+    static MULTIPROCESSOR: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::thread::available_parallelism().is_ok_and(|count| count.get() > 1)
+    });
+    let count = if *MULTIPROCESSOR { count } else { 0 };
+    let mut spins = CRITICAL_SECTION_SPINS.lock().unwrap();
+    let previous = if count == 0 {
+        spins.remove(&(cs as usize))
+    } else {
+        spins.insert(cs as usize, count)
+    };
+    unsafe {
+        if pe32 {
+            cs.add(20).cast::<u32>().write_unaligned(count);
+        } else {
+            cs.add(32).cast::<usize>().write_unaligned(count as usize);
+        }
+    }
+    previous.unwrap_or(0)
+}
+
+pub unsafe extern "win64" fn SetCriticalSectionSpinCount(cs: *mut u8, count: u32) -> u32 {
+    unsafe { set_critical_section_spin_count(cs, count, false) }
+}
+
 type CriticalSectionOwners = std::collections::HashMap<usize, (std::thread::ThreadId, usize)>;
 
-#[cfg(target_os = "linux")]
 static CRITICAL_SECTIONS: std::sync::LazyLock<(
     std::sync::Mutex<CriticalSectionOwners>,
     std::sync::Condvar,
 )> = std::sync::LazyLock::new(Default::default);
 
-pub extern "win64" fn EnterCriticalSection(_cs: *mut u8) {
-    #[cfg(target_os = "linux")]
-    {
-        let (owners, changed) = &*CRITICAL_SECTIONS;
-        let key = _cs as usize;
-        let thread = std::thread::current().id();
-        let mut owners = owners.lock().unwrap();
-        loop {
-            if let Some((owner, depth)) = owners.get_mut(&key) {
-                if *owner == thread {
-                    *depth += 1;
-                    return;
-                }
-            } else {
-                owners.insert(key, (thread, 1));
-                return;
-            }
-            owners = changed.wait(owners).unwrap();
+fn acquire_critical_section(
+    owners: &mut CriticalSectionOwners, key: usize, thread: std::thread::ThreadId,
+) -> bool {
+    use std::collections::hash_map::Entry;
+    match owners.entry(key) {
+        Entry::Vacant(entry) => {
+            entry.insert((thread, 1));
+            true
         }
+        Entry::Occupied(mut entry) if entry.get().0 == thread => {
+            entry.get_mut().1 += 1;
+            true
+        }
+        Entry::Occupied(_) => false,
     }
 }
 
-pub extern "win64" fn LeaveCriticalSection(_cs: *mut u8) {
-    #[cfg(target_os = "linux")]
-    {
-        let (owners, changed) = &*CRITICAL_SECTIONS;
-        let key = _cs as usize;
-        let mut owners = owners.lock().unwrap();
-        if let Some((owner, depth)) = owners.get_mut(&key) {
-            if *owner == std::thread::current().id() {
-                *depth -= 1;
-                if *depth == 0 {
-                    owners.remove(&key);
-                    changed.notify_all();
+pub extern "win64" fn EnterCriticalSection(cs: *mut u8) {
+    let (owners, changed) = &*CRITICAL_SECTIONS;
+    let thread = std::thread::current().id();
+    let mut owners = owners.lock().unwrap();
+    let key = cs as usize;
+    if acquire_critical_section(&mut owners, key, thread) {
+        return;
+    }
+    let spins = CRITICAL_SECTION_SPINS.lock().unwrap().get(&key).copied().unwrap_or(0);
+    if spins != 0 {
+        drop(owners);
+        let owners_lock = &CRITICAL_SECTIONS.0;
+        for _ in 0..spins {
+            std::hint::spin_loop();
+            if let Ok(mut state) = owners_lock.try_lock() {
+                if acquire_critical_section(&mut state, key, thread) {
+                    return;
                 }
+            }
+        }
+        owners = owners_lock.lock().unwrap();
+    }
+    while !acquire_critical_section(&mut owners, key, thread) {
+        owners = changed.wait(owners).unwrap();
+    }
+}
+
+pub extern "win64" fn TryEnterCriticalSection(cs: *mut u8) -> i32 {
+    let (owners, _) = &*CRITICAL_SECTIONS;
+    let thread = std::thread::current().id();
+    i32::from(acquire_critical_section(&mut owners.lock().unwrap(), cs as usize, thread))
+}
+
+pub extern "win64" fn LeaveCriticalSection(cs: *mut u8) {
+    let (owners, changed) = &*CRITICAL_SECTIONS;
+    let key = cs as usize;
+    let mut owners = owners.lock().unwrap();
+    if let Some((owner, depth)) = owners.get_mut(&key) {
+        if *owner == std::thread::current().id() {
+            *depth -= 1;
+            if *depth == 0 {
+                owners.remove(&key);
+                changed.notify_all();
             }
         }
     }
@@ -5879,7 +6821,42 @@ pub(crate) fn release_critical_section_for_wait(cs: *mut u8) -> bool {
     true
 }
 
-pub extern "win64" fn DeleteCriticalSection(_cs: *mut u8) {}
+pub extern "win64" fn DeleteCriticalSection(cs: *mut u8) {
+    CRITICAL_SECTION_SPINS.lock().unwrap().remove(&(cs as usize));
+    let (owners, changed) = &*CRITICAL_SECTIONS;
+    if owners.lock().unwrap().remove(&(cs as usize)).is_some() {
+        changed.notify_all();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn try_enter_critical_section_shares_recursion_and_ownership_with_enter() {
+    let mut storage = [0u64; 5];
+    let key = storage.as_mut_ptr() as usize;
+    let cs = key as *mut u8;
+    unsafe { InitializeCriticalSection(cs) };
+    assert_eq!(unsafe { SetCriticalSectionSpinCount(cs, 128) }, 0);
+    let stored = storage[4] as u32;
+    assert!(stored == 0 || stored == 128);
+    assert_eq!(unsafe { SetCriticalSectionSpinCount(cs, 64) }, stored);
+    EnterCriticalSection(cs);
+    assert_eq!(TryEnterCriticalSection(cs), 1);
+    let try_other_thread = || std::thread::spawn(move || {
+        let cs = key as *mut u8;
+        let entered = TryEnterCriticalSection(cs);
+        if entered != 0 {
+            LeaveCriticalSection(cs);
+        }
+        entered
+    }).join().unwrap();
+    assert_eq!(try_other_thread(), 0);
+    LeaveCriticalSection(cs);
+    assert_eq!(try_other_thread(), 0);
+    LeaveCriticalSection(cs);
+    assert_eq!(try_other_thread(), 1);
+    DeleteCriticalSection(cs);
+}
 
 /// Pointer encoding helpers used by the MSVC CRT (`EncodePointer` / `DecodePointer`).
 pub extern "win64" fn EncodePointer(ptr: usize) -> usize {
@@ -5986,8 +6963,18 @@ pub extern "win64" fn GetACP() -> u32 {
     65001 // CP_UTF8
 }
 
-/// Guest ANSI and OEM file paths both use UTF-8.
-pub extern "win64" fn SetFileApisToOEM() {}
+// Both guest code pages currently use UTF-8. Track the selected mode
+// separately because callers can query it even when the encodings coincide.
+static FILE_APIS_ANSI: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+pub extern "win64" fn SetFileApisToOEM() {
+    FILE_APIS_ANSI.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub extern "win64" fn SetFileApisToANSI() {
+    FILE_APIS_ANSI.store(true, std::sync::atomic::Ordering::Relaxed);
+}
 
 pub extern "win64" fn GetOEMCP() -> u32 {
     65001 // CP_UTF8
@@ -6220,8 +7207,12 @@ pub unsafe extern "win64" fn GetSystemInfo(info: *mut u8) {
     info.add(0x10)
         .cast::<usize>()
         .write_unaligned(0x0000_7FFF_FFFE_FFFF); // lpMaximumApplicationAddress
-    info.add(0x18).cast::<usize>().write_unaligned(0xF); // dwActiveProcessorMask
-    info.add(0x20).cast::<u32>().write_unaligned(4); // dwNumberOfProcessors
+    #[cfg(target_os = "linux")]
+    let processors = affinity::processor_count(power_status::WIN64_PROCESSOR_COUNT);
+    #[cfg(not(target_os = "linux"))]
+    let processors = 4u32;
+    info.add(0x18).cast::<usize>().write_unaligned((1usize << processors) - 1);
+    info.add(0x20).cast::<u32>().write_unaligned(processors);
     info.add(0x24).cast::<u32>().write_unaligned(8664); // dwProcessorType
     info.add(0x28).cast::<u32>().write_unaligned(65536); // dwAllocationGranularity
 }
@@ -6306,7 +7297,20 @@ pub unsafe extern "win64" fn GetNativeSystemInfo(info: *mut u8) {
 }
 
 #[cfg(target_os = "linux")]
-pub extern "win64" fn AreFileApisANSI() -> i32 { 1 }
+pub extern "win64" fn AreFileApisANSI() -> i32 {
+    i32::from(FILE_APIS_ANSI.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+#[cfg(test)]
+#[test]
+fn file_api_encoding_mode_is_shared_between_guest_threads() {
+    assert_eq!(AreFileApisANSI(), 1);
+    std::thread::spawn(|| SetFileApisToOEM()).join().unwrap();
+    let oem_mode = AreFileApisANSI();
+    SetFileApisToANSI();
+    assert_eq!(oem_mode, 0);
+    assert_eq!(AreFileApisANSI(), 1);
+}
 
 #[cfg(target_os = "linux")]
 pub unsafe extern "win64" fn GetSystemTimePreciseAsFileTime(output: *mut u64) {
@@ -6327,6 +7331,11 @@ pub unsafe extern "win64" fn GetProductInfo(_major: u32, _minor: u32, _sp_major:
     unsafe { product.write_unaligned(0x30) }; // PRODUCT_PROFESSIONAL, a workstation edition
     1
 }
+
+mod power_status;
+pub use power_status::GetSystemPowerStatus;
+#[cfg(target_os = "linux")]
+pub use power_status::{CallNtPowerInformation, CallNtPowerInformation32, SetThreadExecutionState, x86_processor_count};
 
 #[cfg(target_os = "linux")]
 pub(crate) mod linux_nls;
@@ -6366,6 +7375,13 @@ pub unsafe extern "win64" fn GetApplicationRestartSettings(
 }
 
 #[cfg(target_os = "linux")]
+mod process_memory;
+#[cfg(target_os = "linux")]
+pub use process_memory::{GetPerformanceInfo, GetPerformanceInfo32, GetProcessIoCounters, GetProcessMemoryInfo, GetProcessMemoryInfo32};
+#[cfg(target_os = "linux")]
+pub(crate) use process_memory::write_vm_counters;
+
+#[cfg(target_os = "linux")]
 pub(crate) fn linux_memory_bytes(info: &str, field: &str) -> u64 {
     info.lines()
         .find_map(|line| {
@@ -6380,37 +7396,181 @@ pub(crate) fn linux_memory_bytes(info: &str, field: &str) -> u64 {
 }
 
 #[cfg(target_os = "linux")]
-pub unsafe extern "win64" fn GlobalMemoryStatusEx(output: *mut u8) -> i32 {
-    if output.is_null() || unsafe { output.cast::<u32>().read_unaligned() } != 64 {
+fn linux_physical_memory(info: &str) -> Option<(u64, u64)> {
+    let total = linux_memory_bytes(info, "MemTotal");
+    if total == 0 {
+        return None;
+    }
+    let available = linux_memory_bytes(info, "MemAvailable").min(total);
+    Some((total, available))
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn GetNumaAvailableMemoryNodeEx(node: u16, available: *mut u64) -> i32 {
+    if node != 0 || available.is_null() {
         rt::set_guest_last_error(87);
         return 0;
     }
-    let Ok(info) = std::fs::read_to_string("/proc/meminfo") else {
+    let memory = std::fs::read_to_string("/proc/meminfo").ok();
+    let Some((_, bytes)) = memory.as_deref().and_then(linux_physical_memory) else {
         rt::set_guest_last_error(31);
         return 0;
     };
-    let total = linux_memory_bytes(&info, "MemTotal");
-    if total == 0 {
-        rt::set_guest_last_error(31);
-        return 0;
+    unsafe { available.write_unaligned(bytes) };
+    1
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn GetNumaAvailableMemoryNode(node: u8, available: *mut u64) -> i32 {
+    unsafe { GetNumaAvailableMemoryNodeEx(u16::from(node), available) }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn numa_available_memory_reads_the_virtual_node() {
+    assert_eq!(linux_physical_memory("MemTotal: 10 kB\nMemAvailable: 12 kB"), Some((10240, 10240)));
+    assert_eq!(linux_physical_memory("MemAvailable: 10 kB"), None);
+    let mut bytes = u64::MAX;
+    assert_eq!(unsafe { GetNumaAvailableMemoryNodeEx(1, &mut bytes) }, 0);
+    assert_eq!(rt::guest_last_error(), 87);
+    assert_eq!(bytes, u64::MAX);
+    assert_eq!(unsafe { GetNumaAvailableMemoryNode(0, &mut bytes) }, 1);
+    assert_ne!(bytes, u64::MAX);
+}
+
+#[cfg(target_os = "linux")]
+pub const X86_MAX_APPLICATION_ADDRESS: u32 = 0x7ffe_ffff;
+
+#[cfg(target_os = "linux")]
+const MIN_APPLICATION_ADDRESS: u64 = 0x1_0000;
+
+#[cfg(target_os = "linux")]
+fn available_address_space(maps: &str, start: u64, end: u64) -> u64 {
+    let mut occupied_until = start;
+    let mut available = 0;
+    for (low, high) in maps.lines().filter_map(|line| {
+        let (low, high) = line.split_ascii_whitespace().next()?.split_once('-')?;
+        Some((u64::from_str_radix(low, 16).ok()?, u64::from_str_radix(high, 16).ok()?))
+    }) {
+        // Linux lists VMAs in address order, including inaccessible reservations.
+        let high = high.min(end);
+        if high <= occupied_until || high <= low {
+            continue;
+        }
+        available += low.saturating_sub(occupied_until);
+        occupied_until = high;
     }
-    let available = linux_memory_bytes(&info, "MemAvailable").min(total);
+    available + end.saturating_sub(occupied_until)
+}
+
+#[cfg(target_os = "linux")]
+fn memory_status(virtual_size: u64) -> Option<(u32, [u64; 7])> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let (total, available) = linux_physical_memory(&info)?;
     let swap = linux_memory_bytes(&info, "SwapTotal");
     let swap_free = linux_memory_bytes(&info, "SwapFree").min(swap);
+    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    let virtual_available = available_address_space(
+        &maps, MIN_APPLICATION_ADDRESS, MIN_APPLICATION_ADDRESS + virtual_size,
+    );
+    let fields = [
+        total, available, total.saturating_add(swap), available.saturating_add(swap_free),
+        virtual_size, virtual_available, 0,
+    ];
+    let load = ((total - available).saturating_mul(100) / total) as u32;
+    Some((load, fields))
+}
+
+#[cfg(target_os = "linux")]
+fn x64_virtual_extent() -> u64 {
     let mut system = [0u8; 48];
     unsafe { GetSystemInfo(system.as_mut_ptr()) };
     let lowest = u64::from_le_bytes(system[8..16].try_into().unwrap());
     let highest = u64::from_le_bytes(system[16..24].try_into().unwrap());
-    let virtual_size = highest - lowest + 1;
-    let fields = [
-        total, available, total.saturating_add(swap), available.saturating_add(swap_free),
-        virtual_size, virtual_size, 0,
-    ];
+    highest - lowest + 1
+}
+
+#[cfg(target_os = "linux")]
+const X86_VIRTUAL_EXTENT: u64 = X86_MAX_APPLICATION_ADDRESS as u64 - MIN_APPLICATION_ADDRESS + 1;
+
+#[cfg(target_os = "linux")]
+unsafe fn memory_status_ex(output: *mut u8, virtual_size: u64) -> i32 {
+    if output.is_null() || unsafe { output.cast::<u32>().read_unaligned() } != 64 {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    let Some((load, fields)) = memory_status(virtual_size) else {
+        rt::set_guest_last_error(31);
+        return 0;
+    };
     unsafe {
-        output.add(4).cast::<u32>().write_unaligned(((total - available).saturating_mul(100) / total) as u32);
+        output.add(4).cast::<u32>().write_unaligned(load);
         output.add(8).cast::<[u64; 7]>().write_unaligned(fields);
     }
     1
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn GlobalMemoryStatusEx(output: *mut u8) -> i32 {
+    unsafe { memory_status_ex(output, x64_virtual_extent()) }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn GlobalMemoryStatusEx32(output: *mut u8) -> i32 {
+    unsafe { memory_status_ex(output, X86_VIRTUAL_EXTENT) }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn GlobalMemoryStatus(output: *mut u8) {
+    if !output.is_null() {
+        let (load, fields) = memory_status(x64_virtual_extent()).unwrap_or_default();
+        unsafe {
+            output.cast::<[u32; 2]>().write_unaligned([56, load]);
+            output.add(8).cast::<[u64; 6]>().write_unaligned(fields[..6].try_into().unwrap());
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn GlobalMemoryStatus32(output: *mut u8) {
+    if !output.is_null() {
+        let (load, fields) = memory_status(X86_VIRTUAL_EXTENT).unwrap_or_default();
+        let [total, available, page, page_available, virtual_size, virtual_available, _] =
+            fields.map(|bytes| u32::try_from(bytes).unwrap_or(u32::MAX));
+        let total = if (0x8000_0000..u32::MAX).contains(&total) { 0x8000_0000 } else { total };
+        unsafe {
+            output.cast::<[u32; 8]>().write_unaligned([
+                32, load, total, available, page, page_available, virtual_size, virtual_available,
+            ]);
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn memory_status_uses_the_guest_architecture_layout_and_virtual_extent() {
+    let maps = "0000-1800 ---p 0 00:00 0\n2000-3000 rw-p 0 00:00 0\n5000-9000 ---p 0 00:00 0\na000-b000 rw-p 0 00:00 0";
+    assert_eq!(available_address_space(maps, 0x1000, 0x6000), 0x2800);
+    assert_eq!(available_address_space("", 0x1000, 0x6000), 0x5000);
+    let mut extended = [0u64; 9];
+    extended[0] = 64;
+    extended[8] = u64::MAX;
+    assert_eq!(unsafe { GlobalMemoryStatusEx32(extended.as_mut_ptr().cast()) }, 1);
+    assert_eq!(extended[5], X86_VIRTUAL_EXTENT);
+    assert!(extended[6] <= extended[5]);
+    assert_eq!(extended[8], u64::MAX);
+
+    let mut legacy = [u32::MAX; 9];
+    unsafe { GlobalMemoryStatus32(legacy.as_mut_ptr().cast()) };
+    assert_eq!(legacy[0], 32);
+    assert_eq!(legacy[6], X86_VIRTUAL_EXTENT as u32);
+    assert_eq!(legacy[8], u32::MAX);
+
+    extended[0] = 64;
+    assert_eq!(unsafe { GlobalMemoryStatusEx(extended.as_mut_ptr().cast()) }, 1);
+    assert!(extended[5] > X86_VIRTUAL_EXTENT);
+    assert!(extended[6] < extended[5]);
+    assert!(extended[1] >= extended[2]);
 }
 
 #[cfg(all(test, target_os = "linux"))]

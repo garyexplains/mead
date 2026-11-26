@@ -5,7 +5,8 @@
 //! it does not pretend to implement the complete UCRT.
 
 use core::ffi::c_char;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use mead_rt as rt;
 
@@ -393,55 +394,8 @@ pub extern "win64" fn acrt_iob_func(index: u32) -> usize {
     crate::msvcrt::std_files()[index.min(2) as usize]
 }
 
-pub extern "win64" fn get_osfhandle(fd: i32) -> usize {
-    match fd {
-        0 => mead_console::HSTD_INPUT,
-        1 => mead_console::HSTD_OUTPUT,
-        2 => mead_console::HSTD_ERROR,
-        other if other > 2 => other as usize,
-        _ => usize::MAX,
-    }
-}
-
-pub extern "win64" fn open_osfhandle(osfhandle: usize, _flags: i32) -> i32 {
-    if osfhandle == mead_console::HSTD_INPUT {
-        0
-    } else if osfhandle == mead_console::HSTD_OUTPUT {
-        1
-    } else if osfhandle == mead_console::HSTD_ERROR {
-        2
-    } else {
-        osfhandle as i32
-    }
-}
-
-pub extern "win64" fn setmode(_fd: i32, mode: i32) -> i32 {
-    mode
-}
-
-pub extern "win64" fn dup(fd: i32) -> i32 {
-    fd
-}
-
-pub extern "win64" fn dup2(_fd1: i32, _fd2: i32) -> i32 {
-    0
-}
-
-pub extern "win64" fn close_fd(_fd: i32) -> i32 {
-    0
-}
-
-pub extern "win64" fn tell_fd(_fd: i32) -> i32 {
-    0
-}
-
-pub unsafe extern "win64" fn pipe_fds(pfds: *mut i32, _psize: u32, _textmode: i32) -> i32 {
-    if !pfds.is_null() {
-        pfds.write(3);
-        pfds.add(1).write(4);
-    }
-    0
-}
+mod descriptors;
+pub use descriptors::{close_fd, commit_fd, dup, dup2, eof_fd, get_osfhandle, length_fd, length_fd64, open_osfhandle, pipe_fds, resize_fd, resize_fd64, seek_fd, seek_fd64, setmode, tell_fd, tell_fd64};
 
 pub extern "win64" fn wpopen(_command: *const u16, _mode: *const u16) -> usize {
     0
@@ -546,33 +500,102 @@ pub unsafe extern "win64" fn initterm_e(first: *mut usize, last: *mut usize) -> 
     0
 }
 
+static ONEXIT_LOCK: Mutex<()> = Mutex::new(());
+
+fn valid_onexit_table(first: usize, last: usize, end: usize) -> bool {
+    (first != 0 || end == 0)
+        && first <= last
+        && last <= end
+        && [first, last, end].iter().all(|p| p % size_of::<usize>() == 0)
+}
+
 /// Initialize an on-exit table (three pointer-sized fields in the UCRT ABI).
-pub unsafe extern "win64" fn initialize_onexit_table(table: *mut usize) -> i32 {
+pub unsafe extern "win64" fn initialize_onexit_table(table: *mut [usize; 3]) -> i32 {
     if table.is_null() {
-        return 0x16; // EINVAL
+        return -1;
     }
-    table.write(0);
-    table.add(1).write(0);
-    table.add(2).write(0);
+    let _lock = ONEXIT_LOCK.lock().unwrap();
+    let [first, _, end] = unsafe { table.read_unaligned() };
+    if first == end {
+        unsafe { table.write_unaligned([0; 3]) };
+    }
     0
 }
 
-/// Record an on-exit callback as accepted. Execution is currently process
-/// termination's responsibility; callback ordering is a follow-up milestone.
-pub unsafe extern "win64" fn register_onexit_function(_table: *mut usize, _callback: usize) -> i32 {
+pub unsafe extern "win64" fn register_onexit_function(
+    table: *mut [usize; 3],
+    callback: usize,
+) -> i32 {
+    if table.is_null() {
+        return -1;
+    }
+    let _lock = ONEXIT_LOCK.lock().unwrap();
+    let [mut first, mut last, mut end] = unsafe { table.read_unaligned() };
+    let stride = size_of::<usize>();
+    if !valid_onexit_table(first, last, end) {
+        return -1;
+    }
+    if last == end {
+        let used = last - first;
+        let Some(bytes) = used.checked_mul(2).map(|size| size.max(32 * stride)) else {
+            return -1;
+        };
+        let address = crate::msvcrt::realloc(first, bytes);
+        if address == 0 {
+            return -1;
+        }
+        first = address;
+        last = address + used;
+        end = address + bytes;
+    }
+    unsafe {
+        (last as *mut usize).write(callback);
+        table.write_unaligned([first, last + stride, end]);
+    }
     0
 }
 
-pub extern "win64" fn execute_onexit_table(_table: *mut usize) -> i32 {
+pub unsafe extern "win64" fn execute_onexit_table(table: *mut [usize; 3]) -> i32 {
+    if table.is_null() {
+        return -1;
+    }
+    let (first, last) = {
+        let _lock = ONEXIT_LOCK.lock().unwrap();
+        let [first, last, end] = unsafe { table.read_unaligned() };
+        if !valid_onexit_table(first, last, end) {
+            return -1;
+        }
+        unsafe { table.write_unaligned([0; 3]) };
+        (first, last)
+    };
+    for slot in (first..last).step_by(size_of::<usize>()).rev() {
+        let entry = unsafe { (slot as *const usize).read() };
+        if entry != 0 {
+            let callback: unsafe extern "win64" fn() = unsafe { std::mem::transmute(entry) };
+            unsafe { callback() };
+        }
+    }
+    if first != 0 {
+        crate::msvcrt::free(first as *mut u8);
+    }
     0
 }
 
 pub extern "win64" fn std_type_info_destroy_list(_root: *mut usize) {}
 
-/// The initial-thread TLS atexit registration hook is a no-op until guest TLS
-/// callback semantics are expanded.
-pub extern "win64" fn register_thread_local_exe_atexit_callback() -> i32 {
-    0
+static TLS_EXIT_CALLBACK: AtomicUsize = AtomicUsize::new(0);
+
+pub extern "win64" fn register_thread_local_exe_atexit_callback(callback: usize) {
+    TLS_EXIT_CALLBACK.store(callback, Ordering::Release);
+}
+
+pub(crate) fn run_thread_local_exe_atexit_callback() {
+    let entry = TLS_EXIT_CALLBACK.swap(0, Ordering::AcqRel);
+    if entry != 0 {
+        let callback: unsafe extern "win64" fn(usize, u32, usize) =
+            unsafe { std::mem::transmute(entry) };
+        unsafe { callback(0, 0, 0) }; // DLL_PROCESS_DETACH
+    }
 }
 
 /// UCRT's `_set_new_mode`: accept the setting, but keep mead's allocator mode.
@@ -718,5 +741,38 @@ mod narrow_format_tests {
         };
         assert_eq!(count, 5);
         assert_eq!(&buffer, b"vide\0");
+    }
+}
+
+#[cfg(test)]
+mod onexit_tests {
+    use super::*;
+
+    #[test]
+    fn onexit_table_grows_and_executes_callbacks_once_in_reverse_order() {
+        static CALLS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+        extern "win64" fn first() {
+            CALLS.lock().unwrap().push(1);
+        }
+        extern "win64" fn last() {
+            CALLS.lock().unwrap().push(2);
+        }
+
+        let mut table = [0; 3];
+        unsafe {
+            assert_eq!(initialize_onexit_table(&mut table), 0);
+            assert_eq!(register_onexit_function(&mut table, first as *const () as usize), 0);
+            for _ in 0..32 {
+                assert_eq!(register_onexit_function(&mut table, 0), 0);
+            }
+            assert_eq!(register_onexit_function(&mut table, last as *const () as usize), 0);
+            let registered = table;
+            assert_eq!(initialize_onexit_table(&mut table), 0);
+            assert_eq!(table, registered);
+            assert_eq!(execute_onexit_table(&mut table), 0);
+            assert_eq!(table, [0; 3]);
+            assert_eq!(execute_onexit_table(&mut table), 0);
+        }
+        assert_eq!(*CALLS.lock().unwrap(), [2, 1]);
     }
 }

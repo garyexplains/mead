@@ -275,6 +275,7 @@ fn map(name: &str, imported: bool) -> Option<usize> {
             },
         },
     );
+    crate::resources::install_module_resources(base, image.resources());
 
     let write = |rva: u32, value: u64| {
         if (rva as usize).checked_add(8).is_some_and(|end| end <= size) {
@@ -444,6 +445,7 @@ fn unload(base: usize, rollback: bool) {
         GuestThreadEnvironment::clear_active_tls(tls.index);
     }
     GUEST_DLL_MODULES.lock().unwrap().remove(&base);
+    crate::resources::remove_module_resources(base);
 }
 
 pub(super) fn free(base: usize) {

@@ -9,6 +9,7 @@ mod msi;
 mod msxml;
 mod profile;
 mod rtf;
+mod safearray;
 mod security;
 mod shell_link;
 use mead_host::linux::{
@@ -43,21 +44,195 @@ const MODULES: &[&str] = &[
     "ole32.dll",
     "oleaut32.dll",
     "ntdll.dll",
+    "powrprof.dll",
+    "psapi.dll",
     "msi.dll",
     "crypt32.dll",
     "cabinet.dll",
     "rpcrt4.dll",
     "ucrtbase.dll",
     "msvcrt.dll",
+    "propsys.dll",
 ];
 const MODULE_TOKEN: u32 = 0x2000;
 const DYNAMIC: &[(&str, &str)] = &[
+    ("kernel32.dll", "SetFileApisToANSI"),
+    ("kernel32.dll", "SetFileApisToOEM"),
+    ("kernel32.dll", "AreFileApisANSI"),
+    ("kernel32.dll", "InitializeConditionVariable"),
+    ("kernel32.dll", "WakeConditionVariable"),
+    ("kernel32.dll", "WakeAllConditionVariable"),
+    ("kernel32.dll", "SleepConditionVariableCS"),
+    ("kernel32.dll", "WaitOnAddress"),
+    ("ntdll.dll", "RtlRunOnceInitialize"),
+    ("ntdll.dll", "RtlRunOnceBeginInitialize"),
+    ("ntdll.dll", "RtlRunOnceComplete"),
+    ("ntdll.dll", "RtlRunOnceExecuteOnce"),
+    ("kernel32.dll", "InitOnceInitialize"),
+    ("kernel32.dll", "InitOnceBeginInitialize"),
+    ("kernel32.dll", "InitOnceComplete"),
+    ("kernel32.dll", "InitOnceExecuteOnce"),
+    ("kernel32.dll", "WakeByAddressSingle"),
+    ("kernel32.dll", "WakeByAddressAll"),
+    ("kernel32.dll", "InitializeSRWLock"),
+    ("kernel32.dll", "AcquireSRWLockExclusive"),
+    ("kernel32.dll", "AcquireSRWLockShared"),
+    ("kernel32.dll", "ReleaseSRWLockExclusive"),
+    ("kernel32.dll", "ReleaseSRWLockShared"),
+    ("kernel32.dll", "TryAcquireSRWLockExclusive"),
+    ("kernel32.dll", "TryAcquireSRWLockShared"),
+    ("kernel32.dll", "SleepConditionVariableSRW"),
+    ("kernel32.dll", "InitializeCriticalSection"),
+    ("kernel32.dll", "InitializeCriticalSectionAndSpinCount"),
+    ("kernel32.dll", "EnterCriticalSection"),
+    ("kernel32.dll", "LeaveCriticalSection"),
+    ("kernel32.dll", "TryEnterCriticalSection"),
+    ("kernel32.dll", "SetCriticalSectionSpinCount"),
+    ("kernel32.dll", "InitializeCriticalSectionEx"),
+    ("kernel32.dll", "DeleteCriticalSection"),
+    ("kernel32.dll", "CreateThreadpoolTimer"),
+    ("kernel32.dll", "SetThreadpoolTimer"),
+    ("kernel32.dll", "SetThreadpoolTimerEx"),
+    ("kernel32.dll", "IsThreadpoolTimerSet"),
+    ("kernel32.dll", "WaitForThreadpoolTimerCallbacks"),
+    ("kernel32.dll", "CloseThreadpoolTimer"),
+    ("uxtheme.dll", "GetBufferedPaintBits"),
+    ("uxtheme.dll", "BufferedPaintClear"),
+    ("uxtheme.dll", "BufferedPaintSetAlpha"),
+    ("uxtheme.dll", "BeginBufferedAnimation"),
+    ("uxtheme.dll", "EndBufferedAnimation"),
+    ("uxtheme.dll", "BufferedPaintRenderAnimation"),
+    ("uxtheme.dll", "BufferedPaintStopAllAnimations"),
+    ("uxtheme.dll", "BufferedPaintInit"),
+    ("uxtheme.dll", "BufferedPaintUnInit"),
+    ("uxtheme.dll", "BeginBufferedPaint"),
+    ("uxtheme.dll", "EndBufferedPaint"),
+    ("uxtheme.dll", "GetBufferedPaintDC"),
+    ("uxtheme.dll", "GetBufferedPaintTargetDC"),
+    ("uxtheme.dll", "GetBufferedPaintTargetRect"),
+    ("comctl32.dll", "FlatSB_GetScrollRange"),
+    ("comctl32.dll", "FlatSB_SetScrollRange"),
+    ("user32.dll", "GetScrollPos"),
+    ("user32.dll", "GetScrollRange"),
+    ("user32.dll", "SetScrollRange"),
+    ("comctl32.dll", "InitializeFlatSB"),
+    ("comctl32.dll", "UninitializeFlatSB"),
+    ("comctl32.dll", "FlatSB_SetScrollInfo"),
+    ("comctl32.dll", "FlatSB_GetScrollInfo"),
+    ("comctl32.dll", "FlatSB_SetScrollPos"),
+    ("comctl32.dll", "FlatSB_GetScrollPos"),
+    ("comctl32.dll", "FlatSB_SetScrollProp"),
+    ("comctl32.dll", "FlatSB_GetScrollProp"),
+    ("kernel32.dll", "GetErrorMode"),
+    ("kernel32.dll", "GetThreadErrorMode"),
+    ("kernel32.dll", "SetThreadErrorMode"),
+    ("ntdll.dll", "RtlGetThreadErrorMode"),
+    ("ntdll.dll", "RtlSetThreadErrorMode"),
+    ("kernel32.dll", "SetErrorMode"),
+    ("kernel32.dll", "GetDriveTypeA"),
+    ("kernel32.dll", "GetLogicalDrives"),
+    ("kernel32.dll", "GetLogicalDriveStringsA"),
+    ("kernel32.dll", "GetLogicalDriveStringsW"),
+    ("kernel32.dll", "GetVolumePathNameA"),
+    ("kernel32.dll", "GetVolumeInformationByHandleW"),
+    ("kernel32.dll", "GetVolumeInformationA"),
+    ("kernel32.dll", "GetDiskFreeSpaceA"),
+    ("kernel32.dll", "GetDiskFreeSpaceExA"),
+    ("kernel32.dll", "GetDiskFreeSpaceExW"),
     ("kernel32.dll", "ExpandEnvironmentStringsW"),
     ("kernel32.dll", "GetTickCount"),
     ("kernel32.dll", "MultiByteToWideChar"),
     ("kernel32.dll", "WideCharToMultiByte"),
+    ("propsys.dll", "PSFormatForDisplay"),
+    ("propsys.dll", "PSFormatForDisplayAlloc"),
+    ("propsys.dll", "PSPropertyKeyFromString"),
+    ("propsys.dll", "PSStringFromPropertyKey"),
+    ("propsys.dll", "InitPropVariantFromStringVector"),
+    ("oleaut32.dll", "SafeArrayCreate"),
+    ("oleaut32.dll", "SafeArrayDestroy"),
+    ("oleaut32.dll", "SafeArrayGetDim"),
+    ("oleaut32.dll", "SafeArrayGetElemsize"),
+    ("oleaut32.dll", "SafeArrayGetUBound"),
+    ("oleaut32.dll", "SafeArrayGetLBound"),
+    ("oleaut32.dll", "SafeArrayLock"),
+    ("oleaut32.dll", "SafeArrayUnlock"),
+    ("oleaut32.dll", "SafeArrayAccessData"),
+    ("oleaut32.dll", "SafeArrayUnaccessData"),
+    ("oleaut32.dll", "SafeArrayGetElement"),
+    ("oleaut32.dll", "SafeArrayPtrOfIndex"),
+    ("oleaut32.dll", "SafeArrayPutElement"),
+    ("oleaut32.dll", "SafeArrayCopy"),
+    ("oleaut32.dll", "SafeArrayGetVartype"),
+    ("oleaut32.dll", "SafeArrayCreateVector"),
+    ("oleaut32.dll", "VariantInit"),
+    ("oleaut32.dll", "VariantClear"),
+    ("oleaut32.dll", "VariantCopy"),
+    ("ole32.dll", "PropVariantClear"),
+    ("ole32.dll", "ReleaseStgMedium"),
+    ("ole32.dll", "PropVariantCopy"),
+    ("propsys.dll", "PropVariantToBoolean"),
+    ("propsys.dll", "PropVariantToDouble"),
+    ("propsys.dll", "PropVariantToDoubleWithDefault"),
+    ("propsys.dll", "PropVariantToBooleanWithDefault"),
+    ("propsys.dll", "PropVariantToInt16"),
+    ("propsys.dll", "PropVariantToInt32"),
+    ("propsys.dll", "PropVariantToInt64"),
+    ("propsys.dll", "PropVariantToUInt16"),
+    ("propsys.dll", "PropVariantToUInt32"),
+    ("propsys.dll", "PropVariantToUInt64"),
+    ("propsys.dll", "PropVariantToInt16WithDefault"),
+    ("propsys.dll", "PropVariantToInt32WithDefault"),
+    ("propsys.dll", "PropVariantToInt64WithDefault"),
+    ("propsys.dll", "PropVariantToUInt16WithDefault"),
+    ("propsys.dll", "PropVariantToUInt32WithDefault"),
+    ("propsys.dll", "PropVariantToUInt64WithDefault"),
+    ("propsys.dll", "PropVariantToString"),
+    ("propsys.dll", "PropVariantToStringWithDefault"),
+    ("propsys.dll", "VariantToStringWithDefault"),
+    ("propsys.dll", "PropVariantToGUID"),
+    ("propsys.dll", "InitPropVariantFromCLSID"),
+    ("propsys.dll", "InitPropVariantFromGUIDAsString"),
+    ("propsys.dll", "InitPropVariantFromGUIDAsBuffer"),
+    ("propsys.dll", "InitPropVariantFromBuffer"),
+    ("propsys.dll", "InitVariantFromBuffer"),
+    ("propsys.dll", "PropVariantToBuffer"),
+    ("propsys.dll", "VariantToBuffer"),
+    ("propsys.dll", "InitVariantFromGUIDAsString"),
+    ("propsys.dll", "VariantToGUID"),
+    ("propsys.dll", "PropVariantToFileTime"),
+    ("propsys.dll", "InitPropVariantFromFileTime"),
+    ("propsys.dll", "InitPropVariantFromFileTimeVector"),
+    ("propsys.dll", "PropVariantGetFileTimeElem"),
+    ("propsys.dll", "PropVariantToFileTimeVector"),
+    ("propsys.dll", "PropVariantToFileTimeVectorAlloc"),
+    ("propsys.dll", "PropVariantGetElementCount"),
+    ("propsys.dll", "VariantGetElementCount"),
+    ("propsys.dll", "InitVariantFromFileTime"),
+    ("propsys.dll", "PropVariantToStringAlloc"),
+    ("propsys.dll", "PropVariantToStringVectorAlloc"),
+    ("propsys.dll", "PSGetNameFromPropertyKey"),
+    ("propsys.dll", "PSGetPropertyKeyFromName"),
     ("shell32.dll", "SHGetFolderPathW"),
     ("shell32.dll", "SHGetKnownFolderPath"),
+    ("shell32.dll", "DragQueryFileA"),
+    ("shell32.dll", "DragQueryFileW"),
+    ("shell32.dll", "DragQueryPoint"),
+    ("shell32.dll", "DragAcceptFiles"),
+    ("shell32.dll", "DragFinish"),
+    ("shell32.dll", "MessageBeepStub"),
+    ("shell32.dll", "LookupAccountSidWStub"),
+    ("advapi32.dll", "LookupAccountSidW"),
+    ("advapi32.dll", "LookupAccountSidA"),
+    ("advapi32.dll", "LookupAccountNameA"),
+    ("advapi32.dll", "LookupAccountNameW"),
+    ("advapi32.dll", "LookupAccountSidLocalA"),
+    ("advapi32.dll", "LookupAccountSidLocalW"),
+    ("user32.dll", "MessageBeep"),
+    ("kernel32.dll", "FindFirstStreamW"),
+    ("kernel32.dll", "FindNextStreamW"),
+    ("kernel32.dll", "FindClose"),
+    ("shell32.dll", "FindFirstStreamWStub"),
+    ("shell32.dll", "FindNextStreamWStub"),
     ("shfolder.dll", "SHGetFolderPathW"),
     ("kernel32.dll", "IsWow64Process"),
     ("kernel32.dll", "IsWow64Process2"),
@@ -93,8 +268,129 @@ const DYNAMIC: &[(&str, &str)] = &[
     ("gdiplus.dll", "NotificationHook"),
     ("gdiplus.dll", "NotificationUnhook"),
     ("ntdll.dll", "RtlGetVersion"),
+    ("ntdll.dll", "RtlCreateUnicodeStringFromAsciiz"),
+    ("ntdll.dll", "RtlFreeUnicodeString"),
+    ("ntdll.dll", "RtlDosPathNameToNtPathName_U"),
+    ("ntdll.dll", "RtlDosPathNameToRelativeNtPathName_U_WithStatus"),
+    ("ntdll.dll", "RtlDeleteCriticalSection"),
+    ("ntdll.dll", "RtlEnterCriticalSection"),
+    ("ntdll.dll", "RtlInitializeCriticalSection"),
+    ("ntdll.dll", "RtlInitializeCriticalSectionAndSpinCount"),
+    ("ntdll.dll", "RtlInitializeCriticalSectionEx"),
+    ("ntdll.dll", "RtlLeaveCriticalSection"),
+    ("ntdll.dll", "RtlTryEnterCriticalSection"),
+    ("ntdll.dll", "RtlSetCriticalSectionSpinCount"),
+    ("ntdll.dll", "RtlFreeHeap"),
+    ("ntdll.dll", "RtlInitializeConditionVariable"),
+    ("ntdll.dll", "RtlWakeConditionVariable"),
+    ("ntdll.dll", "RtlWakeAllConditionVariable"),
+    ("ntdll.dll", "RtlSleepConditionVariableCS"),
+    ("ntdll.dll", "RtlWaitOnAddress"),
+    ("ntdll.dll", "NtWaitForSingleObject"),
+    ("ntdll.dll", "NtWaitForMultipleObjects"),
+    ("ntdll.dll", "NtDelayExecution"),
+    ("ntdll.dll", "NtQueryPerformanceCounter"),
+    ("ntdll.dll", "NtQuerySystemTime"),
+    ("ntdll.dll", "RtlGetSystemTimePrecise"),
+    ("ntdll.dll", "RtlQueryPerformanceCounter"),
+    ("ntdll.dll", "RtlQueryPerformanceFrequency"),
+    ("ntdll.dll", "RtlWakeAddressSingle"),
+    ("ntdll.dll", "RtlWakeAddressAll"),
+    ("ntdll.dll", "RtlInitializeSRWLock"),
+    ("ntdll.dll", "RtlAcquireSRWLockExclusive"),
+    ("ntdll.dll", "RtlAcquireSRWLockShared"),
+    ("ntdll.dll", "RtlReleaseSRWLockExclusive"),
+    ("ntdll.dll", "RtlReleaseSRWLockShared"),
+    ("ntdll.dll", "RtlTryAcquireSRWLockExclusive"),
+    ("ntdll.dll", "RtlTryAcquireSRWLockShared"),
+    ("ntdll.dll", "RtlSleepConditionVariableSRW"),
+    ("ntdll.dll", "NtQueryInformationFile"),
+    ("ntdll.dll", "NtQueryVolumeInformationFile"),
+    ("ntdll.dll", "NtQueryAttributesFile"),
+    ("ntdll.dll", "NtQueryFullAttributesFile"),
+    ("ntdll.dll", "NtQueryDirectoryFile"),
+    ("ntdll.dll", "NtQueryDirectoryFileEx"),
+    ("ntdll.dll", "NtSetInformationFile"),
+    ("ntdll.dll", "NtFlushBuffersFile"),
+    ("ntdll.dll", "NtFlushBuffersFileEx"),
+    ("ntdll.dll", "NtFsControlFile"),
     ("rpcrt4.dll", "UuidCreate"),
+    ("powrprof.dll", "CallNtPowerInformation"),
+    ("ntdll.dll", "NtPowerInformation"),
+    ("kernel32.dll", "SetThreadExecutionState"),
+    ("kernel32.dll", "GlobalReAlloc"),
+    ("kernel32.dll", "GlobalHandle"),
+    ("kernel32.dll", "GlobalFlags"),
+    ("kernel32.dll", "LocalReAlloc"),
+    ("kernel32.dll", "LocalSize"),
+    ("kernel32.dll", "LocalLock"),
+    ("kernel32.dll", "LocalUnlock"),
+    ("kernel32.dll", "GetSystemTimes"),
+    ("kernel32.dll", "GetProcessTimes"),
+    ("kernel32.dll", "GetProcessIoCounters"),
+    ("kernel32.dll", "QueryFullProcessImageNameW"),
+    ("kernel32.dll", "QueryFullProcessImageNameA"),
+    ("kernel32.dll", "GetThreadTimes"),
+    ("kernel32.dll", "GetThreadId"),
+    ("kernel32.dll", "OpenThread"),
+    ("kernel32.dll", "SetThreadAffinityMask"),
+    ("kernel32.dll", "GetProcessAffinityMask"),
+    ("kernel32.dll", "GetProcessGroupAffinity"),
+    ("kernel32.dll", "GetLogicalProcessorInformation"),
+    ("kernel32.dll", "GetLogicalProcessorInformationEx"),
+    ("kernel32.dll", "SetProcessAffinityMask"),
+    ("kernel32.dll", "GetThreadGroupAffinity"),
+    ("kernel32.dll", "SetThreadGroupAffinity"),
+    ("kernel32.dll", "GetThreadPriority"),
+    ("kernel32.dll", "GetPriorityClass"),
+    ("kernel32.dll", "SetPriorityClass"),
+    ("kernel32.dll", "SetThreadPriority"),
+    ("kernel32.dll", "GetProcessIdOfThread"),
+    ("kernel32.dll", "QueryThreadCycleTime"),
+    ("kernel32.dll", "QueryProcessCycleTime"),
+    ("kernel32.dll", "GetCurrentProcessorNumber"),
+    ("kernel32.dll", "GetCurrentProcessorNumberEx"),
+    ("kernel32.dll", "GetActiveProcessorCount"),
+    ("kernel32.dll", "GetMaximumProcessorCount"),
+    ("kernel32.dll", "GetActiveProcessorGroupCount"),
+    ("kernel32.dll", "GetMaximumProcessorGroupCount"),
+    ("kernel32.dll", "GetNumaProcessorNode"),
+    ("kernel32.dll", "GetNumaProcessorNodeEx"),
+    ("kernel32.dll", "GetNumaNodeProcessorMask"),
+    ("kernel32.dll", "GetNumaNodeProcessorMaskEx"),
+    ("kernel32.dll", "GetNumaHighestNodeNumber"),
+    ("kernel32.dll", "GetNumaAvailableMemoryNode"),
+    ("kernel32.dll", "GetNumaAvailableMemoryNodeEx"),
+    ("kernel32.dll", "GlobalMemoryStatus"),
+    ("kernel32.dll", "GlobalMemoryStatusEx"),
+    ("psapi.dll", "GetProcessMemoryInfo"),
+    ("kernel32.dll", "K32GetProcessMemoryInfo"),
+    ("psapi.dll", "GetPerformanceInfo"),
+    ("kernel32.dll", "K32GetPerformanceInfo"),
+    ("ntdll.dll", "NtQueryInformationProcess"),
+    ("ntdll.dll", "NtQuerySystemInformation"),
+    ("ntdll.dll", "NtQuerySystemInformationEx"),
+    ("ntdll.dll", "NtSetInformationProcess"),
+    ("psapi.dll", "GetProcessImageFileNameA"),
+    ("psapi.dll", "GetProcessImageFileNameW"),
+    ("kernel32.dll", "K32GetProcessImageFileNameA"),
+    ("kernel32.dll", "K32GetProcessImageFileNameW"),
 ];
+
+fn native_x86_import(gates: &Gates, dll: &str, name: &[u8]) -> Option<u32> {
+    let ntdll = dll.eq_ignore_ascii_case("ntdll.dll");
+    let kernel32 = dll.eq_ignore_ascii_case("kernel32.dll");
+    match name {
+        b"RtlCaptureContext" if ntdll || kernel32 => Some(gates.capture_context()),
+        b"DebugBreak" if kernel32 => Some(gates.debug_break()),
+        b"DbgBreakPoint" | b"DbgUserBreakPoint" if ntdll => Some(gates.debug_break()),
+        _ => None,
+    }
+}
+
+fn import_address(gates: &Gates, index: usize, dll: &str, name: &str) -> u32 {
+    native_x86_import(gates, dll, name.as_bytes()).unwrap_or_else(|| gates.import(index))
+}
 
 fn import_name(dll_name: &str, symbol: &Symbol) -> String {
     match symbol {
@@ -106,6 +402,28 @@ fn import_name(dll_name: &str, symbol: &Symbol) -> String {
                 Symbol::Ordinal(6) if dll_name.eq_ignore_ascii_case("oleaut32.dll") => "SysFreeString".into(),
                 Symbol::Ordinal(8) if dll_name.eq_ignore_ascii_case("oleaut32.dll") => "VariantInit".into(),
                 Symbol::Ordinal(9) if dll_name.eq_ignore_ascii_case("oleaut32.dll") => "VariantClear".into(),
+                Symbol::Ordinal(10) if dll_name.eq_ignore_ascii_case("oleaut32.dll") => "VariantCopy".into(),
+                Symbol::Ordinal(ordinal) if dll_name.eq_ignore_ascii_case("oleaut32.dll") => {
+                    match ordinal {
+                        15 => "SafeArrayCreate",
+                        16 => "SafeArrayDestroy",
+                        17 => "SafeArrayGetDim",
+                        18 => "SafeArrayGetElemsize",
+                        19 => "SafeArrayGetUBound",
+                        20 => "SafeArrayGetLBound",
+                        21 => "SafeArrayLock",
+                        22 => "SafeArrayUnlock",
+                        23 => "SafeArrayAccessData",
+                        24 => "SafeArrayUnaccessData",
+                        25 => "SafeArrayGetElement",
+                        26 => "SafeArrayPutElement",
+                        27 => "SafeArrayCopy",
+                        148 => "SafeArrayPtrOfIndex",
+                        77 => "SafeArrayGetVartype",
+                        411 => "SafeArrayCreateVector",
+                        _ => return format!("#{ordinal}"),
+                    }.into()
+                }
                 Symbol::Ordinal(ordinal) if dll_name.eq_ignore_ascii_case("cabinet.dll") => {
                     cabinet::EXPORTS.iter().find(|(id, _)| *id == u32::from(*ordinal))
                         .map_or_else(|| format!("#{ordinal}"), |(_, name)| (*name).into())
@@ -188,7 +506,7 @@ fn execute(image: &Image<'_>, guest_path: String, args: &[String]) -> io::Result
                     .as_mut_ptr()
                     .add(offset)
                     .cast::<u32>()
-                    .write_unaligned(gates.import(table.len()))
+                    .write_unaligned(import_address(&gates, table.len(), dll_name, &name))
             };
             table.push(Import {
                 dll: dll_name.clone(),
@@ -405,22 +723,7 @@ unsafe extern "win64" fn worker_start(argument: usize) -> u32 {
         let ready = start.runnable.lock().unwrap();
         drop(start.changed.wait_while(ready, |ready| !*ready).unwrap());
     }
-    let result = (|| {
-        let stack = ExecutableMapping::allocate_x86(stack_size, 0)?;
-        let start = stack.base() as u32;
-        let end = start + stack.size() as u32;
-        let mut registers = Registers::default();
-        registers.ip = address;
-        registers.sp = end - 128;
-        unsafe {
-            (registers.sp as *mut [u32; 2]).write([runtime.gates.exit(), parameter]);
-            mead_winapi::user32::with_x86_window_callback(
-                (&runtime as *const Arc<Runtime>) as usize,
-                window_callback,
-                || runtime.run_thread(&mut registers, start, end, 2, 3),
-            )
-        }
-    })();
+    let result = runtime.run_worker(address, &[parameter], stack_size);
     match result {
         Ok(code) => code,
         Err(error) => {
@@ -432,6 +735,7 @@ unsafe extern "win64" fn worker_start(argument: usize) -> u32 {
 
 thread_local! {
     static TEB32_SELECTOR: Cell<u32> = const { Cell::new(0) };
+    static TEB32_PEB: Cell<u32> = const { Cell::new(0) };
 }
 
 impl Runtime {
@@ -452,6 +756,138 @@ impl Runtime {
             }
         }
         Ok(0)
+    }
+
+    fn execute_once(self: &Arc<Self>, once: u32, callback: u32, parameter: u32, output: u32) -> io::Result<Result<(), u32>> {
+        use mead_winapi::sync;
+        if callback == 0 {
+            return Ok(Err(87));
+        }
+        let cell = once as *mut u8;
+        let value = match unsafe { sync::begin_init_once(cell, 0, true) } {
+            Ok(Some(value)) => value as u32,
+            Err(error) => return Ok(Err(error)),
+            Ok(None) => {
+                let result = (|| {
+                    let mut context = ExecutableMapping::allocate_x86(4, 0)?;
+                    let address = context.base() as u32;
+                    if self.call_guest(callback, &[once, parameter, address])? == 0 {
+                        return Ok(Err(31));
+                    }
+                    let value = unsafe { context.as_mut_ptr().cast::<u32>().read() };
+                    Ok(unsafe { sync::complete_init_once(cell, 0, value as usize, true) }.map(|()| value))
+                })();
+                match result {
+                    Ok(Ok(value)) => value,
+                    error => {
+                        unsafe { sync::complete_init_once(cell, 4, 0, true) }.ok();
+                        return error.map(|result| result.map(|_| ()));
+                    }
+                }
+            }
+        };
+        if output != 0 {
+            unsafe { (output as *mut u32).write_unaligned(value) };
+        }
+        Ok(Ok(()))
+    }
+
+    fn run_worker(self: &Arc<Self>, address: u32, args: &[u32], stack_size: usize) -> io::Result<u32> {
+        let stack = ExecutableMapping::allocate_x86(stack_size, 0)?;
+        let start = stack.base() as u32;
+        let end = start + stack.size() as u32;
+        let mut registers = Registers::default();
+        registers.ip = address;
+        registers.sp = end - 128;
+        unsafe {
+            let words = registers.sp as *mut u32;
+            words.write(self.gates.exit());
+            ptr::copy_nonoverlapping(args.as_ptr(), words.add(1), args.len());
+            mead_winapi::user32::with_x86_window_callback(
+                (self as *const Arc<Runtime>) as usize,
+                window_callback,
+                || self.run_thread(&mut registers, start, end, 2, 3),
+            )
+        }
+    }
+
+    fn enum_resources(self: &Arc<Self>, api: &str, args: &[u32]) -> io::Result<(u32, u32)> {
+        use mead_winapi::resources;
+        let ansi = api.ends_with('A');
+        let module = args[0];
+        let callback_module = if module == 0 { mead_rt::guest_image_base() as u32 } else { module };
+        let count = if api.starts_with("EnumResourceTypes") {
+            3
+        } else if api.starts_with("EnumResourceNames") {
+            4
+        } else {
+            5
+        };
+        let callback = args[count - 2];
+        let param = args[count - 1];
+        if callback == 0 {
+            mead_rt::set_guest_last_error(87);
+            return Ok((count as u32, 0));
+        }
+        let visit = |value| {
+            let callback_args = [callback_module, args[1], args[2], value, param];
+            match count {
+                3 => self.call_guest(callback, &[callback_module, value, param]),
+                4 => self.call_guest(callback, &[callback_module, args[1], value, param]),
+                _ => self.call_guest(callback, &callback_args),
+            }
+        };
+        let names = unsafe {
+            match count {
+                3 => resources::resource_types(module as usize),
+                4 if ansi => resources::with_ansi_resource_name(args[1] as *const u8, |kind| {
+                    resources::resource_names(module as usize, kind)
+                }),
+                4 => resources::resource_names(module as usize, args[1] as *const u16),
+                _ => {
+                    let languages = if ansi {
+                        resources::with_ansi_resource_name(args[1] as *const u8, |kind| {
+                            resources::with_ansi_resource_name(args[2] as *const u8, |name| {
+                                resources::resource_languages(module as usize, kind, name)
+                            })
+                        })
+                    } else {
+                        resources::resource_languages(module as usize, args[1] as *const u16, args[2] as *const u16)
+                    };
+                    languages.map(|languages| languages.into_iter().map(|id| mead_pe::ResourceName::Id(u32::from(id))).collect())
+                }
+            }
+        };
+        let names = match names {
+            Ok(names) => names,
+            Err(error) => {
+                mead_rt::set_guest_last_error(error);
+                return Ok((count as u32, 0));
+            }
+        };
+        for name in names {
+            let result = match name {
+                mead_pe::ResourceName::Id(id) => visit(id)?,
+                mead_pe::ResourceName::Name(name) => {
+                    let bytes: Vec<u8> = if ansi {
+                        name.chars().map(|ch| u8::try_from(ch).unwrap_or(b'?')).chain([0]).collect()
+                    } else {
+                        name.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect()
+                    };
+                    let Ok(mut mapping) = ExecutableMapping::allocate_x86(bytes.len(), 0) else {
+                        mead_rt::set_guest_last_error(8);
+                        return Ok((count as u32, 0));
+                    };
+                    unsafe { mapping.as_mut_ptr().copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
+                    visit(mapping.base() as u32)?
+                }
+            };
+            if result == 0 {
+                mead_rt::set_guest_last_error(15106);
+                return Ok((count as u32, 0));
+            }
+        }
+        Ok((count as u32, 1))
     }
 
     fn call_guest(self: &Arc<Self>, address: u32, args: &[u32]) -> io::Result<u32> {
@@ -519,14 +955,15 @@ impl Runtime {
                 template.len(),
             );
         }
-        struct RestoreTeb(u32);
+        struct RestoreTeb(u32, u32);
         impl Drop for RestoreTeb {
             fn drop(&mut self) {
                 TEB32_SELECTOR.set(self.0);
+                TEB32_PEB.set(self.1);
             }
         }
         let segment = TebSegment::new(teb)?;
-        let _restore = RestoreTeb(TEB32_SELECTOR.replace(segment.selector()));
+        let _restore = RestoreTeb(TEB32_SELECTOR.replace(segment.selector()), TEB32_PEB.replace(peb));
         if let Some(tls) = &self.tls {
             self.run_tls_callbacks(tls, start, end, attach)?;
         }
@@ -771,10 +1208,28 @@ impl Runtime {
                     return Ok(code);
                 }
                 // PE32 CRT exports use cdecl. The caller removes the arguments.
-                (0, crt::dispatch(self, &import.name, &words[1..])?.ok_or_else(unsupported)?)
+                if matches!(import.name.as_str(), "_lseeki64" | "_telli64" | "_filelengthi64") {
+                    let result = crt::dispatch_descriptor64(self, &import.name, &words[1..]);
+                    registers.dx = (result >> 32) as u32;
+                    (0, result as u32)
+                } else {
+                    (0, crt::dispatch(self, &import.name, &words[1..])?.ok_or_else(unsupported)?)
+                }
             } else if import.dll.eq_ignore_ascii_case("cabinet.dll") {
                 // FDI exports are cdecl. The guest caller removes their arguments.
                 (0, cabinet::dispatch(self, &import.name, &words[1..]).ok_or_else(unsupported)?)
+            } else if import.dll.eq_ignore_ascii_case("oleaut32.dll")
+                && matches!(import.name.as_str(), "VariantCopy" | "VariantClear")
+            {
+                let copy = import.name == "VariantCopy";
+                let destination = words[1];
+                let result = unsafe {
+                    automation_variant_with_callbacks(
+                        &self.allocations, destination, copy.then_some(words[2]),
+                        |method, object| self.call_guest(method, &[object]).map(|_| ()),
+                    )
+                }?;
+                (if copy { 2 } else { 1 }, result)
             } else if import.dll.eq_ignore_ascii_case("ole32.dll")
                 && import.name == "CoCreateInstance"
             {
@@ -807,17 +1262,21 @@ impl Runtime {
                     let module = words[1]
                         .checked_sub(MODULE_TOKEN)
                         .and_then(|index| MODULES.get(index as usize));
-                    let index = DYNAMIC
-                        .iter()
-                        .position(|(dll, symbol)| module == Some(dll) && symbol.as_bytes() == name);
-                    if self.trace {
-                        mead_rt::log(format_args!(
-                            "x86 lookup {module:?}!{}: {}",
-                            String::from_utf8_lossy(name),
-                            index.is_some()
-                        ));
+                    if let Some(address) = module.and_then(|dll| native_x86_import(&self.gates, dll, name)) {
+                        address
+                    } else {
+                        let index = DYNAMIC
+                            .iter()
+                            .position(|(dll, symbol)| module == Some(dll) && symbol.as_bytes() == name);
+                        if self.trace {
+                            mead_rt::log(format_args!(
+                                "x86 lookup {module:?}!{}: {}",
+                                String::from_utf8_lossy(name),
+                                index.is_some()
+                            ));
+                        }
+                        index.map_or(0, |index| self.gates.import(self.dynamic_offset + index))
                     }
-                    index.map_or(0, |index| self.gates.import(self.dynamic_offset + index))
                 } else {
                     0
                 };
@@ -863,6 +1322,12 @@ impl Runtime {
                     self.gates.import(self.dynamic_offset + index)
                 };
                 (3, gdiplus::startup(&words[1..], gate("NotificationHook"), gate("NotificationUnhook")))
+            } else if import.dll.eq_ignore_ascii_case("kernel32.dll")
+                && matches!(import.name.as_str(),
+                    "EnumResourceTypesA" | "EnumResourceTypesW" | "EnumResourceNamesA"
+                    | "EnumResourceNamesW" | "EnumResourceLanguagesA" | "EnumResourceLanguagesW")
+            {
+                self.enum_resources(&import.name, &words[1..])?
             } else if import.dll.eq_ignore_ascii_case("user32.dll")
                 && import.name == "GetClassInfoW" && words[1] == 0 && words[2] > 0xffff && words[3] != 0
                 && builtin_class32(words[2])
@@ -915,6 +1380,44 @@ impl Runtime {
             {
                 (6, unsafe { self.create_thread(&words[1..]) })
             } else if import.dll.eq_ignore_ascii_case("kernel32.dll")
+                && import.name == "CreateThreadpoolTimer"
+            {
+                let (callback, context, environment) = (words[1], words[2], words[3]);
+                if callback == 0 {
+                    mead_rt::set_guest_last_error(87);
+                    (3, 0)
+                } else {
+                    let runtime = Arc::downgrade(self);
+                    let handle = unsafe { k::create_threadpool_timer(environment as usize, true, move |instance, timer| {
+                        if let Some(runtime) = runtime.upgrade() {
+                            // Callback instances are opaque to the guest. The
+                            // Win64 host pointer need not be addressable in PE32.
+                            let instance = (instance as u32).max(1);
+                            if let Err(error) = runtime.run_worker(callback, &[instance, context, timer as u32], STACK_SIZE) {
+                                runtime.report_error(error);
+                            }
+                        }
+                    }) };
+                    (3, handle as u32)
+                }
+            } else if (import.dll.eq_ignore_ascii_case("kernel32.dll") && import.name == "InitOnceExecuteOnce")
+                || (import.dll.eq_ignore_ascii_case("ntdll.dll") && import.name == "RtlRunOnceExecuteOnce")
+            {
+                let result = self.execute_once(words[1], words[2], words[3], words[4])?;
+                if import.name.starts_with("Rtl") {
+                    (4, result.map_or_else(mead_winapi::sync::run_once_status, |()| 0))
+                } else {
+                    (4, match result {
+                        Ok(()) => 1,
+                        Err(error) => {
+                            if error != 31 {
+                                mead_rt::set_guest_last_error(error);
+                            }
+                            0
+                        }
+                    })
+                }
+            } else if import.dll.eq_ignore_ascii_case("kernel32.dll")
                 && import.name == "ResumeThread"
             {
                 let previous = if let Some(start) = self.suspended.lock().unwrap().remove(&words[1])
@@ -928,6 +1431,10 @@ impl Runtime {
                     u32::MAX
                 };
                 (1, previous)
+            } else if import.dll.eq_ignore_ascii_case("ntdll.dll") && import.name == "RtlGetSystemTimePrecise" {
+                let ticks = mead_winapi::ntdll::RtlGetSystemTimePrecise();
+                registers.dx = (ticks >> 32) as u32;
+                (0, ticks as u32)
             } else if import.dll.eq_ignore_ascii_case("kernel32.dll")
                 && import.name == "VerSetConditionMask"
             {
@@ -1067,20 +1574,68 @@ impl Runtime {
             {
                 (1, unsafe { self.browse_folder(words[1]) })
             } else if import.dll.eq_ignore_ascii_case("shell32.dll")
-                && import.name == "SHGetPathFromIDListW"
+                && matches!(import.name.as_str(), "SHGetPathFromIDListW" | "SHGetPathFromIDListA" | "SHGetPathFromIDListEx")
             {
+                let extended = import.name == "SHGetPathFromIDListEx";
+                let capacity = if extended { words[3] } else { 260 };
+                let flags = if extended { words[4] } else { 0 };
+                let output = words[2] as *mut u16;
                 let folders = self.folders.lock().unwrap();
-                let result = if let Some((_, path)) =
-                    folders.get(&words[1]).filter(|_| words[2] != 0)
-                {
-                    unsafe {
-                        ptr::copy_nonoverlapping(path.as_ptr(), words[2] as *mut u16, path.len())
-                    };
-                    1
-                } else {
+                let result = if output.is_null() || capacity == 0 {
                     0
+                } else if !folders.contains_key(&words[1]) {
+                    let item = words[1] as *const u16;
+                    if import.name == "SHGetPathFromIDListA" {
+                        unsafe { mead_winapi::shell32::SHGetPathFromIDListA(item, output.cast()) as u32 }
+                    } else {
+                        unsafe {
+                            mead_winapi::shell32::SHGetPathFromIDListEx(item, output, capacity, flags) as u32
+                        }
+                    }
+                } else if import.name == "SHGetPathFromIDListA" {
+                    unsafe { output.cast::<u8>().write(0) };
+                    folders.get(&words[1]).is_some_and(|(_, path)| {
+                        (unsafe {
+                            mead_winapi::kernel32::WideCharToMultiByte(
+                                0, 0, path.as_ptr(), -1, output.cast(), 260, ptr::null(), ptr::null_mut(),
+                            )
+                        }) != 0
+                    }) as u32
+                } else {
+                    unsafe { output.write_unaligned(0) };
+                    folders.get(&words[1]).is_some_and(|(_, path)| {
+                        if flags & !2 != 0 || path.len() > capacity as usize {
+                            return false;
+                        }
+                        unsafe { ptr::copy_nonoverlapping(path.as_ptr(), output, path.len()) };
+                        true
+                    }) as u32
                 };
-                (2, result)
+                (if extended { 4 } else { 2 }, result)
+            } else if import.dll.eq_ignore_ascii_case("ole32.dll")
+                && matches!(import.name.as_str(), "PropVariantCopy" | "PropVariantClear")
+            {
+                let copy = import.name == "PropVariantCopy";
+                let dest = words[1];
+                let source = if copy { words[2] } else { dest };
+                if let Some(status) = unsafe {
+                    interface_variant_reference(dest, source, copy, |method, object| {
+                        self.call_guest(method, &[object]).map(|_| ())
+                    })
+                }? {
+                    (if copy { 2 } else { 1 }, status)
+                } else if copy {
+                    (2, unsafe { copy_guest_variant(&self.allocations, dest, source) })
+                } else {
+                    (1, unsafe { clear_guest_variant(&self.allocations, dest) })
+                }
+            } else if import.dll.eq_ignore_ascii_case("ole32.dll") && import.name == "ReleaseStgMedium" {
+                unsafe {
+                    release_storage_medium(&self.allocations, words[1], |method, object| {
+                        self.call_guest(method, &[object]).map(|_| ())
+                    })
+                }?;
+                (1, 0)
             } else if import.dll.eq_ignore_ascii_case("ole32.dll") && import.name == "CoTaskMemFree"
             {
                 self.folders.lock().unwrap().remove(&words[1]);
@@ -1180,6 +1735,29 @@ impl Runtime {
                         )
                     } as u32),
                 }
+            } else if import.dll.eq_ignore_ascii_case("propsys.dll")
+                && import.name == "PropVariantToDoubleWithDefault"
+            {
+                let default = f64::from_bits(u64::from(words[2]) | (u64::from(words[3]) << 32));
+                let result = unsafe {
+                    mead_winapi::ole::propvariant_double_with_default(words[1] as *const u8, default, true)
+                };
+                registers.set_float_result(result);
+                (3, 0)
+            } else if import.dll.eq_ignore_ascii_case("propsys.dll")
+                && matches!(import.name.as_str(), "PropVariantToInt64WithDefault" | "PropVariantToUInt64WithDefault")
+            {
+                let variant = words[1] as *const u8;
+                let default = u64::from(words[2]) | (u64::from(words[3]) << 32);
+                let value = unsafe {
+                    if import.name == "PropVariantToInt64WithDefault" {
+                        mead_winapi::ole::propvariant_integer_with_default(variant, default as i64, true) as u64
+                    } else {
+                        mead_winapi::ole::propvariant_integer_with_default(variant, default, true)
+                    }
+                };
+                registers.dx = (value >> 32) as u32;
+                (3, value as u32)
             } else {
                 unsafe {
                     dispatch(
@@ -1276,6 +1854,878 @@ fn low_allocate(allocations: &Mutex<Allocations>, size: usize) -> u32 {
             allocations.lock().unwrap().insert(address, mapping, size);
             address
         })
+}
+
+unsafe fn allocate_unicode_string32(
+    allocations: &Mutex<Allocations>, descriptor: u32, text: &str,
+) -> Option<u32> {
+    if descriptor == 0 {
+        return None;
+    }
+    let units: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    let maximum_length = u16::try_from(units.len().checked_mul(2)?).ok()?;
+    let buffer = low_allocate(allocations, usize::from(maximum_length));
+    if buffer == 0 {
+        return None;
+    }
+    let lengths = u32::from(maximum_length - 2) | (u32::from(maximum_length) << 16);
+    unsafe {
+        std::ptr::copy_nonoverlapping(units.as_ptr(), buffer as *mut u16, units.len());
+        (descriptor as *mut [u32; 2]).write_unaligned([lengths, buffer]);
+    }
+    Some(buffer)
+}
+
+#[cfg(test)]
+#[test]
+fn x86_ntdll_unicode_strings_use_guest_heap_and_pe32_layout() {
+    let allocations = Mutex::new(Allocations(HashMap::new()));
+    let call = |name: &str, args: &[u32]| {
+        let import = Import { dll: "ntdll.dll".into(), name: name.into() };
+        unsafe { dispatch(&import, args, 0, [0; 2], &allocations) }.unwrap()
+    };
+    let scratch = low_allocate(&allocations, 128);
+    assert_ne!(scratch, 0);
+    let descriptor = scratch as *mut [u32; 2];
+    let input = scratch + 32;
+    unsafe { std::ptr::copy_nonoverlapping(c"sample".as_ptr(), input as *mut i8, 7) };
+    assert_eq!(call("RtlCreateUnicodeStringFromAsciiz", &[scratch, input]), (2, 1));
+    let [lengths, buffer] = unsafe { descriptor.read() };
+    assert_eq!(lengths, 0x000e_000c);
+    assert_eq!(unsafe { mead_rt::wide_to_string(buffer as *const u16) }.as_deref(), Some("sample"));
+    assert_eq!(call("RtlFreeUnicodeString", &[scratch]), (1, 0));
+    assert_eq!(unsafe { descriptor.read() }, [0; 2]);
+    assert!(!allocations.lock().unwrap().contains_key(&buffer));
+
+    for (index, unit) in r"C:\dir\file.txt".encode_utf16().chain([0]).enumerate() {
+        unsafe { (input as *mut u16).add(index).write(unit) };
+    }
+    let file_part = scratch + 8;
+    assert_eq!(call("RtlDosPathNameToNtPathName_U", &[input, scratch, file_part, 0]), (4, 1));
+    let [_, buffer] = unsafe { descriptor.read() };
+    assert_eq!(unsafe { mead_rt::wide_to_string(buffer as *const u16) }.as_deref(), Some(r"\??\C:\dir\file.txt"));
+    let part = unsafe { (file_part as *const u32).read() };
+    assert_eq!(unsafe { mead_rt::wide_to_string(part as *const u16) }.as_deref(), Some("file.txt"));
+    assert_eq!(call("RtlFreeHeap", &[0, 0, buffer]), (3, 1));
+    assert!(!allocations.lock().unwrap().contains_key(&buffer));
+}
+
+unsafe fn dos_path_to_nt_string32(allocations: &Mutex<Allocations>, args: &[u32]) -> bool {
+    let Some((path, part_offset)) = unsafe { mead_rt::wide_to_string(args[0] as *const u16) }
+        .as_deref().and_then(mead_winapi::ntdll::dos_path_to_nt_string)
+    else {
+        return false;
+    };
+    let Some(buffer) = (unsafe { allocate_unicode_string32(allocations, args[1], &path) }) else {
+        return false;
+    };
+    if args[2] != 0 {
+        let part = part_offset.map_or(0, |offset| buffer + offset as u32 * 2);
+        unsafe { (args[2] as *mut u32).write_unaligned(part) };
+    }
+    if args[3] != 0 {
+        // RTL_RELATIVE_NAME_U contains a UNICODE_STRING and two pointers.
+        unsafe { (args[3] as *mut [u32; 4]).write_unaligned([0; 4]) };
+    }
+    true
+}
+
+fn empty_x86_variant_string() -> u32 {
+    static EMPTY: Mutex<Option<ExecutableMapping>> = Mutex::new(None);
+    let mut empty = EMPTY.lock().unwrap();
+    if empty.is_none() {
+        *empty = ExecutableMapping::allocate_x86(2, 0).ok();
+    }
+    empty.as_ref().map_or(0, |mapping| mapping.base() as u32)
+}
+
+unsafe fn propvariant_string_vector(
+    allocations: &Mutex<Allocations>, variant: u32, out: u32, count_out: u32,
+) -> u32 {
+    const INVALID: u32 = 0x8007_0057;
+    let out = out as *mut u32;
+    let count_out = count_out as *mut u32;
+    if !out.is_null() {
+        unsafe { out.write_unaligned(0) };
+    }
+    if !count_out.is_null() {
+        unsafe { count_out.write_unaligned(0) };
+    }
+    if variant == 0 || out.is_null() || count_out.is_null() {
+        return INVALID;
+    }
+    let variant = variant as *const u8;
+    let kind = unsafe { variant.cast::<u16>().read_unaligned() };
+    let read_u32 = |base: *const u8, offset| unsafe { base.add(offset).cast::<u32>().read_unaligned() };
+    let (values, count) = match kind {
+        0x1008 | 0x101f => (read_u32(variant, 12), read_u32(variant, 8)),
+        0x2008 => {
+            let array = read_u32(variant, 8) as *const u8;
+            if array.is_null()
+                || unsafe { array.cast::<u16>().read_unaligned() } != 1
+                || read_u32(array, 4) != 4
+            {
+                return INVALID;
+            }
+            (read_u32(array, 12), read_u32(array, 16))
+        }
+        _ => return INVALID,
+    };
+    let result = match unsafe { copy_guest_variant_strings(allocations, values, count, kind != 0x101f) } {
+        Ok(result) => result,
+        Err(status) => return status,
+    };
+    unsafe {
+        out.write_unaligned(result);
+        count_out.write_unaligned(count);
+    }
+    0
+}
+
+unsafe fn copy_guest_variant_strings(
+    allocations: &Mutex<Allocations>, values: u32, count: u32, bstr: bool,
+) -> Result<u32, u32> {
+    const INVALID: u32 = 0x8007_0057;
+    const OUT_OF_MEMORY: u32 = 0x8007_000e;
+    if count == 0 {
+        return Ok(0);
+    }
+    if values == 0 {
+        return Err(INVALID);
+    }
+    let Some(size) = count.checked_mul(4) else { return Err(OUT_OF_MEMORY) };
+    let result = low_allocate(allocations, size as usize);
+    if result == 0 {
+        return Err(OUT_OF_MEMORY);
+    }
+    let result_ptr = result as *mut u32;
+    for index in 0..count as usize {
+        let source = unsafe { (values as *const u32).add(index).read_unaligned() } as *const u16;
+        let units = if source.is_null() {
+            0
+        } else if bstr {
+            (unsafe { source.cast::<u8>().sub(4).cast::<u32>().read_unaligned() } / 2) as usize
+        } else {
+            let mut length = 0;
+            while unsafe { source.add(length).read_unaligned() } != 0 {
+                length += 1;
+            }
+            length
+        };
+        let destination = units.checked_add(1).and_then(|units| units.checked_mul(2))
+            .and_then(|size| u32::try_from(size).ok())
+            .map_or(0, |bytes| low_allocate(allocations, bytes as usize));
+        if destination == 0 {
+            let mut allocations = allocations.lock().unwrap();
+            for allocated in 0..index {
+                allocations.remove(&unsafe { result_ptr.add(allocated).read() });
+            }
+            allocations.remove(&result);
+            return Err(OUT_OF_MEMORY);
+        }
+        unsafe {
+            let text = destination as *mut u16;
+            if units != 0 {
+                ptr::copy_nonoverlapping(source.cast::<u8>(), text.cast::<u8>(), units * 2);
+            }
+            text.add(units).write(0);
+            result_ptr.add(index).write(destination);
+        }
+    }
+    Ok(result)
+}
+
+unsafe fn init_guest_variant_strings(allocations: &Mutex<Allocations>, strings: u32, count: u32, out: u32) -> u32 {
+    if out == 0 {
+        return 0x8007_0057;
+    }
+    let out = out as *mut u8;
+    unsafe { out.write_bytes(0, 16) };
+    let values = match unsafe { copy_guest_variant_strings(allocations, strings, count, false) } {
+        Ok(values) => values,
+        Err(status) => return status,
+    };
+    let values = if count == 0 { low_allocate(allocations, 1) } else { values };
+    if values == 0 {
+        return 0x8007_000e;
+    }
+    unsafe { out.cast::<[u32; 4]>().write_unaligned([0x101f, 0, count, values]) };
+    0
+}
+
+unsafe fn release_storage_medium(
+    allocations: &Mutex<Allocations>,
+    address: u32,
+    mut invoke: impl FnMut(u32, u32) -> io::Result<()>,
+) -> io::Result<()> {
+    if address == 0 {
+        return Ok(());
+    }
+    let medium = address as *mut [u32; 3];
+    let [kind, handle, owner] = unsafe { medium.read_unaligned() };
+    unsafe { medium.write_unaligned([0; 3]) };
+    let mut release = |object: u32| {
+        if object != 0 {
+            let table = unsafe { (object as *const u32).read_unaligned() } as *const u32;
+            invoke(unsafe { table.add(2).read_unaligned() }, object)?;
+        }
+        Ok(())
+    };
+    match kind {
+        1 if owner == 0 => {
+            allocations.lock().unwrap().remove(&handle);
+        }
+        2 if handle != 0 => {
+            if owner == 0 {
+                unsafe { f::DeleteFileW(handle as *const u16) };
+            }
+            allocations.lock().unwrap().remove(&handle);
+        }
+        4 | 8 => release(handle)?,
+        16 if owner == 0 => {
+            mead_winapi::user32::DeleteObject(handle as usize);
+        }
+        _ => {}
+    }
+    release(owner)
+}
+
+unsafe fn interface_variant_reference(
+    dest: u32, source: u32, copy: bool, invoke: impl FnOnce(u32, u32) -> io::Result<()>,
+) -> io::Result<Option<u32>> {
+    if dest == 0 || source == 0 {
+        return Ok(None);
+    }
+    let input = source as *const u8;
+    let kind = unsafe { input.cast::<u16>().read_unaligned() };
+    if !matches!(kind, 9 | 13 | 66..=69) {
+        return Ok(None);
+    }
+    if copy && dest == source {
+        return Ok(Some(0));
+    }
+    let object = unsafe { input.add(8).cast::<u32>().read_unaligned() };
+    let output = dest as *mut u8;
+    if !copy {
+        unsafe { output.write_bytes(0, 16) };
+    }
+    if object != 0 {
+        let table = unsafe { (object as *const u32).read_unaligned() } as *const u32;
+        let method = unsafe { table.add(if copy { 1 } else { 2 }).read_unaligned() };
+        invoke(method, object)?;
+    }
+    if copy {
+        unsafe { output.cast::<[u32; 4]>().write_unaligned([u32::from(kind), 0, object, 0]) };
+    }
+    Ok(Some(0))
+}
+
+fn automation_variant_kind_supported(kind: u16) -> bool {
+    matches!(kind, 0..=8 | 10..=11 | 14 | 16..=23) || kind & 0x6000 != 0
+}
+
+unsafe fn automation_variant_with_callbacks(
+    allocations: &Mutex<Allocations>,
+    dest: u32,
+    source: Option<u32>,
+    mut invoke: impl FnMut(u32, u32) -> io::Result<()>,
+) -> io::Result<u32> {
+    if dest == 0 || source == Some(0) {
+        return Ok(0x8007_0057);
+    }
+    if source == Some(dest) {
+        return Ok(0);
+    }
+    let is_interface = |address: u32| matches!(unsafe { (address as *const u16).read_unaligned() }, 9 | 13);
+    if let Some(source) = source {
+        let kind = unsafe { (source as *const u16).read_unaligned() };
+        if !is_interface(source) && !automation_variant_kind_supported(kind) {
+            return Ok(0x8002_0008);
+        }
+    }
+    let status = if is_interface(dest) {
+        unsafe { interface_variant_reference(dest, dest, false, &mut invoke) }?.unwrap()
+    } else {
+        unsafe { clear_guest_automation_variant(allocations, dest) }
+    };
+    if status != 0 {
+        return Ok(status);
+    }
+    match source {
+        Some(source) if is_interface(source) => {
+            Ok(unsafe { interface_variant_reference(dest, source, true, invoke) }?.unwrap())
+        }
+        Some(source) => Ok(unsafe { copy_guest_automation_payload(allocations, dest, source) }),
+        None => Ok(0),
+    }
+}
+
+unsafe fn clear_guest_automation_variant(allocations: &Mutex<Allocations>, variant: u32) -> u32 {
+    if variant == 0 {
+        return 0x8007_0057;
+    }
+    let kind = unsafe { (variant as *const u16).read_unaligned() };
+    if kind & 0x6000 == 0x2000 {
+        return unsafe { clear_guest_variant(allocations, variant) };
+    }
+    if !automation_variant_kind_supported(kind) {
+        return 0x8002_0008;
+    }
+    if kind == 8 {
+        free_bstr(allocations, unsafe { ((variant + 8) as *const u32).read_unaligned() });
+    }
+    unsafe { (variant as *mut u16).write_unaligned(0) };
+    0
+}
+
+unsafe fn copy_guest_automation_variant(allocations: &Mutex<Allocations>, dest: u32, source: u32) -> u32 {
+    if dest == 0 || source == 0 {
+        return 0x8007_0057;
+    }
+    if dest == source {
+        return 0;
+    }
+    let kind = unsafe { (source as *const u16).read_unaligned() };
+    if !automation_variant_kind_supported(kind) {
+        return 0x8002_0008;
+    }
+    let status = unsafe { clear_guest_automation_variant(allocations, dest) };
+    if status != 0 {
+        return status;
+    }
+    unsafe { copy_guest_automation_payload(allocations, dest, source) }
+}
+
+unsafe fn copy_guest_automation_payload(allocations: &Mutex<Allocations>, dest: u32, source: u32) -> u32 {
+    let kind = unsafe { (source as *const u16).read_unaligned() };
+    if kind == 8 || kind & 0x6000 == 0x2000 {
+        return unsafe { copy_guest_variant(allocations, dest, source) };
+    }
+    unsafe { ptr::copy(source as *const u8, dest as *mut u8, 16) };
+    0
+}
+
+unsafe fn copy_guest_variant(allocations: &Mutex<Allocations>, dest: u32, source: u32) -> u32 {
+    const INVALID: u32 = 0x8007_0057;
+    const OUT_OF_MEMORY: u32 = 0x8007_000e;
+    if dest == 0 || source == 0 { return INVALID; }
+    if dest == source { return 0; }
+    let source = source as *const u8;
+    let dest = dest as *mut u8;
+    let kind = unsafe { source.cast::<u16>().read_unaligned() };
+    let data = unsafe { source.add(8) };
+    unsafe { dest.write_bytes(0, 16) };
+    let data_out = unsafe { dest.add(8) };
+    let read_u32 = |field: *const u8| unsafe { field.cast::<u32>().read_unaligned() };
+    if kind & 0x6000 == 0x2000 {
+        let array = match unsafe { safearray::copy(allocations, read_u32(data)) } {
+            Ok(array) => array,
+            Err(status) => return status,
+        };
+        unsafe {
+            data_out.cast::<u32>().write_unaligned(array);
+            dest.cast::<u16>().write_unaligned(kind);
+        }
+        return 0;
+    }
+    let payload_bytes = match kind {
+        0 | 1 => 0,
+        16 | 17 => 1,
+        2 | 11 | 18 => 2,
+        3 | 4 | 19 | 22 | 23 => 4,
+        5 | 7 | 20 | 21 | 64 => 8,
+        72 => return unsafe { init_guest_clsid_variant(allocations, read_u32(data), dest as u32) },
+        8 | 31 => {
+            let text = read_u32(data);
+            let address = if text == 0 {
+                0
+            } else if kind == 8 {
+                let prefix = (text - 4) as *const u8;
+                let bytes = read_u32(prefix);
+                let Some(total) = bytes.checked_add(6) else { return OUT_OF_MEMORY };
+                let base = low_allocate(allocations, total as usize);
+                if base == 0 { return OUT_OF_MEMORY; }
+                unsafe { ptr::copy_nonoverlapping(prefix, base as *mut u8, bytes as usize + 4) };
+                base + 4
+            } else {
+                let units = unsafe { mead_winapi::kernel32::lstrlenW(text as *const u16) } as usize;
+                let bytes = (units + 1) * 2;
+                let base = low_allocate(allocations, bytes);
+                if base == 0 { return OUT_OF_MEMORY; }
+                unsafe { ptr::copy_nonoverlapping(text as *const u8, base as *mut u8, bytes) };
+                base
+            };
+            unsafe { data_out.cast::<u32>().write_unaligned(address) };
+            0
+        }
+        0x1011 | 0x101f | 0x1040 => {
+            let count = read_u32(data);
+            let values = read_u32(unsafe { data.add(4) });
+            if count != 0 && values == 0 { return INVALID; }
+            let copied = if kind == 0x101f {
+                match unsafe { copy_guest_variant_strings(allocations, values, count, false) } {
+                    Ok(copied) => copied,
+                    Err(status) => return status,
+                }
+            } else if count == 0 {
+                0
+            } else {
+                let Some(bytes) = count.checked_mul(if kind == 0x1011 { 1 } else { 8 }) else {
+                    return OUT_OF_MEMORY;
+                };
+                let base = low_allocate(allocations, bytes as usize);
+                if base == 0 { return OUT_OF_MEMORY; }
+                unsafe { ptr::copy_nonoverlapping(values as *const u8, base as *mut u8, bytes as usize) };
+                base
+            };
+            unsafe { data_out.cast::<[u32; 2]>().write_unaligned([count, copied]) };
+            0
+        }
+        _ => return 0x8002_0005,
+    };
+    if payload_bytes != 0 {
+        unsafe { ptr::copy_nonoverlapping(data, data_out, payload_bytes) };
+    }
+    unsafe { dest.cast::<u16>().write_unaligned(kind) };
+    0
+}
+
+unsafe fn init_guest_clsid_variant(allocations: &Mutex<Allocations>, guid: u32, out: u32) -> u32 {
+    if out == 0 {
+        return 0x8007_0057;
+    }
+    let out = out as *mut u8;
+    unsafe { out.write_bytes(0, 16) };
+    if guid == 0 {
+        return 0x8007_0057;
+    }
+    let copy = low_allocate(allocations, 16);
+    if copy == 0 {
+        return 0x8007_000e;
+    }
+    unsafe {
+        (copy as *mut [u8; 16]).write_unaligned((guid as *const [u8; 16]).read_unaligned());
+        out.add(8).cast::<u32>().write_unaligned(copy);
+        out.cast::<u16>().write_unaligned(72);
+    }
+    0
+}
+
+unsafe fn init_guest_guid_string(
+    allocations: &Mutex<Allocations>, guid: u32, out: u32, property_variant: bool,
+) -> u32 {
+    if out == 0 {
+        return 0x8007_0057;
+    }
+    let out = out as *mut u8;
+    unsafe { out.write_bytes(0, 16) };
+    if guid == 0 {
+        return 0x8000_4005;
+    }
+    let (text, kind) = if property_variant {
+        (low_allocate(allocations, 78), 31)
+    } else {
+        (unsafe { allocate_bstr(allocations, 0, 38) }, 8)
+    };
+    if text == 0 {
+        return 0x8007_000e;
+    }
+    unsafe {
+        mead_winapi::ole::StringFromGUID2(guid as *const u8, text as *mut u16, 39);
+        out.add(8).cast::<u32>().write_unaligned(text);
+        out.cast::<u16>().write_unaligned(kind);
+    }
+    0
+}
+
+unsafe fn init_guest_plain_vector(
+    allocations: &Mutex<Allocations>, source: u32, count: u32, out: u32, kind: u16, size: u32,
+) -> u32 {
+    if out == 0 {
+        return 0x8007_0057;
+    }
+    let out = out as *mut u8;
+    unsafe { out.write_bytes(0, 16) };
+    let Some(bytes) = count.checked_mul(size) else { return 0x8007_000e };
+    if bytes != 0 {
+        if source == 0 {
+            return 0x8007_0057;
+        }
+        let copy = low_allocate(allocations, bytes as usize);
+        if copy == 0 {
+            return 0x8007_000e;
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(source as *const u8, copy as *mut u8, bytes as usize);
+            out.add(12).cast::<u32>().write_unaligned(copy);
+        }
+    }
+    unsafe {
+        out.add(8).cast::<u32>().write_unaligned(count);
+        out.cast::<u16>().write_unaligned(kind);
+    }
+    0
+}
+
+unsafe fn clear_guest_variant(allocations: &Mutex<Allocations>, variant: u32) -> u32 {
+    if variant == 0 {
+        return 0x8007_0057;
+    }
+    let variant = variant as *mut u8;
+    let kind = unsafe { variant.cast::<u16>().read_unaligned() };
+    if kind & 0x6000 == 0x2000 {
+        let array = unsafe { variant.add(8).cast::<u32>().read_unaligned() };
+        let status = unsafe { safearray::destroy(allocations, array) };
+        if status == 0 {
+            unsafe { variant.write_bytes(0, 16) };
+        }
+        return status;
+    }
+    let mut allocations = allocations.lock().unwrap();
+    match kind {
+        8 => {
+            let value = unsafe { variant.add(8).cast::<u32>().read_unaligned() };
+            if let Some(base) = value.checked_sub(4) {
+                allocations.remove(&base);
+            }
+        }
+        31 | 72 => {
+            let value = unsafe { variant.add(8).cast::<u32>().read_unaligned() };
+            allocations.remove(&value);
+        }
+        0x1011 | 0x101f | 0x1040 => {
+            let count = unsafe { variant.add(8).cast::<u32>().read_unaligned() };
+            let values = unsafe { variant.add(12).cast::<u32>().read_unaligned() };
+            if kind == 0x101f && values != 0 {
+                for index in 0..count as usize {
+                    let value = unsafe { (values as *const u32).add(index).read_unaligned() };
+                    if value != values {
+                        allocations.remove(&value);
+                    }
+                }
+            }
+            allocations.remove(&values);
+        }
+        0..=5 | 7 | 11 | 16..=23 | 64 => {}
+        _ => return 0x8000_4001,
+    }
+    unsafe { variant.write_bytes(0, 16) };
+    0
+}
+
+#[test]
+fn x86_interface_variant_uses_32bit_com_vtable_slots() {
+    let allocations = Mutex::new(Allocations::default());
+    let source = low_allocate(&allocations, 64);
+    assert_ne!(source, 0);
+    let dest = source + 16;
+    let object = source + 32;
+    let table = source + 40;
+    unsafe {
+        (object as *mut u32).write(table);
+        (table as *mut [u32; 3]).write([0, 11, 22]);
+        (source as *mut [u32; 4]).write([13, 0, object, 0]);
+        assert_eq!(interface_variant_reference(dest, source, true, |method, argument| {
+            assert_eq!((method, argument), (11, object));
+            Ok(())
+        }).unwrap(), Some(0));
+        assert_eq!((dest as *const [u32; 4]).read(), [13, 0, object, 0]);
+        assert_eq!(interface_variant_reference(dest, dest, false, |method, argument| {
+            assert_eq!((method, argument), (22, object));
+            assert_eq!((dest as *const [u32; 4]).read(), [0; 4]);
+            Ok(())
+        }).unwrap(), Some(0));
+        assert_eq!((source as *const [u32; 4]).read(), [13, 0, object, 0]);
+        (dest as *mut [u32; 4]).write([9, 0, object, 0]);
+        let mut calls = Vec::new();
+        assert_eq!(automation_variant_with_callbacks(&allocations, dest, Some(source), |method, target| {
+            calls.push((method, target));
+            Ok(())
+        }).unwrap(), 0);
+        assert_eq!(calls, [(22, object), (11, object)]);
+        assert_eq!((dest as *const [u32; 4]).read(), [13, 0, object, 0]);
+
+        (dest as *mut [u32; 3]).write([4, object, object]);
+        calls.clear();
+        release_storage_medium(&allocations, dest, |method, target| {
+            calls.push((method, target));
+            Ok(())
+        }).unwrap();
+        assert_eq!(calls, [(22, object), (22, object)]);
+        assert_eq!((dest as *const [u32; 3]).read(), [0; 3]);
+
+        let global = low_allocate(&allocations, 16);
+        assert_ne!(global, 0);
+        (dest as *mut [u32; 3]).write([1, global, 0]);
+        release_storage_medium(&allocations, dest, |_, _| unreachable!()).unwrap();
+        assert!(!allocations.lock().unwrap().contains_key(&global));
+    }
+}
+
+#[test]
+fn x86_safearray_preserves_locked_variant_and_copies_independently() {
+    let allocations = Mutex::new(Allocations::default());
+    let source = low_allocate(&allocations, 16);
+    let copy = low_allocate(&allocations, 16);
+    let output = low_allocate(&allocations, 8);
+    assert!(source != 0 && copy != 0 && output != 0);
+    let invoke = |name: &str, args: &[u32]| unsafe {
+        dispatch(
+            &Import { dll: "oleaut32.dll".into(), name: name.into() },
+            args, 0, [0; 2], &allocations,
+        ).unwrap().1
+    };
+    let array = invoke("SafeArrayCreateVector", &[17, (-2i32) as u32, 3]);
+    assert_ne!(array, 0);
+    unsafe {
+        (source as *mut u16).write_unaligned(0x2011);
+        ((source + 8) as *mut u32).write_unaligned(array);
+        assert_eq!(invoke("SafeArrayAccessData", &[array, output]), 0);
+        let data = (output as *const u32).read_unaligned();
+        ((output + 4) as *mut i32).write_unaligned(-1);
+        assert_eq!(invoke("SafeArrayPtrOfIndex", &[array, output + 4, output]), 0);
+        assert_eq!((output as *const u32).read_unaligned(), data + 1);
+        (data as *mut [u8; 3]).write_unaligned([7, 8, 9]);
+        assert_eq!(invoke("VariantClear", &[source]), 0x8002_000d);
+        assert_eq!(invoke("VariantCopy", &[source, copy]), 0x8002_000d);
+        assert_eq!((source as *const u16).read_unaligned(), 0x2011);
+        assert_eq!(invoke("SafeArrayUnaccessData", &[array]), 0);
+        assert_eq!(invoke("VariantCopy", &[copy, source]), 0);
+        assert_eq!(invoke("VariantClear", &[source]), 0);
+        assert_eq!(mead_winapi::ole::propvariant_to_buffer(copy as *const u8, output as *mut u8, 3, true), 0);
+        assert_eq!((output as *const [u8; 3]).read_unaligned(), [7, 8, 9]);
+        assert_eq!(clear_guest_variant(&allocations, copy), 0);
+    }
+}
+
+#[test]
+fn x86_propvariant_byte_vector_copies_before_source_clear() {
+    let allocations = Mutex::new(Allocations::default());
+    let source = low_allocate(&allocations, 4);
+    let variant = low_allocate(&allocations, 16);
+    let copy = low_allocate(&allocations, 16);
+    let init = Import { dll: "propsys.dll".into(), name: "InitPropVariantFromBuffer".into() };
+    assert!(source != 0 && variant != 0 && copy != 0);
+    unsafe {
+        (source as *mut [u8; 4]).write_unaligned([1, 2, 3, 4]);
+        assert_eq!(dispatch(&init, &[source, 4, variant], 0, [0; 2], &allocations), Some((3, 0)));
+        assert_eq!((variant as *const u16).read_unaligned(), 0x1011);
+        assert_eq!(copy_guest_variant(&allocations, copy, variant), 0);
+        assert_eq!(clear_guest_variant(&allocations, variant), 0);
+        assert_eq!(((copy + 8) as *const u32).read_unaligned(), 4);
+        let bytes = ((copy + 12) as *const u32).read_unaligned();
+        assert_eq!((bytes as *const [u8; 4]).read_unaligned(), [1, 2, 3, 4]);
+        let extract = Import { dll: "propsys.dll".into(), name: "PropVariantToBuffer".into() };
+        (source as *mut [u8; 4]).write_unaligned([9; 4]);
+        assert_eq!(dispatch(&extract, &[copy, source, 5], 0, [0; 2], &allocations), Some((3, 0x8000_4005)));
+        assert_eq!((source as *const [u8; 4]).read_unaligned(), [9; 4]);
+        assert_eq!(dispatch(&extract, &[copy, source, 3], 0, [0; 2], &allocations), Some((3, 0)));
+        assert_eq!((source as *const [u8; 4]).read_unaligned(), [1, 2, 3, 9]);
+        assert_eq!(clear_guest_variant(&allocations, copy), 0);
+        let initialize_array = Import { dll: "propsys.dll".into(), name: "InitVariantFromBuffer".into() };
+        assert_eq!(dispatch(&initialize_array, &[source, 4, variant], 0, [0; 2], &allocations), Some((3, 0)));
+        assert_eq!((variant as *const u16).read_unaligned(), 0x2011);
+        (source as *mut [u8; 4]).write_unaligned([0; 4]);
+        let extract_array = Import { dll: "propsys.dll".into(), name: "VariantToBuffer".into() };
+        assert_eq!(dispatch(&extract_array, &[variant, source, 4], 0, [0; 2], &allocations), Some((3, 0)));
+        assert_eq!((source as *const [u8; 4]).read_unaligned(), [1, 2, 3, 9]);
+        assert_eq!(clear_guest_automation_variant(&allocations, variant), 0);
+        let init_times = Import { dll: "propsys.dll".into(), name: "InitPropVariantFromFileTimeVector".into() };
+        let time = 0x1234_5678_9abc_def0u64;
+        (copy as *mut u64).write_unaligned(time);
+        assert_eq!(dispatch(&init_times, &[copy, 1, variant], 0, [0; 2], &allocations), Some((3, 0)));
+        assert_eq!((variant as *const u16).read_unaligned(), 0x1040);
+        assert_eq!(((variant + 8) as *const u32).read_unaligned(), 1);
+        let count = Import { dll: "propsys.dll".into(), name: "PropVariantGetElementCount".into() };
+        assert_eq!(dispatch(&count, &[variant], 0, [0; 2], &allocations), Some((1, 1)));
+        let ticks = ((variant + 12) as *const u32).read_unaligned();
+        assert_eq!((ticks as *const u64).read_unaligned(), time);
+        let get_time = Import { dll: "propsys.dll".into(), name: "PropVariantGetFileTimeElem".into() };
+        (copy as *mut u64).write_unaligned(0);
+        assert_eq!(dispatch(&get_time, &[variant, 0, copy], 0, [0; 2], &allocations), Some((3, 0)));
+        assert_eq!((copy as *const u64).read_unaligned(), time);
+        let extract_times = Import { dll: "propsys.dll".into(), name: "PropVariantToFileTimeVectorAlloc".into() };
+        assert_eq!(dispatch(&extract_times, &[variant, copy, copy + 4], 0, [0; 2], &allocations), Some((3, 0)));
+        let extracted = (copy as *const u32).read_unaligned();
+        assert_eq!(((copy + 4) as *const u32).read_unaligned(), 1);
+        assert_eq!(clear_guest_variant(&allocations, variant), 0);
+        assert_eq!((extracted as *const u64).read_unaligned(), time);
+        assert!(allocations.lock().unwrap().remove(&extracted).is_some());
+        assert_eq!(clear_guest_variant(&allocations, variant), 0);
+    }
+}
+
+#[test]
+fn x86_propvariant_guid_reads_guest_pointer_and_windows_byte_order() {
+    let allocations = Mutex::new(Allocations::default());
+    let variant = low_allocate(&allocations, 16);
+    let string = low_allocate(&allocations, 78);
+    let out = low_allocate(&allocations, 16);
+    let copy = low_allocate(&allocations, 16);
+    assert!(variant != 0 && string != 0 && out != 0 && copy != 0);
+    let import = Import { dll: "propsys.dll".into(), name: "PropVariantToGUID".into() };
+    let init = Import { dll: "propsys.dll".into(), name: "InitPropVariantFromCLSID".into() };
+    let expected = [0x33, 0x22, 0x11, 0x00, 0x55, 0x44, 0x77, 0x66,
+        0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff];
+    unsafe {
+        for (index, unit) in "{00112233-4455-6677-8899-AABBCCDDEEFF}".encode_utf16().enumerate() {
+            (string as *mut u16).add(index).write_unaligned(unit);
+        }
+        (variant as *mut u16).write_unaligned(31);
+        ((variant + 8) as *mut u32).write_unaligned(string);
+        assert_eq!(dispatch(&import, &[variant, out], 0, [0; 2], &allocations), Some((2, 0)));
+        assert_eq!((out as *const [u8; 16]).read_unaligned(), expected);
+        assert_eq!(dispatch(&init, &[out, variant], 0, [0; 2], &allocations), Some((2, 0)));
+        assert_eq!(copy_guest_variant(&allocations, copy, variant), 0);
+        assert_ne!(((variant + 8) as *const u32).read_unaligned(), ((copy + 8) as *const u32).read_unaligned());
+        assert_eq!(clear_guest_variant(&allocations, variant), 0);
+        assert_eq!(dispatch(&import, &[copy, out], 0, [0; 2], &allocations), Some((2, 0)));
+        assert_eq!((out as *const [u8; 16]).read_unaligned(), expected);
+        assert_eq!(clear_guest_variant(&allocations, copy), 0);
+        for (name, kind) in [
+            ("InitPropVariantFromGUIDAsBuffer", 0x1011),
+            ("InitPropVariantFromGUIDAsString", 31),
+            ("InitVariantFromGUIDAsString", 8),
+        ] {
+            let init = Import { dll: "propsys.dll".into(), name: name.into() };
+            assert_eq!(dispatch(&init, &[out, variant], 0, [0; 2], &allocations), Some((2, 0)));
+            assert_eq!((variant as *const u16).read_unaligned(), kind);
+            if kind != 0x1011 {
+                let text = ((variant + 8) as *const u32).read_unaligned();
+                assert_eq!(
+                    mead_rt::wide_to_string(text as *const u16).as_deref(),
+                    Some("{00112233-4455-6677-8899-AABBCCDDEEFF}")
+                );
+            }
+            assert_eq!(copy_guest_variant(&allocations, copy, variant), 0);
+            assert_eq!(clear_guest_variant(&allocations, variant), 0);
+            assert_eq!(dispatch(&import, &[copy, out], 0, [0; 2], &allocations), Some((2, 0)));
+            assert_eq!((out as *const [u8; 16]).read_unaligned(), expected);
+            assert_eq!(clear_guest_variant(&allocations, copy), 0);
+        }
+        (variant as *mut u16).write_unaligned(72);
+        ((variant + 8) as *mut u32).write_unaligned(string);
+        (string as *mut [u8; 16]).write_unaligned(expected);
+        assert_eq!(dispatch(&import, &[variant, out], 0, [0; 2], &allocations), Some((2, 0)));
+        assert_eq!((out as *const [u8; 16]).read_unaligned(), expected);
+    }
+}
+
+#[test]
+fn x86_propvariant_string_default_preserves_guest_pointers() {
+    let allocations = Mutex::new(Allocations::default());
+    let variant = low_allocate(&allocations, 16);
+    let fallback = low_allocate(&allocations, 4);
+    let text = low_allocate(&allocations, 4);
+    let import = Import {
+        dll: "propsys.dll".into(),
+        name: "PropVariantToStringWithDefault".into(),
+    };
+    assert_ne!(variant, 0);
+    assert_ne!(fallback, 0);
+    assert_ne!(text, 0);
+    let arguments = [variant, fallback];
+    unsafe {
+        assert_eq!(dispatch(&import, &arguments, 0, [0; 2], &allocations), Some((2, fallback)));
+        (variant as *mut u16).write_unaligned(31);
+        ((variant + 8) as *mut u32).write_unaligned(text);
+        assert_eq!(dispatch(&import, &arguments, 0, [0; 2], &allocations), Some((2, text)));
+        (variant as *mut u16).write_unaligned(8);
+        ((variant + 8) as *mut u32).write_unaligned(0);
+        let (_, empty) = dispatch(&import, &arguments, 0, [0; 2], &allocations).unwrap();
+        assert_ne!(empty, 0);
+        assert_ne!(empty, fallback);
+        assert_eq!((empty as *const u16).read_unaligned(), 0);
+    }
+}
+
+#[test]
+fn x86_propvariant_copy_keeps_independent_allocations() {
+    let allocations = Mutex::new(Allocations::default());
+    let source = low_allocate(&allocations, 48);
+    assert_ne!(source, 0);
+    let dest = source + 16;
+    let input = source + 32;
+    let copy = Import { dll: "ole32.dll".into(), name: "PropVariantCopy".into() };
+    unsafe {
+        (input as *mut [u16; 3]).write([65, 0, 66]);
+        let bstr = allocate_bstr(&allocations, input, 3);
+        assert_ne!(bstr, 0);
+        (source as *mut [u32; 4]).write([8, 0, bstr, 0]);
+        assert_eq!(dispatch(&copy, &[dest, source], 0, [0; 2], &allocations), Some((2, 0)));
+        let copied = ((dest + 8) as *const u32).read();
+        assert_ne!(bstr, copied);
+        assert_eq!(clear_guest_variant(&allocations, source), 0);
+        assert_eq!((copied as *const [u16; 4]).read(), [65, 0, 66, 0]);
+        assert_eq!(clear_guest_variant(&allocations, dest), 0);
+        assert_eq!(allocations.lock().unwrap().0.len(), 1);
+    }
+}
+
+#[test]
+fn x86_property_variant_string_vectors_use_guest_pointer_width() {
+    let allocations = Mutex::new(Allocations::default());
+    let base = low_allocate(&allocations, 160);
+    assert_ne!(base, 0);
+    let descriptor = base + 16;
+    let values = base + 48;
+    let bstr = base + 64;
+    let out = base + 96;
+    let count_out = base + 100;
+    let import = Import { dll: "propsys.dll".into(), name: "PropVariantToStringVectorAlloc".into() };
+    unsafe {
+        ((bstr - 4) as *mut u32).write(6);
+        (bstr as *mut [u16; 4]).write([65, 0, 66, 0]);
+        (values as *mut [u32; 2]).write([bstr, 0]);
+        (descriptor as *mut [u32; 6]).write([1, 4, 0, values, 2, (-3i32) as u32]);
+        for kind in [0x101f, 0x1008, 0x2008] {
+            let payload = if kind == 0x2008 { descriptor } else { 2 };
+            (base as *mut [u32; 4]).write([kind, 0, payload, values]);
+            assert_eq!(dispatch(&import, &[base, out, count_out], 0, [0; 2], &allocations), Some((3, 0)));
+            assert_eq!((count_out as *const u32).read(), 2);
+            let result = (out as *const u32).read();
+            let [first, second] = (result as *const [u32; 2]).read();
+            assert_ne!(first, bstr);
+            let expected: &[u16] = if kind == 0x101f { &[65, 0] } else { &[65, 0, 66, 0] };
+            assert_eq!(std::slice::from_raw_parts(first as *const u16, expected.len()), expected);
+            assert_eq!((second as *const u16).read(), 0);
+            let mut owned = allocations.lock().unwrap();
+            for pointer in [first, second, result] {
+                assert!(owned.remove(&pointer).is_some());
+            }
+        }
+        let init = Import { dll: "propsys.dll".into(), name: "InitPropVariantFromStringVector".into() };
+        let clear = Import { dll: "ole32.dll".into(), name: "PropVariantClear".into() };
+        for count in [0, 2] {
+            assert_eq!(dispatch(&init, &[values, count, base], 0, [0; 2], &allocations), Some((3, 0)));
+            let [kind, _, recorded_count, owned] = (base as *const [u32; 4]).read();
+            assert_eq!((kind, recorded_count), (0x101f, count));
+            assert_ne!(owned, 0);
+            let convert = Import { dll: "propsys.dll".into(), name: "PropVariantToStringAlloc".into() };
+            assert_eq!(dispatch(&convert, &[base, out], 0, [0; 2], &allocations), Some((2, 0)));
+            let text = (out as *const u32).read();
+            assert_eq!(mead_rt::wide_to_string(text as *const u16).as_deref(),
+                Some(if count == 0 { "" } else { "A; " }));
+            assert!(allocations.lock().unwrap().remove(&text).is_some());
+            assert_eq!(dispatch(&clear, &[base], 0, [0; 2], &allocations), Some((1, 0)));
+            assert_eq!((base as *const [u32; 4]).read(), [0; 4]);
+            assert_eq!(allocations.lock().unwrap().0.len(), 1);
+        }
+        let format = Import { dll: "propsys.dll".into(), name: "PSFormatForDisplay".into() };
+        let format_alloc = Import { dll: "propsys.dll".into(), name: "PSFormatForDisplayAlloc".into() };
+        let key = base + 120;
+        let field: Vec<u16> = "System.FileName".encode_utf16().chain([0]).collect();
+        assert_eq!(mead_winapi::ole::PSGetPropertyKeyFromName(field.as_ptr(), key as *mut u8), 0);
+        (base as *mut [u32; 4]).write([31, 0, bstr, u32::MAX]);
+        assert_eq!(dispatch(&format, &[key, base, 0, out, 1], 0, [0; 2], &allocations), Some((5, 0x8007_007a)));
+        assert_eq!((out as *const u16).read(), 0);
+        assert_eq!(dispatch(&format, &[key, base, 0, out, 2], 0, [0; 2], &allocations), Some((5, 0)));
+        assert_eq!(mead_rt::wide_to_string(out as *const u16).as_deref(), Some("A"));
+        assert_eq!(dispatch(&format_alloc, &[key, base, 1, out], 0, [0; 2], &allocations), Some((4, 0)));
+        let allocated = (out as *const u32).read();
+        assert_eq!(mead_rt::wide_to_string(allocated as *const u16).as_deref(), Some("File name: A"));
+        assert!(allocations.lock().unwrap().remove(&allocated).is_some());
+    }
 }
 
 unsafe fn format_message_w(allocations: &Mutex<Allocations>, a: &[u32]) -> u32 {
@@ -1408,6 +2858,36 @@ fn low_reallocate(allocations: &Mutex<Allocations>, base: u32, size: usize, flag
     address
 }
 
+#[cfg(test)]
+mod local_memory_tests {
+    use super::*;
+
+    #[test]
+    fn x86_local_memory_adapters_keep_low_addresses_and_report_fixed_lock_state() {
+        let allocations = Mutex::new(Allocations(HashMap::new()));
+        let call = |name: &str, arguments: &[u32]| {
+            let import = Import { dll: "kernel32.dll".into(), name: name.into() };
+            unsafe { dispatch(&import, arguments, 0, [0; 2], &allocations) }.unwrap()
+        };
+        let (_, pointer) = call("LocalAlloc", &[0, 4]);
+        assert_ne!(pointer, 0);
+        unsafe { (pointer as *mut u32).write_unaligned(0x4433_2211) };
+        assert_eq!(call("LocalLock", &[pointer]), (1, pointer));
+        assert_eq!(call("LocalUnlock", &[pointer]), (1, 0));
+        assert_eq!(mead_rt::guest_last_error(), 158);
+        assert_eq!(call("LocalSize", &[pointer]), (1, 4));
+        assert_eq!(call("LocalReAlloc", &[pointer, 2, 0]), (3, pointer));
+        let (count, grown) = call("LocalReAlloc", &[pointer, 8192, 0x42]);
+        assert_eq!(count, 3);
+        assert_ne!(grown, 0);
+        assert_eq!(call("LocalSize", &[grown]), (1, 8192));
+        assert_eq!(unsafe { (grown as *const u32).read_unaligned() }, 0x2211);
+        assert_eq!(call("LocalFree", &[grown]), (1, 0));
+        assert_eq!(call("LocalLock", &[grown]), (1, 0));
+        assert_eq!(mead_rt::guest_last_error(), 6);
+    }
+}
+
 fn free_bstr(allocations: &Mutex<Allocations>, address: u32) {
     if let Some(base) = address.checked_sub(4) {
         allocations.lock().unwrap().remove(&base);
@@ -1506,6 +2986,213 @@ fn x86_handle(handle: u32) -> usize {
     (handle as i32 as isize) as usize
 }
 
+fn write_file_status32(address: u32, status: [usize; 2]) {
+    if address != 0 {
+        let guest = address as *mut u32;
+        unsafe {
+            guest.write_unaligned(status[0] as u32);
+            guest.add(1).write_unaligned(status[1] as u32);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn x86_ntdll_critical_sections_interoperate_with_kernel32() {
+    let allocations = Mutex::new(Allocations(HashMap::new()));
+    let cs = low_allocate(&allocations, 24);
+    assert_ne!(cs, 0);
+    let call = |dll: &str, name: &str, args: &[u32]| {
+        let import = Import { dll: dll.into(), name: name.into() };
+        unsafe { dispatch(&import, args, 0, [0; 2], &allocations) }.unwrap()
+    };
+    let nt = "ntdll.dll";
+    let win = "kernel32.dll";
+    assert_eq!(call(nt, "RtlInitializeCriticalSectionEx", &[cs, 400, 0]), (3, 0));
+    let fields = unsafe { (cs as *const [u32; 6]).read() };
+    assert_eq!(&fields[..5], &[0, u32::MAX, 0, 0, 0]);
+    assert!(fields[5] == 0 || fields[5] == 400);
+    assert_eq!(call(nt, "RtlSetCriticalSectionSpinCount", &[cs, 200]), (2, fields[5]));
+    assert_eq!(call(win, "SetCriticalSectionSpinCount", &[cs, 0]), (2, fields[5] / 2));
+    assert_eq!(call(nt, "RtlEnterCriticalSection", &[cs]), (1, 0));
+    assert_eq!(call(win, "TryEnterCriticalSection", &[cs]), (1, 1));
+    assert_eq!(call(nt, "RtlLeaveCriticalSection", &[cs]), (1, 0));
+    assert_eq!(call(win, "LeaveCriticalSection", &[cs]), (1, 0));
+    assert_eq!(call(nt, "RtlDeleteCriticalSection", &[cs]), (1, 0));
+}
+
+#[cfg(test)]
+#[test]
+fn x86_condition_variable_timeout_preserves_guest_layout_and_last_error() {
+    let allocations = Mutex::new(Allocations(HashMap::new()));
+    let scratch = low_allocate(&allocations, 64);
+    assert_ne!(scratch, 0);
+    let (condition, lock, deadline) = (scratch + 4, scratch + 16, scratch + 48);
+    let call = |name: &str, args: &[u32]| {
+        let import = Import { dll: "ntdll.dll".into(), name: name.into() };
+        unsafe { dispatch(&import, args, 0, [0; 2], &allocations) }.unwrap()
+    };
+    unsafe {
+        (condition as *mut [u32; 2]).write([u32::MAX, 0x1234_5678]);
+        (deadline as *mut i64).write(0);
+    }
+    assert_eq!(call("RtlInitializeConditionVariable", &[condition]), (1, 0));
+    assert_eq!(unsafe { (condition as *const [u32; 2]).read() }, [0, 0x1234_5678]);
+    assert_eq!(call("RtlInitializeCriticalSection", &[lock]), (1, 0));
+    assert_eq!(call("RtlEnterCriticalSection", &[lock]), (1, 0));
+    mead_rt::set_guest_last_error(42);
+    assert_eq!(call("RtlSleepConditionVariableCS", &[condition, lock, deadline]), (3, 0x102));
+    assert_eq!(mead_rt::guest_last_error(), 42);
+    let acquired = std::thread::spawn(move || k::TryEnterCriticalSection(lock as *mut u8))
+        .join().unwrap();
+    assert_eq!(acquired, 0);
+    assert_eq!(call("RtlLeaveCriticalSection", &[lock]), (1, 0));
+    assert_eq!(call("RtlDeleteCriticalSection", &[lock]), (1, 0));
+
+    let srw = scratch + 20;
+    unsafe { (srw as *mut [u32; 2]).write([u32::MAX, 0x8765_4321]) };
+    assert_eq!(call("RtlInitializeSRWLock", &[srw]), (1, 0));
+    assert_eq!(call("RtlAcquireSRWLockShared", &[srw]), (1, 0));
+    assert_eq!(call("RtlTryAcquireSRWLockExclusive", &[srw]), (1, 0));
+    assert_eq!(call("RtlSleepConditionVariableSRW", &[condition, srw, deadline, 1]), (4, 0x102));
+    assert_eq!(mead_rt::guest_last_error(), 42);
+    assert_eq!(unsafe { (srw as *const [u32; 2]).read() }, [1, 0x8765_4321]);
+    assert_eq!(call("RtlReleaseSRWLockShared", &[srw]), (1, 0));
+    assert_eq!(call("RtlTryAcquireSRWLockExclusive", &[srw]), (1, 1));
+    assert_eq!(unsafe { (srw as *const [u32; 2]).read() }, [u32::MAX, 0x8765_4321]);
+    assert_eq!(call("RtlReleaseSRWLockExclusive", &[srw]), (1, 0));
+}
+
+#[cfg(test)]
+#[test]
+fn x86_run_once_and_init_once_share_context_and_allow_retry() {
+    let allocations = Mutex::new(Allocations(HashMap::new()));
+    let once = low_allocate(&allocations, 24);
+    assert_ne!(once, 0);
+    let (pending, context) = (once + 8, once + 12);
+    let call = |dll: &str, name: &str, args: &[u32]| {
+        let import = Import { dll: dll.into(), name: name.into() };
+        unsafe { dispatch(&import, args, 0, [0; 2], &allocations) }.unwrap()
+    };
+    let nt = "ntdll.dll";
+    let win = "kernel32.dll";
+    unsafe { (once as *mut [u32; 2]).write([u32::MAX, 0x1234_5678]) };
+    assert_eq!(call(nt, "RtlRunOnceInitialize", &[once]), (1, 0));
+    assert_eq!(call(nt, "RtlRunOnceBeginInitialize", &[once, 0, context]), (3, 0x103));
+    assert_eq!(call(nt, "RtlRunOnceComplete", &[once, 4, 0]), (3, 0));
+    assert_eq!(call(win, "InitOnceBeginInitialize", &[once, 0, pending, context]), (4, 1));
+    assert_eq!(unsafe { (pending as *const u32).read() }, 1);
+    assert_eq!(call(win, "InitOnceComplete", &[once, 0, 0x4000]), (3, 1));
+    assert_eq!(call(nt, "RtlRunOnceBeginInitialize", &[once, 1, context]), (3, 0));
+    assert_eq!(unsafe { (context as *const u32).read() }, 0x4000);
+    assert_eq!(unsafe { (once as *const [u32; 2]).read() }, [0x4002, 0x1234_5678]);
+}
+
+#[cfg(test)]
+#[test]
+fn x86_nt_clock_queries_share_kernel32_clock_units() {
+    let allocations = Mutex::new(Allocations(HashMap::new()));
+    let scratch = low_allocate(&allocations, 32);
+    assert_ne!(scratch, 0);
+    let call = |dll: &str, name: &str, args: &[u32]| {
+        let import = Import { dll: dll.into(), name: name.into() };
+        unsafe { dispatch(&import, args, 0, [0; 2], &allocations) }.unwrap()
+    };
+    let (counter, frequency) = (scratch + 1, scratch + 9);
+    let nt = "ntdll.dll";
+    let win = "kernel32.dll";
+    let read = |address| unsafe { (address as *const i64).read_unaligned() };
+    assert_eq!(call(nt, "NtQueryPerformanceCounter", &[counter, frequency]), (2, 0));
+    let previous = read(counter);
+    assert_eq!(call(win, "QueryPerformanceFrequency", &[scratch + 24]), (1, 1));
+    assert_eq!(read(frequency), read(scratch + 24));
+    assert_eq!(call(nt, "NtQueryPerformanceCounter", &[counter, 0]), (2, 0));
+    assert!(read(counter) >= previous);
+    assert_eq!(call(nt, "NtQueryPerformanceCounter", &[0, 0]), (2, 0xc000_0005));
+    let before = mead_winapi::ntdll::RtlGetSystemTimePrecise();
+    assert_eq!(call(nt, "NtQuerySystemTime", &[counter]), (1, 0));
+    let after = mead_winapi::ntdll::RtlGetSystemTimePrecise();
+    assert!((before..=after).contains(&(read(counter) as u64)));
+}
+
+#[cfg(test)]
+#[test]
+fn x86_nt_object_waits_report_index_timeout_and_invalid_handle() {
+    use mead_winapi::sync;
+    let allocations = Mutex::new(Allocations(HashMap::new()));
+    let scratch = low_allocate(&allocations, 16);
+    assert_ne!(scratch, 0);
+    let first = unsafe { sync::CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+    let second = unsafe { sync::CreateEventW(ptr::null(), 1, 1, ptr::null()) };
+    let deadline = scratch + 8;
+    unsafe { (scratch as *mut [u32; 2]).write([first as u32, second as u32]) };
+    let call = |name: &str, args: &[u32]| {
+        let import = Import { dll: "ntdll.dll".into(), name: name.into() };
+        unsafe { dispatch(&import, args, 0, [0; 2], &allocations) }.unwrap()
+    };
+    mead_rt::set_guest_last_error(42);
+    assert_eq!(call("NtWaitForMultipleObjects", &[2, scratch, 1, 0, deadline]), (5, 1));
+    assert_eq!(call("NtWaitForMultipleObjects", &[2, scratch, 0, 0, deadline]), (5, 0x102));
+    assert_eq!(call("NtWaitForSingleObject", &[0, 0, deadline]), (3, 0xc000_0008));
+    assert_eq!(call("NtDelayExecution", &[0, deadline]), (2, 0));
+    assert_eq!(mead_rt::guest_last_error(), 42);
+    mead_winapi::storage::CloseHandle(first);
+    mead_winapi::storage::CloseHandle(second);
+}
+
+#[cfg(test)]
+#[test]
+fn x86_address_waits_distinguish_ntstatus_from_win32_errors() {
+    let allocations = Mutex::new(Allocations(HashMap::new()));
+    let buffer = low_allocate(&allocations, 32);
+    assert_ne!(buffer, 0);
+    let call = |dll: &str, name: &str, args: &[u32]| {
+        let import = Import { dll: dll.into(), name: name.into() };
+        unsafe { dispatch(&import, args, 0, [0; 2], &allocations) }.unwrap()
+    };
+    let (value, expected, timeout) = (buffer, buffer + 4, buffer + 8);
+    mead_rt::set_guest_last_error(42);
+    assert_eq!(call("ntdll.dll", "RtlWaitOnAddress", &[value, expected, 4, timeout]), (4, 0x102));
+    assert_eq!(mead_rt::guest_last_error(), 42);
+    assert_eq!(call("kernel32.dll", "WaitOnAddress", &[value, expected, 4, 0]), (4, 0));
+    assert_eq!(mead_rt::guest_last_error(), 1460);
+    assert_eq!(call("ntdll.dll", "RtlWaitOnAddress", &[value, expected, 3, timeout]), (4, 0xc000_000d));
+    assert_eq!(mead_rt::guest_last_error(), 1460);
+    unsafe { (value as *mut u32).write(1) };
+    assert_eq!(call("ntdll.dll", "RtlWaitOnAddress", &[value, expected, 4, timeout]), (4, 0));
+}
+
+unsafe fn wake_address32(address: u32, all: bool) {
+    let address = address as *mut u8;
+    unsafe {
+        if all {
+            mead_winapi::sync::WakeByAddressAll(address);
+        } else {
+            mead_winapi::sync::WakeByAddressSingle(address);
+        }
+    }
+}
+
+unsafe fn condition_variable32(name: &str, address: u32) -> u32 {
+    use mead_winapi::sync;
+    match name {
+        "InitializeConditionVariable" if address != 0 => unsafe { (address as *mut u32).write_unaligned(0) },
+        "WakeConditionVariable" => unsafe { sync::WakeConditionVariable(address as *mut usize) },
+        "WakeAllConditionVariable" => unsafe { sync::WakeAllConditionVariable(address as *mut usize) },
+        _ => {}
+    }
+    0
+}
+
+unsafe fn initialize_critical_section32(address: u32, spin: u32) {
+    if address != 0 {
+        unsafe {
+            (address as *mut [u32; 6]).write_unaligned([0, u32::MAX, 0, 0, 0, 0]);
+            k::set_critical_section_spin_count(address as *mut u8, spin, true);
+        }
+    }
+}
+
 unsafe fn dispatch(
     import: &Import,
     a: &[u32],
@@ -1523,24 +3210,198 @@ unsafe fn dispatch(
             }
         };
     }
+    let native = dll.eq_ignore_ascii_case("ntdll.dll");
+    let once_operation = if native {
+        import.name.strip_prefix("RtlRunOnce")
+    } else if dll.eq_ignore_ascii_case("kernel32.dll") {
+        import.name.strip_prefix("InitOnce")
+    } else {
+        None
+    };
+    if let Some(operation) = once_operation {
+        use mead_winapi::sync;
+        let once = a[0] as *mut u8;
+        let status = |result: Result<(), u32>| match result {
+            Ok(()) => u32::from(!native),
+            Err(error) if native => sync::run_once_status(error),
+            Err(error) => {
+                mead_rt::set_guest_last_error(error);
+                0
+            }
+        };
+        return Some(match operation {
+            "Initialize" => {
+                if a[0] != 0 {
+                    unsafe { once.cast::<u32>().write_unaligned(0) };
+                }
+                (1, 0)
+            }
+            "Complete" => (3, status(unsafe { sync::complete_init_once(once, a[1], a[2] as usize, true) })),
+            "BeginInitialize" => {
+                let count = if native { 3 } else { 4 };
+                if !native && a[2] == 0 {
+                    return Some((count, status(Err(87))));
+                }
+                let value = unsafe { sync::begin_init_once(once, a[1], true) };
+                let result = match value {
+                    Err(error) => status(Err(error)),
+                    Ok(value) => {
+                        if !native {
+                            unsafe { (a[2] as *mut u32).write_unaligned(u32::from(value.is_none())) };
+                        }
+                        let context = a[count as usize - 1];
+                        if let (Some(value), false) = (value, context == 0) {
+                            unsafe { (context as *mut u32).write_unaligned(value as u32) };
+                        }
+                        if native && value.is_none() { 0x103 } else { status(Ok(())) }
+                    }
+                };
+                (count, result)
+            }
+            _ => return None,
+        });
+    }
+
+    if native || dll.eq_ignore_ascii_case("kernel32.dll") {
+        use mead_winapi::{ntdll, sync};
+        let name = if native {
+            import.name.strip_prefix("Rtl").unwrap_or("")
+        } else {
+            import.name.as_str()
+        };
+        let lock = || a[0] as *mut u32;
+        let operation: Option<unsafe fn(*mut u32)> = match name {
+            "InitializeSRWLock" => Some(sync::initialize_srw_lock32),
+            "AcquireSRWLockExclusive" => Some(sync::acquire_srw_exclusive32),
+            "AcquireSRWLockShared" => Some(sync::acquire_srw_shared32),
+            "ReleaseSRWLockExclusive" => Some(sync::release_srw_exclusive32),
+            "ReleaseSRWLockShared" => Some(sync::release_srw_shared32),
+            _ => None,
+        };
+        if let Some(operation) = operation {
+            unsafe { operation(lock()) };
+            return Some((1, 0));
+        }
+        match name {
+            "TryAcquireSRWLockExclusive" => return Some((1, u32::from(unsafe { sync::try_acquire_srw_exclusive32(lock()) }))),
+            "TryAcquireSRWLockShared" => return Some((1, u32::from(unsafe { sync::try_acquire_srw_shared32(lock()) }))),
+            "SleepConditionVariableSRW" => {
+                let wait = |millis| unsafe {
+                    sync::sleep_condition_variable_srw32(lock(), a[1] as *mut u32, millis, a[3])
+                };
+                let result = if native {
+                    let millis = unsafe { ntdll::wait_timeout_millis(a[2] as *const i64) };
+                    ntdll::win32_wait_status(|| wait(millis))
+                } else {
+                    wait(a[2])
+                };
+                return Some((4, result as u32));
+            }
+            _ => {}
+        }
+    }
+    if (dll.eq_ignore_ascii_case("powrprof.dll") && import.name == "CallNtPowerInformation")
+        || (dll.eq_ignore_ascii_case("ntdll.dll") && import.name == "NtPowerInformation")
+    {
+        return Some(call!(5, k::CallNtPowerInformation32, 0, 1, 2, 3, 4));
+    }
+    if dll.eq_ignore_ascii_case("ntdll.dll") {
+        match import.name.as_str() {
+            "NtQuerySystemInformation" => return Some((4, unsafe {
+                mead_winapi::ntdll::query_system_information(
+                    a[0], a[1] as *mut u8, a[2], a[3] as *mut u32, true,
+                ) as u32
+            })),
+            "NtQuerySystemInformationEx" => return Some((6, unsafe {
+                mead_winapi::ntdll::query_system_information_ex(
+                    a[0], a[1] as *const u8, a[2], a[3] as *mut u8, a[4], a[5] as *mut u32, true,
+                ) as u32
+            })),
+            _ => {}
+        }
+    }
+    if dll.eq_ignore_ascii_case("ntdll.dll") && import.name == "NtQueryInformationProcess" {
+        if a[1] == 0 {
+            let status = unsafe {
+                mead_winapi::ntdll::query_basic_process_information(
+                    x86_handle(a[0]), a[2] as *mut u8, a[3], a[4] as *mut u32, true,
+                    TEB32_PEB.get() as usize,
+                )
+            };
+            return Some((5, status as u32));
+        }
+        let status = unsafe {
+            mead_winapi::ntdll::query_process_information_linux(
+                x86_handle(a[0]), a[1], a[2] as *mut u8, a[3], a[4] as *mut u32, true,
+            )
+        };
+        return status.map(|status| (5, status as u32));
+    }
+    if dll.eq_ignore_ascii_case("ntdll.dll") && import.name == "NtSetInformationProcess" {
+        let status = if a[1] == 21 {
+            unsafe { mead_winapi::ntdll::set_process_affinity_information(x86_handle(a[0]), a[2] as *const u8, a[3], true) }
+        } else if matches!(a[1], 12 | 18) {
+            unsafe { mead_winapi::ntdll::NtSetInformationProcess(x86_handle(a[0]), a[1], a[2] as *const u8, a[3]) }
+        } else {
+            0xc000_0003u32 as i32 // STATUS_INVALID_INFO_CLASS
+        };
+        return Some((4, status as u32));
+    }
+    if dll.eq_ignore_ascii_case("psapi.dll") || dll.eq_ignore_ascii_case("kernel32.dll") {
+        match import.name.as_str() {
+            "GetProcessImageFileNameW" | "K32GetProcessImageFileNameW" => return Some((3, unsafe {
+                k::GetProcessImageFileNameW(x86_handle(a[0]), a[1] as *mut u16, a[2])
+            })),
+            "GetProcessImageFileNameA" | "K32GetProcessImageFileNameA" => return Some((3, unsafe {
+                k::GetProcessImageFileNameA(x86_handle(a[0]), a[1] as *mut u8, a[2])
+            })),
+            _ => {}
+        }
+    }
+    if (dll.eq_ignore_ascii_case("psapi.dll") && import.name == "GetPerformanceInfo")
+        || (dll.eq_ignore_ascii_case("kernel32.dll") && import.name == "K32GetPerformanceInfo")
+    {
+        return Some(call!(2, k::GetPerformanceInfo32, 0, 1));
+    }
+    if (dll.eq_ignore_ascii_case("psapi.dll") && import.name == "GetProcessMemoryInfo")
+        || (dll.eq_ignore_ascii_case("kernel32.dll") && import.name == "K32GetProcessMemoryInfo")
+    {
+        return Some((3, unsafe {
+            k::GetProcessMemoryInfo32(x86_handle(a[0]), a[1] as *mut u8, a[2]) as u32
+        }));
+    }
+    if import.name == "IsTextUnicode"
+        && (dll.eq_ignore_ascii_case("advapi32.dll") || dll.eq_ignore_ascii_case("kernel32.dll"))
+    {
+        return Some(call!(3, k::IsTextUnicode, 0, 1, 2));
+    }
     if dll.eq_ignore_ascii_case("kernel32.dll") {
         return Some(match import.name.as_str() {
-            "InitializeCriticalSection" | "InitializeCriticalSectionAndSpinCount" => {
-                let has_spin = import.name == "InitializeCriticalSectionAndSpinCount";
-                if a[0] != 0 {
-                    unsafe {
-                        (a[0] as *mut u32).cast::<[u32; 6]>().write_unaligned([
-                            0,
-                            u32::MAX,
-                            0,
-                            0,
-                            0,
-                            if has_spin { a[1] } else { 0 },
-                        ])
-                    };
-                }
-                if has_spin { (2, 1) } else { (1, 0) }
+            "WaitOnAddress" => call!(4, mead_winapi::sync::WaitOnAddress, 0, 1, 2, 3),
+            "WakeByAddressSingle" | "WakeByAddressAll" => {
+                unsafe { wake_address32(a[0], import.name.ends_with("All")) };
+                (1, 0)
             }
+            "InitializeConditionVariable" | "WakeConditionVariable" | "WakeAllConditionVariable" => {
+                (1, unsafe { condition_variable32(&import.name, a[0]) })
+            }
+            "SleepConditionVariableCS" => (3, unsafe {
+                mead_winapi::sync::sleep_condition_variable_cs32(a[0] as *mut u32, a[1] as *mut u8, a[2]) as u32
+            }),
+            "InitializeCriticalSection" | "InitializeCriticalSectionAndSpinCount" | "InitializeCriticalSectionEx" => {
+                let count = match import.name.as_str() {
+                    "InitializeCriticalSectionEx" => 3,
+                    "InitializeCriticalSectionAndSpinCount" => 2,
+                    _ => 1,
+                };
+                let spin = if count > 1 { a[1] } else { 0 };
+                unsafe { initialize_critical_section32(a[0], spin) };
+                (count, u32::from(count > 1))
+            }
+            "TryEnterCriticalSection" => call!(1, k::TryEnterCriticalSection, 0),
+            "SetCriticalSectionSpinCount" => (2, unsafe {
+                k::set_critical_section_spin_count(a[0] as *mut u8, a[1], true)
+            }),
             "EnterCriticalSection" | "LeaveCriticalSection" | "DeleteCriticalSection" => {
                 let cs = a[0] as *mut u8;
                 match import.name.as_str() {
@@ -1595,15 +3456,44 @@ unsafe fn dispatch(
                 }
                 (3, supported.into())
             }
+            "GetSystemTimes" => call!(3, k::GetSystemTimes, 0, 1, 2),
+            "QueryThreadCycleTime" => (2, unsafe {
+                k::QueryThreadCycleTime(x86_handle(a[0]), a[1] as *mut u64) as u32
+            }),
+            "QueryProcessCycleTime" => (2, unsafe {
+                k::QueryProcessCycleTime(x86_handle(a[0]), a[1] as *mut u64) as u32
+            }),
+            "GetThreadTimes" => (5, unsafe {
+                k::GetThreadTimes(x86_handle(a[0]), a[1] as *mut u64, a[2] as *mut u64,
+                    a[3] as *mut u64, a[4] as *mut u64) as u32
+            }),
+            "QueryFullProcessImageNameW" => (4, unsafe {
+                k::QueryFullProcessImageNameW(x86_handle(a[0]), a[1], a[2] as *mut u16, a[3] as *mut u32) as u32
+            }),
+            "QueryFullProcessImageNameA" => (4, unsafe {
+                k::QueryFullProcessImageNameA(x86_handle(a[0]), a[1], a[2] as *mut u8, a[3] as *mut u32) as u32
+            }),
+            "GetProcessIoCounters" => (2, unsafe {
+                k::GetProcessIoCounters(x86_handle(a[0]), a[1] as *mut [u64; 6]) as u32
+            }),
+            "GetProcessTimes" => (5, unsafe {
+                k::GetProcessTimes(x86_handle(a[0]), a[1] as *mut u64, a[2] as *mut u64,
+                    a[3] as *mut u64, a[4] as *mut u64) as u32
+            }),
+            "GetSystemPowerStatus" => call!(1, k::GetSystemPowerStatus, 0),
+            "GlobalMemoryStatusEx" => call!(1, k::GlobalMemoryStatusEx32, 0),
+            "GlobalMemoryStatus" => {
+                unsafe { k::GlobalMemoryStatus32(a[0] as *mut u8) };
+                (1, 0)
+            }
             "GetSystemInfo" | "GetNativeSystemInfo" => {
-                let cpus =
-                    std::thread::available_parallelism().map_or(1, |n| n.get().min(32)) as u32;
+                let cpus = k::x86_processor_count();
                 let native = import.name == "GetNativeSystemInfo";
                 let info = [
                     if native { 9 } else { 0 },
                     4096,
                     65536,
-                    0x7ffeffff,
+                    k::X86_MAX_APPLICATION_ADDRESS,
                     u32::MAX >> (32 - cpus),
                     cpus,
                     if native { 8664 } else { 586 },
@@ -1767,6 +3657,29 @@ unsafe fn dispatch(
             "TlsFree" => call!(1, k::TlsFree, 0),
             "IsValidCodePage" => call!(1, k::IsValidCodePage, 0),
             "GetOEMCP" => call!(0, k::GetOEMCP),
+            "SetThreadpoolTimer" => {
+                unsafe { k::SetThreadpoolTimer(a[0] as usize, a[1] as *const u8, a[2], a[3]) };
+                (4, 0)
+            }
+            "SetThreadpoolTimerEx" => call!(4, k::SetThreadpoolTimerEx, 0, 1, 2, 3),
+            "IsThreadpoolTimerSet" => call!(1, k::IsThreadpoolTimerSet, 0),
+            "WaitForThreadpoolTimerCallbacks" => {
+                k::WaitForThreadpoolTimerCallbacks(a[0] as usize, a[1] as i32);
+                (2, 0)
+            }
+            "CloseThreadpoolTimer" => {
+                k::CloseThreadpoolTimer(a[0] as usize);
+                (1, 0)
+            }
+            "SetFileApisToANSI" => {
+                k::SetFileApisToANSI();
+                (0, 0)
+            }
+            "SetFileApisToOEM" => {
+                k::SetFileApisToOEM();
+                (0, 0)
+            }
+            "AreFileApisANSI" => call!(0, k::AreFileApisANSI),
             "EncodePointer" => call!(1, k::EncodePointer, 0),
             "DecodePointer" => call!(1, k::DecodePointer, 0),
             "HeapSetInformation" => call!(4, k::HeapSetInformation, 0, 1, 2, 3),
@@ -1785,10 +3698,19 @@ unsafe fn dispatch(
             }
             "TlsGetValue" => call!(1, k::TlsGetValue, 0),
             "TlsSetValue" => call!(2, k::TlsSetValue, 0, 1),
+            "DeviceIoControl" => call!(8, k::DeviceIoControl, 0, 1, 2, 3, 4, 5, 6, 7),
+            "GetCompressedFileSizeA" => call!(2, f::GetCompressedFileSizeA, 0, 1),
+            "GetCompressedFileSizeW" => call!(2, f::GetCompressedFileSizeW, 0, 1),
             "GetFileSizeEx" => call!(2, f::GetFileSizeEx, 0, 1),
-            "FindResourceW" => {
-                let resource = unsafe {
-                    k::FindResourceW(a[0] as usize, a[1] as *const u16, a[2] as *const u16)
+            "FindResourceW" | "FindResourceA" | "FindResourceExW" | "FindResourceExA" => {
+                let (count, resource) = unsafe {
+                    let module = a[0] as usize;
+                    match import.name.as_str() {
+                        "FindResourceExW" => (4, k::FindResourceExW(module, a[1] as *const u16, a[2] as *const u16, a[3] as u16)),
+                        "FindResourceExA" => (4, k::FindResourceExA(module, a[1] as *const u8, a[2] as *const u8, a[3] as u16)),
+                        "FindResourceW" => (3, k::FindResourceW(module, a[1] as *const u16, a[2] as *const u16)),
+                        _ => (3, k::FindResourceA(module, a[1] as *const u8, a[2] as *const u8)),
+                    }
                 };
                 let size = k::SizeofResource(a[0] as usize, resource);
                 let address = if resource == 0 {
@@ -1805,7 +3727,7 @@ unsafe fn dispatch(
                         )
                     };
                 }
-                (3, address)
+                (count, address)
             }
             "SizeofResource" => (
                 2,
@@ -1818,8 +3740,10 @@ unsafe fn dispatch(
             "LoadResource" => (2, a[1]),
             "LockResource" => (1, a[0]),
             "GetCurrentProcessId" => call!(0, k::GetCurrentProcessId),
-            "GetThreadPriority" => call!(1, k::GetThreadPriority, 0),
-            "SetThreadPriority" => call!(2, k::SetThreadPriority, 0, 1),
+            "GetThreadPriority" => (1, k::GetThreadPriority(x86_handle(a[0])) as u32),
+            "GetPriorityClass" => (1, k::GetPriorityClass(x86_handle(a[0]))),
+            "SetPriorityClass" => (2, k::SetPriorityClass(x86_handle(a[0]), a[1]) as u32),
+            "SetThreadPriority" => (2, k::SetThreadPriority(x86_handle(a[0]), a[1] as i32) as u32),
             "FileTimeToLocalFileTime" => call!(2, k::FileTimeToLocalFileTime, 0, 1),
             "LocalFileTimeToFileTime" => call!(2, k::LocalFileTimeToFileTime, 0, 1),
             "FileTimeToSystemTime" => call!(2, k::FileTimeToSystemTime, 0, 1),
@@ -1837,6 +3761,7 @@ unsafe fn dispatch(
                 unsafe { k::GetSystemTimeAsFileTime(a[0] as *mut u64) };
                 (1, 0)
             }
+            "OpenMutexA" => call!(3, mead_winapi::sync::OpenMutexA, 0, 1, 2),
             "OpenMutexW" => call!(3, mead_winapi::sync::OpenMutexW, 0, 1, 2),
             "CreateMutexW" => (
                 3,
@@ -1856,6 +3781,39 @@ unsafe fn dispatch(
             "QueryPerformanceFrequency" => call!(1, k::QueryPerformanceFrequency, 0),
             "IsProcessorFeaturePresent" => call!(1, k::IsProcessorFeaturePresent, 0),
             "QueryPerformanceCounter" => call!(1, k::QueryPerformanceCounter, 0),
+            "GetCurrentProcessorNumber" => call!(0, k::GetCurrentProcessorNumber32),
+            "GetCurrentProcessorNumberEx" => {
+                unsafe { k::GetCurrentProcessorNumberEx32(a[0] as *mut u8) };
+                (1, 0)
+            }
+            "GetActiveProcessorCount" | "GetMaximumProcessorCount" => call!(1, k::GetActiveProcessorCount32, 0),
+            "GetActiveProcessorGroupCount" | "GetMaximumProcessorGroupCount" => call!(0, k::GetActiveProcessorGroupCount),
+            "GetProcessAffinityMask" => (3, unsafe {
+                k::GetProcessAffinityMask32(x86_handle(a[0]), a[1] as *mut u32, a[2] as *mut u32) as u32
+            }),
+            "SetProcessAffinityMask" => (2, k::SetProcessAffinityMask32(x86_handle(a[0]), a[1]) as u32),
+            "GetProcessGroupAffinity" => (3, unsafe {
+                k::GetProcessGroupAffinity(x86_handle(a[0]), a[1] as *mut u16, a[2] as *mut u16) as u32
+            }),
+            "GetLogicalProcessorInformation" => call!(2, k::GetLogicalProcessorInformation32, 0, 1),
+            "GetLogicalProcessorInformationEx" => call!(3, k::GetLogicalProcessorInformationEx32, 0, 1, 2),
+            "GetNumaProcessorNode" => call!(2, k::GetNumaProcessorNode32, 0, 1),
+            "GetNumaProcessorNodeEx" => call!(2, k::GetNumaProcessorNodeEx32, 0, 1),
+            "GetNumaNodeProcessorMask" => call!(2, k::GetNumaNodeProcessorMask32, 0, 1),
+            "GetNumaNodeProcessorMaskEx" => call!(2, k::GetNumaNodeProcessorMaskEx32, 0, 1),
+            "GetNumaAvailableMemoryNode" => call!(2, k::GetNumaAvailableMemoryNode, 0, 1),
+            "GetNumaAvailableMemoryNodeEx" => call!(2, k::GetNumaAvailableMemoryNodeEx, 0, 1),
+            "GetNumaHighestNodeNumber" => call!(1, k::GetNumaHighestNodeNumber, 0),
+            "GetThreadGroupAffinity" => (2, unsafe {
+                k::GetThreadGroupAffinity32(x86_handle(a[0]), a[1] as *mut u8) as u32
+            }),
+            "SetThreadGroupAffinity" => (3, unsafe {
+                k::SetThreadGroupAffinity32(x86_handle(a[0]), a[1] as *const u8, a[2] as *mut u8) as u32
+            }),
+            "SetThreadAffinityMask" => (2, k::SetThreadAffinityMask32(x86_handle(a[0]), a[1])),
+            "OpenThread" => call!(3, k::OpenThread, 0, 1, 2),
+            "GetThreadId" => (1, k::GetThreadId(x86_handle(a[0]))),
+            "GetProcessIdOfThread" => (1, k::GetProcessIdOfThread(x86_handle(a[0]))),
             "GetCurrentThread" => call!(0, k::GetCurrentThread),
             "GetCurrentThreadId" => call!(0, k::GetCurrentThreadId),
             "GetFileType" => call!(1, k::GetFileType, 0),
@@ -1880,12 +3838,19 @@ unsafe fn dispatch(
             "GetStdHandle" => call!(1, k::GetStdHandle, 0),
             "GetExitCodeThread" => call!(2, k::GetExitCodeThread, 0, 1),
             "GetThreadLocale" => call!(0, k::GetThreadLocale),
+            "GetUserDefaultLCID" => call!(0, k::GetUserDefaultLCID),
+            "ConvertDefaultLocale" => call!(1, k::ConvertDefaultLocale, 0),
             "SetThreadLocale" => call!(1, k::SetThreadLocale, 0),
             "IsValidLocale" => call!(2, k::IsValidLocale, 0, 1),
             "GetLocaleInfoW" => call!(4, k::GetLocaleInfoW, 0, 1, 2, 3),
             "LCMapStringW" => call!(6, k::LCMapStringW, 0, 1, 2, 3, 4, 5),
             "GetDriveTypeW" => call!(1, f::GetDriveTypeW, 0),
+            "GetDriveTypeA" => call!(1, f::GetDriveTypeA, 0),
+            "GetLogicalDriveStringsA" => call!(2, f::GetLogicalDriveStringsA, 0, 1),
+            "GetLogicalDriveStringsW" => call!(2, f::GetLogicalDriveStringsW, 0, 1),
             "GetVolumeInformationW" => call!(8, f::GetVolumeInformationW, 0, 1, 2, 3, 4, 5, 6, 7),
+            "GetVolumeInformationA" => call!(8, f::GetVolumeInformationA, 0, 1, 2, 3, 4, 5, 6, 7),
+            "GetVolumeInformationByHandleW" => call!(8, f::GetVolumeInformationByHandleW, 0, 1, 2, 3, 4, 5, 6, 7),
             "SetEndOfFile" => call!(1, f::SetEndOfFile, 0),
             "CreateEventW" => call!(4, mead_winapi::sync::CreateEventW, 0, 1, 2, 3),
             "SetEvent" => call!(1, mead_winapi::sync::SetEvent, 0),
@@ -1922,22 +3887,7 @@ unsafe fn dispatch(
                 }
                 (7, ok as u32)
             }
-            "SetThreadExecutionState" => {
-                const CONTINUOUS: u32 = 0x8000_0000;
-                const VALID_FLAGS: u32 = CONTINUOUS | 0x43;
-                thread_local! {
-                    static EXECUTION_STATE: Cell<u32> = const { Cell::new(CONTINUOUS) };
-                }
-                if a[0] == 0 || a[0] & !VALID_FLAGS != 0 {
-                    mead_rt::set_guest_last_error(87);
-                    (1, 0)
-                } else {
-                    let previous = EXECUTION_STATE.with(|state| {
-                        if a[0] & CONTINUOUS != 0 { state.replace(a[0]) } else { state.get() }
-                    });
-                    (1, previous)
-                }
-            }
+            "SetThreadExecutionState" => call!(1, k::SetThreadExecutionState, 0),
             "OpenProcess" => call!(3, k::OpenProcess, 0, 1, 2),
             "GetProcessId" => (1, k::GetProcessId(x86_handle(a[0]))),
             "ProcessIdToSessionId" => call!(2, k::ProcessIdToSessionId, 0, 1),
@@ -2009,12 +3959,16 @@ unsafe fn dispatch(
             "SystemTimeToFileTime" => call!(2, k::SystemTimeToFileTime, 0, 1),
             "SystemTimeToTzSpecificLocalTime" => call!(3, k::SystemTimeToTzSpecificLocalTime, 0, 1, 2),
             "GetVolumePathNameW" => call!(3, f::GetVolumePathNameW, 0, 1, 2),
+            "GetVolumePathNameA" => call!(3, f::GetVolumePathNameA, 0, 1, 2),
             "WriteConsoleW" => call!(5, k::WriteConsoleW, 0, 1, 2, 3, 4),
             "GetLocalTime" => {
                 unsafe { k::GetLocalTime(a[0] as *mut u16) };
                 (1, 0)
             }
             "SetErrorMode" => call!(1, k::SetErrorMode, 0),
+            "GetErrorMode" => call!(0, k::GetErrorMode),
+            "GetThreadErrorMode" => call!(0, k::GetThreadErrorMode),
+            "SetThreadErrorMode" => call!(2, k::SetThreadErrorMode, 0, 1),
             "GetVersionExW" => call!(1, k::GetVersionExW, 0),
             "GetTickCount" => call!(0, k::GetTickCount),
             "GetLastError" => call!(0, k::GetLastError),
@@ -2133,8 +4087,14 @@ unsafe fn dispatch(
             "GetPrivateProfileStringW" => (6, unsafe { profile::get(a) }),
             "GetTempPathW" => call!(2, k::GetTempPathW, 0, 1),
             "GetFileAttributesW" => call!(1, f::GetFileAttributesW, 0),
+            "GetFileInformationByHandle" => call!(2, f::GetFileInformationByHandle, 0, 1),
+            "GetFileInformationByHandleEx" => call!(4, f::GetFileInformationByHandleEx, 0, 1, 2, 3),
+            "SetFileInformationByHandle" if matches!(a[1], 0 | 4 | 5 | 6 | 23) => {
+                call!(4, f::SetFileInformationByHandle, 0, 1, 2, 3)
+            }
             "CreateDirectoryW" => call!(2, k::CreateDirectoryW, 0, 1),
             "CopyFileW" => call!(3, f::CopyFileW, 0, 1, 2),
+            "CreateHardLinkW" => call!(3, f::CreateHardLinkW, 0, 1, 2),
             "DeleteFileW" => call!(1, f::DeleteFileW, 0),
             "SetCurrentDirectoryW" => call!(1, f::SetCurrentDirectoryW, 0),
             "CloseHandle" if a[0] == security::PROCESS_TOKEN => (1, 1),
@@ -2146,10 +4106,8 @@ unsafe fn dispatch(
             "MulDiv" => call!(3, k::MulDiv, 0, 1, 2),
             "ExpandEnvironmentStringsW" => call!(3, k::ExpandEnvironmentStringsW, 0, 1, 2),
             "MoveFileExW" => call!(3, f::MoveFileExW, 0, 1, 2),
-            "MoveFileW" => (
-                2,
-                unsafe { f::MoveFileExW(a[0] as *const u16, a[1] as *const u16, 0) } as u32,
-            ),
+            "MoveFileW" => call!(2, f::MoveFileW, 0, 1),
+            "GetFileTime" => call!(4, f::GetFileTime, 0, 1, 2, 3),
             "SetFileTime" => call!(4, f::SetFileTime, 0, 1, 2, 3),
             "MultiByteToWideChar" => call!(6, k::MultiByteToWideChar, 0, 1, 2, 3, 4, 5),
             "WideCharToMultiByte" => call!(8, k::WideCharToMultiByte, 0, 1, 2, 3, 4, 5, 6, 7),
@@ -2223,18 +4181,62 @@ unsafe fn dispatch(
             }
             "ReadFile" if a[4] == 0 => call!(5, f::ReadFile, 0, 1, 2, 3, 4),
             "WriteFile" if a[4] == 0 => call!(5, f::WriteFile, 0, 1, 2, 3, 4),
-            "GlobalSize" => (
-                1, allocations.lock().unwrap().get(&a[0]).map_or(0, |allocation| allocation.requested as u32),
-            ),
-            "GlobalLock" => (
+            "GlobalReAlloc" | "LocalReAlloc" => {
+                let (pointer, bytes, flags) = (a[0], a[1], a[2]);
+                let resized = if flags & !0x42 != 0 || bytes == 0 {
+                    mead_rt::set_guest_last_error(87);
+                    0
+                } else if !allocations.lock().unwrap().contains_key(&pointer) {
+                    mead_rt::set_guest_last_error(6);
+                    0
+                } else {
+                    let heap_flags = (if flags & 2 == 0 { 0x10 } else { 0 })
+                        | (if flags & 0x40 != 0 { 8 } else { 0 });
+                    let resized = low_reallocate(allocations, pointer, bytes as usize, heap_flags);
+                    if resized == 0 {
+                        mead_rt::set_guest_last_error(8);
+                    }
+                    resized
+                };
+                (3, resized)
+            }
+            "GlobalHandle" | "GlobalFlags" => {
+                let flags = import.name == "GlobalFlags";
+                if allocations.lock().unwrap().contains_key(&a[0]) {
+                    (1, if flags { 0 } else { a[0] })
+                } else {
+                    mead_rt::set_guest_last_error(6);
+                    (1, if flags { 0x8000 } else { 0 })
+                }
+            }
+            "GlobalSize" | "LocalSize" => {
+                let allocations = allocations.lock().unwrap();
+                if let Some(allocation) = allocations.get(&a[0]) {
+                    (1, allocation.requested as u32)
+                } else {
+                    if import.name == "LocalSize" {
+                        mead_rt::set_guest_last_error(6);
+                    }
+                    (1, 0)
+                }
+            }
+            "GlobalLock" | "LocalLock" => (
                 1,
                 if allocations.lock().unwrap().contains_key(&a[0]) {
                     a[0]
                 } else {
+                    if import.name == "LocalLock" {
+                        mead_rt::set_guest_last_error(6);
+                    }
                     0
                 },
             ),
             "GlobalUnlock" => (1, 0),
+            "LocalUnlock" => {
+                let error = if allocations.lock().unwrap().contains_key(&a[0]) { 158 } else { 6 };
+                mead_rt::set_guest_last_error(error);
+                (1, 0)
+            }
             "GlobalFree" => (
                 1,
                 if a[0] == 0 || allocations.lock().unwrap().remove(&a[0]).is_some() {
@@ -2247,6 +4249,7 @@ unsafe fn dispatch(
                 mead_winapi::synonyms::Sleep(a[0]);
                 (1, 0)
             }
+            "GetLongPathNameW" => call!(3, f::GetLongPathNameW, 0, 1, 2),
             "GetFullPathNameW" => {
                 let mut part = ptr::null_mut();
                 let result = unsafe {
@@ -2260,8 +4263,13 @@ unsafe fn dispatch(
             "GetFileSize" => call!(2, f::GetFileSize, 0, 1),
             "SetFilePointer" => call!(4, f::SetFilePointer, 0, 1, 2, 3),
             "GetDiskFreeSpaceW" => call!(5, f::GetDiskFreeSpaceW, 0, 1, 2, 3, 4),
+            "GetDiskFreeSpaceA" => call!(5, f::GetDiskFreeSpaceA, 0, 1, 2, 3, 4),
+            "GetDiskFreeSpaceExA" => call!(4, f::GetDiskFreeSpaceExA, 0, 1, 2, 3),
+            "GetDiskFreeSpaceExW" => call!(4, f::GetDiskFreeSpaceExW, 0, 1, 2, 3),
             "FindFirstFileW" => call!(2, f::FindFirstFileW, 0, 1),
             "FindNextFileW" => call!(2, f::FindNextFileW, 0, 1),
+            "FindFirstStreamW" => call!(4, f::FindFirstStreamW, 0, 1, 2, 3),
+            "FindNextStreamW" => call!(2, f::FindNextStreamW, 0, 1),
             "FindClose" => call!(1, f::FindClose, 0),
             "lstrcmpW" => call!(2, k::lstrcmpW, 0, 1),
             "lstrcmpiW" => call!(2, k::lstrcmpiW, 0, 1),
@@ -2271,8 +4279,168 @@ unsafe fn dispatch(
     if dll.eq_ignore_ascii_case("gdiplus.dll") {
         return unsafe { gdiplus::dispatch(&import.name, a, allocations) };
     }
-    if dll.eq_ignore_ascii_case("ntdll.dll") && import.name == "RtlGetVersion" {
-        return Some(call!(1, mead_winapi::ntdll::RtlGetVersion, 0));
+    if dll.eq_ignore_ascii_case("ntdll.dll") {
+        use mead_winapi::ntdll;
+        return Some(match import.name.as_str() {
+            "RtlGetThreadErrorMode" => call!(0, ntdll::RtlGetThreadErrorMode),
+            "RtlSetThreadErrorMode" => call!(2, ntdll::RtlSetThreadErrorMode, 0, 1),
+            "RtlGetVersion" => call!(1, ntdll::RtlGetVersion, 0),
+            "NtDelayExecution" => call!(2, ntdll::NtDelayExecution, 0, 1),
+            "NtQueryPerformanceCounter" => call!(2, ntdll::NtQueryPerformanceCounter, 0, 1),
+            "NtQuerySystemTime" => call!(1, ntdll::NtQuerySystemTime, 0),
+            "RtlQueryPerformanceCounter" => call!(1, k::QueryPerformanceCounter, 0),
+            "RtlQueryPerformanceFrequency" => call!(1, k::QueryPerformanceFrequency, 0),
+            "NtWaitForSingleObject" => (3, unsafe {
+                ntdll::NtWaitForSingleObject(x86_handle(a[0]), a[1] as u8, a[2] as *const i64) as u32
+            }),
+            "NtWaitForMultipleObjects" => {
+                if !(1..=64).contains(&a[0]) || a[1] == 0 {
+                    return Some((5, ntdll::STATUS_INVALID_PARAMETER as u32));
+                }
+                let handles: Vec<_> = (0..a[0])
+                    .map(|i| unsafe { x86_handle((a[1] as *const u32).add(i as usize).read_unaligned()) })
+                    .collect();
+                (5, unsafe {
+                    ntdll::NtWaitForMultipleObjects(a[0], handles.as_ptr(), a[2], a[3] as u8, a[4] as *const i64) as u32
+                })
+            }
+            "RtlWaitOnAddress" => call!(4, ntdll::RtlWaitOnAddress, 0, 1, 2, 3),
+            "RtlWakeAddressSingle" | "RtlWakeAddressAll" => {
+                unsafe { wake_address32(a[0], import.name.ends_with("All")) };
+                (1, 0)
+            }
+            "RtlInitializeConditionVariable" | "RtlWakeConditionVariable" | "RtlWakeAllConditionVariable" => {
+                (1, unsafe { condition_variable32(&import.name[3..], a[0]) })
+            }
+            "RtlSleepConditionVariableCS" => {
+                let millis = unsafe { ntdll::wait_timeout_millis(a[2] as *const i64) };
+                let status = ntdll::win32_wait_status(|| unsafe {
+                    mead_winapi::sync::sleep_condition_variable_cs32(a[0] as *mut u32, a[1] as *mut u8, millis)
+                });
+                (3, status as u32)
+            }
+            "RtlInitializeCriticalSection" | "RtlInitializeCriticalSectionAndSpinCount" | "RtlInitializeCriticalSectionEx" => {
+                let count = match import.name.as_str() {
+                    "RtlInitializeCriticalSectionEx" => 3,
+                    "RtlInitializeCriticalSectionAndSpinCount" => 2,
+                    _ => 1,
+                };
+                let spin = if count > 1 { a[1] } else { 0 };
+                unsafe { initialize_critical_section32(a[0], spin) };
+                (count, 0)
+            }
+            "RtlDeleteCriticalSection" => call!(1, ntdll::RtlDeleteCriticalSection, 0),
+            "RtlEnterCriticalSection" => call!(1, ntdll::RtlEnterCriticalSection, 0),
+            "RtlLeaveCriticalSection" => call!(1, ntdll::RtlLeaveCriticalSection, 0),
+            "RtlTryEnterCriticalSection" => call!(1, ntdll::RtlTryEnterCriticalSection, 0),
+            "RtlSetCriticalSectionSpinCount" => (2, unsafe {
+                k::set_critical_section_spin_count(a[0] as *mut u8, a[1], true)
+            }),
+            "RtlCreateUnicodeStringFromAsciiz" => {
+                let created = a[1] != 0 && unsafe {
+                    let text = CStr::from_ptr(a[1] as *const i8).to_string_lossy();
+                    allocate_unicode_string32(allocations, a[0], &text).is_some()
+                };
+                (2, u32::from(created))
+            }
+            "RtlFreeUnicodeString" => {
+                if a[0] != 0 {
+                    let descriptor = a[0] as *mut [u32; 2];
+                    let [_, buffer] = unsafe { descriptor.read_unaligned() };
+                    allocations.lock().unwrap().remove(&buffer);
+                    unsafe { descriptor.write_unaligned([0; 2]) };
+                }
+                (1, 0)
+            }
+            "RtlFreeHeap" => (3, allocations.lock().unwrap().remove(&a[2]).is_some().into()),
+            "RtlDosPathNameToNtPathName_U" => {
+                (4, u32::from(unsafe { dos_path_to_nt_string32(allocations, a) }))
+            }
+            "RtlDosPathNameToRelativeNtPathName_U_WithStatus" => {
+                let ok = unsafe { dos_path_to_nt_string32(allocations, a) };
+                (4, if ok { 0 } else { 0xc000_0034 })
+            }
+            "NtQueryDirectoryFile" | "NtQueryDirectoryFileEx" => {
+                let mut name = [0usize; 2];
+                let filename = if a[9] == 0 {
+                    std::ptr::null()
+                } else {
+                    let source = a[9] as *const u32;
+                    unsafe {
+                        name[0] = source.read_unaligned() as usize;
+                        name[1] = source.add(1).read_unaligned() as usize;
+                    }
+                    name.as_ptr().cast()
+                };
+                let mut native_status = [usize::MAX; 2];
+                let iosb = native_status.as_mut_ptr().cast();
+                let (count, status) = unsafe {
+                    if import.name == "NtQueryDirectoryFileEx" {
+                        (10, ntdll::NtQueryDirectoryFileEx(
+                            a[0] as usize, 0, a[2] as usize, a[3] as usize,
+                            iosb, a[5] as *mut u8, a[6], a[7], a[8], filename,
+                        ))
+                    } else {
+                        (11, ntdll::NtQueryDirectoryFile(
+                            a[0] as usize, 0, a[2] as usize, a[3] as usize,
+                            iosb, a[5] as *mut u8, a[6], a[7], a[8] as u8, filename, a[10] as u8,
+                        ))
+                    }
+                };
+                if native_status[1] != usize::MAX {
+                    write_file_status32(a[4], native_status);
+                    if a[1] != 0 && (count == 11 || a[8] & !0x13 == 0) {
+                        mead_winapi::sync::SetEvent(a[1] as usize);
+                    }
+                }
+                (count, status as u32)
+            }
+            "NtFsControlFile" => {
+                let mut native_status = [usize::MAX; 2];
+                let iosb = if a[4] == 0 { std::ptr::null_mut() } else { native_status.as_mut_ptr().cast() };
+                let status = unsafe {
+                    ntdll::NtFsControlFile(
+                        a[0] as usize, 0, a[2] as usize, a[3] as usize, iosb,
+                        a[5], a[6] as *const u8, a[7], a[8] as *mut u8, a[9],
+                    )
+                };
+                if native_status[1] != usize::MAX {
+                    write_file_status32(a[4], native_status);
+                    if a[1] != 0 && a[2] == 0 && mead_winapi::storage::supports_file_control(a[5]) {
+                        let previous_error = mead_rt::guest_last_error();
+                        mead_winapi::sync::SetEvent(a[1] as usize);
+                        mead_rt::set_guest_last_error(previous_error);
+                    }
+                }
+                (10, status as u32)
+            }
+            "NtQueryAttributesFile" | "NtQueryFullAttributesFile" => {
+                let full = import.name == "NtQueryFullAttributesFile";
+                (2, unsafe { ntdll::query_file_attributes(a[0] as *const u8, a[1] as *mut u8, full, true) } as u32)
+            }
+            "NtQueryInformationFile" | "NtQueryVolumeInformationFile" | "NtSetInformationFile" | "NtFlushBuffersFile" | "NtFlushBuffersFileEx" => {
+                let mut native_status = [usize::MAX; 2];
+                let iosb = native_status.as_mut_ptr().cast();
+                let guest_status = if import.name == "NtFlushBuffersFileEx" { a[4] } else { a[1] };
+                let iosb = if guest_status == 0 { std::ptr::null_mut() } else { iosb };
+                let (count, status) = unsafe {
+                    match import.name.as_str() {
+                        "NtQueryInformationFile" => (5, ntdll::NtQueryInformationFile(a[0] as usize, iosb, a[2] as *mut u8, a[3], a[4])),
+                        "NtQueryVolumeInformationFile" => (5, ntdll::NtQueryVolumeInformationFile(a[0] as usize, iosb, a[2] as *mut u8, a[3], a[4])),
+                        "NtSetInformationFile" => (5, ntdll::NtSetInformationFile(a[0] as usize, iosb, a[2] as *const u8, a[3], a[4])),
+                        "NtFlushBuffersFile" => (2, ntdll::NtFlushBuffersFile(a[0] as usize, iosb)),
+                        "NtFlushBuffersFileEx" => (5, ntdll::NtFlushBuffersFileEx(a[0] as usize, a[1], a[2] as *const u8, a[3], iosb)),
+                        _ => unreachable!(),
+                    }
+                };
+                // Some failures return without completing the I/O status block.
+                if native_status[1] != usize::MAX {
+                    write_file_status32(guest_status, native_status);
+                }
+                (count, status as u32)
+            }
+            _ => return None,
+        });
     }
     if dll.eq_ignore_ascii_case("rpcrt4.dll") && import.name == "UuidCreate" {
         return Some(call!(1, mead_winapi::rpcrt::UuidCreate, 0));
@@ -2285,6 +4453,14 @@ unsafe fn dispatch(
             _ => return None,
         });
     }
+    if dll.eq_ignore_ascii_case("advapi32.dll") || dll.eq_ignore_ascii_case("sechost.dll") {
+        use mead_winapi::advapi32 as api;
+        match import.name.as_str() {
+            "LookupAccountSidLocalA" => return Some(call!(6, api::LookupAccountSidLocalA, 0, 1, 2, 3, 4, 5)),
+            "LookupAccountSidLocalW" => return Some(call!(6, api::LookupAccountSidLocalW, 0, 1, 2, 3, 4, 5)),
+            _ => {}
+        }
+    }
     if dll.eq_ignore_ascii_case("advapi32.dll") {
         if let Some(result) = unsafe { cryptoapi::dispatch(&import.name, a) } {
             return Some(result);
@@ -2295,6 +4471,10 @@ unsafe fn dispatch(
 
         use mead_winapi::advapi32 as reg;
         return Some(match import.name.as_str() {
+            "LookupAccountSidW" => call!(7, reg::LookupAccountSidW, 0, 1, 2, 3, 4, 5, 6),
+            "LookupAccountSidA" => call!(7, reg::LookupAccountSidA, 0, 1, 2, 3, 4, 5, 6),
+            "LookupAccountNameA" => call!(7, reg::LookupAccountNameA, 0, 1, 2, 3, 4, 5, 6),
+            "LookupAccountNameW" => call!(7, reg::LookupAccountNameW, 0, 1, 2, 3, 4, 5, 6),
             "RegOpenKeyExW" if a[4] != 0 => {
                 let mut key = 0;
                 let result = unsafe {
@@ -2401,6 +4581,47 @@ unsafe fn dispatch(
     if dll.eq_ignore_ascii_case("shell32.dll") && import.name == "CommandLineToArgvW" {
         return Some((2, unsafe { command_line_to_argv(allocations, a[0], a[1]) }));
     }
+    if dll.eq_ignore_ascii_case("shell32.dll") {
+        match import.name.as_str() {
+            "FindFirstStreamWStub" => return Some(call!(4, f::FindFirstStreamW, 0, 1, 2, 3)),
+            "FindNextStreamWStub" => return Some(call!(2, f::FindNextStreamW, 0, 1)),
+            "MessageBeepStub" => return Some(call!(1, mead_winapi::shell32::MessageBeepStub, 0)),
+            "LookupAccountSidWStub" => return Some(call!(7, mead_winapi::advapi32::LookupAccountSidW, 0, 1, 2, 3, 4, 5, 6)),
+            _ => {}
+        }
+    }
+    if dll.eq_ignore_ascii_case("shell32.dll")
+        && matches!(import.name.as_str(), "DragQueryFileA" | "DragQueryFileW")
+    {
+        let allocations = allocations.lock().unwrap();
+        let result = allocations.get(&a[0]).map_or(0, |allocation| unsafe {
+            let block = std::slice::from_raw_parts(a[0] as *const u8, allocation.requested);
+            if import.name == "DragQueryFileA" {
+                mead_winapi::shell32::query_drop_file_a(block, a[1], a[2] as *mut u8, a[3])
+            } else {
+                mead_winapi::shell32::query_drop_file_w(block, a[1], a[2] as *mut u16, a[3])
+            }
+        });
+        return Some((4, result));
+    }
+    if dll.eq_ignore_ascii_case("shell32.dll") && import.name == "DragQueryPoint" {
+        let allocations = allocations.lock().unwrap();
+        let result = allocations.get(&a[0])
+            .filter(|allocation| allocation.requested >= 20)
+            .map_or(0, |_| unsafe {
+                let header = &*(a[0] as *const [u8; 20]);
+                mead_winapi::shell32::query_drop_point(header, a[1] as *mut i32) as u32
+            });
+        return Some((2, result));
+    }
+    if dll.eq_ignore_ascii_case("shell32.dll") && import.name == "DragAcceptFiles" {
+        mead_winapi::shell32::DragAcceptFiles(a[0] as usize, a[1] as i32);
+        return Some((2, 0));
+    }
+    if dll.eq_ignore_ascii_case("shell32.dll") && import.name == "DragFinish" {
+        allocations.lock().unwrap().remove(&a[0]);
+        return Some((1, 0));
+    }
     if dll.eq_ignore_ascii_case("shell32.dll") && import.name == "ShellExecuteExW" {
         return Some((1, unsafe { shell_execute32(a[0]) }));
     }
@@ -2427,9 +4648,20 @@ unsafe fn dispatch(
     }
     if dll.eq_ignore_ascii_case("uxtheme.dll") {
         return Some(match import.name.as_str() {
-            "BufferedPaintInit" | "BufferedPaintUnInit" => (0, 0x8000_4001),
-            "BufferedPaintRenderAnimation" => (2, 0),
-            "BufferedPaintStopAllAnimations" => (1, 0x8000_4001),
+            "BufferedPaintInit" => (0, mead_winapi::user32::BufferedPaintInit() as u32),
+            "BufferedPaintUnInit" => (0, mead_winapi::user32::BufferedPaintUnInit() as u32),
+            "BeginBufferedPaint" => call!(5, mead_winapi::user32::begin_buffered_paint32, 0, 1, 2, 3, 4),
+            "EndBufferedPaint" => call!(2, mead_winapi::user32::EndBufferedPaint, 0, 1),
+            "GetBufferedPaintBits" => call!(3, mead_winapi::user32::get_buffered_paint_bits32, 0, 1, 2),
+            "BufferedPaintClear" => call!(2, mead_winapi::user32::BufferedPaintClear, 0, 1),
+            "BufferedPaintSetAlpha" => call!(3, mead_winapi::user32::BufferedPaintSetAlpha, 0, 1, 2),
+            "GetBufferedPaintDC" => call!(1, mead_winapi::user32::GetBufferedPaintDC, 0),
+            "GetBufferedPaintTargetDC" => call!(1, mead_winapi::user32::GetBufferedPaintTargetDC, 0),
+            "GetBufferedPaintTargetRect" => call!(2, mead_winapi::user32::GetBufferedPaintTargetRect, 0, 1),
+            "BeginBufferedAnimation" => call!(8, mead_winapi::user32::begin_buffered_animation32, 0, 1, 2, 3, 4, 5, 6, 7),
+            "EndBufferedAnimation" => call!(2, mead_winapi::user32::EndBufferedAnimation, 0, 1),
+            "BufferedPaintRenderAnimation" => call!(2, mead_winapi::user32::BufferedPaintRenderAnimation, 0, 1),
+            "BufferedPaintStopAllAnimations" => call!(1, mead_winapi::user32::BufferedPaintStopAllAnimations, 0),
             "OpenThemeDataForDpi" => (3, 0),
             _ => return None,
         });
@@ -2560,19 +4792,250 @@ unsafe fn dispatch(
                 unsafe { (a[0] as *mut u16).write_unaligned(0) };
                 (1, 0)
             }
-            "VariantClear" if a[0] != 0 => {
-                let address = a[0] as *mut u8;
-                let kind = unsafe { address.cast::<u16>().read_unaligned() };
-                if kind == 8 {
-                    free_bstr(allocations, unsafe {
-                        address.add(8).cast::<u32>().read_unaligned()
-                    });
-                } else if kind & 0x4000 == 0 && (kind & 0x2000 != 0 || matches!(kind, 9 | 13 | 36))
-                {
-                    return Some((1, 0x8002_0008)); // DISP_E_BADVARTYPE
+            "VariantClear" => (1, unsafe { clear_guest_automation_variant(allocations, a[0]) }),
+            "VariantCopy" => (2, unsafe { copy_guest_automation_variant(allocations, a[0], a[1]) }),
+            name if name.starts_with("SafeArray") => return unsafe { safearray::dispatch(name, a, allocations) },
+            _ => return None,
+        });
+    }
+    if dll.eq_ignore_ascii_case("propsys.dll") {
+        return Some(match import.name.as_str() {
+            "InitPropVariantFromStringVector" => (3, unsafe {
+                init_guest_variant_strings(allocations, a[0], a[1], a[2])
+            }),
+            "PropVariantToBoolean" => (2, unsafe {
+                mead_winapi::ole::propvariant_to_boolean(a[0] as *const u8, a[1] as *mut i32, true) as u32
+            }),
+            "PropVariantToDouble" => (2, unsafe {
+                mead_winapi::ole::propvariant_to_double(a[0] as *const u8, a[1] as *mut f64, true) as u32
+            }),
+            "PropVariantToBooleanWithDefault" => (2, unsafe {
+                mead_winapi::ole::propvariant_boolean_with_default(a[0] as *const u8, a[1] as i32, true) as u32
+            }),
+            "PropVariantToInt16" => (2, unsafe {
+                mead_winapi::ole::propvariant_to_integer(a[0] as *const u8, a[1] as *mut i16, true) as u32
+            }),
+            "PropVariantToInt32" => (2, unsafe {
+                mead_winapi::ole::propvariant_to_integer(a[0] as *const u8, a[1] as *mut i32, true) as u32
+            }),
+            "PropVariantToInt64" => (2, unsafe {
+                mead_winapi::ole::propvariant_to_integer(a[0] as *const u8, a[1] as *mut i64, true) as u32
+            }),
+            "PropVariantToUInt16" => (2, unsafe {
+                mead_winapi::ole::propvariant_to_integer(a[0] as *const u8, a[1] as *mut u16, true) as u32
+            }),
+            "PropVariantToUInt32" => (2, unsafe {
+                mead_winapi::ole::propvariant_to_integer(a[0] as *const u8, a[1] as *mut u32, true) as u32
+            }),
+            "PropVariantToUInt64" => (2, unsafe {
+                mead_winapi::ole::propvariant_to_integer(a[0] as *const u8, a[1] as *mut u64, true) as u32
+            }),
+            "PropVariantToInt16WithDefault" => (2, unsafe {
+                mead_winapi::ole::propvariant_integer_with_default(a[0] as *const u8, a[1] as i16, true) as u32
+            }),
+            "PropVariantToInt32WithDefault" => (2, unsafe {
+                mead_winapi::ole::propvariant_integer_with_default(a[0] as *const u8, a[1] as i32, true) as u32
+            }),
+            "PropVariantToUInt16WithDefault" => (2, unsafe {
+                mead_winapi::ole::propvariant_integer_with_default(a[0] as *const u8, a[1] as u16, true) as u32
+            }),
+            "PropVariantToUInt32WithDefault" => (2, unsafe {
+                mead_winapi::ole::propvariant_integer_with_default(a[0] as *const u8, a[1] as u32, true) as u32
+            }),
+            "PropVariantToString" => (3, unsafe { mead_winapi::ole::propvariant_to_string(a[0] as *const u8, a[1] as *mut u16, a[2], true) as u32 }),
+            "PropVariantToStringWithDefault" | "VariantToStringWithDefault" => {
+                let borrowed = unsafe {
+                    mead_winapi::ole::variant_borrowed_string(
+                        a[0] as *const u8, a[1] as usize, true,
+                        import.name == "PropVariantToStringWithDefault",
+                    )
+                };
+                (2, borrowed.map_or_else(empty_x86_variant_string, |value| value as u32))
+            }
+            "PropVariantToFileTime" => call!(3, mead_winapi::ole::PropVariantToFileTime, 0, 1, 2),
+            "InitPropVariantFromFileTime" | "InitVariantFromFileTime" => (2, unsafe {
+                mead_winapi::ole::init_filetime_variant(
+                    a[0] as *const u64, a[1] as *mut u8, true,
+                    import.name == "InitPropVariantFromFileTime",
+                ) as u32
+            }),
+            "PropVariantToGUID" | "VariantToGUID" => (2, unsafe {
+                mead_winapi::ole::variant_to_guid(
+                    a[0] as *const u8, a[1] as *mut [u8; 16], true,
+                    import.name == "PropVariantToGUID",
+                ) as u32
+            }),
+            "InitPropVariantFromCLSID" => (2, unsafe {
+                init_guest_clsid_variant(allocations, a[0], a[1])
+            }),
+            "InitPropVariantFromFileTimeVector" => (3, unsafe {
+                init_guest_plain_vector(allocations, a[0], a[1], a[2], 0x1040, 8)
+            }),
+            "PropVariantGetFileTimeElem" => (3, unsafe {
+                mead_winapi::ole::propvariant_get_filetime_elem(a[0] as *const u8, a[1], a[2] as *mut u64, true) as u32
+            }),
+            "PropVariantToFileTimeVector" => (4, unsafe {
+                mead_winapi::ole::propvariant_to_filetime_vector(
+                    a[0] as *const u8, a[1] as *mut u64, a[2], a[3] as *mut u32, true,
+                ) as u32
+            }),
+            "PropVariantToFileTimeVectorAlloc" => (3, unsafe {
+                mead_winapi::ole::propvariant_to_filetime_vector_alloc(
+                    a[0] as *const u8, a[1] as *mut u8, a[2] as *mut u32, true,
+                    |bytes| low_allocate(allocations, bytes) as usize,
+                ) as u32
+            }),
+            "PropVariantGetElementCount" | "VariantGetElementCount" => (1, unsafe {
+                mead_winapi::ole::variant_element_count(
+                    a[0] as *const u8, true, import.name == "PropVariantGetElementCount",
+                )
+            }),
+            "InitPropVariantFromBuffer" => (3, unsafe {
+                init_guest_plain_vector(allocations, a[0], a[1], a[2], 0x1011, 1)
+            }),
+            "InitVariantFromBuffer" => (3, unsafe {
+                safearray::init_variant_from_buffer(allocations, a[0], a[1], a[2])
+            }),
+            "PropVariantToBuffer" => (3, unsafe {
+                mead_winapi::ole::propvariant_to_buffer(a[0] as *const u8, a[1] as *mut u8, a[2], true) as u32
+            }),
+            "VariantToBuffer" => (3, unsafe {
+                mead_winapi::ole::variant_to_buffer(a[0] as *const u8, a[1] as *mut u8, a[2], true) as u32
+            }),
+            "InitPropVariantFromGUIDAsBuffer" => (2, unsafe {
+                init_guest_plain_vector(allocations, a[0], 16, a[1], 0x1011, 1)
+            }),
+            "InitPropVariantFromGUIDAsString" | "InitVariantFromGUIDAsString" => (2, unsafe {
+                init_guest_guid_string(
+                    allocations, a[0], a[1], import.name == "InitPropVariantFromGUIDAsString",
+                )
+            }),
+            "PropVariantToStringAlloc" => {
+                let out = a[1] as *mut u32;
+                if out.is_null() {
+                    return Some((2, 0x8007_0057));
                 }
-                unsafe { address.cast::<u16>().write_unaligned(0) };
-                (1, 0)
+                unsafe { out.write_unaligned(0) };
+                let units = match unsafe { mead_winapi::ole::propvariant_text(a[0] as *const u8, true) } {
+                    Ok(units) => units,
+                    Err(status) => return Some((2, status as u32)),
+                };
+                let buffer = low_allocate(allocations, (units.len() + 1) * 2);
+                if buffer == 0 {
+                    return Some((2, 0x8007_000e));
+                }
+                unsafe {
+                    ptr::copy_nonoverlapping(units.as_ptr(), buffer as *mut u16, units.len());
+                    (buffer as *mut u16).add(units.len()).write(0);
+                    out.write_unaligned(buffer);
+                }
+                (2, 0)
+            }
+            "PropVariantToStringVectorAlloc" => (3, unsafe {
+                propvariant_string_vector(allocations, a[0], a[1], a[2])
+            }),
+            "PSFormatForDisplay" => (5, unsafe {
+                mead_winapi::ole::property_display_into(
+                    a[0] as *const u8, a[1] as *const u8, a[2], a[3] as *mut u16, a[4], true,
+                ) as u32
+            }),
+            "PSFormatForDisplayAlloc" => {
+                let out = a[3] as *mut u32;
+                if out.is_null() {
+                    return Some((4, 0x8000_4003));
+                }
+                unsafe { out.write_unaligned(0) };
+                let units = match unsafe {
+                    mead_winapi::ole::property_display_text(a[0] as *const u8, a[1] as *const u8, a[2], true)
+                } {
+                    Ok(units) => units,
+                    Err(status) => return Some((4, status as u32)),
+                };
+                let buffer = low_allocate(allocations, (units.len() + 1) * 2);
+                if buffer == 0 {
+                    return Some((4, 0x8007_000e));
+                }
+                unsafe {
+                    ptr::copy_nonoverlapping(units.as_ptr(), buffer as *mut u16, units.len());
+                    (buffer as *mut u16).add(units.len()).write(0);
+                    out.write_unaligned(buffer);
+                }
+                (4, 0)
+            }
+            "PSPropertyKeyFromString" => call!(2, mead_winapi::ole::PSPropertyKeyFromString, 0, 1),
+            "PSStringFromPropertyKey" => call!(3, mead_winapi::ole::PSStringFromPropertyKey, 0, 1, 2),
+            "PSGetPropertyKeyFromName" => call!(2, mead_winapi::ole::PSGetPropertyKeyFromName, 0, 1),
+            "PSGetNameFromPropertyKey" => {
+                if a[1] == 0 {
+                    return Some((2, 0x8007_0057));
+                }
+                let out = a[1] as *mut u32;
+                unsafe { out.write_unaligned(0) };
+                let name = match unsafe { mead_winapi::ole::canonical_property_name(a[0] as *const u8) } {
+                    Ok(name) => name,
+                    Err(status) => return Some((2, status as u32)),
+                };
+                let units: Vec<u16> = name.encode_utf16().chain([0]).collect();
+                let buffer = low_allocate(allocations, units.len() * 2);
+                if buffer == 0 {
+                    return Some((2, 0x8007_000e));
+                }
+                unsafe {
+                    ptr::copy_nonoverlapping(units.as_ptr(), buffer as *mut u16, units.len());
+                    out.write_unaligned(buffer);
+                }
+                (2, 0)
+            }
+            _ => return None,
+        });
+    }
+    if dll.eq_ignore_ascii_case("mpr.dll") {
+        use mead_winapi::shell32;
+        return Some(match import.name.as_str() {
+            "WNetGetConnectionW" => call!(3, shell32::WNetGetConnectionW, 0, 1, 2),
+            "WNetGetConnectionA" => call!(3, shell32::WNetGetConnectionA, 0, 1, 2),
+            "WNetGetUserA" => call!(3, shell32::WNetGetUserA, 0, 1, 2),
+            "WNetGetUserW" => call!(3, shell32::WNetGetUserW, 0, 1, 2),
+            "WNetGetProviderNameA" => call!(3, shell32::WNetGetProviderNameA, 0, 1, 2),
+            "WNetGetProviderNameW" => call!(3, shell32::WNetGetProviderNameW, 0, 1, 2),
+            "WNetGetNetworkInformationA" | "WNetGetNetworkInformationW" => (2, unsafe {
+                shell32::network_provider_information(
+                    a[0] as *const u8, a[1] as *mut u8, import.name.ends_with('W'), 4,
+                )
+            }),
+            "WNetGetUniversalNameA" | "WNetGetUniversalNameW" => (4, unsafe {
+                shell32::network_universal_name(
+                    a[0] as *const u8, a[1], a[2] as *mut u8, a[3] as *mut u32,
+                    import.name.ends_with('W'), 4,
+                )
+            }),
+            "WNetCancelConnection2W" => call!(3, shell32::WNetCancelConnection2W, 0, 1, 2),
+            "WNetCancelConnection2A" => call!(3, shell32::WNetCancelConnection2A, 0, 1, 2),
+            "WNetAddConnectionA" => call!(3, shell32::WNetAddConnectionA, 0, 1, 2),
+            "WNetAddConnectionW" => call!(3, shell32::WNetAddConnectionW, 0, 1, 2),
+            "WNetCancelConnectionA" => call!(2, shell32::WNetCancelConnectionA, 0, 1),
+            "WNetCancelConnectionW" => call!(2, shell32::WNetCancelConnectionW, 0, 1),
+            "WNetAddConnection2A" => {
+                if a[0] == 0 {
+                    return Some(call!(4, shell32::WNetAddConnection2A, 0, 1, 2, 3));
+                }
+                let resource = a[0] as *const u32;
+                let field = |index| unsafe { resource.add(index).read_unaligned() };
+                (4, unsafe { shell32::add_mounted_network_drive_a(
+                    field(1), field(4) as *const u8, field(5) as *const u8,
+                    field(7) as *const u8, a[1] as *const u8, a[2] as *const u8, a[3],
+                ) })
+            }
+            "WNetAddConnection2W" => {
+                if a[0] == 0 {
+                    return Some(call!(4, shell32::WNetAddConnection2W, 0, 1, 2, 3));
+                }
+                let resource = a[0] as *const u32;
+                let field = |index| unsafe { resource.add(index).read_unaligned() };
+                (4, unsafe { shell32::add_mounted_network_drive(
+                    field(1), field(4) as *const u16, field(5) as *const u16,
+                    field(7) as *const u16, a[1] as *const u16, a[2] as *const u16, a[3],
+                ) })
             }
             _ => return None,
         });
@@ -2598,6 +5061,10 @@ unsafe fn dispatch(
             "CLSIDFromProgID" => call!(2, mead_winapi::ole::CLSIDFromProgID, 0, 1),
             "CoInitialize" => call!(1, mead_winapi::ole::CoInitialize, 0),
             "CoInitializeEx" => call!(2, mead_winapi::ole::CoInitializeEx, 0, 1),
+            "CoInitializeSecurity" => (9, mead_winapi::ole::CoInitializeSecurity(
+                a[0] as *const u8, a[1] as i32, a[2] as *mut u8, a[3] as *const u8,
+                a[4], a[5], a[6] as *const u8, a[7], a[8] as *const u8,
+            ) as u32),
             "CoUninitialize" => {
                 mead_winapi::ole::CoUninitialize();
                 (0, 0)
@@ -2610,6 +5077,8 @@ unsafe fn dispatch(
                 }
                 (address, size) => low_reallocate(allocations, address, size as usize, 0),
             }),
+            "PropVariantCopy" => (2, unsafe { copy_guest_variant(allocations, a[0], a[1]) }),
+            "PropVariantClear" => (1, unsafe { clear_guest_variant(allocations, a[0]) }),
             "CoTaskMemAlloc" => (1, low_allocate(allocations, a[0] as usize)),
             "IsEqualGUID" if a[0] != 0 && a[1] != 0 => (2, unsafe {
                 u32::from(
@@ -2786,6 +5255,11 @@ unsafe fn dispatch(
                     }
                 };
                 if result > 0 || (blocking && result == 0) {
+                    if result > 0 && (blocking || a[4] & 1 != 0) {
+                        mead_winapi::user32::record_x86_dequeued_key(
+                            wide[1] as u32, wide[2] as usize, wide[3] as usize,
+                        );
+                    }
                     let message = [
                         wide[0] as u32,
                         wide[1] as u32,
@@ -2811,6 +5285,12 @@ unsafe fn dispatch(
                     }
                 })
             }
+            "TranslateAcceleratorW" | "TranslateAcceleratorA" => (
+                3,
+                unsafe { mead_winapi::user32::translate_accelerator_x86(
+                    a[0] as usize, a[1] as usize, a[2] as *const u32, import.name.ends_with('A'),
+                ) } as u32,
+            ),
             "CreateWindowExW" => call!(
                 12,
                 mead_winapi::user32::CreateWindowExW,
@@ -2864,7 +5344,31 @@ unsafe fn dispatch(
                     )
                 })
             }
+            "LoadStringA" => call!(4, k::LoadStringA, 0, 1, 2, 3),
             "LoadStringW" if a[3] != 0 => call!(4, k::LoadStringW, 0, 1, 2, 3),
+            "LoadStringW" => {
+                if a[2] == 0 {
+                    mead_rt::set_guest_last_error(87);
+                    return Some((4, 0));
+                }
+                let mut text = ptr::null::<u16>();
+                let count = unsafe { k::LoadStringW(
+                    a[0] as usize, a[1], (&mut text as *mut *const u16).cast(), 0,
+                ) };
+                if text.is_null() {
+                    return Some((4, 0));
+                }
+                let address = low_allocate(allocations, count as usize * 2);
+                if address == 0 {
+                    mead_rt::set_guest_last_error(8);
+                    return Some((4, 0));
+                }
+                unsafe {
+                    ptr::copy_nonoverlapping(text, address as *mut u16, count as usize);
+                    (a[2] as *mut u32).write_unaligned(address);
+                }
+                (4, count as u32)
+            }
             "CharPrevW" => (2, if a[1] > a[0] { a[1] - 2 } else { a[0] }),
             "CharNextA" => (
                 1,
@@ -3028,6 +5532,15 @@ unsafe fn dispatch(
             }
             "CreateMenu" => call!(0, mead_winapi::user32::CreateMenu),
             "DestroyMenu" => call!(1, mead_winapi::user32::DestroyMenu, 0),
+            "LoadMenuW" => call!(2, mead_winapi::user32::LoadMenuW, 0, 1),
+            "LoadMenuA" => call!(2, mead_winapi::user32::LoadMenuA, 0, 1),
+            "LoadAcceleratorsW" => call!(2, mead_winapi::user32::LoadAcceleratorsW, 0, 1),
+            "LoadAcceleratorsA" => call!(2, mead_winapi::user32::LoadAcceleratorsA, 0, 1),
+            "CreateAcceleratorTableW" => call!(2, mead_winapi::user32::CreateAcceleratorTableW, 0, 1),
+            "CreateAcceleratorTableA" => call!(2, mead_winapi::user32::CreateAcceleratorTableA, 0, 1),
+            "CopyAcceleratorTableW" => call!(3, mead_winapi::user32::CopyAcceleratorTableW, 0, 1, 2),
+            "CopyAcceleratorTableA" => call!(3, mead_winapi::user32::CopyAcceleratorTableA, 0, 1, 2),
+            "DestroyAcceleratorTable" => call!(1, mead_winapi::user32::DestroyAcceleratorTable, 0),
             "SetMenu" => call!(2, mead_winapi::user32::SetMenu, 0, 1),
             "CheckMenuItem" => call!(3, mead_winapi::user32::CheckMenuItem, 0, 1, 2),
             "GetSubMenu" => call!(2, mead_winapi::user32::GetSubMenu, 0, 1),
@@ -3038,11 +5551,16 @@ unsafe fn dispatch(
             "GetKeyState" => call!(1, mead_winapi::user32::GetKeyState, 0),
             "MessageBeep" => call!(1, mead_winapi::user32::MessageBeep, 0),
             "DrawMenuBar" => call!(1, mead_winapi::user32::DrawMenuBar, 0),
+            "GetScrollPos" => call!(2, mead_winapi::user32::GetScrollPos, 0, 1),
+            "GetScrollRange" => call!(4, mead_winapi::user32::GetScrollRange, 0, 1, 2, 3),
+            "SetScrollRange" => call!(5, mead_winapi::user32::SetScrollRange, 0, 1, 2, 3, 4),
             "SetScrollInfo" => call!(4, mead_winapi::user32::SetScrollInfo, 0, 1, 2, 3),
             "GetScrollInfo" => call!(3, mead_winapi::user32::GetScrollInfo, 0, 1, 2),
             "GetWindow" => call!(2, mead_winapi::user32::GetWindow, 0, 1),
             "GetLastActivePopup" => call!(1, mead_winapi::user32::GetLastActivePopup, 0),
             "GetTopWindow" => call!(1, mead_winapi::user32::GetTopWindow, 0),
+            "GetAncestor" => call!(2, mead_winapi::user32::GetAncestor, 0, 1),
+            "IsRectEmpty" => call!(1, mead_winapi::user32::IsRectEmpty, 0),
             "GetParent" => call!(1, mead_winapi::user32::GetParent, 0),
             "EnumThreadWindows" => call!(3, mead_winapi::user32::EnumThreadWindows, 0, 1, 2),
             "EnumWindows" => (2, unsafe {
@@ -3093,7 +5611,8 @@ unsafe fn dispatch(
                     } == 0,
                 ),
             ),
-            "GetMessageExtraInfo" => (0, 0), // Mead input carries no device-specific extra data.
+            "GetMessageExtraInfo" => call!(0, mead_winapi::user32::GetMessageExtraInfo),
+            "SetMessageExtraInfo" => (1, mead_winapi::user32::SetMessageExtraInfo(a[0] as i32 as isize) as u32),
             "MapWindowPoints" => call!(4, mead_winapi::user32::MapWindowPoints, 0, 1, 2, 3),
             "ScrollWindowEx" => call!(
                 8,
@@ -3124,7 +5643,10 @@ unsafe fn dispatch(
                     } != 0,
                 ),
             ),
-            "WindowFromPoint" => call!(2, mead_winapi::user32::WindowFromPoint, 0, 1),
+            "WindowFromPoint" => {
+                let point = u64::from(a[0]) | (u64::from(a[1]) << 32);
+                (2, mead_winapi::user32::WindowFromPoint(point) as u32)
+            }
             "GetCapture" => call!(0, mead_winapi::user32::GetCapture),
             "IsZoomed" => (
                 1,
@@ -3349,24 +5871,16 @@ unsafe fn dispatch(
                 mead_winapi::user32::InitCommonControls();
                 (0, 0)
             }
-            "InitializeFlatSB" => (1, 0),
-            "UninitializeFlatSB" => (1, 0x8000_4001),
+            "InitializeFlatSB" => call!(1, mead_winapi::user32::InitializeFlatSB, 0),
+            "UninitializeFlatSB" => call!(1, mead_winapi::user32::UninitializeFlatSB, 0),
+            "FlatSB_GetScrollRange" => call!(4, mead_winapi::user32::GetScrollRange, 0, 1, 2, 3),
+            "FlatSB_SetScrollRange" => call!(5, mead_winapi::user32::SetScrollRange, 0, 1, 2, 3, 4),
             "FlatSB_SetScrollInfo" => call!(4, mead_winapi::user32::SetScrollInfo, 0, 1, 2, 3),
             "FlatSB_GetScrollInfo" => call!(3, mead_winapi::user32::GetScrollInfo, 0, 1, 2),
             "FlatSB_SetScrollPos" => call!(4, mead_winapi::user32::SetScrollPos, 0, 1, 2, 3),
-            "FlatSB_GetScrollPos" => {
-                let mut info = [28u32, 4, 0, 0, 0, 0, 0];
-                unsafe {
-                    mead_winapi::user32::GetScrollInfo(
-                        a[0] as usize,
-                        a[1] as i32,
-                        info.as_mut_ptr().cast(),
-                    )
-                };
-                (2, info[5])
-            }
-            "FlatSB_SetScrollProp" => (4, 0),
-            "FlatSB_GetScrollProp" => (3, 0),
+            "FlatSB_GetScrollPos" => call!(2, mead_winapi::user32::GetScrollPos, 0, 1),
+            "FlatSB_SetScrollProp" => call!(4, mead_winapi::user32::FlatSB_SetScrollProp, 0, 1, 2, 3),
+            "FlatSB_GetScrollProp" => call!(3, mead_winapi::user32::FlatSB_GetScrollProp, 0, 1, 2),
             "ImageList_SetBkColor" => call!(2, list::ImageList_SetBkColor, 0, 1),
             "ImageList_Create" => call!(5, list::ImageList_Create, 0, 1, 2, 3, 4),
             "ImageList_AddMasked" => call!(3, list::ImageList_AddMasked, 0, 1, 2),
@@ -3405,6 +5919,32 @@ unsafe fn dispatch(
         });
     }
     None
+}
+
+unsafe fn write_guest_file(path: *const u16, bytes: &[u8]) -> u32 {
+    let Ok(length) = u32::try_from(bytes.len()) else {
+        return 0x8007_0057;
+    };
+    let handle = unsafe { f::CreateFileW(path, 0x4000_0000, 0, ptr::null(), 2, 0x80, 0) };
+    if handle == usize::MAX {
+        return 0x8007_0000 | mead_rt::guest_last_error();
+    }
+    let mut written = 0;
+    let result = unsafe {
+        f::WriteFile(
+            handle,
+            bytes.as_ptr(),
+            length,
+            &mut written,
+            ptr::null_mut(),
+        )
+    };
+    let error = if result == 0 { mead_rt::guest_last_error() } else { 29 };
+    f::CloseHandle(handle);
+    if result == 0 || written as usize != bytes.len() {
+        return 0x8007_0000 | error.max(1);
+    }
+    0
 }
 
 // A nonzero unique value formats a name. With zero, reserve the name

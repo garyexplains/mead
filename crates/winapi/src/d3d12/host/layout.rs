@@ -2,7 +2,7 @@
 use super::{Device, Handle};
 use crate::d3d12::{
     descriptors::{GpuDescriptor, GpuRange},
-    root::Table,
+    root::{allowed_stages, StaticSampler, Table},
     Object, State,
 };
 use mead_host::linux_x11::HostLibrary;
@@ -78,9 +78,13 @@ pub(in crate::d3d12) struct Layout {
     pipeline: Handle,
     sets: Vec<Handle>,
     mapping: Vec<Option<usize>>,
+    root_storage: Vec<bool>,
     constant_offsets: Vec<Option<(u32, u32)>>,
     indexed: bool,
     push_stages: u32,
+    static_pool: Handle,
+    static_set: Handle,
+    static_samplers: Vec<Handle>,
 }
 
 const MUTABLE: u32 = 1_000_351_000;
@@ -139,13 +143,13 @@ fn descriptor_type(range_kind: u32) -> u32 {
 }
 
 impl Layout {
-    pub(in crate::d3d12) fn new(device: &Device, tables: &[Table]) -> Option<Self> {
+    pub(in crate::d3d12) fn new(device: &Device, tables: &[Table], samplers: &[StaticSampler], root_flags: u32) -> Option<Self> {
         let api = api()?;
         let indexed = device.indexing.is_some();
         if tables
             .iter()
             .filter(|table| table.constants.is_none())
-            .count()
+            .count() + usize::from(!samplers.is_empty())
             > 4
         {
             return None;
@@ -154,16 +158,17 @@ impl Layout {
             let mut counts = [0u32; 5];
             for table in tables
                 .iter()
-                .filter(|table| table.shader_stages() & stages != 0)
+                .filter(|table| layout_stages(root_flags, table.visibility) & stages != 0)
             {
                 for range in &table.ranges {
                     counts[range.kind as usize] =
                         counts[range.kind as usize].saturating_add(range.count);
-                    if indexed && range.kind < 2 {
+                    if (indexed || table.root_buffer_kind().is_some()) && range.kind < 2 {
                         counts[4] = counts[4].saturating_add(range.count);
                     }
                 }
             }
+            counts[3] += samplers.iter().filter(|sampler| layout_stages(root_flags, sampler[12]) & stages != 0).count() as u32;
             counts
         };
         let fits = |counts: [u32; 5], limits: [u32; 5]| {
@@ -197,7 +202,7 @@ impl Layout {
             }
         } else {
             for bit in 0..6 {
-                if !fits(usage(1 << bit), [16, 4, 12, 16, 0]) {
+                if !fits(usage(1 << bit), [16, 4, 12, 16, 4]) {
                     return None;
                 }
             }
@@ -208,18 +213,25 @@ impl Layout {
             pipeline: 0,
             sets: Vec::new(),
             mapping: Vec::new(),
+            root_storage: Vec::new(),
             constant_offsets: Vec::new(),
             indexed,
             push_stages: 0,
+            static_pool: 0,
+            static_set: 0,
+            static_samplers: Vec::new(),
         };
         let mut size = 0;
         let mut stages = 0;
         for table in tables {
+            let root_storage = matches!(table.root_buffer_kind(), Some(0 | 1));
+            let indexed = indexed && !root_storage;
+            layout.root_storage.push(root_storage);
             if let Some([_, _, count]) = table.constants {
                 layout.mapping.push(None);
                 layout.constant_offsets.push(Some((size, count)));
                 size += count * 4;
-                stages |= table.shader_stages();
+                stages |= layout_stages(root_flags, table.visibility);
                 continue;
             }
             layout.mapping.push(Some(layout.sets.len()));
@@ -230,13 +242,15 @@ impl Layout {
                 .enumerate()
                 .map(|(index, range)| Binding {
                     binding: index as u32,
-                    descriptor_type: if indexed && range.kind < 2 {
+                    descriptor_type: if root_storage {
+                        7 // VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+                    } else if indexed && range.kind < 2 {
                         MUTABLE
                     } else {
                         descriptor_type(range.kind)
                     },
                     count: range.count,
-                    stages: table.shader_stages(),
+                    stages: layout_stages(root_flags, table.visibility),
                     immutable_samplers: ptr::null(),
                 })
                 .collect();
@@ -276,6 +290,9 @@ impl Layout {
             }
             layout.sets.push(set);
         }
+        if !samplers.is_empty() {
+            layout.create_static_set(samplers, root_flags)?;
+        }
         // The Vulkan 1.0 minimum push-constant storage is 128 bytes.
         if size > 128 {
             return None;
@@ -306,6 +323,70 @@ impl Layout {
         layout.pipeline = pipeline;
         Some(layout)
     }
+
+    fn create_static_set(&mut self, samplers: &[StaticSampler], root_flags: u32) -> Option<()> {
+        let api = bindings()?;
+        for sampler in samplers {
+            let [filter, u, v, w, bias, anisotropy, comparison, border, min_lod, max_lod, ..] = *sampler;
+            let color = match border {
+                0 => [0.0f32; 4],
+                1 => [0., 0., 0., 1.],
+                2 => [1.; 4],
+                _ => return None,
+            }.map(f32::to_bits);
+            let info = sampler_info([
+                filter, u, v, w, bias, anisotropy, comparison, color[0], color[1],
+                color[2], color[3], min_lod, max_lod,
+            ])?;
+            let mut handle = 0;
+            if unsafe { (api.create_sampler)(self.device, &info, ptr::null(), &mut handle) } != 0 {
+                return None;
+            }
+            self.static_samplers.push(handle);
+        }
+        let bindings: Vec<_> = samplers.iter().zip(&self.static_samplers).enumerate()
+            .map(|(index, (sampler, handle))| Binding {
+                binding: index as u32, descriptor_type: 0, count: 1,
+                stages: layout_stages(root_flags, sampler[12]), immutable_samplers: handle,
+            }).collect();
+        let info = SetInfo {
+            kind: 32, next: ptr::null(), flags: 0,
+            count: bindings.len() as u32, bindings: bindings.as_ptr(),
+        };
+        let mut layout = 0;
+        if unsafe { (self.api.create_set)(self.device, &info, ptr::null(), &mut layout) } != 0 {
+            return None;
+        }
+        self.sets.push(layout);
+        let size = [0, samplers.len() as u32];
+        let pool = PoolInfo {
+            kind: 33, next: ptr::null(), flags: 0, max_sets: 1, count: 1, sizes: &size,
+        };
+        if unsafe { (api.create_pool)(self.device, &pool, ptr::null(), &mut self.static_pool) } != 0 {
+            return None;
+        }
+        let info = AllocateInfo {
+            kind: 34, next: ptr::null(), pool: self.static_pool, count: 1, layouts: &layout,
+        };
+        if unsafe { (api.allocate)(self.device, &info, &mut self.static_set) } != 0 {
+            return None;
+        }
+        Some(())
+    }
+
+    pub(in crate::d3d12) fn bind_static_samplers(&self, command: Handle, compute: bool) -> bool {
+        if self.static_set == 0 {
+            return false;
+        }
+        unsafe {
+            (bindings().unwrap().bind)(
+                command, u32::from(compute), self.pipeline, self.sets.len() as u32 - 1,
+                1, &self.static_set, 0, ptr::null(),
+            );
+        }
+        true
+    }
+
 }
 
 impl Drop for Layout {
@@ -314,10 +395,27 @@ impl Drop for Layout {
             if self.pipeline != 0 {
                 (self.api.destroy_pipeline)(self.device, self.pipeline, ptr::null());
             }
+            if self.static_pool != 0 {
+                (bindings().unwrap().destroy_pool)(self.device, self.static_pool, ptr::null());
+            }
             for set in self.sets.drain(..) {
                 (self.api.destroy_set)(self.device, set, ptr::null());
             }
+            for sampler in self.static_samplers.drain(..) {
+                (bindings().unwrap().destroy_sampler)(self.device, sampler, ptr::null());
+            }
         }
+    }
+}
+
+fn layout_stages(root_flags: u32, visibility: u32) -> u32 {
+    let stages = allowed_stages(root_flags, visibility);
+    if stages == 0 {
+        // Keep a valid layout for an unused parameter. Shader lookup still
+        // excludes it from every stage denied by the D3D12 signature.
+        allowed_stages(0, visibility)
+    } else {
+        stages
     }
 }
 
@@ -533,7 +631,9 @@ impl Layout {
         let api = bindings()?;
         let set_index = (*self.mapping.get(index as usize)?)?;
         let set_layout = self.sets.get(set_index)?;
-        if !self.indexed
+        let root_storage = *self.root_storage.get(index as usize)?;
+        let indexed = self.indexed && !root_storage;
+        if !indexed
             && table
                 .iter()
                 .any(|range| range.values.len() != range.count as usize)
@@ -546,25 +646,25 @@ impl Layout {
         }
         let mut pool_sizes = Vec::new();
         let mut types = Vec::new();
-        if self.indexed && totals[0] + totals[1] != 0 {
+        if indexed && totals[0] + totals[1] != 0 {
             pool_sizes.push([MUTABLE, totals[0] + totals[1]]);
             types.push(TypeList::new(&[2, 3, 7]));
         }
         for (kind, count) in totals.into_iter().enumerate() {
-            if count != 0 && (!self.indexed || kind >= 2) {
-                pool_sizes.push([descriptor_type(kind as u32), count]);
+            if count != 0 && (!indexed || kind >= 2) {
+                pool_sizes.push([if root_storage { 7 } else { descriptor_type(kind as u32) }, count]);
                 types.push(TypeList::new(&[]));
             }
         }
         let mutable = MutableTypes::new(&types);
         let pool = PoolInfo {
             kind: 33,
-            next: if self.indexed {
+            next: if indexed {
                 (&mutable as *const MutableTypes).cast()
             } else {
                 ptr::null()
             },
-            flags: if self.indexed { UPDATE_AFTER_BIND } else { 0 },
+            flags: if indexed { UPDATE_AFTER_BIND } else { 0 },
             max_sets: 1,
             count: pool_sizes.len() as u32,
             sizes: pool_sizes.as_ptr(),
@@ -593,7 +693,7 @@ impl Layout {
                 return None;
             }
         }
-        bound.populate(table, self.indexed)?;
+        bound.populate(table, indexed || root_storage)?;
         unsafe {
             (api.bind)(
                 command,
@@ -711,7 +811,12 @@ impl BoundTable {
                         let crate::d3d12::resource::Native::Image(image) = &resource.native else {
                             return None;
                         };
-                        let view = image.view(texture.first_mip, texture.mips, [0; 4])?;
+                        let layers = [texture.first_layer, texture.layers];
+                        let view = if texture.cube {
+                            image.view_cube(texture.first_mip, texture.mips, layers, texture.array)
+                        } else {
+                            image.view_layers(texture.first_mip, texture.mips, [0; 4], layers, texture.array)
+                        }?;
                         let offset = image_infos.len();
                         image_infos.push(ImageInfo {
                             sampler: 0,

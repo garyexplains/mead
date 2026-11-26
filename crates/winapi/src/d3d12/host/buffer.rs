@@ -4,7 +4,7 @@ use mead_host::linux_x11::HostLibrary;
 use std::{
     ffi::c_void,
     ptr,
-    sync::{Arc, OnceLock},
+    sync::{Arc, OnceLock, atomic::{AtomicU64, Ordering}},
 };
 
 type Destroy = unsafe extern "C" fn(Handle, Handle, *const c_void);
@@ -78,7 +78,7 @@ fn check(result: i32) -> Result<(), i32> {
     match result {
         0 => Ok(()),
         -1 | -2 => Err(OUT_OF_MEMORY),
-        -4 => Err(0x887a0005u32 as i32),
+        -4 => Err(Device::REMOVED),
         _ => Err(0x80004005u32 as i32),
     }
 }
@@ -98,6 +98,8 @@ pub(in crate::d3d12) struct HeapMemory {
     size: u64,
     index: u32,
     mapped: usize,
+    pub(super) device_local: bool,
+    usage: Option<&'static AtomicU64>,
 }
 
 impl HeapMemory {
@@ -141,6 +143,11 @@ impl HeapMemory {
             size,
             index,
         };
+        let heap_index = memory.types[index as usize][1] as usize;
+        let segment = usize::from(memory.heaps[heap_index].flags & 1 == 0);
+        let usage = super::adapters().iter()
+            .find(|adapter| adapter.physical == physical)
+            .map(|adapter| &adapter.memory_usage[segment]);
         let mut memory = Self {
             api,
             device: device,
@@ -148,6 +155,8 @@ impl HeapMemory {
             size,
             index,
             mapped: 0,
+            device_local: memory.types[index as usize][0] & 1 != 0,
+            usage: None,
         };
         check(unsafe { (api.allocate)(device, &info, ptr::null(), &mut memory.handle) })?;
         if heap != 1 {
@@ -155,6 +164,10 @@ impl HeapMemory {
             check(unsafe { (api.map)(device, memory.handle, 0, size, 0, &mut mapping) })?;
             memory.mapped = mapping as usize;
             unsafe { mapping.cast::<u8>().write_bytes(0, size as usize) };
+        }
+        if let Some(usage) = usage {
+            usage.fetch_add(size, Ordering::Relaxed);
+            memory.usage = Some(usage);
         }
         Ok(Arc::new(memory))
     }
@@ -186,6 +199,9 @@ impl Drop for HeapMemory {
             if self.handle != 0 {
                 (self.api.free)(self.device, self.handle, ptr::null());
             }
+        }
+        if let Some(usage) = self.usage {
+            usage.fetch_sub(self.size, Ordering::Relaxed);
         }
     }
 }
@@ -247,9 +263,18 @@ impl Buffer {
         size: u64,
         heap: u32,
     ) -> Result<Self, i32> {
-        let (buffer, requirements) = Self::unbound(device, size)?;
-        let memory = HeapMemory::new(device, physical, &requirements, heap)?;
-        buffer.bind(requirements, memory, 0)
+        if device.is_lost() {
+            return Err(Device::REMOVED);
+        }
+        let result = (|| {
+            let (buffer, requirements) = Self::unbound(device, size)?;
+            let memory = HeapMemory::new(device, physical, &requirements, heap)?;
+            buffer.bind(requirements, memory, 0)
+        })();
+        if let Err(error) = result {
+            device.observe_hresult(error);
+        }
+        result
     }
 
     pub(super) fn for_present_readback(device: Handle, physical: Handle, size: u64) -> Option<Self> {
@@ -270,6 +295,10 @@ impl Buffer {
     ) -> Result<Self, i32> {
         let (buffer, requirements) = Self::unbound(device, size)?;
         buffer.bind(requirements, memory, offset)
+    }
+
+    pub(in crate::d3d12) fn device_local_memory(&self) -> Option<bool> {
+        self.memory.as_ref().map(|memory| memory.device_local)
     }
 
     pub(in crate::d3d12) fn mapping(&self) -> Option<*mut c_void> {

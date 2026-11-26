@@ -16,4 +16,5 @@ mead-host = { path = "../host" }
 [target.'cfg(target_os = "linux")'.dependencies]
 aes = "0.8"
 hmac = "0.12"
+libc = "0.2"
 sha2 = "0.10"

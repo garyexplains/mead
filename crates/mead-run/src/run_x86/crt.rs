@@ -91,6 +91,23 @@ pub(super) const EXPORTS: &[&str] = &[
     "_set_new_mode",
     "_query_new_mode",
     "_configthreadlocale",
+    "_get_osfhandle",
+    "_open_osfhandle",
+    "_setmode",
+    "_dup",
+    "_dup2",
+    "_close",
+    "_tell",
+    "_eof",
+    "_commit",
+    "_lseek",
+    "_telli64",
+    "_lseeki64",
+    "_filelength",
+    "_chsize",
+    "_chsize_s",
+    "_filelengthi64",
+    "_pipe",
     "_errno",
     "_get_errno",
     "_set_errno",
@@ -259,7 +276,7 @@ impl State {
 }
 
 fn register(runtime: &Runtime, table: u32, callback: u32) -> u32 {
-    if table == 0 || callback == 0 {
+    if table == 0 {
         return u32::MAX;
     }
     let _lock = runtime.crt.lock().unwrap();
@@ -380,18 +397,46 @@ unsafe fn compare<T: Copy + Ord>(
     0
 }
 
+fn copy_descriptor_errno(runtime: &Runtime) {
+    let address = runtime.crt.lock().unwrap().errno(runtime);
+    if address != 0 {
+        let errno = unsafe { (mead_winapi::msvcrt::_errno() as *const u32).read() };
+        set(address, errno);
+    }
+}
+
+pub(super) fn dispatch_descriptor64(runtime: &Runtime, name: &str, args: &[u32]) -> u64 {
+    let fd = args[0] as i32;
+    let result = match name {
+        "_telli64" => mead_winapi::ucrt::tell_fd64(fd),
+        "_filelengthi64" => mead_winapi::ucrt::length_fd64(fd),
+        "_lseeki64" => {
+            let offset = (u64::from(args[1]) | (u64::from(args[2]) << 32)) as i64;
+            mead_winapi::ucrt::seek_fd64(fd, offset, args[3])
+        }
+        _ => unreachable!(),
+    };
+    if result == -1 {
+        copy_descriptor_errno(runtime);
+    }
+    result as u64
+}
+
 pub(super) fn dispatch(runtime: &Arc<Runtime>, name: &str, a: &[u32]) -> io::Result<Option<u32>> {
     let value = match name {
         "_initterm_e" | "_initterm" => {
             runtime.run_crt_initializers(a[0], a[1], name == "_initterm_e")?
         }
         "_initialize_onexit_table" if a[0] != 0 => {
-            for offset in [0, 4, 8] {
-                set(a[0] + offset, 0);
+            let _lock = runtime.crt.lock().unwrap();
+            if get(a[0]) == get(a[0] + 8) {
+                for offset in [0, 4, 8] {
+                    set(a[0] + offset, 0);
+                }
             }
             0
         }
-        "_initialize_onexit_table" => EINVAL,
+        "_initialize_onexit_table" => u32::MAX,
         "_register_onexit_function" => register(runtime, a[0], a[1]),
         "_execute_onexit_table" => execute_table(runtime, a[0])?,
         "atexit" | "_crt_atexit" if a[0] != 0 => {
@@ -522,6 +567,38 @@ pub(super) fn dispatch(runtime: &Arc<Runtime>, name: &str, a: &[u32]) -> io::Res
             } else {
                 current
             }
+        }
+        "_chsize_s" => {
+            let size = (u64::from(a[1]) | (u64::from(a[2]) << 32)) as i64;
+            let result = mead_winapi::ucrt::resize_fd64(a[0] as i32, size) as u32;
+            if result != 0 {
+                copy_descriptor_errno(runtime);
+            }
+            result
+        }
+        "_get_osfhandle" | "_open_osfhandle" | "_setmode" | "_dup" | "_dup2"
+        | "_close" | "_tell" | "_eof" | "_commit" | "_lseek" | "_filelength" | "_chsize" | "_pipe" => {
+            use mead_winapi::ucrt;
+            let result = match name {
+                "_get_osfhandle" => ucrt::get_osfhandle(a[0] as i32) as u32,
+                "_open_osfhandle" => ucrt::open_osfhandle(a[0] as usize, a[1] as i32) as u32,
+                "_setmode" => ucrt::setmode(a[0] as i32, a[1] as i32) as u32,
+                "_dup" => ucrt::dup(a[0] as i32) as u32,
+                "_dup2" => ucrt::dup2(a[0] as i32, a[1] as i32) as u32,
+                "_close" => ucrt::close_fd(a[0] as i32) as u32,
+                "_tell" => ucrt::tell_fd(a[0] as i32) as u32,
+                "_commit" => ucrt::commit_fd(a[0] as i32) as u32,
+                "_eof" => ucrt::eof_fd(a[0] as i32) as u32,
+                "_filelength" => ucrt::length_fd(a[0] as i32) as u32,
+                "_chsize" => ucrt::resize_fd(a[0] as i32, a[1] as i32) as u32,
+                "_lseek" => ucrt::seek_fd(a[0] as i32, a[1] as i32, a[2]) as u32,
+                "_pipe" => unsafe { ucrt::pipe_fds(a[0] as *mut i32, a[1], a[2] as i32) as u32 },
+                _ => unreachable!(),
+            };
+            if result == u32::MAX {
+                copy_descriptor_errno(runtime);
+            }
+            result
         }
         "_errno" => runtime.crt.lock().unwrap().errno(runtime),
         "_get_errno" | "_set_errno" => {

@@ -68,13 +68,37 @@ fn is_scalar(kind: u16) -> bool {
     matches!(kind, 0..=8 | 10..=11 | 14 | 16..=23) || kind & 0x4000 != 0 // VT_BYREF does not own its data.
 }
 
+pub(super) unsafe fn reference_interface(object: usize, slot: usize) {
+    if object != 0 {
+        let table = unsafe { (object as *const *const usize).read() };
+        let method = unsafe { table.add(slot).read() };
+        unsafe { crate::user32::call_guest_win64(method, object, 0, 0, 0) };
+    }
+}
+
 pub unsafe extern "win64" fn VariantClear(variant: *mut Variant) -> i32 {
     if variant.is_null() {
         return 0x8007_0057u32 as i32; // E_INVALIDARG
     }
     let kind = unsafe { ptr::addr_of!((*variant).kind).read() };
+    #[cfg(target_os = "linux")]
+    if kind & 0x6000 == 0x2000 {
+        let array = unsafe { ptr::addr_of!((*variant).value[0]).read() };
+        let result = unsafe { super::automation_array::SafeArrayDestroy(array as *mut _) };
+        if result == 0 {
+            unsafe { variant.write_bytes(0, 1) };
+        }
+        return result;
+    }
     if kind == 8 {
         unsafe { SysFreeString(ptr::addr_of!((*variant).value[0]).read() as *mut u16) };
+    } else if matches!(kind, 9 | 13) {
+        let object = unsafe { ptr::addr_of!((*variant).value[0]).read() };
+        unsafe {
+            variant.write_bytes(0, 1);
+            reference_interface(object, 2);
+        }
+        return 0;
     } else if !is_scalar(kind) {
         return 0x8002_0008u32 as i32; // DISP_E_BADVARTYPE
     }
@@ -90,12 +114,31 @@ pub unsafe extern "win64" fn VariantCopy(dest: *mut Variant, src: *const Variant
         return 0;
     }
     let kind = unsafe { ptr::addr_of!((*src).kind).read() };
-    if !is_scalar(kind) {
+    let is_array = cfg!(target_os = "linux") && kind & 0x6000 == 0x2000;
+    let is_interface = matches!(kind, 9 | 13);
+    if !is_scalar(kind) && !is_array && !is_interface {
         return 0x8002_0008u32 as i32;
     }
     let result = unsafe { VariantClear(dest) };
     if result != 0 {
         return result;
+    }
+    #[cfg(target_os = "linux")]
+    if is_array {
+        let array = unsafe { ptr::addr_of!((*src).value[0]).read() };
+        let mut copy = ptr::null_mut();
+        let result = unsafe { super::automation_array::SafeArrayCopy(array as *const _, &mut copy) };
+        if result == 0 {
+            unsafe {
+                ptr::addr_of_mut!((*dest).kind).write(kind);
+                ptr::addr_of_mut!((*dest).value[0]).write(copy as usize);
+            }
+        }
+        return result;
+    }
+    if is_interface {
+        let object = unsafe { ptr::addr_of!((*src).value[0]).read() };
+        unsafe { reference_interface(object, 1) };
     }
     if kind == 8 {
         let string = unsafe { ptr::addr_of!((*src).value[0]).read() } as *const u16;

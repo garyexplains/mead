@@ -458,6 +458,101 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shader_resource_array_view_selects_mips_and_layers() {
+        use super::super::host;
+        use super::super::resource::{self, Desc, HeapProperties, Native};
+
+        unsafe {
+            let mut device = ptr::null();
+            let result = super::super::D3D12CreateDevice(
+                ptr::null(), 0xb000, &super::super::DEVICE, &mut device,
+            );
+            if result != 0 && std::env::var_os("MEAD_TEST_REQUIRE_VULKAN").is_none() {
+                return;
+            }
+            assert_eq!(result, 0);
+            let heap = HeapProperties {
+                kind: 1, cpu_page: 0, memory_pool: 0, creation_node: 1, visible_nodes: 1,
+            };
+            let desc = Desc {
+                dimension: 3, alignment: 0, width: 8, height: 8, depth: 3, mip_levels: 2,
+                format: 28, samples: 1, sample_quality: 0, layout: 0, flags: 0,
+            };
+            let mut texture = ptr::null();
+            assert_eq!(resource::committed(device, &heap, 0, &desc, 0, ptr::null(), &super::super::UNKNOWN, &mut texture), 0);
+            let key = resource::descriptor_key(device, texture as usize) as u64;
+            let full = texture_view(&*device, key, None, false).unwrap();
+            assert!(full.array);
+            assert_eq!((full.first_mip, full.mips, full.first_layer, full.layers), (0, 2, 0, 3));
+            let make_descriptor = |key, words: [u32; 10]| {
+                let mut payload = MaybeUninit::<[u8; 52]>::uninit();
+                ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), payload.as_mut_ptr().cast(), 40);
+                Descriptor {
+                    _kind: ViewKind::ShaderResource, _resource: key as usize,
+                    _counter: 0, _data: Some(payload),
+                }
+            };
+            let array_descriptor = |layers| {
+                make_descriptor(key, [28, 5, 0x1688, 0, 1, u32::MAX, 2, layers, 0, 0])
+            };
+            let (_, selection) = select_texture(&array_descriptor(1), false).unwrap();
+            let partial = texture_view(&*device, key, selection, false).unwrap();
+            assert!(partial.array);
+            assert_eq!((partial.first_mip, partial.mips, partial.first_layer, partial.layers), (1, 1, 2, 1));
+            let State::Resource(resource) = &partial.resource.state else { unreachable!() };
+            let Native::Image(image) = &resource.native else { unreachable!() };
+            assert!(image.view_layers(1, 1, [0; 4], [2, 1], true).is_some());
+            let (_, invalid) = select_texture(&array_descriptor(2), false).unwrap();
+            assert!(texture_view(&*device, key, invalid, false).is_none());
+            let State::Device(state) = &(*device).state else { unreachable!() };
+            let physical = host::adapters()[state.index].physical;
+            if host::image::color_sample_count_supported(physical, 28, 4) {
+                let mut multisampled = ptr::null();
+                let msaa = Desc { samples: 4, mip_levels: 1, flags: 1, ..desc };
+                assert_eq!(resource::committed(
+                    device, &heap, 0, &msaa, 0, ptr::null(), &super::super::UNKNOWN, &mut multisampled,
+                ), 0);
+                let key_msaa = resource::descriptor_key(device, multisampled as usize) as u64;
+                let descriptor = make_descriptor(key_msaa, [28, 7, 0x1688, 0, 1, 2, 0, 0, 0, 0]);
+                let (_, selection) = select_texture(&descriptor, false).unwrap();
+                assert!(texture_view(&*device, key, selection, false).is_none());
+                let (_, selection) = select_texture(&descriptor, false).unwrap();
+                let view = texture_view(&*device, key_msaa, selection, false).unwrap();
+                assert_eq!((view.first_mip, view.mips, view.first_layer, view.layers), (0, 1, 1, 2));
+                let State::Resource(resource) = &view.resource.state else { unreachable!() };
+                let Native::Image(image) = &resource.native else { unreachable!() };
+                assert!(image.view_layers(0, 1, [0; 4], [1, 2], true).is_some());
+                super::super::release(multisampled);
+            }
+            let mut cube = ptr::null();
+            let cube_desc = Desc { depth: 12, ..desc };
+            assert_eq!(resource::committed(
+                device, &heap, 0, &cube_desc, 0, ptr::null(), &super::super::UNKNOWN, &mut cube,
+            ), 0);
+            let cube_key = resource::descriptor_key(device, cube as usize) as u64;
+            let cube_record = make_descriptor(cube_key, [28, 9, 0x1688, 0, 0, 2, 0, 0, 0, 0]);
+            let (_, selection) = select_texture(&cube_record, false).unwrap();
+            let view = texture_view(&*device, cube_key, selection, false).unwrap();
+            assert!(view.cube && !view.array);
+            assert_eq!((view.first_layer, view.layers), (0, 6));
+            let State::Resource(resource) = &view.resource.state else { unreachable!() };
+            let Native::Image(image) = &resource.native else { unreachable!() };
+            assert!(image.view_cube(0, 2, [0, 6], false).is_some());
+            if state.native.cube_arrays {
+                let array = make_descriptor(cube_key, [28, 10, 0x1688, 0, 1, 1, 6, 1, 0, 0]);
+                let (_, selection) = select_texture(&array, false).unwrap();
+                let view = texture_view(&*device, cube_key, selection, false).unwrap();
+                assert!(view.cube && view.array);
+                assert_eq!((view.first_mip, view.first_layer, view.layers), (1, 6, 6));
+                assert!(image.view_cube(1, 1, [6, 6], true).is_some());
+            }
+            super::super::release(cube);
+            super::super::release(texture);
+            super::super::release(device);
+        }
+    }
+
+    #[test]
     fn descriptor_heaps_copy_sparse_ranges_and_keep_device_alive() {
         unsafe {
             let mut device = ptr::null();
@@ -605,12 +700,21 @@ pub(super) struct TextureView {
     pub resource: Arc<Object>,
     pub first_mip: u32,
     pub mips: u32,
+    pub first_layer: u32,
+    pub layers: u32,
+    pub array: bool,
+    pub cube: bool,
 }
 
 struct TextureSelection {
     format: u32,
     first_mip: u32,
     mips: u32,
+    first_layer: u32,
+    layers: u32,
+    array: bool,
+    multisampled: bool,
+    cube: bool,
 }
 
 fn select_texture(
@@ -629,20 +733,38 @@ fn select_texture(
         return Some((key, None));
     };
     let word = |index| unsafe { data.as_ptr().cast::<u32>().add(index).read_unaligned() };
-    // D3D12_{SRV,UAV}_DIMENSION_TEXTURE2D.
-    if word(1) != 4 {
+    let dimension = word(1);
+    let multisampled = matches!(dimension, 6 | 7);
+    let cube = matches!(dimension, 9 | 10);
+    let array = matches!(dimension, 5 | 7 | 10);
+    if !(matches!(dimension, 4..=7) || cube) || storage && (multisampled || cube) {
         return None;
     }
-    let (first_mip, mips) = if storage {
-        if word(3) != 0 {
+    let (first_mip, mips, first_layer, layers) = if storage {
+        if word(if array { 5 } else { 3 }) != 0 {
             return None;
         } // PlaneSlice
-        (word(2), 1)
-    } else {
-        if word(2) != 0x1688 || word(6) != 0 || f32::from_bits(word(7)) != 0.0 {
+        let (first_layer, layers) = if array { (word(3), word(4)) } else { (0, 1) };
+        (word(2), 1, first_layer, layers)
+    } else if word(2) != 0x1688 {
+        return None;
+    } else if multisampled {
+        let (first_layer, layers) = if array { (word(4), word(5)) } else { (0, 1) };
+        (0, 1, first_layer, layers)
+    } else if cube {
+        let (first_layer, layers, clamp_word) =
+            if array { (word(6), word(7).checked_mul(6)?, 8) } else { (0, 6, 6) };
+        if f32::from_bits(word(clamp_word)) != 0.0 {
             return None;
         }
-        (word(4), word(5))
+        (word(4), word(5), first_layer, layers)
+    } else {
+        let plane = if array { 8 } else { 6 };
+        if word(plane) != 0 || f32::from_bits(word(plane + 1)) != 0.0 {
+            return None;
+        }
+        let (first_layer, layers) = if array { (word(6), word(7)) } else { (0, 1) };
+        (word(4), word(5), first_layer, layers)
     };
     Some((
         key,
@@ -650,6 +772,11 @@ fn select_texture(
             format: word(0),
             first_mip,
             mips,
+            first_layer,
+            layers,
+            array,
+            multisampled,
+            cube,
         }),
     ))
 }
@@ -664,17 +791,23 @@ fn texture_view(
     let State::Resource(texture) = &resource.state else {
         return None;
     };
-    if !matches!(texture.native, super::resource::Native::Image(_))
-        || storage && texture.desc.flags & 4 == 0
+    let super::resource::Native::Image(image) = &texture.native else { return None };
+    if storage && (texture.desc.flags & 4 == 0 || texture.desc.samples != 1)
         || !storage && texture.desc.flags & 8 != 0
     {
         return None;
     }
     let total = u32::from(texture.desc.mip_levels);
+    let array_size = u32::from(texture.desc.depth);
     let selection = selection.unwrap_or(TextureSelection {
         format: texture.desc.format,
         first_mip: 0,
         mips: if storage { 1 } else { total },
+        first_layer: 0,
+        layers: array_size,
+        array: array_size > 1,
+        multisampled: texture.desc.samples > 1,
+        cube: false,
     });
     let mips = if selection.mips == u32::MAX {
         total.checked_sub(selection.first_mip)?
@@ -682,15 +815,29 @@ fn texture_view(
         selection.mips
     };
     if selection.format != texture.desc.format
+        || selection.multisampled != (texture.desc.samples > 1)
         || mips == 0
         || selection.first_mip.checked_add(mips)? > total
+        || selection.layers == 0
+        || selection.first_layer.checked_add(selection.layers)? > array_size
+        || !selection.array && !selection.cube && array_size != 1
     {
         return None;
+    }
+    if selection.cube {
+        let State::Device(device) = &device.state else { return None };
+        if !image.cube_compatible || selection.array && !device.native.cube_arrays {
+            return None;
+        }
     }
     Some(TextureView {
         resource,
         first_mip: selection.first_mip,
         mips,
+        first_layer: selection.first_layer,
+        layers: selection.layers,
+        array: selection.array,
+        cube: selection.cube,
     })
 }
 
@@ -787,7 +934,7 @@ fn gpu_descriptor(device: &Object, kind: u32, record: &Descriptor) -> Option<Gpu
                 return None;
             };
             if matches!(native.native, super::resource::Native::Buffer(_)) {
-                let (offset, length) = buffer_range(record, storage)?;
+                let (offset, length) = buffer_range(record, storage, 256, false)?;
                 if !native.contains(offset, length) || storage && native.desc.flags & 4 == 0 {
                     return None;
                 }
@@ -807,7 +954,7 @@ fn gpu_descriptor(device: &Object, kind: u32, record: &Descriptor) -> Option<Gpu
     }
 }
 
-fn buffer_range(record: &Descriptor, storage: bool) -> Option<(u64, u64)> {
+fn buffer_range(record: &Descriptor, storage: bool, alignment: u64, float_clear: bool) -> Option<(u64, u64)> {
     let data = record._data.as_ref()?.as_ptr().cast::<u8>();
     let word = |offset| unsafe { data.add(offset).cast::<u32>().read_unaligned() };
     if word(4) != 1 || !storage && word(8) != 0x1688 || record._counter != 0 {
@@ -822,14 +969,16 @@ fn buffer_range(record: &Descriptor, storage: bool) -> Option<(u64, u64)> {
         return None;
     }
     let stride = match (word(0), flags, stride) {
-        (39, 1, 0) => 4, // Raw R32_TYPELESS
-        (0, 0, stride) if stride != 0 && stride % 4 == 0 => u64::from(stride),
+        (41, 0, 0) if float_clear => 4, // Typed R32_FLOAT clear
+        (42 | 43, 0, 0) if !float_clear && alignment == 4 => 4, // Typed R32_UINT / R32_SINT clear
+        (39, 1, 0) if !float_clear => 4, // Raw R32_TYPELESS
+        (0, 0, stride) if !float_clear && stride != 0 && stride % 4 == 0 => u64::from(stride),
         _ => return None,
     };
     let offset = first.checked_mul(stride)?;
     let length = u64::from(count).checked_mul(stride)?;
     // Stay inside Vulkan 1.0's guaranteed storage-buffer size and alignment.
-    (offset % 256 == 0 && (1..=134_217_728).contains(&length)).then_some((offset, length))
+    (offset % alignment == 0 && (1..=134_217_728).contains(&length)).then_some((offset, length))
 }
 
 pub(super) fn shader_heap_kind(device: &Object, heap: &Object) -> Option<usize> {
@@ -838,6 +987,69 @@ pub(super) fn shader_heap_kind(device: &Object, heap: &Object) -> Option<usize> 
     };
     (ptr::eq(Arc::as_ptr(&heap.device), device) && heap.desc.kind <= 1 && heap.desc.flags == 1)
         .then_some(heap.desc.kind as usize)
+}
+
+fn clear_uav_records(
+    device: &Object, heap: &Object, gpu: u64, cpu: u64,
+) -> Option<(Descriptor, Descriptor)> {
+    let State::DescriptorHeap(heap) = &heap.state else { return None };
+    if !ptr::eq(Arc::as_ptr(&heap.device), device)
+        || heap.desc.kind != 0 || heap.desc.flags != 1 || gpu & GPU_HANDLE_BIT == 0
+    {
+        return None;
+    }
+    let (shader, cpu) = {
+        let heaps = store(device).0.lock().unwrap();
+        let (base, index) = locate(&heaps, gpu & !GPU_HANDLE_BIT, 1, 0)?;
+        if base != heap.cpu {
+            return None;
+        }
+        let shader = *heaps.get(&base)?.entries.get(&index)?;
+        let (base, index) = locate(&heaps, cpu, 1, 0)?;
+        (shader, *heaps.get(&base)?.entries.get(&index)?)
+    };
+    Some((shader, cpu))
+}
+
+pub(super) fn clear_uav_image(device: &Object, heap: &Object, gpu: u64, cpu: u64) -> Option<TextureView> {
+    let (shader, cpu) = clear_uav_records(device, heap, gpu, cpu)?;
+    let GpuDescriptor::Image(shader) = gpu_descriptor(device, 1, &shader)? else { return None };
+    let GpuDescriptor::Image(cpu) = gpu_descriptor(device, 1, &cpu)? else { return None };
+    (Arc::ptr_eq(&shader.resource, &cpu.resource)
+        && shader.first_mip == cpu.first_mip
+        && shader.first_layer == cpu.first_layer
+        && shader.layers == cpu.layers
+        && shader.array == cpu.array)
+        .then_some(cpu)
+}
+
+pub(super) fn clear_uav_buffer(
+    device: &Object, heap: &Object, gpu: u64, cpu: u64, float_clear: bool,
+) -> Option<(Arc<Object>, u64, u64, bool)> {
+    let (shader, cpu) = clear_uav_records(device, heap, gpu, cpu)?;
+    if !matches!(shader._kind, ViewKind::UnorderedAccess)
+        || !matches!(cpu._kind, ViewKind::UnorderedAccess)
+        || shader._resource != cpu._resource
+    {
+        return None;
+    }
+    let (offset, length) = buffer_range(&cpu, true, 4, float_clear)?;
+    if buffer_range(&shader, true, 4, float_clear)? != (offset, length) {
+        return None;
+    }
+    let format = |record: &Descriptor| {
+        let data = record._data.as_ref()?.as_ptr();
+        Some(unsafe { data.cast::<u32>().read_unaligned() })
+    };
+    let format_id = format(&cpu)?;
+    if format(&shader)? != format_id {
+        return None;
+    }
+    let resource = super::resource::lookup(device, cpu._resource as u64)?;
+    let State::Resource(native) = &resource.state else { return None };
+    (matches!(native.native, super::resource::Native::Buffer(_))
+        && native.desc.flags & 4 != 0 && native.contains(offset, length))
+        .then_some((resource, offset, length, format_id != 0))
 }
 
 pub(super) fn render_target_view(device: &Object, handle: u64) -> Option<TextureView> {
@@ -853,18 +1065,30 @@ pub(super) fn render_target_view(device: &Object, handle: u64) -> Option<Texture
     if !matches!(texture.native, super::resource::Native::Image(_)) || texture.desc.flags & 1 == 0 {
         return None;
     }
-    let first_mip = if let Some(data) = &descriptor._data {
+    let array_size = u32::from(texture.desc.depth);
+    let (first_mip, first_layer, layers, array) = if let Some(data) = &descriptor._data {
         let field = |index| unsafe { data.as_ptr().cast::<u32>().add(index).read_unaligned() };
-        if field(0) != texture.desc.format || field(1) != 4 || field(3) != 0 {
+        if field(0) != 0 && field(0) != texture.desc.format {
             return None;
         }
-        field(2)
+        match field(1) {
+            4 if texture.desc.samples == 1 && array_size == 1 && field(3) == 0 => (field(2), 0, 1, false),
+            5 if texture.desc.samples == 1 && field(5) == 0 => (field(2), field(3), field(4), true),
+            6 if texture.desc.samples > 1 && array_size == 1 => (0, 0, 1, false),
+            7 if texture.desc.samples > 1 => (0, field(2), field(3), true),
+            _ => return None,
+        }
     } else {
-        0
+        (0, 0, array_size, array_size > 1)
     };
-    (first_mip < u32::from(texture.desc.mip_levels)).then_some(TextureView {
+    (first_mip < u32::from(texture.desc.mip_levels)
+        && layers != 0 && first_layer.checked_add(layers)? <= array_size).then_some(TextureView {
         resource,
         first_mip,
         mips: 1,
+        first_layer,
+        layers,
+        array,
+        cube: false,
     })
 }

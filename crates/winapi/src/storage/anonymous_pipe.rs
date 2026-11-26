@@ -96,6 +96,14 @@ pub fn set_flags(handle: usize, mask: u32, flags: u32) -> Result<(), u32> {
     Ok(())
 }
 
+pub(crate) fn duplicate(handle: usize) -> Option<usize> {
+    let mut handles = HANDLES.lock().unwrap();
+    let end = handles.get(&handle)?.end.clone();
+    let duplicate = NEXT.fetch_add(1, Ordering::Relaxed);
+    handles.insert(duplicate, PipeHandle { end, flags: 0 });
+    Some(duplicate)
+}
+
 pub fn flags(handle: usize) -> Option<u32> {
     HANDLES.lock().unwrap().get(&handle).map(|pipe| pipe.flags)
 }
@@ -153,6 +161,7 @@ mod tests {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn append_handles(handles: &mut Vec<usize>) {
     handles.extend(HANDLES.lock().unwrap().keys().copied());
 }

@@ -6,45 +6,133 @@ pub(crate) mod automation;
 pub(crate) mod automation_array;
 #[cfg(target_os = "linux")]
 pub(crate) mod file_dialog;
+#[cfg(target_os = "linux")]
+mod drop_data;
+#[cfg(target_os = "linux")]
+pub use drop_data::ReleaseStgMedium;
+#[cfg(target_os = "linux")]
+pub(crate) mod file_stream;
+#[cfg(target_os = "linux")]
+pub(crate) mod property_store;
+#[cfg(target_os = "linux")]
+pub use property_store::{
+    canonical_property_name, PSGetNameFromPropertyKey, PSGetPropertyKeyFromName,
+    PSPropertyKeyFromString, PSStringFromPropertyKey,
+    property_display_into, property_display_text, PSEnumeratePropertyDescriptions, PSGetPropertySystem, PSFormatForDisplay, PSFormatForDisplayAlloc, PSGetPropertyDescription, PSGetPropertyDescriptionByName, PSGetPropertyDescriptionListFromString,
+};
 
-static COM_STATE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-pub extern "win64" fn CoInitialize(reserved: *mut u8) -> i32 {
-    CoInitializeEx(reserved, 2) // COINIT_APARTMENTTHREADED
-}
-
-pub extern "win64" fn CoInitializeEx(_reserved: *mut u8, co_init: u32) -> i32 {
-    use std::sync::atomic::Ordering;
-    let prev = COM_STATE.fetch_add(1, Ordering::SeqCst);
-    rt::log(format_args!("CoInitializeEx(apartment=0x{co_init:X})"));
-    if prev == 0 {
-        rt::log(format_args!("CoInitializeEx -> S_OK"));
-        0 // S_OK (first init)
-    } else {
-        rt::log(format_args!("CoInitializeEx -> S_FALSE"));
-        1 // S_FALSE (already initialized)
+#[cfg(target_os = "linux")]
+pub(crate) fn resolve_propsys_export(dll: &str, name: &str) -> Option<usize> {
+    if !dll.eq_ignore_ascii_case("propsys.dll") && !dll.eq_ignore_ascii_case("propsys") {
+        return None;
+    }
+    match name {
+        "DllGetClassObject" => Some(property_store::dll_get_class_object as *const () as usize),
+        "DllCanUnloadNow" => Some(property_store::dll_can_unload_now as *const () as usize),
+        _ => None,
     }
 }
 
-pub extern "win64" fn CoUninitialize() {
-    use std::sync::atomic::Ordering;
-    COM_STATE.fetch_sub(1, Ordering::SeqCst);
+#[cfg(target_os = "linux")]
+mod bind_context;
+#[cfg(target_os = "linux")]
+pub use bind_context::CreateBindCtx;
+#[cfg(target_os = "linux")]
+mod running_objects;
+#[cfg(target_os = "linux")]
+pub use running_objects::GetRunningObjectTable;
+
+mod wait;
+pub use wait::CoWaitForMultipleHandles;
+
+thread_local! {
+    static COM_STATE: std::cell::Cell<(u32, bool)> = const { std::cell::Cell::new((0, false)) };
 }
 
-/// `S_OK` — claiming success for a process-level layer with no meaning here.
+pub extern "win64" fn CoInitialize(reserved: *mut u8) -> i32 {
+    CoInitializeEx(reserved, 2)
+}
+
+pub extern "win64" fn CoInitializeEx(reserved: *mut u8, co_init: u32) -> i32 {
+    if !reserved.is_null() || co_init & !0x0e != 0 {
+        return 0x8007_0057u32 as i32;
+    }
+    let sta = co_init & 2 != 0;
+    COM_STATE.with(|state| {
+        let (count, previous_sta) = state.get();
+        if count != 0 && previous_sta != sta {
+            return 0x8001_0106u32 as i32; // RPC_E_CHANGED_MODE
+        }
+        state.set((count.saturating_add(1), sta));
+        i32::from(count != 0)
+    })
+}
+
+pub extern "win64" fn CoUninitialize() {
+    COM_STATE.with(|state| {
+        let (count, sta) = state.get();
+        state.set((count.saturating_sub(1), sta));
+        #[cfg(target_os = "linux")]
+        if count == 1 {
+            running_objects::clear();
+        }
+    });
+}
+
+/// Establish the process-wide defaults for Mead's in-process COM runtime.
 pub extern "win64" fn CoInitializeSecurity(
-    _descriptor: *const u8,
-    _authn: u32,
-    _list: *const u8,
-    _reserved: *const u8,
-    _level: u32,
-    _imp: u32,
-    _caps: u32,
-    _caps2: u32,
-    _reserved3: *mut u8,
+    descriptor: *const u8,
+    service_count: i32,
+    services: *mut u8,
+    reserved1: *const u8,
+    authentication_level: u32,
+    impersonation_level: u32,
+    authentication_list: *const u8,
+    capabilities: u32,
+    reserved3: *const u8,
 ) -> i32 {
-    rt::log(format_args!("CoInitializeSecurity -> S_OK (stub)"));
-    0
+    use std::sync::OnceLock;
+
+    const INVALID: i32 = 0x8007_0057u32 as i32;
+    const TOO_LATE: i32 = 0x8001_0119u32 as i32;
+    const NOT_IMPLEMENTED: i32 = 0x8000_4001u32 as i32;
+    static SECURITY_DEFAULTS: OnceLock<(u32, u32)> = OnceLock::new();
+
+    if SECURITY_DEFAULTS.get().is_some() {
+        return TOO_LATE;
+    }
+    if !reserved1.is_null() || !reserved3.is_null() || service_count < -1
+        || (service_count > 0 && services.is_null())
+        || authentication_level > 6 || impersonation_level > 4
+        || capabilities & 0xc == 0xc
+    {
+        return INVALID;
+    }
+    // Authentication providers, access policies and DCOM capabilities require
+    // a marshaling security layer. Keep those requests explicit failures.
+    if !descriptor.is_null() || service_count > 0 || !authentication_list.is_null()
+        || capabilities != 0
+    {
+        return NOT_IMPLEMENTED;
+    }
+    match SECURITY_DEFAULTS.set((authentication_level, impersonation_level)) {
+        Ok(()) => 0,
+        Err(_) => TOO_LATE,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn com_security_initializes_once_after_validating_arguments() {
+    use std::ptr::{null, null_mut};
+
+    let call = |reserved, capabilities| {
+        CoInitializeSecurity(null(), -1, null_mut(), reserved, 0, 3, null(), capabilities, null())
+    };
+    assert_eq!(call(std::ptr::dangling(), 0), 0x8007_0057u32 as i32);
+    assert_eq!(call(null(), 8), 0x8000_4001u32 as i32);
+    assert_eq!(call(null(), 0), 0);
+    assert_eq!(std::thread::spawn(move || call(null(), 0)).join().unwrap(), 0x8001_0119u32 as i32);
 }
 
 unsafe extern "win64" fn com_query_interface(
@@ -282,6 +370,27 @@ fn vds_loader_object() -> usize {
     })
 }
 
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn CoGetClassObject(
+    class: *const u8, context: u32, _server: *const u8, iid: *const u8, out: *mut usize,
+) -> i32 {
+    if out.is_null() {
+        return 0x8000_4003u32 as i32; // E_POINTER
+    }
+    unsafe { out.write_unaligned(0) };
+    if class.is_null() || iid.is_null() {
+        return 0x8007_0057u32 as i32; // E_INVALIDARG
+    }
+    if context & 1 != 0 {
+        match unsafe { class.cast::<u128>().read_unaligned() } {
+            property_store::MEMORY_STORE_CLASS => return unsafe { property_store::memory_store_factory(iid, out) },
+            property_store::PROPERTY_SYSTEM_CLASS => return unsafe { property_store::property_system_factory(iid, out) },
+            _ => {}
+        }
+    }
+    0x8004_0154u32 as i32 // REGDB_E_CLASSNOTREG
+}
+
 /// `CoCreateInstance` — return our diskless `IVdsServiceLoader` COM object
 /// for `CLSID_VdsLoader` (`61ED389C-65D5-2847-AEEE-C80952F0ECDE` in raw bytes),
 /// or `E_NOINTERFACE` for unimplemented COM classes.
@@ -292,6 +401,26 @@ pub unsafe extern "win64" fn CoCreateInstance(
     _iid: *const u8,
     out: *mut u8,
 ) -> i32 {
+    #[cfg(target_os = "linux")]
+    if !_clsid.is_null() && unsafe { _clsid.cast::<u128>().read_unaligned() } == property_store::MEMORY_STORE_CLASS {
+        if _context & 1 == 0 {
+            if !out.is_null() {
+                unsafe { out.cast::<usize>().write_unaligned(0) };
+            }
+            return 0x8004_0154u32 as i32;
+        }
+        return unsafe { property_store::create_memory_store_instance(_outer, _iid, out.cast()) };
+    }
+    #[cfg(target_os = "linux")]
+    if !_clsid.is_null() && unsafe { _clsid.cast::<u128>().read_unaligned() } == property_store::PROPERTY_SYSTEM_CLASS {
+        if !out.is_null() {
+            unsafe { out.cast::<usize>().write_unaligned(0) };
+        }
+        if _context & 1 == 0 {
+            return 0x8004_0154u32 as i32; // REGDB_E_CLASSNOTREG
+        }
+        return unsafe { property_store::create_property_system_instance(_outer, _iid, out.cast()) };
+    }
     let clsid = unsafe { format_guid_raw(_clsid) };
     #[cfg(target_os = "linux")]
     if let Some(status) = unsafe { file_dialog::create(&clsid, _iid, _outer, out.cast()) } {
@@ -541,17 +670,54 @@ pub unsafe extern "win64" fn CoCreateFreeThreadedMarshaler(
     0 // S_OK
 }
 
-pub extern "win64" fn CoWaitForMultipleHandles(
-    _flags: u32,
-    _timeout: u32,
-    _c_handles: u32,
-    _handles: *const usize,
-    _lpdw_index: *mut u32,
-) -> i32 {
-    0
+#[cfg(target_os = "linux")]
+fn propvariant_interface_kind(kind: u16) -> bool {
+    matches!(kind, 9 | 13 | 66..=69) // IDispatch, IUnknown, IStream, IStorage
 }
 
-pub extern "win64" fn PropVariantClear(_pvar: *mut u8) -> i32 {
+pub extern "win64" fn PropVariantClear(pvar: *mut u8) -> i32 {
+    if pvar.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    let kind = unsafe { pvar.cast::<u16>().read_unaligned() };
+    #[cfg(target_os = "linux")]
+    if kind & 0x6000 == 0x2000 {
+        let array = unsafe { pvar.add(8).cast::<*mut automation_array::SafeArray>().read_unaligned() };
+        let status = unsafe { automation_array::SafeArrayDestroy(array) };
+        if status == 0 {
+            unsafe { pvar.write_bytes(0, 24) };
+        }
+        return status;
+    }
+    #[cfg(target_os = "linux")]
+    if propvariant_interface_kind(kind) {
+        let object = unsafe { pvar.add(8).cast::<usize>().read_unaligned() };
+        unsafe { pvar.write_bytes(0, 24) };
+        if object != 0 {
+            unsafe { bind_context::GuestObject::reference(object, 2) };
+        }
+        return 0;
+    }
+    if kind == 8 { // VT_BSTR
+        let text = unsafe { pvar.add(8).cast::<*mut u16>().read_unaligned() };
+        unsafe { automation::SysFreeString(text) };
+    }
+    if matches!(kind, 31 | 72) { // VT_LPWSTR or VT_CLSID
+        CoTaskMemFree(unsafe { pvar.add(8).cast::<*mut u8>().read_unaligned() });
+    }
+    if matches!(kind, 0x1011 | 0x101f | 0x1040) {
+        let entries = unsafe { pvar.add(16).cast::<*mut usize>().read_unaligned() };
+        if !entries.is_null() && kind == 0x101f {
+            let count = unsafe { pvar.add(8).cast::<u32>().read_unaligned() };
+            for index in 0..count as usize {
+                CoTaskMemFree(unsafe { entries.add(index).read_unaligned() } as *mut u8);
+            }
+        }
+        CoTaskMemFree(entries.cast());
+    }
+    if matches!(kind, 0..=5 | 7 | 8 | 11 | 16..=23 | 31 | 64 | 72 | 0x1011 | 0x101f | 0x1040) {
+        unsafe { pvar.write_bytes(0, 24) };
+    }
     0
 }
 
@@ -697,11 +863,18 @@ pub extern "win64" fn SetRestrictedErrorInfo(_err: usize) -> i32 {
     0
 }
 
-pub extern "win64" fn RoInitialize(_multithreaded: u32) -> i32 {
-    0 // S_OK
+pub extern "win64" fn RoInitialize(init_type: u32) -> i32 {
+    let model = match init_type {
+        0 => 2, // RO_INIT_SINGLETHREADED
+        1 => 0, // RO_INIT_MULTITHREADED
+        _ => return 0x8007_0057u32 as i32,
+    };
+    CoInitializeEx(std::ptr::null_mut(), model)
 }
 
-pub extern "win64" fn RoUninitialize() {}
+pub extern "win64" fn RoUninitialize() {
+    CoUninitialize();
+}
 
 pub unsafe extern "win64" fn RoGetMatchingRestrictedErrorInfo(
     _hr: i32,
@@ -717,6 +890,7 @@ pub extern "win64" fn DelayLoadFailureHook(_dll_name: *const u8, _proc_name: *co
     0
 }
 
+#[cfg(not(target_os = "linux"))]
 pub unsafe extern "win64" fn PSGetPropertyDescriptionListFromString(
     _prop_list: *const u16,
     _riid: *const u8,
@@ -728,18 +902,1055 @@ pub unsafe extern "win64" fn PSGetPropertyDescriptionListFromString(
     0x8000_4002u32 as i32
 }
 
-pub unsafe extern "win64" fn PropVariantToStringVectorAlloc(
-    _propvar: *const u8,
-    pprgsz: *mut usize,
-    pc_elem: *mut u32,
+/// Decode the supported scalar and string-vector PROPVARIANT types.
+pub unsafe fn propvariant_text(variant: *const u8, x86: bool) -> Result<Vec<u16>, i32> {
+    if variant.is_null() {
+        return Err(0x8007_0057u32 as i32);
+    }
+    let kind = unsafe { variant.cast::<u16>().read_unaligned() };
+    let data = unsafe { variant.add(8) };
+    let pointer = |input: *const u8| {
+        if x86 { unsafe { input.cast::<u32>().read_unaligned() as usize } }
+        else { unsafe { input.cast::<usize>().read_unaligned() } }
+    };
+    let wide = |address: usize, bstr: bool| -> Vec<u16> {
+        let text = address as *const u16;
+        if text.is_null() {
+            return Vec::new();
+        }
+        let mut result = Vec::new();
+        if bstr {
+            let count = unsafe { automation::SysStringLen(text) } as usize;
+            result.extend((0..count).map(|index| unsafe { text.add(index).read_unaligned() }));
+        } else {
+            loop {
+                let unit = unsafe { text.add(result.len()).read_unaligned() };
+                if unit == 0 { break; }
+                result.push(unit);
+            }
+        }
+        result
+    };
+    let numeric = match kind {
+        0 | 1 => return Ok(Vec::new()), // VT_EMPTY, VT_NULL
+        8 | 31 => return Ok(wide(pointer(data), kind == 8)),
+        0x1008 | 0x101f => {
+            let count = unsafe { data.cast::<u32>().read_unaligned() } as usize;
+            let width = if x86 { 4 } else { 8 };
+            let entries = pointer(unsafe { data.add(width) }) as *const u8;
+            if count != 0 && entries.is_null() {
+                return Err(0x8007_0057u32 as i32);
+            }
+            let mut result = Vec::new();
+            for index in 0..count {
+                if index != 0 { result.extend([59, 32]); }
+                result.extend(wide(pointer(unsafe { entries.add(index * width) }), kind == 0x1008));
+            }
+            return Ok(result);
+        }
+        72 => { // VT_CLSID
+            let address = pointer(data) as *const u8;
+            let mut text = [0; 39];
+            return if unsafe { StringFromGUID2(address, text.as_mut_ptr(), 39) } != 0 {
+                Ok(text[..38].to_vec())
+            } else { Ok(Vec::new()) };
+        }
+        16 => unsafe { data.cast::<i8>().read().to_string() },
+        17 => unsafe { data.read().to_string() },
+        2 => unsafe { data.cast::<i16>().read_unaligned().to_string() },
+        18 => unsafe { data.cast::<u16>().read_unaligned().to_string() },
+        3 | 22 => unsafe { data.cast::<i32>().read_unaligned().to_string() },
+        19 | 23 => unsafe { data.cast::<u32>().read_unaligned().to_string() },
+        20 => unsafe { data.cast::<i64>().read_unaligned().to_string() },
+        21 => unsafe { data.cast::<u64>().read_unaligned().to_string() },
+        _ => return Err(0x8002_0005u32 as i32), // DISP_E_TYPEMISMATCH
+    };
+    Ok(numeric.encode_utf16().collect())
+}
+
+unsafe fn propvariant_scalar_string(variant: *const u8, kind: u16, x86: bool) -> String {
+    if kind != 30 {
+        let units = unsafe { propvariant_text(variant, x86) }.unwrap();
+        return String::from_utf16_lossy(&units);
+    }
+    let data = unsafe { variant.add(8) };
+    let address = if x86 {
+        unsafe { data.cast::<u32>().read_unaligned() as usize }
+    } else {
+        unsafe { data.cast::<usize>().read_unaligned() }
+    };
+    if address == 0 {
+        return String::new();
+    }
+    unsafe { std::ffi::CStr::from_ptr(address as *const std::ffi::c_char) }
+        .to_string_lossy().into_owned()
+}
+
+pub unsafe fn propvariant_to_boolean(variant: *const u8, out: *mut i32, x86: bool) -> i32 {
+    if out.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    unsafe { out.write_unaligned(0) };
+    if variant.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    let kind = unsafe { variant.cast::<u16>().read_unaligned() };
+    let data = unsafe { variant.add(8) };
+    let boolean = match kind {
+        4 => unsafe { data.cast::<f32>().read_unaligned() != 0.0 },
+        5 => unsafe { data.cast::<f64>().read_unaligned() != 0.0 },
+        11 => unsafe { data.cast::<i16>().read_unaligned() == -1 },
+        8 | 30 | 31 => {
+            let text = unsafe { propvariant_scalar_string(variant, kind, x86) };
+            let text = text.trim();
+            if text.eq_ignore_ascii_case("true") || text.eq_ignore_ascii_case("#TRUE#") {
+                true
+            } else if text.eq_ignore_ascii_case("false") || text.eq_ignore_ascii_case("#FALSE#") {
+                false
+            } else if let Ok(number) = text.parse::<i128>() {
+                number != 0
+            } else {
+                return 0x8002_0005u32 as i32;
+            }
+        }
+        _ => {
+            let mut number = 0i128;
+            let status = unsafe { propvariant_to_integer(variant, &mut number, x86) };
+            if status < 0 {
+                return status;
+            }
+            number != 0
+        }
+    };
+    unsafe { out.write_unaligned(i32::from(boolean)) };
+    0
+}
+
+pub unsafe fn propvariant_boolean_with_default(variant: *const u8, default: i32, x86: bool) -> i32 {
+    let mut result = 0;
+    if !variant.is_null() && unsafe { variant.cast::<u16>().read_unaligned() } != 0
+        && unsafe { propvariant_to_boolean(variant, &mut result, x86) } == 0
+    {
+        result
+    } else {
+        default
+    }
+}
+
+pub unsafe extern "win64" fn PropVariantToBoolean(variant: *const u8, out: *mut i32) -> i32 {
+    unsafe { propvariant_to_boolean(variant, out, false) }
+}
+
+pub unsafe extern "win64" fn PropVariantToBooleanWithDefault(variant: *const u8, default: i32) -> i32 {
+    unsafe { propvariant_boolean_with_default(variant, default, false) }
+}
+
+pub unsafe fn propvariant_to_double(variant: *const u8, out: *mut f64, x86: bool) -> i32 {
+    if variant.is_null() || out.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    let kind = unsafe { variant.cast::<u16>().read_unaligned() };
+    let data = unsafe { variant.add(8) };
+    let result = match kind {
+        4 => Ok(f64::from(unsafe { data.cast::<f32>().read_unaligned() })),
+        5 => Ok(unsafe { data.cast::<f64>().read_unaligned() }),
+        8 | 30 | 31 => unsafe { propvariant_scalar_string(variant, kind, x86) }
+            .trim().parse::<f64>().map_err(|_| 0x8002_0005u32 as i32)
+            .and_then(|number| number.is_finite().then_some(number).ok_or(0x8007_0216u32 as i32)),
+        _ => {
+            let mut number = 0i128;
+            let status = unsafe { propvariant_to_integer(variant, &mut number, x86) };
+            if status < 0 { Err(status) } else { Ok(number as f64) }
+        }
+    };
+    match result {
+        Ok(number) => {
+            unsafe { out.write_unaligned(number) };
+            0
+        }
+        Err(status) => {
+            unsafe { out.write_unaligned(0.0) };
+            status
+        }
+    }
+}
+
+pub unsafe fn propvariant_double_with_default(variant: *const u8, default: f64, x86: bool) -> f64 {
+    let mut result = 0.0;
+    if !variant.is_null() && unsafe { variant.cast::<u16>().read_unaligned() } != 0
+        && unsafe { propvariant_to_double(variant, &mut result, x86) } == 0
+    {
+        result
+    } else {
+        default
+    }
+}
+
+pub unsafe extern "win64" fn PropVariantToDouble(variant: *const u8, out: *mut f64) -> i32 {
+    unsafe { propvariant_to_double(variant, out, false) }
+}
+
+pub unsafe extern "win64" fn PropVariantToDoubleWithDefault(variant: *const u8, default: f64) -> f64 {
+    unsafe { propvariant_double_with_default(variant, default, false) }
+}
+
+pub unsafe fn propvariant_to_integer<T: TryFrom<i128> + Default>(
+    variant: *const u8, out: *mut T, x86: bool,
 ) -> i32 {
-    if !pprgsz.is_null() {
-        pprgsz.write(0);
+    const INVALID: i32 = 0x8007_0057u32 as i32;
+    const MISMATCH: i32 = 0x8002_0005u32 as i32;
+    const OVERFLOW: i32 = 0x8007_0216u32 as i32;
+    if variant.is_null() || out.is_null() {
+        return INVALID;
     }
-    if !pc_elem.is_null() {
-        pc_elem.write(0);
+    let data = unsafe { variant.add(8) };
+    macro_rules! read {
+        ($type:ty) => { unsafe { data.cast::<$type>().read_unaligned() } };
     }
-    0x8000_4005u32 as i32
+    let kind = unsafe { variant.cast::<u16>().read_unaligned() };
+    let number = match kind {
+        0 => 0,
+        2 | 11 => i128::from(read!(i16)),
+        3 | 22 => i128::from(read!(i32)),
+        16 => i128::from(read!(i8)),
+        17 => i128::from(read!(u8)),
+        18 => i128::from(read!(u16)),
+        19 | 23 => i128::from(read!(u32)),
+        20 => i128::from(read!(i64)),
+        21 => i128::from(read!(u64)),
+        4 | 5 => {
+            let float = if kind == 4 { f64::from(read!(f32)) } else { read!(f64) };
+            if !float.is_finite() || float < i64::MIN as f64 || float >= 18_446_744_073_709_551_616.0 {
+                unsafe { out.write_unaligned(T::default()) };
+                return OVERFLOW;
+            }
+            float.trunc() as i128
+        }
+        8 | 30 | 31 => {
+            let text = unsafe { propvariant_scalar_string(variant, kind, x86) };
+            match text.trim().parse::<i128>() {
+                Ok(number) => number,
+                Err(error) => {
+                    unsafe { out.write_unaligned(T::default()) };
+                    return match error.kind() {
+                        std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow => OVERFLOW,
+                        _ => MISMATCH,
+                    };
+                }
+            }
+        }
+        _ => {
+            unsafe { out.write_unaligned(T::default()) };
+            return MISMATCH;
+        }
+    };
+    match T::try_from(number) {
+        Ok(value) => {
+            unsafe { out.write_unaligned(value) };
+            0
+        }
+        Err(_) => {
+            unsafe { out.write_unaligned(T::default()) };
+            OVERFLOW
+        }
+    }
+}
+
+macro_rules! propvariant_integer_exports {
+    ($($name:ident: $type:ty),+ $(,)?) => {
+        $(
+            pub unsafe extern "win64" fn $name(variant: *const u8, out: *mut $type) -> i32 {
+                unsafe { propvariant_to_integer(variant, out, false) }
+            }
+        )+
+    };
+}
+
+propvariant_integer_exports!(
+    PropVariantToInt16: i16, PropVariantToInt32: i32, PropVariantToInt64: i64,
+    PropVariantToUInt16: u16, PropVariantToUInt32: u32, PropVariantToUInt64: u64,
+);
+
+pub unsafe fn propvariant_integer_with_default<T: TryFrom<i128> + Default>(
+    variant: *const u8, default: T, x86: bool,
+) -> T {
+    if variant.is_null() || unsafe { variant.cast::<u16>().read_unaligned() } == 0 {
+        return default;
+    }
+    let mut result = T::default();
+    if unsafe { propvariant_to_integer(variant, &mut result, x86) } == 0 {
+        result
+    } else {
+        default
+    }
+}
+
+macro_rules! propvariant_default_exports {
+    ($($name:ident: $type:ty),+ $(,)?) => {
+        $(
+            pub unsafe extern "win64" fn $name(variant: *const u8, default: $type) -> $type {
+                unsafe { propvariant_integer_with_default(variant, default, false) }
+            }
+        )+
+    };
+}
+
+propvariant_default_exports!(
+    PropVariantToInt16WithDefault: i16,
+    PropVariantToInt32WithDefault: i32,
+    PropVariantToInt64WithDefault: i64,
+    PropVariantToUInt16WithDefault: u16,
+    PropVariantToUInt32WithDefault: u32,
+    PropVariantToUInt64WithDefault: u64,
+);
+
+const FILETIME_TICKS_PER_DAY: u64 = 864_000_000_000;
+const AUTOMATION_EPOCH_DAYS: i64 = 109_205;
+
+pub unsafe fn init_filetime_variant(
+    source: *const u64, out: *mut u8, x86: bool, property: bool,
+) -> i32 {
+    const INVALID: i32 = 0x8007_0057u32 as i32;
+    if out.is_null() {
+        return INVALID;
+    }
+    let ticks = (!source.is_null()).then(|| unsafe { source.read_unaligned() });
+    unsafe { out.write_bytes(0, if x86 { 16 } else { 24 }) };
+    let Some(ticks) = ticks else { return INVALID };
+    let (kind, data) = if property {
+        (64, ticks)
+    } else {
+        let days = ticks / FILETIME_TICKS_PER_DAY;
+        if days > 3_067_670 { // The last day representable as an Automation date.
+            return INVALID;
+        }
+        let days = days as i64 - AUTOMATION_EPOCH_DAYS;
+        // SystemTimeToVariantTime omits subsecond precision.
+        let seconds = ticks % FILETIME_TICKS_PER_DAY / 10_000_000;
+        let fraction = seconds as f64 / 86_400.0;
+        let date = days as f64 + if days < 0 { -fraction } else { fraction };
+        (7, date.to_bits())
+    };
+    unsafe {
+        out.cast::<u16>().write_unaligned(kind);
+        out.add(8).cast::<u64>().write_unaligned(data);
+    }
+    0
+}
+
+pub unsafe extern "win64" fn InitPropVariantFromFileTime(source: *const u64, out: *mut u8) -> i32 {
+    unsafe { init_filetime_variant(source, out, false, true) }
+}
+
+pub unsafe extern "win64" fn InitVariantFromFileTime(source: *const u64, out: *mut u8) -> i32 {
+    unsafe { init_filetime_variant(source, out, false, false) }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn PropVariantToFileTime(
+    variant: *const u8, flags: u32, out: *mut u64,
+) -> i32 {
+    const INVALID: i32 = 0x8007_0057u32 as i32;
+    const TYPE_MISMATCH: i32 = 0x8002_0005u32 as i32;
+    const OVERFLOW: i32 = 0x8002_000au32 as i32;
+    if variant.is_null() || out.is_null() || flags > 1 {
+        return INVALID;
+    }
+    let data = unsafe { variant.add(8) };
+    let ticks = match unsafe { variant.cast::<u16>().read_unaligned() } {
+        64 => unsafe { data.cast::<u64>().read_unaligned() },
+        7 => {
+            let date = unsafe { data.cast::<f64>().read_unaligned() };
+            if !(-109_206.0 < date && date < 2_958_466.0) {
+                return OVERFLOW;
+            }
+            let days = AUTOMATION_EPOCH_DAYS + date.trunc() as i64;
+            // The magnitude of the fractional part is the time of day, even before the epoch.
+            let time = (date.fract().abs() * FILETIME_TICKS_PER_DAY as f64).round() as u64;
+            days as u64 * FILETIME_TICKS_PER_DAY + time
+        }
+        0 => return INVALID,
+        _ => return TYPE_MISMATCH,
+    };
+    let mut local = 0;
+    let result = if flags == 1 {
+        if unsafe { crate::kernel32::FileTimeToLocalFileTime(&ticks, &mut local) } == 0 {
+            return INVALID;
+        }
+        local
+    } else {
+        ticks
+    };
+    unsafe { out.write_unaligned(result) };
+    0
+}
+
+/// None denotes a null BSTR, which needs a guest-addressable empty string.
+pub unsafe fn variant_borrowed_string(
+    mut variant: *const u8,
+    fallback: usize,
+    x86: bool,
+    property_variant: bool,
+) -> Option<usize> {
+    let pointer = |address: *const u8| unsafe {
+        if x86 { address.cast::<u32>().read_unaligned() as usize }
+        else { address.cast::<usize>().read_unaligned() }
+    };
+    if variant.is_null() {
+        return Some(fallback);
+    }
+    let kind = |value: *const u8| unsafe { value.cast::<u16>().read_unaligned() };
+    if !property_variant && kind(variant) == 0x400c { // VT_BYREF | VT_VARIANT
+        variant = pointer(unsafe { variant.add(8) }) as *const u8;
+        if variant.is_null() {
+            return Some(fallback);
+        }
+    }
+    let address = match kind(variant) {
+        8 => pointer(unsafe { variant.add(8) }),
+        31 if property_variant => {
+            let string = pointer(unsafe { variant.add(8) });
+            return Some(if string == 0 { fallback } else { string });
+        }
+        0x4008 if !property_variant => {
+            let reference = pointer(unsafe { variant.add(8) }) as *const u8;
+            if reference.is_null() { 0 } else { pointer(reference) }
+        }
+        _ => return Some(fallback),
+    };
+    (address != 0).then_some(address)
+}
+
+static EMPTY_VARIANT_STRING: [u16; 1] = [0];
+
+pub unsafe extern "win64" fn PropVariantToStringWithDefault(
+    variant: *const u8, fallback: *const u16,
+) -> *const u16 {
+    unsafe { variant_borrowed_string(variant, fallback as usize, false, true) }
+        .map_or(EMPTY_VARIANT_STRING.as_ptr(), |value| value as *const u16)
+}
+
+pub unsafe extern "win64" fn VariantToStringWithDefault(
+    variant: *const u8, fallback: *const u16,
+) -> *const u16 {
+    unsafe { variant_borrowed_string(variant, fallback as usize, false, false) }
+        .map_or(EMPTY_VARIANT_STRING.as_ptr(), |value| value as *const u16)
+}
+
+pub unsafe fn variant_to_guid(
+    variant: *const u8, out: *mut [u8; 16], x86: bool, property_variant: bool,
+) -> i32 {
+    const INVALID: i32 = 0x8007_0057u32 as i32;
+    const MISMATCH: i32 = 0x8002_0005u32 as i32;
+    if variant.is_null() || out.is_null() {
+        return INVALID;
+    }
+    let kind = unsafe { variant.cast::<u16>().read_unaligned() };
+    let guid = match kind {
+        0x2011 | 0x1011 if kind == 0x2011 || property_variant => {
+            let (source, bytes) = match unsafe { byte_variant_data(variant, x86) } {
+                Ok(data) => data,
+                Err(status) => return status,
+            };
+            if bytes != 16 || source.is_null() {
+                return INVALID;
+            }
+            unsafe { source.cast::<[u8; 16]>().read_unaligned() }
+        }
+        72 if property_variant => {
+            let data = unsafe { variant.add(8) };
+            let pointer = if x86 {
+                unsafe { data.cast::<u32>().read_unaligned() as usize }
+            } else {
+                unsafe { data.cast::<usize>().read_unaligned() }
+            };
+            if pointer == 0 {
+                return INVALID;
+            }
+            unsafe { (pointer as *const [u8; 16]).read_unaligned() }
+        }
+        8 | 31 if kind == 8 || property_variant => {
+            let text = unsafe { propvariant_scalar_string(variant, kind, x86) };
+            let Some(guid) = parse_com_guid(&text) else {
+                unsafe { out.write_unaligned([0; 16]) };
+                return if property_variant { INVALID } else { 0x8000_4005u32 as i32 };
+            };
+            guid
+        }
+        _ => return MISMATCH,
+    };
+    unsafe { out.write_unaligned(guid) };
+    0
+}
+
+pub unsafe extern "win64" fn PropVariantToGUID(variant: *const u8, out: *mut [u8; 16]) -> i32 {
+    unsafe { variant_to_guid(variant, out, false, true) }
+}
+
+pub unsafe extern "win64" fn VariantToGUID(variant: *const u8, out: *mut [u8; 16]) -> i32 {
+    unsafe { variant_to_guid(variant, out, false, false) }
+}
+
+pub unsafe extern "win64" fn InitPropVariantFromCLSID(guid: *const [u8; 16], out: *mut u8) -> i32 {
+    if out.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    unsafe { out.write_bytes(0, 24) };
+    if guid.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    let copy = CoTaskMemAlloc(16) as *mut [u8; 16];
+    if copy.is_null() {
+        return 0x8007_000eu32 as i32;
+    }
+    unsafe {
+        copy.write_unaligned(guid.read_unaligned());
+        out.add(8).cast::<usize>().write_unaligned(copy as usize);
+        out.cast::<u16>().write_unaligned(72);
+    }
+    0
+}
+
+unsafe fn init_guid_string(guid: *const u8, out: *mut u8, property_variant: bool) -> i32 {
+    if out.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    unsafe { out.write_bytes(0, 24) };
+    if guid.is_null() {
+        return 0x8000_4005u32 as i32;
+    }
+    let (text, kind) = if property_variant {
+        (CoTaskMemAlloc(78) as *mut u16, 31)
+    } else {
+        (unsafe { automation::SysAllocStringLen(std::ptr::null(), 38) }, 8)
+    };
+    if text.is_null() {
+        return 0x8007_000eu32 as i32;
+    }
+    unsafe {
+        StringFromGUID2(guid, text, 39);
+        out.add(8).cast::<usize>().write_unaligned(text as usize);
+        out.cast::<u16>().write_unaligned(kind);
+    }
+    0
+}
+
+pub unsafe extern "win64" fn InitPropVariantFromGUIDAsString(guid: *const u8, out: *mut u8) -> i32 {
+    unsafe { init_guid_string(guid, out, true) }
+}
+
+pub unsafe extern "win64" fn InitVariantFromGUIDAsString(guid: *const u8, out: *mut u8) -> i32 {
+    unsafe { init_guid_string(guid, out, false) }
+}
+
+unsafe fn init_plain_property_vector(
+    source: *const u8, count: u32, out: *mut u8, kind: u16, size: usize,
+) -> i32 {
+    if out.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    unsafe { out.write_bytes(0, 24) };
+    let bytes = count as usize * size;
+    if bytes != 0 && source.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    if bytes != 0 {
+        let copy = CoTaskMemAlloc(bytes) as *mut u8;
+        if copy.is_null() {
+            return 0x8007_000eu32 as i32;
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(source, copy, bytes);
+            out.add(16).cast::<usize>().write_unaligned(copy as usize);
+        }
+    }
+    unsafe {
+        out.add(8).cast::<u32>().write_unaligned(count);
+        out.cast::<u16>().write_unaligned(kind);
+    }
+    0
+}
+
+pub unsafe extern "win64" fn InitPropVariantFromBuffer(source: *const u8, bytes: u32, out: *mut u8) -> i32 {
+    unsafe { init_plain_property_vector(source, bytes, out, 0x1011, 1) }
+}
+
+pub unsafe extern "win64" fn InitPropVariantFromFileTimeVector(
+    source: *const u64, count: u32, out: *mut u8,
+) -> i32 {
+    unsafe { init_plain_property_vector(source.cast(), count, out, 0x1040, 8) }
+}
+
+pub unsafe extern "win64" fn InitPropVariantFromGUIDAsBuffer(guid: *const u8, out: *mut u8) -> i32 {
+    unsafe { InitPropVariantFromBuffer(guid, 16, out) }
+}
+
+unsafe fn byte_variant_data(variant: *const u8, x86: bool) -> Result<(*const u8, usize), i32> {
+    unsafe { variant_sequence_data(variant, x86, 17, 1) }
+}
+
+unsafe fn variant_layout_pointer(field: *const u8, x86: bool) -> *const u8 {
+    if x86 {
+        unsafe { field.cast::<u32>().read_unaligned() as usize as *const u8 }
+    } else {
+        unsafe { field.cast::<*const u8>().read_unaligned() }
+    }
+}
+
+unsafe fn safearray_element_count(array: *const u8, x86: bool) -> Option<usize> {
+    if array.is_null() {
+        return None;
+    }
+    let dimensions = unsafe { array.cast::<u16>().read_unaligned() };
+    if dimensions == 0 {
+        return None;
+    }
+    let bound_offset = if x86 { 16 } else { 24 };
+    (0..usize::from(dimensions)).try_fold(1usize, |count, dimension| {
+        let bound = unsafe { array.add(bound_offset + dimension * 8).cast::<u32>().read_unaligned() };
+        count.checked_mul(bound as usize)
+    })
+}
+
+pub unsafe fn variant_element_count(variant: *const u8, x86: bool, property: bool) -> u32 {
+    if variant.is_null() {
+        return 0;
+    }
+    let kind = unsafe { variant.cast::<u16>().read_unaligned() };
+    let data = unsafe { variant.add(8) };
+    if kind & 0x2000 != 0 {
+        let mut array = unsafe { variant_layout_pointer(data, x86) };
+        if kind & 0x4000 != 0 && !array.is_null() {
+            array = unsafe { variant_layout_pointer(array, x86) };
+        }
+        return unsafe { safearray_element_count(array, x86) }
+            .and_then(|count| u32::try_from(count).ok()).unwrap_or(0);
+    }
+    if property && kind & 0x1000 != 0 {
+        return unsafe { data.cast::<u32>().read_unaligned() };
+    }
+    u32::from(!property || !matches!(kind, 0 | 1))
+}
+
+pub unsafe extern "win64" fn PropVariantGetElementCount(variant: *const u8) -> u32 {
+    unsafe { variant_element_count(variant, false, true) }
+}
+
+pub unsafe extern "win64" fn VariantGetElementCount(variant: *const u8) -> u32 {
+    unsafe { variant_element_count(variant, false, false) }
+}
+
+unsafe fn variant_sequence_data(
+    variant: *const u8, x86: bool, base_type: u16, size: u32,
+) -> Result<(*const u8, usize), i32> {
+    const INVALID: i32 = 0x8007_0057u32 as i32;
+    let kind = unsafe { variant.cast::<u16>().read_unaligned() };
+    let data = match kind {
+        kind if kind == (0x1000 | base_type) => {
+            let data = unsafe { variant.add(if x86 { 12 } else { 16 }) };
+            let count = unsafe { variant.add(8).cast::<u32>().read_unaligned() };
+            (unsafe { variant_layout_pointer(data, x86) }, count as usize)
+        }
+        kind if kind == (0x2000 | base_type) => {
+            let array = unsafe { variant_layout_pointer(variant.add(8), x86) };
+            if array.is_null() {
+                return Err(INVALID);
+            }
+            let element_size = unsafe { array.add(4).cast::<u32>().read_unaligned() };
+            if element_size != size {
+                return Err(INVALID);
+            }
+            let count = unsafe { safearray_element_count(array, x86) }.ok_or(INVALID)?;
+            let data_offset = if x86 { 12 } else { 16 };
+            (unsafe { variant_layout_pointer(array.add(data_offset), x86) }, count)
+        }
+        _ => return Err(INVALID),
+    };
+    Ok(data)
+}
+
+pub unsafe fn propvariant_get_filetime_elem(
+    variant: *const u8, index: u32, out: *mut u64, x86: bool,
+) -> i32 {
+    const INVALID: i32 = 0x8007_0057u32 as i32;
+    if variant.is_null() || out.is_null() {
+        return INVALID;
+    }
+    let (source, count) = if unsafe { variant.cast::<u16>().read_unaligned() } == 64 {
+        (unsafe { variant.add(8) }, 1)
+    } else {
+        match unsafe { variant_sequence_data(variant, x86, 64, 8) } {
+            Ok(sequence) => sequence,
+            Err(status) => return status,
+        }
+    };
+    if source.is_null() || index as usize >= count {
+        return INVALID;
+    }
+    unsafe { out.write_unaligned(source.cast::<u64>().add(index as usize).read_unaligned()) };
+    0
+}
+
+pub unsafe extern "win64" fn PropVariantGetFileTimeElem(
+    variant: *const u8, index: u32, out: *mut u64,
+) -> i32 {
+    unsafe { propvariant_get_filetime_elem(variant, index, out, false) }
+}
+
+unsafe fn filetime_vector(variant: *const u8, x86: bool) -> Result<(*const u64, u32), i32> {
+    const INVALID: i32 = 0x8007_0057u32 as i32;
+    if variant.is_null() || unsafe { variant.cast::<u16>().read_unaligned() } != 0x1040 {
+        return Err(INVALID);
+    }
+    let (data, count) = unsafe { variant_sequence_data(variant, x86, 64, 8) }?;
+    if count != 0 && data.is_null() {
+        return Err(INVALID);
+    }
+    Ok((data.cast(), count as u32))
+}
+
+pub unsafe fn propvariant_to_filetime_vector(
+    variant: *const u8, out: *mut u64, capacity: u32, count: *mut u32, x86: bool,
+) -> i32 {
+    const INVALID: i32 = 0x8007_0057u32 as i32;
+    const BUFFER_TOO_SMALL: i32 = 0x8002_8016u32 as i32;
+    if count.is_null() {
+        return INVALID;
+    }
+    unsafe { count.write_unaligned(0) };
+    let (source, length) = match unsafe { filetime_vector(variant, x86) } {
+        Ok(vector) => vector,
+        Err(status) => return status,
+    };
+    if length > capacity {
+        return BUFFER_TOO_SMALL;
+    }
+    if length != 0 {
+        if out.is_null() {
+            return INVALID;
+        }
+        unsafe { std::ptr::copy(source.cast::<u8>(), out.cast::<u8>(), length as usize * 8) };
+    }
+    unsafe { count.write_unaligned(length) };
+    0
+}
+
+pub unsafe extern "win64" fn PropVariantToFileTimeVector(
+    variant: *const u8, out: *mut u64, capacity: u32, count: *mut u32,
+) -> i32 {
+    unsafe { propvariant_to_filetime_vector(variant, out, capacity, count, false) }
+}
+
+pub unsafe fn propvariant_to_filetime_vector_alloc(
+    variant: *const u8, out: *mut u8, count: *mut u32, x86: bool,
+    allocate: impl FnOnce(usize) -> usize,
+) -> i32 {
+    if out.is_null() || count.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    unsafe {
+        out.write_bytes(0, if x86 { 4 } else { 8 });
+        count.write_unaligned(0);
+    }
+    let (source, length) = match unsafe { filetime_vector(variant, x86) } {
+        Ok(vector) => vector,
+        Err(status) => return status,
+    };
+    if length == 0 {
+        return 0;
+    }
+    let bytes = length as usize * 8;
+    let address = allocate(bytes);
+    if address == 0 {
+        return 0x8007_000eu32 as i32;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(source.cast::<u8>(), address as *mut u8, bytes);
+        if x86 {
+            out.cast::<u32>().write_unaligned(address as u32);
+        } else {
+            out.cast::<usize>().write_unaligned(address);
+        }
+        count.write_unaligned(length);
+    }
+    0
+}
+
+pub unsafe extern "win64" fn PropVariantToFileTimeVectorAlloc(
+    variant: *const u8, out: *mut usize, count: *mut u32,
+) -> i32 {
+    unsafe { propvariant_to_filetime_vector_alloc(variant, out.cast(), count, false, |bytes| CoTaskMemAlloc(bytes)) }
+}
+
+pub unsafe fn propvariant_to_buffer(variant: *const u8, out: *mut u8, bytes: u32, x86: bool) -> i32 {
+    const INVALID: i32 = 0x8007_0057u32 as i32;
+    const FAIL: i32 = 0x8000_4005u32 as i32;
+    if variant.is_null() || (bytes != 0 && out.is_null()) {
+        return INVALID;
+    }
+    let (source, available) = match unsafe { byte_variant_data(variant, x86) } {
+        Ok(data) => data,
+        Err(status) => return status,
+    };
+    if bytes as usize > available {
+        return FAIL;
+    }
+    if bytes != 0 {
+        if source.is_null() {
+            return INVALID;
+        }
+        unsafe { std::ptr::copy(source, out, bytes as usize) };
+    }
+    0
+}
+
+pub unsafe extern "win64" fn PropVariantToBuffer(variant: *const u8, out: *mut u8, bytes: u32) -> i32 {
+    unsafe { propvariant_to_buffer(variant, out, bytes, false) }
+}
+
+pub unsafe fn variant_to_buffer(variant: *const u8, out: *mut u8, bytes: u32, x86: bool) -> i32 {
+    if variant.is_null() || unsafe { variant.cast::<u16>().read_unaligned() } != 0x2011 {
+        return 0x8007_0057u32 as i32;
+    }
+    unsafe { propvariant_to_buffer(variant, out, bytes, x86) }
+}
+
+pub unsafe extern "win64" fn VariantToBuffer(variant: *const u8, out: *mut u8, bytes: u32) -> i32 {
+    unsafe { variant_to_buffer(variant, out, bytes, false) }
+}
+
+pub unsafe extern "win64" fn PropVariantToStringAlloc(variant: *const u8, out: *mut usize) -> i32 {
+    if out.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    unsafe { out.write_unaligned(0) };
+    let units = match unsafe { propvariant_text(variant, false) } {
+        Ok(units) => units,
+        Err(status) => return status,
+    };
+    let address = CoTaskMemAlloc((units.len() + 1) * 2);
+    if address == 0 {
+        return 0x8007_000eu32 as i32;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(units.as_ptr(), address as *mut u16, units.len());
+        (address as *mut u16).add(units.len()).write(0);
+        out.write_unaligned(address);
+    }
+    0
+}
+
+pub unsafe fn propvariant_to_string(variant: *const u8, out: *mut u16, capacity: u32, x86: bool) -> i32 {
+    if out.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    if capacity != 0 {
+        unsafe { out.write_unaligned(0) };
+    }
+    let units = match unsafe { propvariant_text(variant, x86) } {
+        Ok(units) => units,
+        Err(status) => return status,
+    };
+    if units.len() >= capacity as usize {
+        return 0x8007_007au32 as i32;
+    }
+    for (index, unit) in units.into_iter().chain([0]).enumerate() {
+        unsafe { out.add(index).write_unaligned(unit) };
+    }
+    0
+}
+
+pub unsafe extern "win64" fn PropVariantToString(variant: *const u8, out: *mut u16, capacity: u32) -> i32 {
+    unsafe { propvariant_to_string(variant, out, capacity, false) }
+}
+
+pub unsafe extern "win64" fn InitPropVariantFromStringVector(
+    strings: *const *const u16, count: u32, out: *mut u8,
+) -> i32 {
+    if out.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    unsafe { out.write_bytes(0, 24) };
+    let (result, count) = match unsafe { copy_variant_strings(strings, count, false) } {
+        Ok(values) => values,
+        Err(status) => return status,
+    };
+    let result = if count == 0 { CoTaskMemAlloc(1) } else { result };
+    if result == 0 {
+        return 0x8007_000eu32 as i32;
+    }
+    unsafe {
+        out.cast::<u16>().write_unaligned(0x101f);
+        out.add(8).cast::<u32>().write_unaligned(count);
+        out.add(16).cast::<usize>().write_unaligned(result);
+    }
+    0
+}
+
+pub unsafe extern "win64" fn PropVariantToStringVectorAlloc(
+    variant: *const u8, out: *mut usize, count_out: *mut u32,
+) -> i32 {
+    const INVALID: i32 = 0x8007_0057u32 as i32;
+    if !out.is_null() {
+        unsafe { out.write_unaligned(0) };
+    }
+    if !count_out.is_null() {
+        unsafe { count_out.write_unaligned(0) };
+    }
+    if variant.is_null() || out.is_null() || count_out.is_null() {
+        return INVALID;
+    }
+    let kind = unsafe { variant.cast::<u16>().read_unaligned() };
+    let result = match kind {
+        0x101f | 0x1008 => { // VT_VECTOR | VT_LPWSTR or VT_BSTR
+            let count = unsafe { variant.add(8).cast::<u32>().read_unaligned() };
+            let values = unsafe { variant.add(16).cast::<*const *const u16>().read_unaligned() };
+            unsafe { copy_variant_strings(values, count, kind == 0x1008) }
+        }
+        #[cfg(target_os = "linux")]
+        0x2008 => { // VT_ARRAY | VT_BSTR
+            let array = unsafe { variant.add(8).cast::<*mut automation_array::SafeArray>().read_unaligned() };
+            unsafe { copy_variant_string_array(array) }
+        }
+        _ => Err(INVALID),
+    };
+    match result {
+        Ok((strings, count)) => {
+            unsafe {
+                out.write_unaligned(strings);
+                count_out.write_unaligned(count);
+            }
+            0
+        }
+        Err(status) => status,
+    }
+}
+
+unsafe fn copy_variant_strings(values: *const *const u16, count: u32, bstr: bool) -> Result<(usize, u32), i32> {
+    const INVALID: i32 = 0x8007_0057u32 as i32;
+    const OOM: i32 = 0x8007_000eu32 as i32;
+    if count == 0 {
+        return Ok((0, 0));
+    }
+    if values.is_null() {
+        return Err(INVALID);
+    }
+    let size = (count as usize).checked_mul(std::mem::size_of::<usize>()).ok_or(OOM)?;
+    let result = CoTaskMemAlloc(size) as *mut usize;
+    if result.is_null() {
+        return Err(OOM);
+    }
+    for index in 0..count as usize {
+        let source = unsafe { values.add(index).read_unaligned() };
+        let units = if source.is_null() {
+            0
+        } else if bstr {
+            (unsafe { automation::SysStringLen(source) }) as usize
+        } else {
+            let mut len = 0;
+            while unsafe { source.add(len).read_unaligned() } != 0 {
+                len += 1;
+            }
+            len
+        };
+        let destination = units.checked_add(1).and_then(|length| length.checked_mul(2))
+            .map_or(0, |bytes| CoTaskMemAlloc(bytes)) as *mut u16;
+        if destination.is_null() {
+            for allocated in 0..index {
+                CoTaskMemFree(unsafe { result.add(allocated).read() } as *mut u8);
+            }
+            CoTaskMemFree(result.cast());
+            return Err(OOM);
+        }
+        unsafe {
+            if units != 0 {
+                std::ptr::copy_nonoverlapping(source.cast::<u8>(), destination.cast::<u8>(), units * 2);
+            }
+            destination.add(units).write(0);
+            result.add(index).write(destination as usize);
+        }
+    }
+    Ok((result as usize, count))
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn copy_variant_string_array(array: *mut automation_array::SafeArray) -> Result<(usize, u32), i32> {
+    use automation_array::{SafeArrayAccessData, SafeArrayGetDim, SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayUnaccessData};
+    if unsafe { SafeArrayGetDim(array) } != 1 {
+        return Err(0x8007_0057u32 as i32);
+    }
+    let mut lower = 0;
+    let mut upper = 0;
+    for status in unsafe { [SafeArrayGetLBound(array, 1, &mut lower), SafeArrayGetUBound(array, 1, &mut upper)] } {
+        if status < 0 {
+            return Err(status);
+        }
+    }
+    let count = u32::try_from((i64::from(upper) - i64::from(lower) + 1).max(0))
+        .map_err(|_| 0x8007_0057u32 as i32)?;
+    let mut values = std::ptr::null_mut();
+    let status = unsafe { SafeArrayAccessData(array, &mut values) };
+    if status < 0 {
+        return Err(status);
+    }
+    let result = unsafe { copy_variant_strings(values.cast(), count, true) };
+    unsafe { SafeArrayUnaccessData(array) };
+    result
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn propvariant_string_vectors_are_independent_copies() {
+    use automation_array::{SafeArrayCreateVector, SafeArrayDestroy, SafeArrayPutElement};
+    let mut variant = [0u8; 24];
+    unsafe {
+        let input = [65u16, 0, 66];
+        let bstr = automation::SysAllocStringLen(input.as_ptr(), input.len() as u32);
+        assert!(!bstr.is_null());
+        let values = [bstr, std::ptr::null_mut()];
+        let array = SafeArrayCreateVector(8, -3, 2);
+        assert!(!array.is_null());
+        assert_eq!(SafeArrayPutElement(array, &-3, bstr.cast()), 0);
+        let mut strings = 0;
+        let mut count = 0;
+        for kind in [0x1008u16, 0x2008] {
+            variant[..2].copy_from_slice(&kind.to_le_bytes());
+            if kind == 0x1008 {
+                variant[8..12].copy_from_slice(&2u32.to_le_bytes());
+                variant[16..24].copy_from_slice(&(values.as_ptr() as usize).to_le_bytes());
+            } else {
+                variant[8..16].copy_from_slice(&(array as usize).to_le_bytes());
+            }
+            assert_eq!(PropVariantToStringVectorAlloc(variant.as_ptr(), &mut strings, &mut count), 0);
+            assert_eq!(count, 2);
+            let [first, second] = (strings as *const [*mut u16; 2]).read();
+            assert_ne!(first, bstr);
+            assert_eq!(std::slice::from_raw_parts(first, 4), &[65, 0, 66, 0]);
+            assert_eq!(second.read(), 0);
+            CoTaskMemFree(first.cast());
+            CoTaskMemFree(second.cast());
+            CoTaskMemFree(strings as *mut u8);
+        }
+        assert_eq!(SafeArrayDestroy(array), 0);
+        automation::SysFreeString(bstr);
+        let text = [67u16, 0];
+        let input = [text.as_ptr()];
+        assert_eq!(InitPropVariantFromStringVector(input.as_ptr(), 1, variant.as_mut_ptr()), 0);
+        let vector = u64::from_le_bytes(variant[16..24].try_into().unwrap()) as *const usize;
+        let copy = vector.read() as *const u16;
+        assert_ne!(copy, text.as_ptr());
+        assert_eq!(std::slice::from_raw_parts(copy, 2), text);
+        let mut formatted = [0xaaaau16; 3];
+        assert_eq!(PropVariantToString(variant.as_ptr(), formatted.as_mut_ptr(), 1), 0x8007_007au32 as i32);
+        assert_eq!(formatted, [0, 0xaaaa, 0xaaaa]);
+        assert_eq!(PropVariantToString(variant.as_ptr(), formatted.as_mut_ptr(), 2), 0);
+        assert_eq!(formatted, [67, 0, 0xaaaa]);
+        assert_eq!(PropVariantClear(variant.as_mut_ptr()), 0);
+        assert_eq!(variant, [0; 24]);
+        variant.fill(0);
+        assert_eq!(PropVariantToStringVectorAlloc(variant.as_ptr(), &mut strings, &mut count), 0x8007_0057u32 as i32);
+        assert_eq!((strings, count), (0, 0));
+    }
 }
 
 pub extern "win64" fn OpenPrinterW(

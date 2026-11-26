@@ -22,8 +22,8 @@ fn dims(width: i32, height: i32) -> bool {
     (1..=4096).contains(&width) && (1..=4096).contains(&height)
 }
 
-pub(super) fn load_icon(name: *const u16, width: i32, height: i32) -> Option<usize> {
-    let (bytes, size) = unsafe { crate::resources::find_resource_by_name_or_id(14, name) }?;
+pub(super) fn load_icon(module: usize, name: *const u16, width: i32, height: i32) -> Option<usize> {
+    let (bytes, size) = unsafe { crate::resources::find_resource_by_name_or_id(module, 14, name) }?;
     let bytes = unsafe { std::slice::from_raw_parts(bytes, size) };
     let count = u16::from_le_bytes(bytes.get(4..6)?.try_into().ok()?) as usize;
     let entries = bytes.get(6..6 + count * 14)?.chunks_exact(14);
@@ -39,7 +39,7 @@ pub(super) fn load_icon(name: *const u16, width: i32, height: i32) -> Option<usi
     });
     for entry in entries {
         let id = u16::from_le_bytes(entry[12..14].try_into().ok()?);
-        let Some((bytes, size)) = crate::resources::find_resource_in_memory(3, id.into()) else {
+        let Some((bytes, size)) = crate::resources::find_resource_in_memory(module, 3, id.into()) else {
             continue;
         };
         let bytes = unsafe { std::slice::from_raw_parts(bytes, size) };

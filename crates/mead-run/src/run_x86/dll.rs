@@ -199,9 +199,12 @@ fn map(runtime: &Arc<Runtime>, path: &Path) -> io::Result<u32> {
             return Err(io::Error::other("x86 DLL import gate limit reached"));
         }
         for (offset, import) in imports {
-            let gate = runtime
-                .gates
-                .import(runtime.table.len() + dlls.imports.len());
+            let gate = super::import_address(
+                &runtime.gates,
+                runtime.table.len() + dlls.imports.len(),
+                &import.dll,
+                &import.name,
+            );
             unsafe {
                 mapping
                     .as_mut_ptr()
@@ -223,6 +226,7 @@ fn map(runtime: &Arc<Runtime>, path: &Path) -> io::Result<u32> {
             },
         );
     }
+    mead_winapi::resources::install_module_resources(base as usize, image.resources());
     let result = if entry == 0 {
         Ok(1)
     } else {
@@ -231,10 +235,12 @@ fn map(runtime: &Arc<Runtime>, path: &Path) -> io::Result<u32> {
     match result {
         Ok(0) => {
             runtime.dlls.lock().unwrap().entries.remove(&base);
+            mead_winapi::resources::remove_module_resources(base as usize);
             Err(io::Error::other("guest DLL rejected process attach"))
         }
         Err(error) => {
             runtime.dlls.lock().unwrap().entries.remove(&base);
+            mead_winapi::resources::remove_module_resources(base as usize);
             Err(error)
         }
         Ok(_) => {
@@ -299,6 +305,7 @@ pub fn free(runtime: &Arc<Runtime>, base: u32) -> Option<u32> {
             }
         }
         runtime.dlls.lock().unwrap().entries.remove(&base);
+        mead_winapi::resources::remove_module_resources(base as usize);
         Some(1)
     })
 }

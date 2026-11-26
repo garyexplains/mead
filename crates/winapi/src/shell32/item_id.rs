@@ -34,23 +34,21 @@ pub unsafe extern "win64" fn SHGetSpecialFolderLocation(
 }
 
 pub(super) fn path_item(path: &str) -> *mut u16 {
-    let units: Vec<_> = path.encode_utf16().chain([0]).collect();
-    let size = (units.len() + 2) * 2;
-    let Ok(size_word) = u16::try_from(size) else {
+    let Some(units) = filesystem_item_units(&path.encode_utf16().collect::<Vec<_>>()) else {
         return std::ptr::null_mut();
     };
-    let item = crate::ole::CoTaskMemAlloc(size + 2) as *mut u16;
-    unsafe {
-        item.write(size_word);
-        item.add(1).write(PATH_ITEM);
-        item.add(2)
-            .copy_from_nonoverlapping(units.as_ptr(), units.len());
-        item.add(size / 2).write(0);
-    }
+    let item = crate::ole::CoTaskMemAlloc(units.len() * 2) as *mut u16;
+    unsafe { item.copy_from_nonoverlapping(units.as_ptr(), units.len()) };
     item
 }
 
-pub(super) unsafe fn item_path(item: *const u16) -> Option<String> {
+pub fn filesystem_item_units(path: &[u16]) -> Option<Vec<u16>> {
+    let size = u16::try_from(path.len().checked_add(3)?.checked_mul(2)?).ok()?;
+    Some([size, PATH_ITEM].into_iter().chain(path.iter().copied()).chain([0, 0]).collect())
+}
+
+/// The caller must supply a readable, terminated item ID list.
+pub unsafe fn item_path(item: *const u16) -> Option<String> {
     if item.is_null() {
         return None;
     }
@@ -71,20 +69,66 @@ pub(super) unsafe fn item_path(item: *const u16) -> Option<String> {
     String::from_utf16(&units).ok()
 }
 
-pub unsafe extern "win64" fn SHGetPathFromIDListW(item: *const u16, output: *mut u16) -> i32 {
+pub unsafe extern "win64" fn SHGetNameFromIDList(
+    item: *const u16,
+    form: u32,
+    output: *mut usize,
+) -> i32 {
     if output.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    unsafe { output.write_unaligned(0) };
+    let Some(path) = (unsafe { item_path(item) }) else {
+        return INVALID_ARGUMENT;
+    };
+    unsafe { crate::ole::file_dialog::filesystem_display_name(&path, form, output) }
+}
+
+pub unsafe extern "win64" fn SHGetPathFromIDListW(item: *const u16, output: *mut u16) -> i32 {
+    unsafe { SHGetPathFromIDListEx(item, output, MAX_PATH as u32, 0) }
+}
+
+pub unsafe extern "win64" fn SHGetPathFromIDListEx(
+    item: *const u16,
+    output: *mut u16,
+    capacity: u32,
+    flags: u32,
+) -> i32 {
+    if output.is_null() || capacity == 0 {
         return 0;
     }
     unsafe { output.write_unaligned(0) };
+    // Filesystem PIDLs store a long path. UNC printer inclusion does not
+    // affect these items, and DOS aliases are unavailable.
+    if flags & !2 != 0 {
+        return 0;
+    }
     let Some(path) = (unsafe { item_path(item) }) else {
         return 0;
     };
     let units: Vec<_> = path.encode_utf16().chain([0]).collect();
-    if units.len() > MAX_PATH {
+    if units.len() > capacity as usize {
         return 0;
     }
     unsafe { output.copy_from_nonoverlapping(units.as_ptr(), units.len()) };
     1
+}
+
+pub unsafe extern "win64" fn SHGetPathFromIDListA(item: *const u16, output: *mut u8) -> i32 {
+    if output.is_null() {
+        return 0;
+    }
+    unsafe { output.write(0) };
+    let mut wide = [0u16; MAX_PATH];
+    if unsafe { SHGetPathFromIDListW(item, wide.as_mut_ptr()) } == 0 {
+        return 0;
+    }
+    let converted = unsafe {
+        crate::kernel32::WideCharToMultiByte(
+            0, 0, wide.as_ptr(), -1, output, MAX_PATH as i32, std::ptr::null(), std::ptr::null_mut(),
+        )
+    };
+    i32::from(converted != 0)
 }
 
 type Guid = [u8; 16];
@@ -301,4 +345,87 @@ pub unsafe extern "win64" fn ILGetNext(item: *const u16) -> *const u16 {
         }
     }
     std::ptr::null()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pidl_name_and_extended_path_respect_output_capacity() {
+        let path = format!(r"C:\{}\é.txt", r"directory\".repeat(30).trim_end_matches('\\'));
+        let item = path_item(&path);
+        let mut units = vec![0xffff; path.encode_utf16().count() + 1];
+        let mut name = 0;
+        unsafe {
+            assert_eq!(SHGetPathFromIDListW(item, units.as_mut_ptr()), 0);
+            assert_eq!(SHGetPathFromIDListEx(item, units.as_mut_ptr(), 1, 0), 0);
+            assert_eq!(&units[..2], &[0, 0xffff]);
+            assert_eq!(
+                SHGetPathFromIDListEx(item, units.as_mut_ptr(), units.len() as u32, 0),
+                1
+            );
+            assert_eq!(rt::wide_to_string(units.as_ptr()).as_deref(), Some(path.as_str()));
+            assert_eq!(SHGetNameFromIDList(item, 0x8003_1001, &mut name), 0);
+            assert_eq!(rt::wide_to_string(name as *const u16).as_deref(), Some("é.txt"));
+            crate::ole::CoTaskMemFree(name as *mut u8);
+            crate::ole::CoTaskMemFree(item.cast());
+
+            let item = path_item(r"C:\é.txt");
+            let mut narrow = [0; MAX_PATH];
+            assert_eq!(SHGetPathFromIDListA(item, narrow.as_mut_ptr()), 1);
+            assert_eq!(&narrow[..9], b"C:\\\xe9.txt\0");
+            crate::ole::CoTaskMemFree(item.cast());
+        }
+    }
+
+    #[test]
+    fn shell_factories_copy_filesystem_item_ids() {
+        type ArrayFactory = unsafe extern "win64" fn(u32, *const *const u16, *mut usize) -> i32;
+        type ItemFactory = unsafe extern "win64" fn(*const u16, *const u8, *mut usize) -> i32;
+        type DisplayName = unsafe extern "win64" fn(usize, u32, *mut usize) -> i32;
+        type ItemAt = unsafe extern "win64" fn(usize, u32, *mut usize) -> i32;
+        type Release = unsafe extern "win64" fn(usize) -> u32;
+
+        unsafe fn method(object: usize, slot: usize) -> usize {
+            let table = unsafe { (object as *const *const usize).read() };
+            unsafe { table.add(slot).read() }
+        }
+
+        let names = [r"C:\one.txt", r"C:\two.txt"];
+        let ids = names.map(|name| path_item(name) as *const u16);
+        let shell_iid = 0xfe7bc361e2a155bc42eee71843826d1e_u128.to_le_bytes();
+        let mut array = usize::MAX;
+        let mut single = 0;
+        unsafe {
+            let create_array: ArrayFactory = std::mem::transmute(
+                crate::resolve_function("SHCreateShellItemArrayFromIDLists").unwrap(),
+            );
+            let create_item: ItemFactory = std::mem::transmute(
+                crate::resolve_function("SHCreateItemFromIDList").unwrap(),
+            );
+            let invalid = [ids[0], std::ptr::null()];
+            assert_eq!(create_array(2, invalid.as_ptr(), &mut array), INVALID_ARGUMENT);
+            assert_eq!(array, 0);
+            assert_eq!(create_array(2, ids.as_ptr(), &mut array), 0);
+            assert_eq!(create_item(ids[0], shell_iid.as_ptr(), &mut single), 0);
+            for id in ids {
+                crate::ole::CoTaskMemFree(id.cast_mut().cast());
+            }
+            let at: ItemAt = std::mem::transmute(method(array, 8));
+            let mut second = 0;
+            assert_eq!(at(array, 1, &mut second), 0);
+            for (item, expected) in [single, second].into_iter().zip(names) {
+                let display: DisplayName = std::mem::transmute(method(item, 5));
+                let release: Release = std::mem::transmute(method(item, 2));
+                let mut name = 0;
+                assert_eq!(display(item, 0x8005_8000, &mut name), 0);
+                assert_eq!(rt::wide_to_string(name as *const u16).as_deref(), Some(expected));
+                crate::ole::CoTaskMemFree(name as *mut u8);
+                assert_eq!(release(item), 0);
+            }
+            let release: Release = std::mem::transmute(method(array, 2));
+            assert_eq!(release(array), 0);
+        }
+    }
 }

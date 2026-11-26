@@ -158,6 +158,16 @@ unsafe extern "system" {
     ) -> isize;
     #[link_name = "MessageBoxW"]
     fn host_message_box_w(parent: usize, text: *const u16, caption: *const u16, kind: u32) -> i32;
+    #[link_name = "GetMessageExtraInfo"]
+    fn host_get_message_extra_info() -> isize;
+    #[link_name = "SetMessageExtraInfo"]
+    fn host_set_message_extra_info(value: isize) -> isize;
+    #[link_name = "GetCapture"]
+    fn host_get_capture() -> usize;
+    #[link_name = "GetAncestor"]
+    fn host_get_ancestor(window: usize, flags: u32) -> usize;
+    #[link_name = "WindowFromPoint"]
+    fn host_window_from_point(point: u64) -> usize;
     #[link_name = "SetCapture"]
     fn host_set_capture(window: usize) -> usize;
     #[link_name = "ReleaseCapture"]
@@ -368,6 +378,8 @@ unsafe extern "system" {
     fn host_set_active_window(window: usize) -> usize;
     #[link_name = "IsIconic"]
     fn host_is_iconic(window: usize) -> i32;
+    #[link_name = "MessageBeep"]
+    fn host_message_beep(kind: u32) -> i32;
     #[link_name = "CheckDlgButton"]
     fn host_check_dlg_button(dlg: usize, id: i32, check: u32) -> i32;
     #[link_name = "CheckRadioButton"]
@@ -661,6 +673,10 @@ mod linux_edit;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux_dialog_template;
 #[cfg(target_os = "linux")]
+mod linux_buffered_paint;
+#[cfg(target_os = "linux")]
+pub use linux_buffered_paint::{BeginBufferedAnimation, EndBufferedAnimation, BufferedPaintRenderAnimation, BufferedPaintStopAllAnimations, begin_buffered_animation32, BufferedPaintInit, BufferedPaintUnInit, BeginBufferedPaint, EndBufferedPaint, GetBufferedPaintDC, GetBufferedPaintTargetDC, GetBufferedPaintTargetRect, GetBufferedPaintBits, BufferedPaintClear, BufferedPaintSetAlpha, begin_buffered_paint32, get_buffered_paint_bits32};
+#[cfg(target_os = "linux")]
 pub(crate) mod linux_gdi;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux_fonts;
@@ -699,7 +715,10 @@ pub(crate) mod linux_caret;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux_scroll;
 #[cfg(target_os = "linux")]
-pub use linux_scroll::{GetScrollInfo, SetScrollInfo};
+pub use linux_scroll::{
+    FlatSB_GetScrollProp, FlatSB_SetScrollProp, GetScrollInfo, GetScrollPos, GetScrollRange,
+    InitializeFlatSB, SetScrollInfo, SetScrollRange, UninitializeFlatSB,
+};
 #[cfg(target_os = "linux")]
 mod linux_toolbar_bitmap;
 
@@ -827,6 +846,33 @@ thread_local! {
     static LAST_MESSAGE_TIME: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(not(windows))]
+thread_local! {
+    static MESSAGE_EXTRA_INFO: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+pub extern "win64" fn GetMessageExtraInfo() -> isize {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_get_message_extra_info() };
+        refresh_guest_tls_after_host_call();
+        result
+    }
+    #[cfg(not(windows))]
+    MESSAGE_EXTRA_INFO.get()
+}
+
+pub extern "win64" fn SetMessageExtraInfo(value: isize) -> isize {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_set_message_extra_info(value) };
+        refresh_guest_tls_after_host_call();
+        result
+    }
+    #[cfg(not(windows))]
+    MESSAGE_EXTRA_INFO.replace(value)
+}
+
 #[cfg(target_os = "linux")]
 pub extern "win64" fn GetMessageTime() -> i32 {
     LAST_MESSAGE_TIME.get() as i32
@@ -900,16 +946,54 @@ fn key_message_bits(key: u32) -> usize {
     1 | ((code & 0xff) << 16) as usize | (usize::from(code >> 8 == 0xe0) << 24)
 }
 
+const WM_SYSKEYDOWN: u32 = 0x0104;
+#[cfg(target_os = "linux")]
+const WM_SYSKEYUP: u32 = 0x0105;
+#[cfg(target_os = "linux")]
+const KEY_ALT_CONTEXT: usize = 1 << 29;
+
+#[cfg(target_os = "linux")]
+fn host_key_message(key: u32, alt: bool, released: bool) -> (u32, usize) {
+    let message = match (alt || matches!(key, 0x12 | 0x79), released) {
+        (true, false) => WM_SYSKEYDOWN,
+        (true, true) => WM_SYSKEYUP,
+        (false, false) => WM_KEYDOWN,
+        (false, true) => WM_KEYUP,
+    };
+    let context = if alt { KEY_ALT_CONTEXT } else { 0 };
+    let transition = if released { 0xc000_0000 } else { 0 };
+    (message, key_message_bits(key) | context | transition)
+}
+
+#[cfg(all(target_os = "linux", test))]
+#[test]
+fn host_alt_and_f10_messages_have_distinct_accelerator_contexts() {
+    for (key, alt, released, expected, context) in [
+        (b'A' as u32, false, false, WM_KEYDOWN, 0),
+        (b'A' as u32, true, false, WM_SYSKEYDOWN, KEY_ALT_CONTEXT),
+        (b'A' as u32, true, true, WM_SYSKEYUP, KEY_ALT_CONTEXT),
+        (0x79, false, false, WM_SYSKEYDOWN, 0),
+        (0x12, false, false, WM_SYSKEYDOWN, 0),
+    ] {
+        let (message, data) = host_key_message(key, alt, released);
+        assert_eq!(message, expected);
+        assert_eq!(data & KEY_ALT_CONTEXT, context);
+        assert_eq!(data & 0xc000_0000 != 0, released);
+    }
+}
+
 /// Translate raw host X11 events into queued guest messages.
 #[cfg(target_os = "linux")]
 fn drain_host_events() {
     crate::winsock::pump();
     linux_timers::pump();
+    linux_buffered_paint::pump_animations();
     use linux_edit::PointerAction;
     use mead_host::linux_x11::{HostEvent, HostEventKind};
     linux_listview::refresh_visible_text();
     linux_bars::refresh_labels();
     linux_ui::present_dirty();
+    let mut occlusion_changed = false;
     for event in mead_host::linux_x11::poll_events() {
         let Some(hwnd) = mead_host::linux_x11::hwnd_for_xid(event.xid) else {
             continue;
@@ -923,10 +1007,11 @@ fn drain_host_events() {
             ..
         } = event;
         if linux_dialog_template::active().is_some_and(|active| active != hwnd)
-            && !matches!(kind, HostEventKind::Expose | HostEventKind::Resize { .. }) {
+            && !matches!(kind, HostEventKind::Expose | HostEventKind::Resize { .. } | HostEventKind::VisibilityChanged) {
             continue;
         }
         match kind {
+            HostEventKind::VisibilityChanged => occlusion_changed = true,
             HostEventKind::Expose => {
                 mead_host::linux_x11::restore_guest_frame(hwnd);
                 if let Some(window) = WINDOWS.lock().unwrap().iter_mut().find(|window| window.hwnd == hwnd) {
@@ -951,18 +1036,19 @@ fn drain_host_events() {
                 }
             }
 
-            HostEventKind::KeyDown { text, shift, control } => {
+            HostEventKind::KeyDown { text, shift, control, alt } => {
                 if button_or_vk != 0x1b || !linux_ui::dismiss_menu(hwnd) {
+                    let (message, bits) = host_key_message(button_or_vk, alt, false);
                     let data = (text.map_or(0, |ch| ch as usize) << 32)
                         | if shift { linux_edit::KEY_SHIFT } else { 0 }
                         | if control { linux_edit::KEY_CONTROL } else { 0 };
-                    post_queued(linux_edit::key_target(hwnd), WM_KEYDOWN, button_or_vk as usize, (data | key_message_bits(button_or_vk)) as isize);
+                    post_queued(linux_edit::key_target(hwnd), message, button_or_vk as usize, (data | bits) as isize);
                 }
             }
-            HostEventKind::KeyUp => post_queued(
-                linux_edit::key_target(hwnd), WM_KEYUP, button_or_vk as usize,
-                (key_message_bits(button_or_vk) | 0xc000_0000) as u32 as i32 as isize,
-            ),
+            HostEventKind::KeyUp { alt } => {
+                let (message, bits) = host_key_message(button_or_vk, alt, true);
+                post_queued(linux_edit::key_target(hwnd), message, button_or_vk as usize, bits as u32 as i32 as isize);
+            }
             HostEventKind::MouseMove => {
                 if POINTER_CAPTURE.get() != 0 || LEFT_DRAG_TARGET.get() != 0 || !linux_ui::menu_motion(hwnd, x, y) && !linux_edit::mouse(hwnd, x, y, PointerAction::Move) {
                     post_pointer(hwnd, WM_MOUSEMOVE, x, y, modifiers);
@@ -1009,6 +1095,9 @@ fn drain_host_events() {
                 post_pointer(hwnd, message, x, y, modifiers);
             }
         }
+    }
+    if occlusion_changed {
+        crate::d3d12::notify_occlusion_change();
     }
     linux_ui::dispatch_host_resizes();
     linux_listview::refresh_visible_text();
@@ -1071,6 +1160,10 @@ mod message_time_tests {
         assert_eq!(u32::from_le_bytes(buffer[32..36].try_into().unwrap()), queued.time);
         assert_eq!(GetMessageTime() as u32, queued.time);
         assert_eq!(std::thread::spawn(|| GetMessageTime()).join().unwrap(), 0);
+        assert_eq!(SetMessageExtraInfo(-17), 0);
+        assert_eq!(GetMessageExtraInfo(), -17);
+        assert_eq!(std::thread::spawn(|| GetMessageExtraInfo()).join().unwrap(), 0);
+        assert_eq!(SetMessageExtraInfo(0), -17);
     }
 
     #[test]
@@ -1145,7 +1238,7 @@ fn dispatch_window_message(hwnd: usize, message: u32, wp: usize, lp: isize) -> i
         return result;
     }
     #[cfg(target_os = "linux")]
-    let lp = if message == WM_KEYDOWN { lp as u32 as i32 as isize } else { lp };
+    let lp = if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN) { lp as u32 as i32 as isize } else { lp };
     let Some(wnd_proc) = wndproc_for(hwnd) else {
         #[cfg(target_os = "linux")]
         if matches!(message, 0x000c..=0x000e) {
@@ -1789,6 +1882,7 @@ pub extern "win64" fn DestroyWindow(window: usize) -> i32 {
     {
         linux_dialog_template::forget(window);
         linux_timers::forget(window);
+        linux_buffered_paint::forget_animations(window);
         linux_edit::forget(window);
         linux_gdi::destroy_window(window);
         crate::opengl::forget_window(window);
@@ -1881,10 +1975,15 @@ pub extern "win64" fn ShowWindow(_window: usize, _command: i32) -> i32 {
         let previous = window.style & VISIBLE != 0;
         let visible = _command != 0;
         if visible { window.style |= VISIBLE; } else { window.style &= !VISIBLE; }
-        if let Some(xid) = mead_host::linux_x11::window_xid(_window) {
+        let xid = mead_host::linux_x11::window_xid(_window);
+        if let Some(xid) = xid {
             mead_host::linux_x11::show_window(mead_host::linux_x11::HostWindow { xid }, visible);
         }
         linux_ui::invalidate(&mut windows, _window);
+        drop(windows);
+        if xid.is_none() && visible != previous {
+            crate::d3d12::notify_occlusion_change();
+        }
         return i32::from(previous);
     }
     #[allow(unreachable_code)]
@@ -2336,6 +2435,7 @@ pub extern "win64" fn GetSystemMetrics(index: i32) -> i32 {
     match index {
         0 | 61 | 78 => width, // SM_CXSCREEN, SM_CXMAXIMIZED, SM_CXVIRTUALSCREEN
         1 | 62 | 79 => height,
+        2 | 3 | 9 | 10 | 20 | 21 => 16, // Scrollbar and thumb dimensions.
         4 | 51 => 23,         // SM_CYCAPTION, SM_CYSMCAPTION
         5 | 6 => 1,           // SM_CXBORDER, SM_CYBORDER
         7 | 8 => 3,           // SM_CXDLGFRAME, SM_CYDLGFRAME
@@ -2515,16 +2615,19 @@ pub unsafe extern "win64" fn EnumDisplaySettingsW(
             dev_mode.add(168).cast::<u32>().write_unaligned(32);
             dev_mode.add(172).cast::<u32>().write_unaligned(width as u32);
             dev_mode.add(176).cast::<u32>().write_unaligned(height as u32);
-            dev_mode.add(184).cast::<u32>().write_unaligned(60);
+            dev_mode.add(184).cast::<u32>().write_unaligned(DESKTOP_REFRESH_HZ);
         }
         1
     }
 }
 
+#[cfg(not(windows))]
+pub(crate) const DESKTOP_REFRESH_HZ: u32 = 60;
+
 #[cfg(target_os = "linux")]
 pub unsafe extern "win64" fn DwmGetCompositionTimingInfo(window: usize, info: *mut u8) -> i32 {
     const SIZE: u32 = 292;
-    const REFRESH_HZ: u64 = 60;
+    const REFRESH_HZ: u64 = DESKTOP_REFRESH_HZ as u64;
     if window != 0 || info.is_null() || unsafe { info.cast::<u32>().read_unaligned() } != SIZE {
         return 0x8007_0057u32 as i32; // E_INVALIDARG
     }
@@ -3107,6 +3210,56 @@ pub unsafe extern "win64" fn CreateFontW(
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     0x1006_0003
+}
+
+pub extern "win64" fn GetAncestor(window: usize, flags: u32) -> usize {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_get_ancestor(window, flags) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let desktop = GetDesktopWindow();
+        if window == desktop {
+            return 0;
+        }
+        let windows = WINDOWS.lock().unwrap();
+        let lookup = |hwnd| windows.iter().find(|entry| entry.hwnd == hwnd && !entry.destroying);
+        let Some(mut current) = lookup(window) else {
+            if flags == 1 {
+                rt::set_guest_last_error(1400);
+            }
+            return 0;
+        };
+        if flags == 1 {
+            return current.parent.unwrap_or(desktop);
+        }
+        if !matches!(flags, 2 | 3) {
+            return 0;
+        }
+        for _ in 0..windows.len() {
+            let next = current.parent.or_else(|| {
+                (flags == 3 && current.owner_window != 0).then_some(current.owner_window)
+            });
+            let Some(next) = next.and_then(lookup) else {
+                return current.hwnd;
+            };
+            current = next;
+        }
+        0
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    0
+}
+
+pub unsafe extern "win64" fn IsRectEmpty(rect: *const [i32; 4]) -> i32 {
+    if rect.is_null() {
+        return 1;
+    }
+    let [left, top, right, bottom] = unsafe { rect.read_unaligned() };
+    i32::from(left >= right || top >= bottom)
 }
 
 /// `GetDlgItem` — retrieve a handle to a child control in the specified parent window.
@@ -4492,7 +4645,7 @@ pub unsafe extern "win64" fn LoadIconW(instance: usize, name: *const u16) -> usi
     }
     #[cfg(target_os = "linux")]
     if instance != 0 {
-        return linux_imagelist::load_icon(name, 32, 32).unwrap_or(0);
+        return linux_imagelist::load_icon(instance, name, 32, 32).unwrap_or(0);
     }
     #[cfg(not(windows))]
     {
@@ -4653,9 +4806,19 @@ pub extern "win64" fn SetCapture(window: usize) -> usize {
     }
 }
 
-#[cfg(target_os = "linux")]
 pub extern "win64" fn GetCapture() -> usize {
-    POINTER_CAPTURE.get()
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_get_capture() };
+        refresh_guest_tls_after_host_call();
+        result
+    }
+    #[cfg(target_os = "linux")]
+    {
+        POINTER_CAPTURE.get()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    0
 }
 
 pub extern "win64" fn ReleaseCapture() -> i32 {
@@ -4702,8 +4865,23 @@ pub unsafe extern "win64" fn TrackMouseEvent(event: *mut u8) -> i32 {
 }
 
 /// Cursor position and clipping APIs used by winit's mouse event path.
+pub extern "win64" fn WindowFromPoint(point: u64) -> usize {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_window_from_point(point) };
+        refresh_guest_tls_after_host_call();
+        result
+    }
+    #[cfg(target_os = "linux")]
+    {
+        window_from_point(point as i32, (point >> 32) as i32)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    0
+}
+
 #[cfg(target_os = "linux")]
-pub extern "win64" fn WindowFromPoint(x: i32, y: i32) -> usize {
+fn window_from_point(x: i32, y: i32) -> usize {
     let windows = WINDOWS.lock().unwrap();
     let inside = |[left, top, right, bottom]: [i32; 4], x, y| {
         x >= left && x < right && y >= top && y < bottom
@@ -5417,9 +5595,13 @@ pub unsafe extern "win64" fn LoadMenuIndirectW(template: *const u8) -> usize {
     0x1007_0010
 }
 
-pub unsafe extern "win64" fn LoadMenuW(_instance: usize, menu_name: *const u16) -> usize {
+pub unsafe extern "win64" fn LoadMenuA(instance: usize, menu_name: *const u8) -> usize {
+    unsafe { crate::resources::with_ansi_resource_name(menu_name, |name| LoadMenuW(instance, name)) }
+}
+
+pub unsafe extern "win64" fn LoadMenuW(instance: usize, menu_name: *const u16) -> usize {
     if let Some((ptr, _size)) =
-        unsafe { crate::resources::find_resource_by_name_or_id(mead_pe::RT_MENU, menu_name) }
+        unsafe { crate::resources::find_resource_by_name_or_id(instance, mead_pe::RT_MENU, menu_name) }
     {
         #[cfg(target_os = "linux")]
         let menu = linux_ui::load_menu(unsafe { std::slice::from_raw_parts(ptr, _size as usize) }).unwrap_or(0);
@@ -5449,7 +5631,16 @@ static NEXT_HACCEL: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0x1008_0001);
 
 pub unsafe extern "win64" fn CreateAcceleratorTableW(entries: *const u8, count: i32) -> usize {
+    unsafe { create_accelerator_table(entries, count, false) }
+}
+
+pub unsafe extern "win64" fn CreateAcceleratorTableA(entries: *const u8, count: i32) -> usize {
+    unsafe { create_accelerator_table(entries, count, true) }
+}
+
+unsafe fn create_accelerator_table(entries: *const u8, count: i32, ansi: bool) -> usize {
     if entries.is_null() || count <= 0 {
+        rt::set_guest_last_error(87);
         return 0;
     }
     // C `ACCEL` struct is 6 bytes (`BYTE fVirt; BYTE pad; WORD key; WORD cmd;`).
@@ -5457,7 +5648,11 @@ pub unsafe extern "win64" fn CreateAcceleratorTableW(entries: *const u8, count: 
     for i in 0..(count as usize) {
         let base = unsafe { entries.add(i * 6) };
         let fvirt = unsafe { base.read() };
-        let key = unsafe { base.add(2).cast::<u16>().read_unaligned() };
+        let mut key = unsafe { base.add(2).cast::<u16>().read_unaligned() };
+        if ansi && fvirt & 1 == 0 {
+            // Match Mead's CP_ACP single-byte conversion.
+            key = u16::from(key as u8);
+        }
         let cmd = unsafe { base.add(4).cast::<u16>().read_unaligned() };
         list.push(AccelEntry { fvirt, key, cmd });
     }
@@ -5466,13 +5661,74 @@ pub unsafe extern "win64" fn CreateAcceleratorTableW(entries: *const u8, count: 
     handle
 }
 
+pub unsafe extern "win64" fn CopyAcceleratorTableW(
+    handle: usize, output: *mut u8, capacity: i32,
+) -> i32 {
+    unsafe { copy_accelerator_table(handle, output, capacity, false) }
+}
+
+pub unsafe extern "win64" fn CopyAcceleratorTableA(
+    handle: usize, output: *mut u8, capacity: i32,
+) -> i32 {
+    unsafe { copy_accelerator_table(handle, output, capacity, true) }
+}
+
+unsafe fn copy_accelerator_table(handle: usize, output: *mut u8, capacity: i32, ansi: bool) -> i32 {
+    let tables = ACCEL_TABLES.lock().unwrap();
+    let Some(entries) = tables.get(&handle) else { return 0 };
+    if output.is_null() {
+        return entries.len() as i32;
+    }
+    let copied = entries.len().min(capacity.max(0) as usize);
+    for (index, entry) in entries[..copied].iter().enumerate() {
+        let base = unsafe { output.add(index * 6) };
+        let key = if ansi && entry.fvirt & 1 == 0 {
+            u16::from(u8::try_from(entry.key).unwrap_or(b'?'))
+        } else {
+            entry.key
+        };
+        unsafe {
+            base.write(entry.fvirt & 0x7f);
+            base.add(2).cast::<u16>().write_unaligned(key);
+            base.add(4).cast::<u16>().write_unaligned(entry.cmd);
+        }
+    }
+    copied as i32
+}
+
+#[cfg(test)]
+#[test]
+fn copy_accelerator_table_reports_size_and_respects_capacity() {
+    let entries = [0x89, 0, b'A', 0, 42, 0, 0, 0, 0xa9, 0x03, 43, 0];
+    let handle = unsafe { CreateAcceleratorTableW(entries.as_ptr(), 2) };
+    assert_ne!(handle, 0);
+    assert_eq!(unsafe { CopyAcceleratorTableW(handle, std::ptr::null_mut(), 0) }, 2);
+
+    let mut output = [0xaa; 12];
+    assert_eq!(unsafe { CopyAcceleratorTableW(handle, output.as_mut_ptr(), 1) }, 1);
+    assert_eq!(output, [9, 0xaa, b'A', 0, 42, 0, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa]);
+    assert_eq!(unsafe { CopyAcceleratorTableW(handle, output.as_mut_ptr(), 2) }, 2);
+    assert_eq!(&output[6..], &[0, 0xaa, 0xa9, 0x03, 43, 0]);
+    assert_eq!(unsafe { CopyAcceleratorTableA(handle, output.as_mut_ptr(), 2) }, 2);
+    assert_eq!(&output[6..], &[0, 0xaa, b'?', 0, 43, 0]);
+    assert_eq!(DestroyAcceleratorTable(handle), 1);
+    assert_eq!(unsafe { CopyAcceleratorTableW(handle, std::ptr::null_mut(), 0) }, 0);
+
+    let entries = [0, 0, 0xe9, 0xff, 1, 0, 1, 0, 0x34, 0x12, 2, 0];
+    let handle = unsafe { CreateAcceleratorTableA(entries.as_ptr(), 2) };
+    assert_eq!(unsafe { CopyAcceleratorTableW(handle, output.as_mut_ptr(), 2) }, 2);
+    assert_eq!(&output[2..4], &[0xe9, 0]);
+    assert_eq!(&output[8..10], &[0x34, 0x12]);
+    assert_eq!(DestroyAcceleratorTable(handle), 1);
+}
+
 pub extern "win64" fn DestroyAcceleratorTable(haccel: usize) -> i32 {
     ACCEL_TABLES.lock().unwrap().remove(&haccel).is_some() as i32
 }
 
-pub unsafe extern "win64" fn LoadAcceleratorsW(_instance: usize, table_name: *const u16) -> usize {
+pub unsafe extern "win64" fn LoadAcceleratorsW(instance: usize, table_name: *const u16) -> usize {
     if let Some((ptr, size)) = unsafe {
-        crate::resources::find_resource_by_name_or_id(mead_pe::RT_ACCELERATOR, table_name)
+        crate::resources::find_resource_by_name_or_id(instance, mead_pe::RT_ACCELERATOR, table_name)
     } {
         // PE `RT_ACCELERATOR` entries are 8 bytes: `u16 fFlags, u16 wAnsi, u16 wId, u16 pad`.
         // Bit 0x80 on `fFlags` marks the final entry in the table.
@@ -5505,21 +5761,55 @@ pub unsafe extern "win64" fn LoadAcceleratorsW(_instance: usize, table_name: *co
     0
 }
 
+pub unsafe extern "win64" fn LoadAcceleratorsA(instance: usize, name: *const u8) -> usize {
+    unsafe { crate::resources::with_ansi_resource_name(name, |wide| LoadAcceleratorsW(instance, wide)) }
+}
+
+#[cfg(target_os = "linux")]
+pub fn record_x86_dequeued_key(message: u32, key: usize, data: usize) {
+    linux_keyboard::dequeue(message, key, data);
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe fn translate_accelerator_x86(window: usize, table: usize, msg: *const u32, ansi: bool) -> i32 {
+    if msg.is_null() {
+        return 0;
+    }
+    let [_, message, key, data] = unsafe { msg.cast::<[u32; 4]>().read_unaligned() };
+    let mut data = data as usize;
+    if GetKeyState(0x10) < 0 {
+        data |= linux_edit::KEY_SHIFT;
+    }
+    if GetKeyState(0x11) < 0 {
+        data |= linux_edit::KEY_CONTROL;
+    }
+    let wide = [0usize, message as usize, key as usize, data];
+    unsafe { translate_accelerator(window, table, wide.as_ptr().cast(), ansi) }
+}
+
 pub unsafe extern "win64" fn TranslateAcceleratorW(
     window: usize,
     haccel: usize,
     msg: *const u8,
 ) -> i32 {
+    unsafe { translate_accelerator(window, haccel, msg, false) }
+}
+
+pub unsafe extern "win64" fn TranslateAcceleratorA(window: usize, haccel: usize, msg: *const u8) -> i32 {
+    unsafe { translate_accelerator(window, haccel, msg, true) }
+}
+
+unsafe fn translate_accelerator(window: usize, haccel: usize, msg: *const u8, ansi: bool) -> i32 {
     if window == 0 || haccel == 0 || msg.is_null() {
         return 0;
     }
     // MSG layout on x64: `0x00` hwnd (usize), `0x08` message (u32), `0x10` wParam (usize).
     let message = unsafe { msg.add(8).cast::<u32>().read_unaligned() };
-    let wp = unsafe { msg.add(16).cast::<usize>().read_unaligned() } as u16;
+    let mut wp = unsafe { msg.add(16).cast::<usize>().read_unaligned() } as u16;
 
     const WM_KEYDOWN: u32 = 0x0100;
     const WM_CHAR: u32 = 0x0102;
-    const WM_SYSKEYDOWN: u32 = 0x0104;
+    const WM_SYSCHAR: u32 = 0x0106;
     const WM_COMMAND: u32 = 0x0111;
 
     const FVIRTKEY: u8 = 0x01;
@@ -5527,8 +5817,12 @@ pub unsafe extern "win64" fn TranslateAcceleratorW(
     const FCONTROL: u8 = 0x08;
     const FALT: u8 = 0x10;
 
-    if message != WM_KEYDOWN && message != WM_SYSKEYDOWN && message != WM_CHAR {
+    let character = matches!(message, WM_CHAR | WM_SYSCHAR);
+    if !character && !matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN) {
         return 0;
+    }
+    if ansi && character {
+        wp = u16::from(wp as u8);
     }
 
     let entries = ACCEL_TABLES.lock().unwrap().get(&haccel).cloned();
@@ -5542,14 +5836,14 @@ pub unsafe extern "win64" fn TranslateAcceleratorW(
         (
             data & linux_edit::KEY_CONTROL != 0,
             data & linux_edit::KEY_SHIFT != 0,
-            message == WM_SYSKEYDOWN || data & (1 << 29) != 0,
+            data & KEY_ALT_CONTEXT != 0,
         )
     };
     #[cfg(not(target_os = "linux"))]
     let (ctrl_down, shift_down, alt_down) = (
         GetKeyState(0x11) < 0,
         GetKeyState(0x10) < 0,
-        GetKeyState(0x12) < 0 || message == WM_SYSKEYDOWN,
+        GetKeyState(0x12) < 0,
     );
 
     for entry in entries {
@@ -5570,7 +5864,7 @@ pub unsafe extern "win64" fn TranslateAcceleratorW(
             let command_wp = (1usize << 16) | (entry.cmd as usize);
             let _ = SendMessageW(window, WM_COMMAND, command_wp, 0);
             return 1;
-        } else if message == WM_CHAR && wp == entry.key {
+        } else if character && wp == entry.key && (entry.fvirt & FALT != 0) == alt_down {
             let command_wp = (1usize << 16) | (entry.cmd as usize);
             let _ = SendMessageW(window, WM_COMMAND, command_wp, 0);
             return 1;
@@ -5676,7 +5970,7 @@ pub unsafe extern "win64" fn DialogBoxParamW(
     init_param: isize,
 ) -> isize {
     if let Some((ptr, _size)) =
-        unsafe { crate::resources::find_resource_by_name_or_id(mead_pe::RT_DIALOG, template_name) }
+        unsafe { crate::resources::find_resource_by_name_or_id(instance, mead_pe::RT_DIALOG, template_name) }
     {
         rt::log(format_args!(
             "DialogBoxParamW(0x{:X}) -> launching from guest RT_DIALOG",
@@ -5756,7 +6050,7 @@ pub unsafe extern "win64" fn CreateDialogParamW(
     init_param: isize,
 ) -> usize {
     if let Some((ptr, _size)) =
-        unsafe { crate::resources::find_resource_by_name_or_id(mead_pe::RT_DIALOG, template_name) }
+        unsafe { crate::resources::find_resource_by_name_or_id(instance, mead_pe::RT_DIALOG, template_name) }
     {
         rt::log(format_args!(
             "CreateDialogParamW(0x{:X}) -> creating from guest RT_DIALOG",
@@ -6552,7 +6846,7 @@ pub unsafe extern "win64" fn LoadBitmapW(instance: usize, name: *const u16) -> u
     if instance == 0 {
         return 0;
     }
-    unsafe { linux_toolbar_bitmap::resource(name) }.map_or(0, linux_gdi::load_bitmap)
+    unsafe { linux_toolbar_bitmap::resource(instance, name) }.map_or(0, linux_gdi::load_bitmap)
 }
 
 pub unsafe extern "win64" fn LoadImageW(
@@ -6586,7 +6880,7 @@ pub unsafe extern "win64" fn LoadImageW(
     }
     #[cfg(target_os = "linux")]
     if kind == 1 && _instance != 0 && load & 0x10 == 0 {
-        return linux_imagelist::load_icon(name, cx, cy).unwrap_or(0);
+        return linux_imagelist::load_icon(_instance, name, cx, cy).unwrap_or(0);
     }
     #[cfg(not(windows))]
     {
@@ -6657,7 +6951,9 @@ pub extern "win64" fn SetScrollPos(_window: usize, _bar: i32, _pos: i32, _redraw
         refresh_guest_tls_after_host_call();
         return res;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    return linux_scroll::set_scroll_position(_window, _bar, _pos, _redraw);
+    #[cfg(not(any(windows, target_os = "linux")))]
     0
 }
 
@@ -6713,7 +7009,40 @@ pub extern "win64" fn IsIconic(_window: usize) -> i32 {
 }
 
 pub extern "win64" fn MessageBeep(_kind: u32) -> i32 {
-    1
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            #[link_name = "GetLastError"]
+            fn host_last_error() -> u32;
+        }
+        let result = unsafe { host_message_beep(_kind) };
+        let error = if result == 0 { Some(unsafe { host_last_error() }) } else { None };
+        refresh_guest_tls_after_host_call();
+        if let Some(error) = error {
+            rt::set_guest_last_error(error);
+        }
+        result
+    }
+    #[cfg(not(windows))]
+    {
+        #[cfg(target_os = "linux")]
+        if mead_host::linux_x11::bell() {
+            return 1;
+        }
+        rt::set_guest_last_error(50); // ERROR_NOT_SUPPORTED
+        0
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn message_beep_reports_when_the_desktop_bell_is_unavailable() {
+    let available = mead_host::linux_x11::display_pointer().is_some();
+    rt::set_guest_last_error(1234);
+    assert_eq!(MessageBeep(u32::MAX), i32::from(available));
+    assert_eq!(rt::guest_last_error(), if available { 1234 } else { 50 });
+    assert_eq!(crate::shell32::MessageBeepStub(0), i32::from(available));
 }
 
 pub extern "win64" fn CheckDlgButton(_dlg: usize, _id: i32, _check: u32) -> i32 {
@@ -7015,6 +7344,9 @@ pub unsafe extern "win64" fn ComctlLoadIconWithScaleDown(
     if icon == 0 { 0x8000_4005u32 as i32 } else { 0 }
 }
 
+#[cfg(target_os = "linux")]
+mod linux_task_dialog;
+
 /// `COMCTL32` ordinal 345 (`TaskDialogIndirect`).
 pub unsafe extern "win64" fn ComctlTaskDialogIndirect(
     _config: *const u8,
@@ -7022,16 +7354,21 @@ pub unsafe extern "win64" fn ComctlTaskDialogIndirect(
     radio: *mut i32,
     verified: *mut i32,
 ) -> i32 {
-    if !button.is_null() {
-        button.write(1); // IDOK
+    #[cfg(target_os = "linux")]
+    return unsafe { linux_task_dialog::show(_config, button, radio, verified) };
+    #[cfg(not(target_os = "linux"))]
+    {
+        if !button.is_null() {
+            button.write(1);
+        }
+        if !radio.is_null() {
+            radio.write(0);
+        }
+        if !verified.is_null() {
+            verified.write(0);
+        }
+        0
     }
-    if !radio.is_null() {
-        radio.write(0);
-    }
-    if !verified.is_null() {
-        verified.write(0);
-    }
-    0 // S_OK
 }
 
 /// `COMCTL32` ordinal 410 (`SetWindowSubclass`).

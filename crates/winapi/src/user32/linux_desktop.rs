@@ -848,6 +848,7 @@ pub(crate) fn launch_isolated(
     if restrict_child_processes {
         command.args(["--setenv", crate::kernel32::CHILD_PROCESS_RESTRICTED_ENV, "1"]);
     }
+    crate::kernel32::inherit_process_affinity(&mut command, true);
     if trace_child {
         command.args(["--setenv", "MEAD_TRACE_ISOLATED_CHILD", "1"]);
     }

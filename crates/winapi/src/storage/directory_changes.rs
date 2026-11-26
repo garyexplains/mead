@@ -489,7 +489,7 @@ pub unsafe extern "win64" fn ReadDirectoryChangesW(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::{push_file, CloseHandle};
+    use crate::storage::{push_file, CloseHandle, FileDisposition};
     use crate::sync::io_completion::{CreateIoCompletionPort, GetQueuedCompletionStatus};
 
     #[test]
@@ -500,8 +500,9 @@ mod tests {
         let handle = push_file(HostFile::Disk {
             file: File::open(&path).unwrap(),
             path: String::new(),
-            delete_on_close: false,
+            disposition: FileDisposition::Keep,
             granted_access: 1,
+            mode: 0,
         });
         let port = CreateIoCompletionPort(handle, 0, 42, 0);
         assert_ne!(port, 0);

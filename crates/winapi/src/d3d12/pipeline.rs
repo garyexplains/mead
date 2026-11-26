@@ -28,6 +28,7 @@ pub(super) struct Desc {
 }
 
 pub(super) struct Pipeline {
+    pub cache: Option<Vec<u8>>,
     pub native: host::compute::Pipeline,
     pub root: Arc<Object>,
     pub descriptors: Vec<(usize, u32)>,
@@ -68,7 +69,6 @@ pub(super) unsafe extern "win64" fn create(
         || desc.shader.size == 0
         || desc.shader.size > isize::MAX as usize
         || desc.flags != 0
-        || desc.cache.size != 0
     {
         return E_INVALIDARG;
     }
@@ -86,24 +86,21 @@ pub(super) unsafe extern "win64" fn create(
     let Some(validator) = indirect_shader::recognized(code) else {
         return E_NOTIMPL;
     };
-    if !root.native.indexed() {
-        return E_NOTIMPL;
-    }
     let (Some((offset_index, offset)), Some((extra_index, extra))) =
         (root.constant_offset(0, 0), root.constant_offset(1, 1))
     else {
         return E_INVALIDARG;
     };
     let emit = || {
-        let dst = root.descriptor_binding(1, 0, 0)?;
-        let first = root.descriptor_binding(0, 0, 0)?;
+        let dst = root.descriptor_binding(1, 0, 0, 0x20)?;
+        let first = root.descriptor_binding(0, 0, 0, 0x20)?;
         match validator {
             indirect_shader::Validator::Dispatch => Some((
                 indirect_shader::spirv(first.1, dst.1, [offset, extra]),
                 vec![first, dst],
             )),
             indirect_shader::Validator::Draw => {
-                let source = root.descriptor_binding(0, 0, 1)?;
+                let source = root.descriptor_binding(0, 0, 1, 0x20)?;
                 if root.tables[offset_index].constants?[2] < 2 {
                     return None;
                 }
@@ -120,10 +117,19 @@ pub(super) unsafe extern "win64" fn create(
     let Some((spirv, descriptors)) = emit() else {
         return E_INVALIDARG;
     };
+    if !root.native.indexed() && descriptors.iter().any(|(index, _)| {
+        !matches!(root.tables[*index].root_buffer_kind(), Some(0 | 1))
+    }) {
+        return E_NOTIMPL;
+    }
     let State::Device(device) = (unsafe { &(*this).state }) else {
         unreachable!();
     };
-    let Some(native) = host::compute::Pipeline::new(&device.native, root.native.handle(), &spirv)
+    let cache = match unsafe { host::cache::Cache::new(&device.native, desc.cache.data, desc.cache.size) } {
+        Ok(cache) => cache,
+        Err(error) => return error,
+    };
+    let Some(native) = host::compute::Pipeline::new(&device.native, root.native.handle(), &spirv, cache.handle)
     else {
         return 0x80004005u32 as i32;
     };
@@ -133,6 +139,7 @@ pub(super) unsafe extern "win64" fn create(
     };
     unsafe {
         out.write(Object::new_ptr(State::ComputePipeline(Pipeline {
+            cache: cache.bytes(),
             native,
             root,
             descriptors: descriptors
@@ -177,19 +184,25 @@ mod tests {
 
     #[test]
     fn dispatch_validator_preserves_valid_arguments_and_zeros_invalid_arguments() {
-        check_validator(false);
+        check_validator(false, false);
     }
 
     #[test]
     fn draw_validator_handles_indexed_nonindexed_and_invalid_arguments() {
-        check_validator(true);
+        check_validator(true, false);
     }
 
-    fn check_validator(draw: bool) {
+    #[test]
+    fn dispatch_validator_executes_with_root_storage_buffers() {
+        check_validator(false, true);
+    }
+
+    fn check_validator(draw: bool, root_buffers: bool) {
         unsafe {
             let mut device = ptr::null();
             let result = D3D12CreateDevice(ptr::null(), 0xb000, &DEVICE, &mut device);
-            let required = std::env::var_os("MEAD_TEST_REQUIRE_INDEXING").is_some();
+            let required = std::env::var_os("MEAD_TEST_REQUIRE_INDEXING").is_some()
+                || root_buffers && std::env::var_os("MEAD_TEST_REQUIRE_VULKAN").is_some();
             if result != 0 && !required {
                 return;
             }
@@ -197,7 +210,7 @@ mod tests {
             let State::Device(state) = &(*device).state else {
                 unreachable!();
             };
-            if state.native.indexing.is_none() {
+            if !root_buffers && state.native.indexing.is_none() {
                 release(device);
                 assert!(!required);
                 return;
@@ -205,29 +218,40 @@ mod tests {
             let table = |kind, offset, register| root::Table {
                 visibility: 0,
                 constants: None,
+                descriptor: None,
                 ranges: vec![root::Range {
                     kind,
                     register,
                     space: 0,
                     count: 1,
                     heap_offset: offset,
+                    append_offset: false,
+                    flags: 0,
                 }],
             };
             let constant = |register, space, count| root::Table {
                 visibility: 0,
                 constants: Some([register, space, count]),
+                descriptor: None,
                 ranges: Vec::new(),
+            };
+            let buffer_parameter = |kind, offset, register| {
+                if root_buffers {
+                    root::descriptor_parameter(3 + kind, 0, register, 0, 0).unwrap()
+                } else {
+                    table(kind, offset, register)
+                }
             };
             let mut params = vec![
                 constant(0, 0, if draw { 2 } else { 1 }),
-                table(0, 0, 0),
-                table(1, 1, 0),
+                buffer_parameter(0, 0, 0),
+                buffer_parameter(1, 1, 0),
                 constant(1, 1, 1),
             ];
             if draw {
                 params.push(table(0, 2, 1));
             }
-            let serialized = root::serialize(&params, 0);
+            let serialized = root::serialize(&params, if root_buffers { 0x3e } else { 0 });
             let marker = if draw {
                 indirect_shader::DRAW_MARKER
             } else {
@@ -245,7 +269,7 @@ mod tests {
                 ),
                 0
             );
-            let desc = Desc {
+            let mut desc = Desc {
                 root: signature,
                 shader: ShaderBytecode {
                     data: marker.as_ptr(),
@@ -260,6 +284,23 @@ mod tests {
             };
             let mut pso = ptr::null();
             assert_eq!(create(device, &desc, &PIPELINE, &mut pso), 0);
+            {
+                let table = pso.cast::<*const usize>().read();
+                let get_cache: unsafe extern "win64" fn(
+                    *const Object, *mut *mut crate::d3dcompiler::Blob,
+                ) -> i32 = std::mem::transmute(table.add(8).read());
+                let mut blob = ptr::null_mut();
+                assert_eq!(get_cache(pso, &mut blob), 0);
+                desc.cache = ShaderBytecode {
+                    data: crate::d3dcompiler::buffer(blob),
+                    size: crate::d3dcompiler::size(blob),
+                };
+                assert!(desc.cache.size >= 32);
+                let mut recreated = ptr::null();
+                assert_eq!(create(device, &desc, &PIPELINE, &mut recreated), 0);
+                assert_eq!(super::super::release(recreated), 0);
+                crate::d3dcompiler::release(blob);
+            }
 
             let allocate = |kind, width, flags, state| {
                 let properties = resource::HeapProperties {
@@ -300,13 +341,17 @@ mod tests {
             };
             let input_bytes = if draw { 64 } else { 32 };
             let output_bytes = if draw { 96 } else { 24 };
-            let src = allocate(2, input_bytes, 0, 0xac3);
+            let storage_alignment = state.native.binding_limits.storage_alignment.max(4);
+            assert!(storage_alignment.is_power_of_two() && storage_alignment <= 256);
+            let buffer_offset = if root_buffers { storage_alignment } else { 0 };
+            let src = allocate(2, input_bytes + buffer_offset, 0, 0xac3);
             let metadata = draw.then(|| allocate(2, 48, 0, 0xac3));
-            let dst = allocate(1, output_bytes, 4, 8);
+            let dst = allocate(1, output_bytes + buffer_offset, 4, 8);
             let output = allocate(3, output_bytes, 0, 0x400);
             let mut input_map = ptr::null_mut();
             let mut output_map = ptr::null_mut();
             assert_eq!(resource::map(src, 0, ptr::null(), &mut input_map), 0);
+            let input_map = input_map.add(buffer_offset as usize);
             assert_eq!(resource::map(output, 0, ptr::null(), &mut output_map), 0);
             let heap_desc = [0u32, if draw { 3 } else { 2 }, 1, 0];
             let mut heap = ptr::null();
@@ -349,14 +394,33 @@ mod tests {
                 0
             );
             assert_eq!(
-                command::create_list(device, 0, 0, allocator, 0, &UNKNOWN, &mut list),
+                command::create_list(device, 0, 0, allocator, allocator as usize, &UNKNOWN, &mut list),
+                E_INVALIDARG
+            );
+            assert!(list.is_null());
+            assert_eq!(
+                command::create_list(device, 0, 0, allocator, pso as usize, &UNKNOWN, &mut list),
                 0
             );
-            command::set_pipeline(list, pso);
-            command::heaps(list, 1, &heap);
+            if draw {
+                assert_eq!(command::close(list), 0);
+                assert_eq!(command::reset(list, allocator, allocator as usize), E_INVALIDARG);
+                assert_eq!(command::reset(list, allocator, pso as usize), 0);
+            }
             command::compute_root(list, signature);
-            command::compute_table(list, 1, gpu);
-            command::compute_table(list, 2, gpu);
+            if root_buffers {
+                let table = list.cast::<*const usize>().read();
+                let set_srv: extern "win64" fn(*const Object, u32, u64) =
+                    std::mem::transmute(table.add(39).read());
+                let set_uav: extern "win64" fn(*const Object, u32, u64) =
+                    std::mem::transmute(table.add(41).read());
+                set_srv(list, 1, resource::address(src) + buffer_offset);
+                set_uav(list, 2, resource::address(dst) + buffer_offset);
+            } else {
+                command::heaps(list, 1, &heap);
+                command::compute_table(list, 1, gpu);
+                command::compute_table(list, 2, gpu);
+            }
             if draw {
                 command::compute_table(list, 4, gpu);
                 command::compute_constants(list, 0, 2, [0u32, 3].as_ptr().cast(), 0);
@@ -366,13 +430,14 @@ mod tests {
                 command::compute_constant(list, 3, 4, 0);
             }
             command::dispatch(list, 1, 1, 1);
+            command::clear_state(list, ptr::null());
             let barrier = command::Barrier {
                 kind: 2,
                 flags: 0,
                 value: command::BarrierValue { uav_resource: dst },
             };
             command::resource_barriers(list, 1, &barrier);
-            command::copy_buffer(list, output, 0, dst, 0, output_bytes);
+            command::copy_buffer(list, output, 0, dst, buffer_offset, output_bytes);
             assert_eq!(command::close(list), 0);
             if draw {
                 input_map

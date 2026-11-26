@@ -8,6 +8,7 @@ use std::{
 
 const DOCUMENT: u128 = 0x603e984fc0000eb2_11d27b362933bf81;
 const DOCUMENT2: u128 = DOCUMENT + 0x14;
+const IMPLEMENTATION: u128 = DOCUMENT + 14;
 const NODE: u128 = DOCUMENT - 1;
 const ELEMENT: u128 = DOCUMENT + 5;
 const ATTRIBUTE: u128 = DOCUMENT + 4;
@@ -16,6 +17,7 @@ const MAP: u128 = DOCUMENT + 2;
 const PARSE_ERROR: u128 = 0x82787af800006f83_11d2272f3efaa426;
 const UNKNOWN: u128 = 0x46000000000000c0_0000000000000000;
 const DISPATCH: u128 = UNKNOWN | 0x20400;
+const ENUM_VARIANT: u128 = UNKNOWN | 0x20404;
 const CLASS: u128 = 0xb40b994fc0002eb3_11d39c73f6d90f11;
 const CLASS30: u128 = 0x21e21ff80000b989_11d3c551f5078f32;
 const POINTER: u32 = 0x80004003;
@@ -36,6 +38,8 @@ const ATTRIBUTE_ARGS: &[u32] = &[2, 2, 5];
 const LIST_ARGS: &[u32] = &[3, 2, 2, 1, 2];
 const MAP_ARGS: &[u32] = &[3, 3, 3, 3, 2, 4, 4, 2, 1, 2];
 const ERROR_ARGS: &[u32] = &[2; 7];
+const ENUM_ARGS: &[u32] = &[4, 2, 1, 2];
+const IMPLEMENTATION_ARGS: &[u32] = &[4];
 
 pub fn args() -> impl Iterator<Item = u32> {
     [
@@ -46,6 +50,8 @@ pub fn args() -> impl Iterator<Item = u32> {
         LIST_ARGS,
         MAP_ARGS,
         ERROR_ARGS,
+        ENUM_ARGS,
+        IMPLEMENTATION_ARGS,
     ]
     .into_iter()
     .flatten()
@@ -57,6 +63,8 @@ const ELEMENT_END: usize = DOC_END + 9;
 const ATTRIBUTE_END: usize = ELEMENT_END + 3;
 const LIST_END: usize = ATTRIBUTE_END + 5;
 const MAP_END: usize = LIST_END + 10;
+const ERROR_END: usize = MAP_END + ERROR_ARGS.len();
+const ENUM_END: usize = ERROR_END + ENUM_ARGS.len();
 
 #[derive(Default)]
 struct Settings {
@@ -92,6 +100,7 @@ struct Node {
 #[derive(Default, Clone)]
 struct ParseError {
     reason: String,
+    source_line: Option<String>,
     line: u32,
     column: u32,
     url: String,
@@ -105,8 +114,10 @@ enum Kind {
         url: String,
     },
     Node(Arc<Model>, usize),
-    Collection(Arc<Model>, Vec<usize>, usize, bool),
+    Collection(Arc<Model>, Arc<[usize]>, usize, bool),
+    Enumerator(Arc<Model>, Arc<[usize]>, usize),
     Error(ParseError),
+    Implementation,
 }
 
 pub struct Object {
@@ -117,6 +128,9 @@ pub struct Object {
 
 impl Kind {
     fn supports(&self, iid: u128) -> bool {
+        if matches!(self, Self::Enumerator(..)) {
+            return matches!(iid, UNKNOWN | ENUM_VARIANT);
+        }
         matches!(iid, UNKNOWN | DISPATCH)
             || match self {
                 Self::Document { .. } => matches!(iid, NODE | DOCUMENT | DOCUMENT2),
@@ -127,6 +141,8 @@ impl Kind {
                 }
                 Self::Collection(_, _, _, map) => iid == if *map { MAP } else { LIST },
                 Self::Error(_) => iid == PARSE_ERROR,
+                Self::Implementation => iid == IMPLEMENTATION,
+                Self::Enumerator(..) => false,
             }
     }
 
@@ -138,7 +154,9 @@ impl Kind {
             Self::Node(..) => (43, 0..0),
             Self::Collection(_, _, _, false) => (7, ATTRIBUTE_END..LIST_END),
             Self::Collection(_, _, _, true) => (7, LIST_END..MAP_END),
-            Self::Error(_) => (7, MAP_END..MAP_END + ERROR_ARGS.len()),
+            Self::Error(_) => (7, MAP_END..ERROR_END),
+            Self::Enumerator(..) => (3, ERROR_END..ENUM_END),
+            Self::Implementation => (7, ENUM_END..ENUM_END + IMPLEMENTATION_ARGS.len()),
         };
         (0..base).chain(extra)
     }
@@ -246,6 +264,7 @@ fn parse(source: String, whitespace: bool) -> Result<Model, ParseError> {
         let pos = error.pos();
         ParseError {
             reason: error.to_string(),
+            source_line: source.lines().nth(pos.row.saturating_sub(1) as usize).map(str::to_owned),
             line: pos.row,
             column: pos.col,
             ..ParseError::default()
@@ -426,6 +445,7 @@ impl Model {
 enum Output {
     Status(u32),
     Object(u32, Option<Kind>),
+    Variants(Arc<Model>, Vec<usize>),
 }
 
 fn node_output(model: &Arc<Model>, address: u32, id: Option<usize>) -> Output {
@@ -433,7 +453,7 @@ fn node_output(model: &Arc<Model>, address: u32, id: Option<usize>) -> Output {
 }
 
 fn collection(model: &Arc<Model>, address: u32, ids: Vec<usize>, map: bool) -> Output {
-    Output::Object(address, Some(Kind::Collection(model.clone(), ids, 0, map)))
+    Output::Object(address, Some(Kind::Collection(model.clone(), ids.into(), 0, map)))
 }
 
 fn boolean(address: u32, value: bool) -> Result<(), u32> {
@@ -593,6 +613,153 @@ fn parse_file(path: &str) -> Result<String, String> {
     decode_xml(&data)
 }
 
+fn utf8_document(source: &str) -> std::borrow::Cow<'_, str> {
+    // The model keeps decoded source text. Keep the XML declaration consistent
+    // with the bytes we write, even for documents originally loaded as UTF-16.
+    let Some(declaration) = source.strip_prefix("<?xml")
+        .filter(|rest| rest.starts_with(char::is_whitespace))
+        .and_then(|rest| rest.split_once("?>").map(|(declaration, _)| declaration))
+    else {
+        return source.into();
+    };
+    let Some((prefix, rest)) = declaration.split_once("encoding") else {
+        return source.into();
+    };
+    let Some(value) = rest.trim_start().strip_prefix('=').map(str::trim_start) else {
+        return source.into();
+    };
+    let Some(quote @ ('"' | '\'')) = value.chars().next() else {
+        return source.into();
+    };
+    let Some(end) = value[1..].find(quote) else {
+        return source.into();
+    };
+    let start = "<?xml".len() + prefix.len() + "encoding".len() + rest.len() - value.len() + 1;
+    let mut output = source.to_owned();
+    output.replace_range(start..start + end, "UTF-8");
+    output.into()
+}
+
+unsafe fn save_document(source: &str, destination: &[u32]) -> u32 {
+    let path = match destination[0] as u16 {
+        8 => destination[2],
+        0x4008 if destination[2] != 0 => unsafe {
+            (destination[2] as *const u32).read_unaligned()
+        },
+        0x4008 => return INVALID,
+        _ => return 1,
+    };
+    if path == 0 {
+        return INVALID;
+    }
+    unsafe { super::write_guest_file(path as *const u16, utf8_document(source).as_bytes()) }
+}
+
+const STREAM: u128 = UNKNOWN | 0x0c;
+const SEQUENTIAL_STREAM: u128 = 0x3d774400aa00e5ad_11ce2a1c0c733a30;
+
+unsafe fn stream_method(object: u32, index: usize) -> u32 {
+    let table = unsafe { (object as *const u32).read_unaligned() };
+    unsafe { (table as *const u32).add(index).read_unaligned() }
+}
+
+const STREAM_FAILURE: u32 = 0x80004005;
+
+fn with_stream<T>(
+    unknown: u32,
+    base: u32,
+    mut call: impl FnMut(u32, &[u32]) -> std::io::Result<u32>,
+    operation: impl FnOnce(u32, &mut dyn FnMut(u32, &[u32]) -> std::io::Result<u32>) -> Result<T, u32>,
+) -> Result<T, u32> {
+    if unknown == 0 {
+        return Err(INVALID);
+    }
+    let query = unsafe { stream_method(unknown, 0) };
+    for iid in [STREAM, SEQUENTIAL_STREAM] {
+        put(base, iid)?;
+        put(base + 16, 0u32)?;
+        let status = call(query, &[unknown, base, base + 16]).map_err(|_| STREAM_FAILURE)?;
+        if status != 0 {
+            continue;
+        }
+        let stream = unsafe { ((base + 16) as *const u32).read_unaligned() };
+        if stream == 0 {
+            return Err(STREAM_FAILURE);
+        }
+        let release = unsafe { stream_method(stream, 2) };
+        let result = operation(stream, &mut call);
+        let released = call(release, &[stream]);
+        let value = result?;
+        released.map_err(|_| STREAM_FAILURE)?;
+        return Ok(value);
+    }
+    Err(INVALID)
+}
+
+fn save_stream(
+    source: &str,
+    unknown: u32,
+    call: impl FnMut(u32, &[u32]) -> std::io::Result<u32>,
+) -> Result<u32, u32> {
+    let source = utf8_document(source);
+    let bytes = source.as_bytes();
+    let length = u32::try_from(bytes.len()).map_err(|_| INVALID)?;
+    let size = 32usize.checked_add(bytes.len().max(1)).ok_or(INVALID)?;
+    let mut scratch = ExecutableMapping::allocate_x86(size, 0).map_err(|_| 0x8007000eu32)?;
+    let base = scratch.base() as u32;
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), scratch.as_mut_ptr().add(32), bytes.len())
+    };
+    with_stream(unknown, base, call, |stream, call| {
+        let write = unsafe { stream_method(stream, 4) };
+        put(base + 20, 0u32)?;
+        let status = call(write, &[stream, base + 32, length, base + 20]).map_err(|_| STREAM_FAILURE)?;
+        if (status as i32) < 0 {
+            return Err(status);
+        }
+        let written = unsafe { ((base + 20) as *const u32).read_unaligned() };
+        if written != length {
+            return Err(0x80030070); // STG_E_MEDIUMFULL
+        }
+        Ok(status)
+    })
+}
+
+fn read_stream(
+    unknown: u32,
+    call: impl FnMut(u32, &[u32]) -> std::io::Result<u32>,
+) -> Result<Result<String, String>, u32> {
+    const CHUNK: u32 = 4096;
+    let scratch = ExecutableMapping::allocate_x86(32 + CHUNK as usize, 0)
+        .map_err(|_| 0x8007000eu32)?;
+    let base = scratch.base() as u32;
+    let bytes = with_stream(unknown, base, call, |stream, call| {
+        let read = unsafe { stream_method(stream, 3) };
+        let mut bytes = Vec::new();
+        loop {
+            put(base + 20, 0u32)?;
+            let status = call(read, &[stream, base + 32, CHUNK, base + 20])
+                .map_err(|_| STREAM_FAILURE)?;
+            if (status as i32) < 0 {
+                return Err(status);
+            }
+            let count = unsafe { ((base + 20) as *const u32).read_unaligned() };
+            if count > CHUNK {
+                return Err(STREAM_FAILURE);
+            }
+            bytes.try_reserve(count as usize).map_err(|_| 0x8007000eu32)?;
+            let chunk = unsafe {
+                std::slice::from_raw_parts((base + 32) as *const u8, count as usize)
+            };
+            bytes.extend_from_slice(chunk);
+            if status == 1 || count == 0 {
+                return Ok(bytes);
+            }
+        }
+    })?;
+    Ok(decode_xml(&bytes))
+}
+
 fn decode_xml(data: &[u8]) -> Result<String, String> {
     if let Some(rest) = data
         .strip_prefix(&[0xff, 0xfe])
@@ -653,7 +820,10 @@ fn decode_byte_array(address: u32) -> Result<Result<String, String>, u32> {
     Ok(decode_xml(bytes))
 }
 
-fn invoke(runtime: &Runtime, kind: &mut Kind, slot: usize, a: &[u32]) -> Result<Output, u32> {
+fn invoke(
+    runtime: &Runtime, kind: &mut Kind, slot: usize, a: &[u32],
+    stream_source: Option<Result<String, String>>,
+) -> Result<Output, u32> {
     match kind {
         Kind::Document {
             model,
@@ -662,6 +832,7 @@ fn invoke(runtime: &Runtime, kind: &mut Kind, slot: usize, a: &[u32]) -> Result<
             url,
         } => match slot {
             43 => return Ok(Output::Object(a[1], None)),
+            44 => return Ok(Output::Object(a[1], Some(Kind::Implementation))),
             45 => {
                 return Ok(node_output(
                     model,
@@ -679,6 +850,8 @@ fn invoke(runtime: &Runtime, kind: &mut Kind, slot: usize, a: &[u32]) -> Result<
                 boolean(result_address, false)?;
                 let (source, location) = if slot == 65 {
                     (Ok(text(a[1])), String::new())
+                } else if let Some(source) = stream_source {
+                    (source, String::new())
                 } else if a[1] & 0xffff == 8 {
                     let path = text(a[3]);
                     (parse_file(&path), path)
@@ -784,6 +957,10 @@ fn invoke(runtime: &Runtime, kind: &mut Kind, slot: usize, a: &[u32]) -> Result<
                     return Ok(node_output(model, a[1], item));
                 }
                 (false, 3) | (true, 8) => *cursor = 0,
+                (false, 4) | (true, 9) => {
+                    let enumerator = Kind::Enumerator(model.clone(), ids.clone(), 0);
+                    return Ok(Output::Object(a[1], Some(enumerator)));
+                }
                 (true, 0) => {
                     let name = text(a[1]);
                     let item = ids.iter().copied().find(|&id| model.nodes[id].name == name);
@@ -801,6 +978,16 @@ fn invoke(runtime: &Runtime, kind: &mut Kind, slot: usize, a: &[u32]) -> Result<
                 _ => return Err(NOT_IMPL),
             }
         }
+        Kind::Enumerator(model, ids, cursor) => return enumerate(model, ids, cursor, slot, a),
+        Kind::Implementation if slot == ENUM_END => {
+            if a[1] == 0 || a[3] == 0 {
+                return Err(INVALID);
+            }
+            let feature = text(a[1]);
+            let version = (a[2] != 0).then(|| text(a[2]));
+            boolean(a[3], supports_feature(&feature, version.as_deref()))?;
+        }
+        Kind::Implementation => return Err(NOT_IMPL),
         Kind::Error(error) => match slot - MAP_END {
             0 => put(
                 a[1],
@@ -812,7 +999,10 @@ fn invoke(runtime: &Runtime, kind: &mut Kind, slot: usize, a: &[u32]) -> Result<
             )?,
             1 => bstr(runtime, a[1], &error.url)?,
             2 => bstr(runtime, a[1], &error.reason)?,
-            3 => bstr(runtime, a[1], "")?,
+            3 => match &error.source_line {
+                Some(line) => bstr(runtime, a[1], line)?,
+                None => put(a[1], 0u32)?,
+            },
             4 => put(a[1], error.line)?,
             5 => put(a[1], error.column)?,
             6 => put(a[1], 0u32)?,
@@ -822,8 +1012,77 @@ fn invoke(runtime: &Runtime, kind: &mut Kind, slot: usize, a: &[u32]) -> Result<
     Ok(Output::Status(0))
 }
 
-pub fn call(runtime: &Runtime, slot: usize, a: &[u32]) -> u32 {
+fn supports_feature(feature: &str, version: Option<&str>) -> bool {
+    version.is_none_or(|version| version == "1.0")
+        && ["XML", "DOM", "MS-DOM"].iter().any(|name| feature.eq_ignore_ascii_case(name))
+}
+
+fn enumerate(
+    model: &Arc<Model>, ids: &Arc<[usize]>, cursor: &mut usize, slot: usize, a: &[u32],
+) -> Result<Output, u32> {
+    match slot.checked_sub(ERROR_END).ok_or(NOT_IMPL)? {
+        0 => {
+            if a[3] != 0 {
+                put(a[3], 0u32)?;
+            }
+            if a[1] == 0 {
+                return Ok(Output::Status(0));
+            }
+            if a[2] == 0 || (a[3] == 0 && a[1] != 1) {
+                return Err(POINTER);
+            }
+            let count = (a[1] as usize).min(ids.len() - *cursor);
+            Ok(Output::Variants(model.clone(), ids[*cursor..*cursor + count].to_vec()))
+        }
+        1 => {
+            let skipped = (a[1] as usize).min(ids.len() - *cursor);
+            *cursor += skipped;
+            Ok(Output::Status(u32::from(skipped != a[1] as usize)))
+        }
+        2 => {
+            *cursor = 0;
+            Ok(Output::Status(0))
+        }
+        3 => {
+            let copy = Kind::Enumerator(model.clone(), ids.clone(), *cursor);
+            Ok(Output::Object(a[1], Some(copy)))
+        }
+        _ => Err(NOT_IMPL),
+    }
+}
+
+pub fn call(runtime: &Arc<Runtime>, slot: usize, a: &[u32]) -> u32 {
     let result = (|| -> Result<u32, u32> {
+        if slot == 66 {
+            let model = {
+                let objects = runtime.xml_objects.lock().unwrap();
+                let object = objects.get(&a[0]).ok_or(POINTER)?;
+                let Kind::Document { model, .. } = &object.kind else {
+                    return Err(INVALID);
+                };
+                model.clone()
+            };
+            // Stream implementations are guest COM objects and may call back into MSXML.
+            if a[1] as u16 == 13 {
+                return save_stream(&model.source, a[3], |method, args| {
+                    runtime.call_guest(method, args)
+                });
+            }
+            return Ok(unsafe { save_document(&model.source, &a[1..]) });
+        }
+        let stream_source = if slot == 58 && a[1] as u16 == 13 {
+            boolean(a[5], false)?;
+            {
+                let objects = runtime.xml_objects.lock().unwrap();
+                let obj = objects.get(&a[0]).ok_or(POINTER)?;
+                if !matches!(&obj.kind, Kind::Document { .. }) {
+                    return Err(INVALID);
+                }
+            }
+            Some(read_stream(a[3], |method, args| runtime.call_guest(method, args))?)
+        } else {
+            None
+        };
         let mut objects = runtime.xml_objects.lock().unwrap();
         let object = objects.get_mut(&a[0]).ok_or(POINTER)?;
         let output = match slot {
@@ -853,10 +1112,38 @@ pub fn call(runtime: &Runtime, slot: usize, a: &[u32]) -> u32 {
                 return Ok(0);
             }
             4..=6 => return Err(NOT_IMPL),
-            _ => invoke(runtime, &mut object.kind, slot, a)?,
+            _ => invoke(runtime, &mut object.kind, slot, a, stream_source)?,
         };
         match output {
             Output::Status(status) => Ok(status),
+            Output::Variants(model, ids) => {
+                let len = ids.len() as u32;
+                let bytes = len.checked_mul(16).ok_or(INVALID)?;
+                a[2].checked_add(bytes).ok_or(INVALID)?;
+                let mut nodes = Vec::with_capacity(ids.len());
+                for id in ids {
+                    match self::object(runtime, &mut objects, Kind::Node(model.clone(), id)) {
+                        Ok(node) => nodes.push(node),
+                        Err(error) => {
+                            for node in nodes {
+                                objects.remove(&node);
+                            }
+                            return Err(error);
+                        }
+                    }
+                }
+                for (index, node) in nodes.into_iter().enumerate() {
+                    put(a[2] + index as u32 * 16, [9u32, 0, node, 0])?; // VT_DISPATCH
+                }
+                if a[3] != 0 {
+                    put(a[3], len)?;
+                }
+                let Kind::Enumerator(_, _, cursor) = &mut objects.get_mut(&a[0]).unwrap().kind else {
+                    unreachable!();
+                };
+                *cursor += len as usize;
+                Ok(u32::from(len != a[1]))
+            }
             Output::Object(address, kind) => {
                 put(address, 0u32)?;
                 let Some(kind) = kind else {
@@ -882,6 +1169,171 @@ pub fn call(runtime: &Runtime, slot: usize, a: &[u32]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dom_implementation_reports_supported_features_and_vtable() {
+        assert!(Kind::Implementation.supports(IMPLEMENTATION));
+        assert!(!Kind::Implementation.supports(DOCUMENT));
+        let signature: Vec<_> = Kind::Implementation.slots()
+            .map(|slot| args().nth(slot).unwrap())
+            .collect();
+        assert_eq!(signature, [3, 1, 1, 2, 4, 6, 9, 4]);
+        assert!(supports_feature("mS-dOm", None));
+        assert!(supports_feature("Xml", Some("1.0")));
+        assert!(!supports_feature("Xml", Some("2.0")));
+        assert!(!supports_feature("HTML", None));
+    }
+
+    #[test]
+    fn node_enumerator_exposes_com_slots_and_clones_position() {
+        let model = Arc::new(Model::default());
+        let ids = Arc::from([1, 2, 3]);
+        let mut cursor = 0;
+        assert!(matches!(
+            enumerate(&model, &ids, &mut cursor, ERROR_END + 1, &[0, 2]),
+            Ok(Output::Status(0))
+        ));
+        let Ok(Output::Object(_, Some(copy))) =
+            enumerate(&model, &ids, &mut cursor, ERROR_END + 3, &[0, 1])
+        else {
+            panic!("expected a clone at the current position");
+        };
+        assert!(copy.supports(ENUM_VARIANT));
+        assert!(!copy.supports(DISPATCH));
+        let signature: Vec<u32> = copy.slots().map(|slot| args().nth(slot).unwrap()).collect();
+        assert_eq!(signature, [3, 1, 1, 4, 2, 1, 2]);
+        assert!(matches!(
+            enumerate(&model, &ids, &mut cursor, ERROR_END + 2, &[0]),
+            Ok(Output::Status(0))
+        ));
+        assert_eq!(cursor, 0);
+        let Kind::Enumerator(model, ids, mut cloned_cursor) = copy else { unreachable!() };
+        assert_eq!(cloned_cursor, 2);
+        assert!(matches!(
+            enumerate(&model, &ids, &mut cloned_cursor, ERROR_END, &[0, 1, 1, 0]),
+            Ok(Output::Variants(_, items)) if items == [3]
+        ));
+        assert!(matches!(
+            enumerate(&model, &ids, &mut cloned_cursor, ERROR_END + 1, &[0, 2]),
+            Ok(Output::Status(1))
+        ));
+        assert_eq!(cloned_cursor, 3);
+    }
+
+    #[test]
+    fn loads_utf16_from_a_com_stream_and_releases_it_on_error() {
+        let memory = ExecutableMapping::allocate_x86(4096, 0).unwrap();
+        let stream = memory.base() as u32;
+        let vtable = stream + 16;
+        put(stream, vtable).unwrap();
+        put(vtable, [1u32, 0, 2, 3]).unwrap();
+        let source = format!("<Bundle>{}</Bundle>", "λ".repeat(5000));
+        let bytes: Vec<_> = [0xff, 0xfe].into_iter()
+            .chain(source.encode_utf16().flat_map(u16::to_le_bytes))
+            .collect();
+
+        for fail in [false, true] {
+            let mut offset = 0;
+            let mut releases = 0;
+            let result = read_stream(stream, |method, args| {
+                assert_eq!(args[0], stream);
+                match method {
+                    1 => {
+                        assert_eq!(guid(args[1]), STREAM);
+                        put(args[2], stream).unwrap();
+                        Ok(0)
+                    }
+                    2 => {
+                        releases += 1;
+                        Ok(1)
+                    }
+                    3 if fail && offset != 0 => Ok(0x8003001e),
+                    3 => {
+                        let count = (bytes.len() - offset).min(args[2] as usize);
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                bytes.as_ptr().add(offset), args[1] as *mut u8, count,
+                            );
+                        }
+                        put(args[3], count as u32).unwrap();
+                        offset += count;
+                        Ok(u32::from(count < args[2] as usize))
+                    }
+                    _ => panic!("unexpected stream method {method}"),
+                }
+            });
+            assert_eq!(releases, 1);
+            if fail {
+                assert_eq!(result, Err(0x8003001e));
+            } else {
+                assert_eq!(result.unwrap().unwrap(), source);
+            }
+        }
+    }
+
+    #[test]
+    fn saves_to_sequential_stream_and_releases_on_write_failure() {
+        let memory = ExecutableMapping::allocate_x86(4096, 0).unwrap();
+        let stream = memory.base() as u32;
+        let vtable = stream + 16;
+        put(stream, vtable).unwrap();
+        put(vtable, [1u32, 0, 2, 0, 3]).unwrap();
+        let source = "<Bundle>λ</Bundle>";
+        for (write_status, short_write, expected) in [
+            (0, false, Ok(0)),
+            (0, true, Err(0x80030070)),
+            (0x80030005, false, Err(0x80030005)),
+        ] {
+            let mut calls = Vec::new();
+            let result = save_stream(source, stream, |method, args| {
+                calls.push(method);
+                assert_eq!(args[0], stream);
+                match method {
+                    1 => match guid(args[1]) {
+                        STREAM => Ok(0x80004002),
+                        SEQUENTIAL_STREAM => {
+                            put(args[2], stream).unwrap();
+                            Ok(0)
+                        }
+                        iid => panic!("unexpected stream interface {iid:x}"),
+                    },
+                    2 => Ok(1),
+                    3 => {
+                        let bytes = unsafe {
+                            std::slice::from_raw_parts(args[1] as *const u8, args[2] as usize)
+                        };
+                        assert_eq!(bytes, source.as_bytes());
+                        put(args[3], args[2] - u32::from(short_write)).unwrap();
+                        Ok(write_status)
+                    }
+                    _ => panic!("unexpected stream method {method}"),
+                }
+            });
+            assert_eq!(result, expected);
+            assert_eq!(calls, [1, 1, 3, 2]);
+        }
+    }
+
+    #[test]
+    fn saves_document_as_utf8_through_pe32_bstr() {
+        let mut memory = ExecutableMapping::allocate_x86(4096, 0).unwrap();
+        let base = memory.base() as u32;
+        let path = std::env::temp_dir().join(format!("mead-msxml-{}-{base:x}.xml", std::process::id()));
+        let wide: Vec<u16> = path.to_str().unwrap().encode_utf16().chain([0]).collect();
+        unsafe {
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), memory.as_mut_ptr().cast(), wide.len());
+        }
+        let source = "<?xml version='1.0' encoding = 'UTF-16' standalone='yes'?><Bundle>λ</Bundle>";
+        assert_eq!(unsafe { save_document(source, &[8, 0, base, 0]) }, 0);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(saved, source.replace("'UTF-16'", "'UTF-8'"));
+        assert!(parse(saved, false).is_ok());
+        put(base + 512, base).unwrap();
+        assert_eq!(unsafe { save_document("<Short/>", &[0x4008, 0, base + 512, 0]) }, 0);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(saved, "<Short/>");
+    }
 
     #[test]
     fn loads_xml_bytes_from_pe32_safearray() {

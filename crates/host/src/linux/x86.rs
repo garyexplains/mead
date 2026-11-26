@@ -20,6 +20,15 @@ pub struct Registers {
     si: u32,
     di: u32,
     pub fs_selector: u32,
+    float_pending: u32,
+    float_result: f64,
+}
+
+impl Registers {
+    pub fn set_float_result(&mut self, value: f64) {
+        self.float_result = value;
+        self.float_pending = 1;
+    }
 }
 
 std::arch::global_asm!(
@@ -39,6 +48,11 @@ std::arch::global_asm!(
     "jz 2f",
     "mov fs, word ptr [r14 + 32]",
     "2:",
+    "cmp dword ptr [r14 + 36], 0",
+    "je 3f",
+    "fld qword ptr [r14 + 40]",
+    "mov dword ptr [r14 + 36], 0",
+    "3:",
     "mov ax, 0x2b",
     "mov ds, ax",
     "mov es, ax",
@@ -88,10 +102,59 @@ std::arch::global_asm!(
     "mead_x86_gate_end:",
 );
 
+// Position-independent PE32 stdcall entry point. Running this in compatibility
+// mode preserves ECX, EFLAGS, and the guest segment selectors at the call site.
+std::arch::global_asm!(
+    ".text",
+    ".code32",
+    "mead_x86_capture_context:",
+    "push eax",
+    "mov eax, [esp + 8]",
+    "mov [eax + 0x9c], edi",
+    "mov [eax + 0xa0], esi",
+    "mov [eax + 0xa4], ebx",
+    "mov [eax + 0xa8], edx",
+    "mov [eax + 0xac], ecx",
+    "mov edx, [esp]",
+    "mov [eax + 0xb0], edx",
+    "mov [eax + 0xb4], ebp",
+    "mov edx, [esp + 4]",
+    "mov [eax + 0xb8], edx",
+    "pushfd",
+    "pop edx",
+    "mov [eax + 0xc0], edx",
+    "lea edx, [esp + 12]",
+    "mov [eax + 0xc4], edx",
+    "xor edx, edx",
+    "mov dx, gs",
+    "mov [eax + 0x8c], edx",
+    "mov dx, fs",
+    "mov [eax + 0x90], edx",
+    "mov dx, es",
+    "mov [eax + 0x94], edx",
+    "mov dx, ds",
+    "mov [eax + 0x98], edx",
+    "mov dx, cs",
+    "mov [eax + 0xbc], edx",
+    "mov dx, ss",
+    "mov [eax + 0xc8], edx",
+    // CONTEXT_i386 | CONTROL | INTEGER | SEGMENTS.
+    "mov dword ptr [eax], 0x00010007",
+    "push dword ptr [eax + 0xc0]",
+    "popfd",
+    "mov edx, [eax + 0xa8]",
+    "pop eax",
+    "ret 4",
+    "mead_x86_capture_context_end:",
+    ".code64",
+);
+
 unsafe extern "C" {
     fn mead_x86_resume(registers: *mut Registers, host_fs: usize) -> u32;
     static mead_x86_gate: u8;
     static mead_x86_gate_end: u8;
+    static mead_x86_capture_context: u8;
+    static mead_x86_capture_context_end: u8;
 }
 
 impl ExecutableMapping {
@@ -188,6 +251,8 @@ pub struct Gates {
     mapping: ExecutableMapping,
     base: u32,
     count: usize,
+    capture_context: u32,
+    debug_break: u32,
 }
 
 // Gate bytes are immutable after construction. Each caller supplies its own registers.
@@ -198,9 +263,14 @@ impl Gates {
         let start = std::ptr::addr_of!(mead_x86_gate);
         let end = std::ptr::addr_of!(mead_x86_gate_end);
         let length = end as usize - start as usize;
+        let capture = std::ptr::addr_of!(mead_x86_capture_context);
+        let capture_end = std::ptr::addr_of!(mead_x86_capture_context_end);
+        let capture_length = capture_end as usize - capture as usize;
+        let breakpoint = [0xccu8, 0xc3]; // int3; ret
         let size = (count + 1)
             .checked_mul(GATE_SIZE)
             .and_then(|n| n.checked_add(length))
+            .and_then(|n| n.checked_add(capture_length + breakpoint.len()))
             .ok_or_else(|| io::Error::other("too many x86 import gates"))?;
         let mut mapping = ExecutableMapping::allocate_x86(size, 0)?;
         let target = mapping.base() as u32;
@@ -223,16 +293,36 @@ impl Gates {
                 )
             };
         }
+        let break_offset = size - breakpoint.len();
+        let capture_offset = break_offset - capture_length;
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                capture, mapping.as_mut_ptr().add(capture_offset), capture_length,
+            );
+            std::ptr::copy_nonoverlapping(
+                breakpoint.as_ptr(), mapping.as_mut_ptr().add(break_offset), breakpoint.len(),
+            );
+        }
         Ok(Self {
             mapping,
             base,
             count,
+            capture_context: target + capture_offset as u32,
+            debug_break: target + break_offset as u32,
         })
     }
 
     pub fn import(&self, index: usize) -> u32 {
         assert!(index < self.count);
         self.base + (index * GATE_SIZE) as u32
+    }
+
+    pub fn capture_context(&self) -> u32 {
+        self.capture_context
+    }
+
+    pub fn debug_break(&self) -> u32 {
+        self.debug_break
     }
 
     pub fn exit(&self) -> u32 {
@@ -291,6 +381,50 @@ mod tests {
             assert_eq!(registers.ax, 42);
         }
         assert_eq!(HOST_VALUE.get(), 23);
+    }
+
+    #[test]
+    fn x86_capture_context_preserves_guest_registers_and_flags() {
+        let gates = Gates::new(0).unwrap();
+        let mut memory = ExecutableMapping::allocate_x86(4096, 0).unwrap();
+        let base = memory.base() as u32;
+        let context = base + 0x100;
+        let stack = base + 0xff0;
+        let segment = TebSegment::new(base).unwrap();
+        let mut code = vec![0x68]; // push context
+        code.extend_from_slice(&context.to_le_bytes());
+        code.extend_from_slice(&[
+            0xb8, 0x11, 0x22, 0x33, 0x44, // mov eax, 0x44332211
+            0xb9, 0x55, 0x66, 0x77, 0x88, // mov ecx, 0x88776655
+            0xf9, // stc
+            0xe8, // call rel32
+        ]);
+        let return_address = base + code.len() as u32 + 4;
+        code.extend_from_slice(&gates.capture_context().wrapping_sub(return_address).to_le_bytes());
+        code.extend_from_slice(&[0x83, 0xd0, 0x00, 0xc3]); // adc eax, 0; ret
+        let mut registers = Registers {
+            ip: base,
+            sp: stack,
+            dx: 0xaabb_ccdd,
+            fs_selector: segment.selector(),
+            ..Default::default()
+        };
+        unsafe {
+            std::ptr::copy_nonoverlapping(code.as_ptr(), memory.as_mut_ptr(), code.len());
+            (stack as *mut u32).write(gates.exit());
+            assert_eq!(gates.resume(&mut registers).unwrap(), None);
+            let field = |offset| ((context + offset) as *const u32).read();
+            assert_eq!(field(0), 0x0001_0007);
+            assert_eq!(field(0x90), segment.selector());
+            assert_eq!(field(0xa8), 0xaabb_ccdd);
+            assert_eq!(field(0xac), 0x8877_6655);
+            assert_eq!(field(0xb0), 0x4433_2211);
+            assert_eq!(field(0xb8), return_address);
+            assert_eq!(field(0xc0) & 1, 1);
+            assert_eq!(field(0xc4), stack);
+        }
+        assert_eq!(registers.ax, 0x4433_2212);
+        assert_eq!(registers.dx, 0xaabb_ccdd);
     }
 
     #[test]

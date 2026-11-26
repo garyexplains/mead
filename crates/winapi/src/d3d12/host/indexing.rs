@@ -106,7 +106,7 @@ impl Limits {
     }
 }
 
-fn extension(library: &HostLibrary, physical: Handle) -> Option<bool> {
+pub(super) fn supports_extension(library: &HostLibrary, physical: Handle, name: &CStr) -> Option<bool> {
     let enumerate: unsafe extern "C" fn(Handle, *const c_char, *mut u32, *mut Extension) -> i32 =
         unsafe { std::mem::transmute(library.symbol("vkEnumerateDeviceExtensionProperties")?) };
     let mut count = 0;
@@ -121,12 +121,12 @@ fn extension(library: &HostLibrary, physical: Handle) -> Option<bool> {
     Some(
         entries
             .iter()
-            .any(|entry| unsafe { CStr::from_ptr(entry.name.as_ptr()) } == MUTABLE_EXTENSION),
+            .any(|entry| unsafe { CStr::from_ptr(entry.name.as_ptr()) } == name),
     )
 }
 
 pub(super) fn query(library: &HostLibrary, physical: Handle) -> Option<Limits> {
-    if !extension(library, physical)? {
+    if !supports_extension(library, physical, MUTABLE_EXTENSION)? {
         return None;
     }
     let features: unsafe extern "C" fn(Handle, *mut CoreFeatures) =

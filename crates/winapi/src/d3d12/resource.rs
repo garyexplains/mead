@@ -19,6 +19,8 @@ const RESOURCE: Guid = Guid(
     [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad],
 );
 const OUT_OF_MEMORY: i32 = 0x8007000eu32 as i32;
+const MSAA_PLACEMENT_ALIGNMENT: u64 = 4 * 1024 * 1024;
+const SHARED: u32 = 1;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -58,6 +60,19 @@ pub(super) struct Desc {
     pub(super) flags: u32,
 }
 
+impl Desc {
+    pub(super) fn subresource_count(&self) -> u32 {
+        u32::from(self.mip_levels) * u32::from(self.depth)
+    }
+
+    pub(super) fn mip_and_layer(&self, index: u32) -> Option<(u32, u32)> {
+        (index < self.subresource_count()).then(|| {
+            let mips = u32::from(self.mip_levels);
+            (index % mips, index / mips)
+        })
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Addresses(Mutex<BTreeMap<u64, Weak<Object>>>);
 
@@ -78,6 +93,18 @@ pub(super) struct Resource {
 }
 
 impl Resource {
+    pub(super) fn shareable(&self) -> bool {
+        self.flags & SHARED != 0 && self.guest_refs.load(Ordering::Relaxed) == u32::MAX
+    }
+
+    pub(super) fn owns_allocation(&self) -> bool {
+        self.placement.lock().unwrap().is_none()
+    }
+
+    pub(super) fn is_default_heap(&self) -> bool {
+        self.properties.kind == 1
+    }
+
     pub(super) fn retire_placement(&self) {
         self.placement.lock().unwrap().take();
     }
@@ -210,6 +237,9 @@ pub(super) unsafe extern "win64" fn committed(
         return E_INVALIDARG;
     };
     let device_local = memory_kind == 1;
+    if heap_flags & SHARED != 0 && !device_local {
+        return E_INVALIDARG;
+    }
     if properties.creation_node > 1 || properties.visible_nodes > 1 {
         return E_INVALIDARG;
     }
@@ -217,13 +247,15 @@ pub(super) unsafe extern "win64" fn committed(
         || desc.height == 0
         || desc.depth == 0
         || desc.samples == 0
-        || !matches!(desc.alignment, 0 | 65536)
+        || !(desc.alignment == 0
+            || desc.samples == 1 && desc.alignment == 65536
+            || desc.samples > 1 && desc.alignment == MSAA_PLACEMENT_ALIGNMENT)
     {
         return E_INVALIDARG;
     }
     match desc.dimension {
         1 => {
-            if !matches!(heap_flags, 0 | 0xc0)
+            if !matches!(heap_flags & !SHARED, 0 | 0xc0)
                 || desc.flags & !4 != 0
                 || !device_local && desc.flags != 0
             {
@@ -244,11 +276,12 @@ pub(super) unsafe extern "win64" fn committed(
             }
         }
         3 => {
-            if properties.kind != 1
-                || heap_flags != 0
+            let cpu_accessible = properties.kind == 4 && matches!(memory_kind, 2 | 3) && initial == 0;
+            if !(device_local || cpu_accessible)
+                || heap_flags & !SHARED != 0
                 || desc.flags & !0xd != 0
-                || desc.depth != 1
-                || desc.samples != 1
+                || !matches!(desc.samples, 1 | 2 | 4 | 8 | 16 | 32)
+                || desc.samples != 1 && (cpu_accessible || desc.flags & 5 != 1 || desc.mip_levels != 1)
                 || desc.sample_quality != 0
                 || desc.layout != 0
                 || !clear.is_null()
@@ -287,16 +320,16 @@ pub(super) unsafe extern "win64" fn committed(
             };
             recording.zero_buffer(buffer.handle);
             let _queue = device.queue_lock.lock().unwrap();
-            if !recording.close() || !recording.submit(device.native.queue) {
+            if !recording.close() || !recording.submit(&device.native) {
                 return E_NOTIMPL;
             }
         }
         Native::Buffer(buffer)
     } else {
-        let Some(image) = host::image::Image::new(&device.native, adapter.physical, &desc) else {
+        let Some(image) = host::image::Image::new_d3d12(&device.native, adapter.physical, &desc) else {
             return E_NOTIMPL;
         };
-        if !initialize_image(device, &image, desc.mip_levels, true) {
+        if !initialize_image(device, &image, &desc, true) {
             return E_NOTIMPL;
         }
         Native::Image(image)
@@ -307,42 +340,51 @@ pub(super) unsafe extern "win64" fn committed(
 fn initialize_image(
     device: &super::Device,
     image: &host::image::Image,
-    mips: u16,
+    desc: &Desc,
     zero: bool,
 ) -> bool {
     let family = host::adapters()[device.index].family;
     let Some(recording) = host::command::Recording::new(&device.native, family) else {
         return false;
     };
-    recording.initialize_image(image.handle, u32::from(mips));
+    let layers = u32::from(desc.depth);
+    recording.initialize_image_layers(image.handle, u32::from(desc.mip_levels), layers);
     if zero {
-        for mip in 0..u32::from(mips) {
-            recording.clear_color(image.handle, mip, &[0.0; 4]);
+        for mip in 0..u32::from(desc.mip_levels) {
+            recording.clear_color_layers(image.handle, mip, &[0.0; 4], [0, layers]);
         }
     }
     let _queue = device.queue_lock.lock().unwrap();
-    recording.close() && recording.submit(device.native.queue)
+    recording.close() && recording.submit(&device.native)
 }
 
 fn placed_image_desc(desc: &Desc) -> bool {
     desc.dimension == 3
         && desc.width != 0
         && desc.height != 0
-        && desc.depth == 1
+        && desc.depth != 0
         && desc.mip_levels != 0
         && u32::from(desc.mip_levels) <= desc.width.max(u64::from(desc.height)).ilog2() + 1
-        && desc.samples == 1
         && desc.sample_quality == 0
         && desc.layout == 0
         && desc.flags & !0xd == 0
-        && matches!(desc.alignment, 0 | 4096 | 65536)
+        && match desc.samples {
+            1 => matches!(desc.alignment, 0 | 4096 | 65536),
+            2 | 4 | 8 | 16 | 32 => desc.mip_levels == 1 && desc.flags & 5 == 1
+                && matches!(desc.alignment, 0 | MSAA_PLACEMENT_ALIGNMENT),
+            _ => false,
+        }
 }
 
 fn image_allocation_requirements(device: &super::Device, desc: &Desc) -> Option<(u64, u64)> {
     let adapter = &host::adapters()[device.index];
     let (bytes, alignment) =
         host::image::Image::allocation_requirements(&device.native, adapter.physical, desc)?;
-    let d3d_alignment = if desc.alignment == 4096 { 4096 } else { 65536 };
+    let d3d_alignment = match (desc.samples, desc.alignment) {
+        (1, 4096) => 4096,
+        (1, _) => 65536,
+        _ => MSAA_PLACEMENT_ALIGNMENT,
+    };
     // An optimal image in a mixed heap cannot share a granularity page with a buffer.
     Some((
         bytes,
@@ -418,17 +460,106 @@ pub(super) unsafe extern "win64" fn map(
     if !out.is_null() {
         unsafe { out.write(ptr::null_mut()) };
     }
-    if subresource != 0 {
+    let resource = unsafe { object(this) };
+    if subresource >= resource.desc.subresource_count() {
         return E_INVALIDARG;
     }
-    let Native::Buffer(buffer) = &unsafe { object(this) }.native else {
-        return E_INVALIDARG;
+    let Native::Buffer(buffer) = &resource.native else {
+        // Opaque textures can be mapped without requesting a CPU address.
+        return if out.is_null() && cpu_texture(resource) { 0 } else { E_INVALIDARG };
     };
     let Some(mapping) = buffer.mapping() else {
         return E_INVALIDARG;
     };
     if !out.is_null() {
         unsafe { out.write(mapping) };
+    }
+    0
+}
+
+fn cpu_texture(resource: &Resource) -> bool {
+    resource.properties.kind == 4 && matches!(resource.properties.memory_kind(), Some(2 | 3))
+}
+
+pub(super) unsafe extern "win64" fn write_subresource(
+    this: *const Object, subresource: u32, region: *const super::command::Box3d,
+    data: *const u8, row_pitch: u32, _: u32,
+) -> i32 {
+    unsafe { transfer_subresource(this, subresource, region, data.cast_mut(), row_pitch, true) }
+}
+
+pub(super) unsafe extern "win64" fn read_subresource(
+    this: *const Object, data: *mut u8, row_pitch: u32, _: u32,
+    subresource: u32, region: *const super::command::Box3d,
+) -> i32 {
+    unsafe { transfer_subresource(this, subresource, region, data, row_pitch, false) }
+}
+
+unsafe fn transfer_subresource(
+    this: *const Object, subresource: u32, region: *const super::command::Box3d,
+    data: *mut u8, row_pitch: u32, upload: bool,
+) -> i32 {
+    const FAIL: i32 = 0x8000_4005u32 as i32;
+    let resource = unsafe { object(this) };
+    let Native::Image(image) = &resource.native else { return E_INVALIDARG };
+    let Some((mip, layer)) = resource.desc.mip_and_layer(subresource) else { return E_INVALIDARG };
+    let width = (resource.desc.width >> mip).max(1) as u32;
+    let height = resource.desc.height.checked_shr(mip).unwrap_or(0).max(1);
+    let (left, top, right, bottom) = if region.is_null() {
+        (0, 0, width, height)
+    } else {
+        let region = unsafe { region.read_unaligned() };
+        if region.right > width || region.bottom > height || region.back > 1 {
+            return E_INVALIDARG;
+        }
+        if region.left >= region.right || region.top >= region.bottom || region.front >= region.back {
+            return 0;
+        }
+        (region.left, region.top, region.right, region.bottom)
+    };
+    if !cpu_texture(resource) {
+        return E_NOTIMPL;
+    }
+    let Some(pixel_size) = host::image::pixel_size(resource.desc.format) else { return E_NOTIMPL };
+    let Some(row_bytes) = (right - left).checked_mul(pixel_size) else { return E_INVALIDARG };
+    if data.is_null() || row_pitch < row_bytes {
+        return E_INVALIDARG;
+    }
+    let rows = bottom - top;
+    let State::Device(device) = &resource.device.state else { unreachable!() };
+    let adapter = &host::adapters()[device.index];
+    let staging = match host::buffer::Buffer::new(
+        &device.native, adapter.physical, u64::from(row_bytes) * u64::from(rows), 3,
+    ) {
+        Ok(staging) => staging,
+        Err(error) => return error,
+    };
+    let Some(mapping) = staging.mapping() else { return FAIL };
+    let mapping = mapping.cast::<u8>();
+    let copy_rows = || {
+        for row in 0..rows as usize {
+            let external = unsafe { data.add(row * row_pitch as usize) };
+            let staging = unsafe { mapping.add(row * row_bytes as usize) };
+            let (source, destination) = if upload { (external, staging) } else { (staging, external) };
+            unsafe { ptr::copy_nonoverlapping(source, destination, row_bytes as usize) };
+        }
+    };
+    if upload {
+        copy_rows();
+    }
+    let Some(recording) = host::command::Recording::new(&device.native, adapter.family) else { return FAIL };
+    recording.resource_barrier();
+    recording.copy_image(staging.handle, image.handle, upload, &host::command::ImageCopy {
+        offset: 0, row_length: 0, image_height: 0,
+        subresource: [1, mip, layer, 1], origin: [left as i32, top as i32, 0],
+        extent: [right - left, rows, 1],
+    });
+    let _queue = device.queue_lock.lock().unwrap();
+    if !recording.close() || !recording.submit(&device.native) {
+        return if device.native.is_lost() { host::Device::REMOVED } else { FAIL };
+    }
+    if !upload {
+        copy_rows();
     }
     0
 }
@@ -485,11 +616,11 @@ pub(super) unsafe extern "win64" fn copyable_footprints(
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return;
     };
-    if desc.width == 0 || desc.height == 0 || desc.depth != 1 || desc.samples != 1 {
+    if desc.width == 0 || desc.height == 0 || desc.depth == 0 || desc.samples != 1 {
         return;
     }
     let (pixel, mips) = match desc.dimension {
-        1 if desc.height == 1 && desc.format == 0 && desc.mip_levels == 1 => (1, 1),
+        1 if desc.height == 1 && desc.depth == 1 && desc.format == 0 && desc.mip_levels == 1 => (1, 1),
         3 => {
             let Some(pixel) = host::image::pixel_size(desc.format) else {
                 return;
@@ -503,12 +634,13 @@ pub(super) unsafe extern "win64" fn copyable_footprints(
         }
         _ => return,
     };
-    let Some(end) = first.checked_add(count).filter(|&end| end <= mips) else {
+    let Some(end) = first.checked_add(count).filter(|&end| end <= mips * u32::from(desc.depth)) else {
         return;
     };
     let mut values = Vec::new();
     let mut consumed = 0u64;
-    for index in first..end {
+    for subresource in first..end {
+        let index = subresource % mips;
         let Some(layout) = (|| {
             let relative = consumed.checked_next_multiple_of(512)?;
             let width = u32::try_from((desc.width >> index).max(1)).ok()?;
@@ -665,9 +797,15 @@ pub(super) struct HeapDesc {
 
 pub(super) struct Heap {
     native: Arc<host::buffer::HeapMemory>,
-    device: Arc<Object>,
+    pub(super) device: Arc<Object>,
     desc: HeapDesc,
     allocations: Mutex<BTreeMap<u64, u64>>,
+}
+
+impl Heap {
+    pub(super) fn shareable(&self) -> bool {
+        self.desc.flags & SHARED != 0
+    }
 }
 
 struct Placement {
@@ -722,7 +860,10 @@ pub(super) unsafe extern "win64" fn create_heap(
     let Some(kind) = desc.properties.memory_kind() else {
         return E_INVALIDARG;
     };
-    if !matches!(desc.flags & !NOT_ZEROED, 0 | 0xc0 | 0x44 | 0x84) {
+    if desc.flags & SHARED != 0 && kind != 1 {
+        return E_INVALIDARG;
+    }
+    if !matches!(desc.flags & !(NOT_ZEROED | SHARED), 0 | 0xc0 | 0x44 | 0x84) {
         return E_NOTIMPL;
     }
     if desc.alignment == 0 {
@@ -843,6 +984,9 @@ pub(super) unsafe extern "win64" fn placed(
         {
             return E_NOTIMPL;
         }
+        if desc.samples > 1 && heap.desc.alignment < MSAA_PLACEMENT_ALIGNMENT {
+            return E_INVALIDARG;
+        }
         image_allocation_requirements(device, desc)
     } else {
         if desc.dimension != 1 || desc.flags & !4 != 0 || heap_flags & 4 != 0 {
@@ -914,7 +1058,7 @@ pub(super) unsafe extern "win64" fn placed(
         if !initialize_image(
             device,
             &image,
-            desc.mip_levels,
+            desc,
             heap_flags & NOT_ZEROED == 0,
         ) {
             return E_NOTIMPL;
@@ -940,7 +1084,7 @@ pub(super) unsafe extern "win64" fn placed(
                 };
                 commands.zero_buffer(buffer.handle);
                 let _guard = device.queue_lock.lock().unwrap();
-                if !commands.close() || !commands.submit(device.native.queue) {
+                if !commands.close() || !commands.submit(&device.native) {
                     return E_NOTIMPL;
                 }
             }
@@ -963,6 +1107,244 @@ pub(super) unsafe extern "win64" fn placed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolves_a_multisampled_color_target_and_preserves_the_other_slice() {
+        use super::super::{command, descriptors, release};
+
+        unsafe {
+            let mut device = ptr::null();
+            let status = super::super::D3D12CreateDevice(ptr::null(), 0xb000, &super::super::DEVICE, &mut device);
+            let required = std::env::var_os("MEAD_TEST_REQUIRE_VULKAN").is_some();
+            if status != 0 && !required {
+                return;
+            }
+            assert_eq!(status, 0);
+            let mut support = [28u32, 4, 0, 0];
+            assert_eq!(super::super::device_check_feature(device, 4, support.as_mut_ptr().cast(), 16), 0);
+            if support[3] == 0 && !required {
+                release(device);
+                return;
+            }
+            assert_eq!(support[3], 1);
+            let local = HeapProperties { kind: 1, cpu_page: 0, memory_pool: 0, creation_node: 1, visible_nodes: 1 };
+            let cpu = HeapProperties { kind: 4, cpu_page: 3, memory_pool: 1, ..local };
+            let desc = Desc {
+                dimension: 3, alignment: 0, width: 2, height: 2, depth: 2, mip_levels: 1,
+                format: 28, samples: 1, sample_quality: 0, layout: 0, flags: 1,
+            };
+            let mut source = ptr::null();
+            let mut dest = ptr::null();
+            let mut readback = ptr::null();
+            let msaa = Desc { samples: 4, ..desc };
+            let mut allocation = std::mem::MaybeUninit::<AllocationInfo>::uninit();
+            allocation_info(device, allocation.as_mut_ptr(), 0, 1, &msaa);
+            let allocation = allocation.assume_init();
+            assert_eq!(allocation.alignment, MSAA_PLACEMENT_ALIGNMENT);
+            assert_ne!(allocation.size, u64::MAX);
+            let mut memory = ptr::null();
+            let heap_desc = HeapDesc {
+                size: allocation.size, properties: local, alignment: allocation.alignment, flags: 0,
+            };
+            assert_eq!(create_heap(device, &heap_desc, &RESOURCE_HEAP, &mut memory), 0);
+            assert_eq!(placed(device, memory, 65536, &msaa, 0, ptr::null(), &RESOURCE, &mut source), E_INVALIDARG);
+            assert_eq!(placed(device, memory, 0, &msaa, 0, ptr::null(), &RESOURCE, &mut source), 0);
+            assert_eq!(committed(device, &local, 0, &desc, 0, ptr::null(), &RESOURCE, &mut dest), 0);
+            assert_eq!(committed(device, &cpu, 0, &desc, 0, ptr::null(), &RESOURCE, &mut readback), 0);
+            let mut heap = ptr::null();
+            assert_eq!(descriptors::create_heap(device, [2u32, 1, 0, 0].as_ptr().cast(), &UNKNOWN, &mut heap), 0);
+            let mut handle = 0;
+            descriptors::cpu_start(heap, &mut handle);
+            let rtv = [28u32, 7, 1, 1, 0, 0];
+            descriptors::render_target(device, source as usize, rtv.as_ptr().cast(), handle);
+            let mut allocator = ptr::null();
+            let mut list = ptr::null();
+            assert_eq!(command::create_allocator(device, 0, &UNKNOWN, &mut allocator), 0);
+            assert_eq!(command::create_list(device, 0, 0, allocator, 0, &UNKNOWN, &mut list), 0);
+            command::clear_render_target(list, handle, &[0.0, 1.0, 0.0, 1.0], 1, &[0, 0, 1, 2]);
+            command::resolve_subresource(list, dest, 1, source, 1, 28);
+            command::copy_resource(list, readback, dest);
+            assert_eq!(command::close(list), 0);
+            assert!(command::submit(&*device, &*list));
+            let mut pixels = [0u32; 4];
+            assert_eq!(read_subresource(readback, pixels.as_mut_ptr().cast(), 8, 0, 1, ptr::null()), 0);
+            assert_eq!(pixels, [0xff00ff00, 0, 0xff00ff00, 0]);
+            assert_eq!(read_subresource(readback, pixels.as_mut_ptr().cast(), 8, 0, 0, ptr::null()), 0);
+            assert_eq!(pixels, [0; 4]);
+            assert_eq!(command::reset(list, allocator, 0), 0);
+            let resolve: unsafe extern "win64" fn(
+                *const Object, *const Object, u32, u32, u32, *const Object, u32,
+                *const [i32; 4], u32, u32,
+            ) = std::mem::transmute(super::super::command_list_vtable()[64]);
+            resolve(list, source, 1, 0, 0, source, 1, &[0, 0, 1, 2], 28, 0);
+            resolve(list, dest, 0, 1, 0, source, 1, &[0, 0, 1, 2], 28, 3);
+            command::copy_resource(list, readback, dest);
+            assert_eq!(command::close(list), 0);
+            assert!(command::submit(&*device, &*list));
+            assert_eq!(read_subresource(readback, pixels.as_mut_ptr().cast(), 8, 0, 0, ptr::null()), 0);
+            assert_eq!(pixels, [0, 0xff00ff00, 0, 0xff00ff00]);
+
+            let mut decompressed = ptr::null();
+            assert_eq!(committed(device, &local, 0, &desc, 0, ptr::null(), &RESOURCE, &mut decompressed), 0);
+            assert_eq!(command::reset(list, allocator, 0), 0);
+            resolve(list, decompressed, 0, 0, 0, dest, 0, &[1, 0, 2, 2], 28, 0);
+            command::copy_resource(list, readback, decompressed);
+            assert_eq!(command::close(list), 0);
+            assert!(command::submit(&*device, &*list));
+            assert_eq!(read_subresource(readback, pixels.as_mut_ptr().cast(), 8, 0, 0, ptr::null()), 0);
+            assert_eq!(pixels, [0xff00ff00, 0, 0xff00ff00, 0]);
+            release(decompressed);
+
+            for object in [list, allocator, heap, source, memory, dest, readback, device] {
+                release(object);
+            }
+        }
+    }
+
+    #[test]
+    fn array_views_clear_only_the_selected_layers() {
+        use super::super::{command, descriptors, release};
+
+        unsafe {
+            let mut device = ptr::null();
+            let status = super::super::D3D12CreateDevice(ptr::null(), 0xb000, &super::super::DEVICE, &mut device);
+            if status != 0 && std::env::var_os("MEAD_TEST_REQUIRE_VULKAN").is_none() {
+                return;
+            }
+            assert_eq!(status, 0);
+            let properties = HeapProperties {
+                kind: 4, cpu_page: 3, memory_pool: 1, creation_node: 1, visible_nodes: 1,
+            };
+            let desc = Desc {
+                dimension: 3, alignment: 0, width: 2, height: 2, depth: 3, mip_levels: 1,
+                format: 28, samples: 1, sample_quality: 0, layout: 0, flags: 5,
+            };
+            let mut texture = ptr::null();
+            assert_eq!(committed(device, &properties, 0, &desc, 0, ptr::null(), &RESOURCE, &mut texture), 0);
+            let mut shader_heap = ptr::null();
+            let mut cpu_heap = ptr::null();
+            let mut rtv_heap = ptr::null();
+            assert_eq!(descriptors::create_heap(device, [0u32, 1, 1, 0].as_ptr().cast(), &UNKNOWN, &mut shader_heap), 0);
+            assert_eq!(descriptors::create_heap(device, [0u32, 1, 0, 0].as_ptr().cast(), &UNKNOWN, &mut cpu_heap), 0);
+            assert_eq!(descriptors::create_heap(device, [2u32, 1, 0, 0].as_ptr().cast(), &UNKNOWN, &mut rtv_heap), 0);
+            let mut shader_cpu = 0;
+            let mut gpu = 0;
+            let mut cpu = 0;
+            let mut rtv_handle = 0;
+            descriptors::cpu_start(shader_heap, &mut shader_cpu);
+            descriptors::gpu_start(shader_heap, &mut gpu);
+            descriptors::cpu_start(cpu_heap, &mut cpu);
+            descriptors::cpu_start(rtv_heap, &mut rtv_handle);
+            let uav = [28u32, 5, 0, 1, 2, 0, 0, 0, 0, 0];
+            for handle in [shader_cpu, cpu] {
+                descriptors::unordered_access(device, texture as usize, 0, uav.as_ptr().cast(), handle);
+            }
+            let rtv = [28u32, 5, 0, 2, 1, 0];
+            descriptors::render_target(device, texture as usize, rtv.as_ptr().cast(), rtv_handle);
+            let mut allocator = ptr::null();
+            let mut list = ptr::null();
+            assert_eq!(command::create_allocator(device, 0, &UNKNOWN, &mut allocator), 0);
+            assert_eq!(command::create_list(device, 0, 0, allocator, 0, &UNKNOWN, &mut list), 0);
+            command::heaps(list, 1, &shader_heap);
+            command::clear_uav_float(list, gpu, cpu, texture, &[0.0, 1.0, 0.0, 1.0], 0, ptr::null());
+            command::clear_uav_uint(list, gpu, cpu, texture, &[1, 2, 3, 4], 1, &[0, 0, 1, 1]);
+            command::clear_uav_float(list, gpu, cpu, texture, &[1.0, 0.0, 0.0, 1.0], 1, &[1, 0, 2, 1]);
+            command::clear_render_target(list, rtv_handle, &[0.0, 0.0, 1.0, 1.0], 0, ptr::null());
+            command::clear_render_target(list, rtv_handle, &[1.0, 0.0, 0.0, 1.0], 1, &[0, 1, 1, 2]);
+            assert_eq!(command::close(list), 0);
+            assert!(command::submit(&*device, &*list));
+            let mut pixels = [0u32; 4];
+            for layer in 0..3 {
+                assert_eq!(read_subresource(texture, pixels.as_mut_ptr().cast(), 8, 0, layer, ptr::null()), 0);
+                let expected = match layer {
+                    0 => [0; 4],
+                    1 => [0x04030201, 0xff0000ff, 0xff00ff00, 0xff00ff00],
+                    _ => [0xffff0000, 0xffff0000, 0xff0000ff, 0xffff0000],
+                };
+                assert_eq!(pixels, expected);
+            }
+            for object in [list, allocator, shader_heap, cpu_heap, rtv_heap, texture, device] {
+                release(object);
+            }
+        }
+    }
+
+    #[test]
+    fn cpu_texture_subresource_round_trips_an_array_mip_box_with_padded_rows() {
+        unsafe {
+            let mut device = ptr::null();
+            let status = super::super::D3D12CreateDevice(ptr::null(), 0xb000, &super::super::DEVICE, &mut device);
+            if status != 0 && std::env::var_os("MEAD_TEST_REQUIRE_VULKAN").is_none() {
+                return;
+            }
+            assert_eq!(status, 0);
+            let properties = HeapProperties {
+                kind: 4, cpu_page: 3, memory_pool: 1, creation_node: 1, visible_nodes: 1,
+            };
+            let desc = Desc {
+                dimension: 3, alignment: 0, width: 8, height: 8, depth: 2, mip_levels: 2,
+                format: 28, samples: 1, sample_quality: 0, layout: 0, flags: 0,
+            };
+            let mut texture = ptr::null();
+            assert_eq!(committed(device, &properties, 0, &desc, 0, ptr::null(), &RESOURCE, &mut texture), 0);
+            assert_eq!(map(texture, 3, ptr::null(), ptr::null_mut()), 0);
+            assert_eq!(map(texture, 4, ptr::null(), ptr::null_mut()), E_INVALIDARG);
+            let region = super::super::command::Box3d {
+                left: 1, top: 1, front: 0, right: 3, bottom: 3, back: 1,
+            };
+            let source = [1u8, 2, 3, 4, 5, 6, 7, 8, 99, 99, 99, 99,
+                11, 12, 13, 14, 15, 16, 17, 18];
+            assert_eq!(write_subresource(texture, 3, &region, source.as_ptr(), 12, 0), 0);
+            let mut full = [0xffu8; 64];
+            assert_eq!(read_subresource(texture, full.as_mut_ptr(), 16, 0, 3, ptr::null()), 0);
+            assert_eq!(&full[20..28], &source[..8]);
+            assert_eq!(&full[36..44], &source[12..]);
+            assert_eq!(&full[..20], &[0; 20]);
+            assert_eq!(read_subresource(texture, full.as_mut_ptr(), 16, 0, 1, ptr::null()), 0);
+            assert_eq!(full, [0; 64]);
+
+            let mut allocation = std::mem::MaybeUninit::<AllocationInfo>::uninit();
+            allocation_info(device, allocation.as_mut_ptr(), 0, 1, &desc);
+            let allocation = allocation.assume_init();
+            assert_ne!(allocation.size, u64::MAX);
+            let heap_desc = HeapDesc {
+                size: allocation.size, alignment: 0, flags: 0,
+                properties: HeapProperties { kind: 1, cpu_page: 0, memory_pool: 0, ..properties },
+            };
+            let mut heap = ptr::null();
+            assert_eq!(create_heap(device, &heap_desc, &RESOURCE_HEAP, &mut heap), 0);
+            let mut placed_texture = ptr::null();
+            assert_eq!(
+                placed(device, heap, 0, &desc, 0, ptr::null(), &RESOURCE, &mut placed_texture),
+                0,
+            );
+            let State::Device(state) = &(*device).state else { unreachable!() };
+            let Native::Image(source_image) = &object(texture).native else { unreachable!() };
+            let Native::Image(placed_image) = &object(placed_texture).native else { unreachable!() };
+            {
+                let recording = host::command::Recording::new(
+                    &state.native, host::adapters()[state.index].family,
+                ).unwrap();
+                recording.copy_texture_layers(source_image.handle, placed_image.handle, 8, 8, 2, 2);
+                assert!(recording.close() && recording.submit(&state.native));
+            }
+            assert_eq!(write_subresource(texture, 3, &region, [0u8; 16].as_ptr(), 8, 0), 0);
+            {
+                let recording = host::command::Recording::new(
+                    &state.native, host::adapters()[state.index].family,
+                ).unwrap();
+                recording.copy_texture_layers(placed_image.handle, source_image.handle, 8, 8, 2, 2);
+                assert!(recording.close() && recording.submit(&state.native));
+            }
+            assert_eq!(read_subresource(texture, full.as_mut_ptr(), 16, 0, 3, ptr::null()), 0);
+            assert_eq!(&full[20..28], &source[..8]);
+            assert_eq!(&full[36..44], &source[12..]);
+            super::super::release(placed_texture);
+            super::super::release(heap);
+            super::super::release(texture);
+            super::super::release(device);
+        }
+    }
 
     #[test]
     fn placed_buffers_use_disjoint_native_heap_ranges_and_reuse_released_space() {
@@ -1026,6 +1408,57 @@ mod tests {
             let mut duplicate = ptr::null();
             assert_eq!(create(0, &mut first), 0);
             assert_eq!(create(65536, &mut second), 0);
+            let resident: unsafe extern "win64" fn(*const Object, u32, *const *const Object) -> i32 =
+                std::mem::transmute(super::super::device_vtable()[34]);
+            let mut committed_buffer = ptr::null();
+            assert_eq!(committed(
+                device, &properties, 0xc0, &desc, 0xac3, ptr::null(), &RESOURCE, &mut committed_buffer,
+            ), 0);
+            assert_eq!(resident(device, 2, [heap, committed_buffer].as_ptr()), 0);
+            assert_eq!(resident(device, 1, &first), E_INVALIDARG);
+            assert_eq!(resident(device, 1, ptr::null()), E_INVALIDARG);
+            assert_eq!(super::super::release(committed_buffer), 0);
+            let local = HeapProperties { kind: 4, cpu_page: 1, memory_pool: 2, ..properties };
+            let mut shared_buffer = ptr::null();
+            let mut shared_heap = ptr::null();
+            assert_eq!(committed(
+                device, &properties, 0xc0 | SHARED, &desc, 0xac3, ptr::null(), &RESOURCE, &mut shared_buffer,
+            ), E_INVALIDARG);
+            assert_eq!(committed(
+                device, &local, 0xc0 | SHARED, &desc, 0, ptr::null(), &RESOURCE, &mut shared_buffer,
+            ), 0);
+            assert_eq!(create_heap(
+                device, &HeapDesc { properties: local, flags: 0xc0 | SHARED, ..heap_desc },
+                &RESOURCE_HEAP, &mut shared_heap,
+            ), 0);
+            let mut factory = ptr::null();
+            assert_eq!(super::super::CreateDXGIFactory1(&super::super::FACTORY2, &mut factory), 0);
+            let shared_luid: unsafe extern "win64" fn(*const Object, usize, *mut u64) -> i32 =
+                std::mem::transmute(super::super::factory_vtable()[17]);
+            let mut expected_luid = 0;
+            super::super::get_luid(device, &mut expected_luid);
+            for (object, iid) in [(shared_buffer, RESOURCE), (shared_heap, RESOURCE_HEAP)] {
+                let mut handle = 0;
+                assert_eq!(super::super::fence::create_shared_handle(
+                    device, object, ptr::null(), 0x1000_0000, ptr::null(), &mut handle,
+                ), 0);
+                assert_eq!(super::super::release(object), 1);
+                let mut luid = 0;
+                let invalid_call = 0x887a_0001u32 as i32;
+                if iid == RESOURCE {
+                    assert_eq!(shared_luid(factory, handle, &mut luid), 0);
+                    assert_eq!(luid, expected_luid);
+                } else {
+                    assert_eq!(shared_luid(factory, handle, &mut luid), invalid_call);
+                }
+                let mut reopened = ptr::null();
+                assert_eq!(super::super::fence::open_shared_handle(device, handle, &iid, &mut reopened), 0);
+                assert_eq!(reopened, object);
+                assert_eq!(crate::storage::CloseHandle(handle), 1);
+                assert_eq!(shared_luid(factory, handle, &mut luid), invalid_call);
+                assert_eq!(super::super::release(reopened), 0);
+            }
+            assert_eq!(super::super::release(factory), 0);
             assert_eq!(create(0, &mut duplicate), E_NOTIMPL);
             assert!(duplicate.is_null());
             assert_eq!(create(131072, &mut duplicate), E_INVALIDARG);

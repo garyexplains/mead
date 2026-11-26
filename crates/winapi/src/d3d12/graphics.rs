@@ -112,9 +112,13 @@ pub(super) struct Desc {
 }
 
 pub(super) struct Pipeline {
-    pub native: host::graphics::Pipeline,
+    pub cache: Option<Vec<u8>>,
+    pub triangles: host::graphics::Pipeline,
+    pub strip: host::graphics::Pipeline,
+    pub strip_cut: u32,
     pub root: Arc<Object>,
     pub format: u32,
+    pub samples: u32,
     pub stride: u32,
     pub tables: [usize; 3],
 }
@@ -132,6 +136,8 @@ fn blend_factor(value: u32) -> Option<u32> {
         9 => 4,
         10 => 5,
         11 => 14,
+        14 => 10, // CONSTANT_COLOR
+        15 => 11, // ONE_MINUS_CONSTANT_COLOR
         _ => return None,
     })
 }
@@ -204,10 +210,9 @@ pub(super) unsafe extern "win64" fn create(
         || desc.depth_format != 0
         || desc.target_count != 1
         || desc.topology != 3
-        || desc.restart != 0
-        || desc.sample_count != 1
+        || desc.restart > 2
+        || !matches!(desc.sample_count, 1 | 2 | 4 | 8 | 16 | 32)
         || desc.sample_quality != 0
-        || desc.cache.size != 0
         || desc.flags != 0
     {
         return E_NOTIMPL;
@@ -222,14 +227,17 @@ pub(super) unsafe extern "win64" fn create(
         return E_INVALIDARG;
     }
     let (Some((locals_table, locals)), Some((texture_table, texture)), Some((_, sampler_indices))) = (
-        root.descriptor_binding(2, 0, 0),
-        root.descriptor_binding(0, 0, 0),
-        root.descriptor_binding(0, 0, 1),
+        root.descriptor_binding(2, 0, 0, 0x11),
+        root.descriptor_binding(0, 0, 0, 0x10),
+        root.descriptor_binding(0, 0, 1, 0x10),
     ) else {
         return E_INVALIDARG;
     };
     let Some((sampler_table, (sampler_set, sampler_binding))) =
         root.tables.iter().enumerate().find_map(|(index, table)| {
+            if super::root::allowed_stages(root.flags, table.visibility) & 0x10 == 0 {
+                return None;
+            }
             let binding = table.ranges.iter().position(|range| {
                 range.kind == 3 && range.space == 0 && range.register == 0 && range.count == 2048
             })?;
@@ -295,6 +303,7 @@ pub(super) unsafe extern "win64" fn create(
     let config = host::graphics::Config {
         layout: root.native.handle(),
         format,
+        samples: desc.sample_count,
         vertex: &ui_shader::vertex(locals),
         fragment: &ui_shader::fragment([
             locals,
@@ -306,14 +315,27 @@ pub(super) unsafe extern "win64" fn create(
         stride,
         blend: color,
         topology: 3,
+        primitive_restart: false,
         cull,
         front: u32::from(desc.rasterizer.front_counterclockwise == 0),
         sample_mask: desc.sample_mask,
     };
-    let Some(native) = host::graphics::Pipeline::new(&device.native, &config) else {
+    let cache = match unsafe { host::cache::Cache::new(&device.native, desc.cache.data, desc.cache.size) } {
+        Ok(cache) => cache,
+        Err(error) => return error,
+    };
+    let Some(native) = host::graphics::Pipeline::new(&device.native, &config, cache.handle) else {
         super::trace(format_args!(
             "D3D12 Vulkan graphics pipeline creation failed"
         ));
+        return E_NOTIMPL;
+    };
+    let strip_config = host::graphics::Config {
+        topology: 4, // VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP
+        primitive_restart: desc.restart != 0,
+        ..config
+    };
+    let Some(strip) = host::graphics::Pipeline::new(&device.native, &strip_config, cache.handle) else {
         return E_NOTIMPL;
     };
     let root = unsafe {
@@ -322,9 +344,13 @@ pub(super) unsafe extern "win64" fn create(
     };
     unsafe {
         out.write(Object::new_ptr(State::GraphicsPipeline(Pipeline {
-            native,
+            cache: cache.bytes(),
+            triangles: native,
+            strip,
+            strip_cut: desc.restart,
             root,
             format: desc.targets[0],
+            samples: desc.sample_count,
             stride,
             tables: [locals_table, texture_table, sampler_table],
         })));
@@ -347,3 +373,82 @@ pub(super) unsafe extern "win64" fn get_device(
 }
 
 const _: () = assert!(size_of::<Desc>() == 656);
+
+#[test]
+fn graphics_pipeline_cache_round_trips_through_com() {
+    use super::{DEVICE, D3D12CreateDevice, root};
+
+    unsafe {
+        let required = std::env::var_os("MEAD_TEST_REQUIRE_INDEXING").is_some();
+        let mut device = ptr::null();
+        let status = D3D12CreateDevice(ptr::null(), 0xb000, &DEVICE, &mut device);
+        if status != 0 && !required {
+            return;
+        }
+        assert_eq!(status, 0);
+        let State::Device(state) = &(*device).state else {
+            unreachable!();
+        };
+        if !state.native.indexing.is_some_and(|limits| limits.supports_wgpu_tier2()) {
+            super::release(device);
+            assert!(!required, "Tier 2 Vulkan descriptor features unavailable");
+            return;
+        }
+        let table = |kind, register, count| root::Table {
+            visibility: 0,
+            ranges: vec![root::Range { kind, register, space: 0, count, heap_offset: 0, append_offset: false, flags: 0 }],
+            constants: None,
+            descriptor: None,
+        };
+        let serialized = root::serialize(&[
+            table(2, 0, 1), table(0, 0, 1), table(0, 1, 1), table(3, 0, 2048),
+        ], 0);
+        let mut signature = ptr::null();
+        assert_eq!(root::create(device, 0, serialized.as_ptr(), serialized.len(), &UNKNOWN, &mut signature), 0);
+
+        let elements = [16, 16, 42].map(|format| Element {
+            semantic: c"LOC".as_ptr(),
+            index: 0,
+            format,
+            slot: 0,
+            offset: u32::MAX,
+            class: 0,
+            step: 0,
+        });
+        let mut elements = elements;
+        for (index, element) in elements.iter_mut().enumerate() {
+            element.index = index as u32;
+        }
+        let mut desc: Desc = std::mem::zeroed();
+        desc.root = signature;
+        desc.vertex = Bytecode { data: ui_shader::VERTEX.as_ptr(), size: ui_shader::VERTEX.len() };
+        desc.fragment = Bytecode { data: ui_shader::FRAGMENT.as_ptr(), size: ui_shader::FRAGMENT.len() };
+        desc.rasterizer.fill = 3;
+        desc.rasterizer.cull = 1;
+        desc.blend.targets[0].mask = 15;
+        desc.input = Input { elements: elements.as_ptr(), count: 3 };
+        desc.sample_mask = u32::MAX;
+        desc.topology = 3;
+        desc.target_count = 1;
+        desc.targets[0] = 28;
+        desc.sample_count = 1;
+
+        let create_graphics: unsafe extern "win64" fn(
+            *const Object, *const Desc, *const Guid, *mut *const Object,
+        ) -> i32 = std::mem::transmute(((*device).vtable as *const usize).add(10).read());
+        let mut pipeline = ptr::null();
+        assert_eq!(create_graphics(device, &desc, &UNKNOWN, &mut pipeline), 0);
+        let get_cache: unsafe extern "win64" fn(*const Object, *mut *mut crate::d3dcompiler::Blob) -> i32 =
+            std::mem::transmute(((*pipeline).vtable as *const usize).add(8).read());
+        let mut blob = ptr::null_mut();
+        assert_eq!(get_cache(pipeline, &mut blob), 0);
+        assert_eq!(super::release(pipeline), 0);
+        desc.cache = Bytecode { data: crate::d3dcompiler::buffer(blob), size: crate::d3dcompiler::size(blob) };
+        assert!(desc.cache.size >= 32);
+        assert_eq!(create_graphics(device, &desc, &UNKNOWN, &mut pipeline), 0);
+        assert_eq!(super::release(pipeline), 0);
+        crate::d3dcompiler::release(blob);
+        assert_eq!(super::release(signature), 0);
+        assert_eq!(super::release(device), 0);
+    }
+}

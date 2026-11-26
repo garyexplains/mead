@@ -9,8 +9,8 @@ pub(super) struct Image {
     pub(super) pixels: Vec<u32>,
 }
 
-pub(super) unsafe fn resource(name: *const u16) -> Option<Image> {
-    let (pointer, size) = unsafe { crate::resources::find_resource_by_name_or_id(2, name) }?;
+pub(super) unsafe fn resource(module: usize, name: *const u16) -> Option<Image> {
+    let (pointer, size) = unsafe { crate::resources::find_resource_by_name_or_id(module, 2, name) }?;
     decode(unsafe { std::slice::from_raw_parts(pointer, size) })
 }
 

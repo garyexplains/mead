@@ -1,5 +1,6 @@
 //! Native Vulkan objects owned by the Linux D3D12 backend.
 pub(super) mod buffer;
+pub(super) mod cache;
 pub(super) mod command;
 pub(super) mod compute;
 pub(super) mod graphics;
@@ -8,19 +9,27 @@ mod indexing;
 pub(super) mod layout;
 
 use mead_host::linux_x11::HostLibrary;
-use std::{ffi::c_void, ptr, sync::OnceLock};
+use std::{ffi::c_void, ptr, sync::{OnceLock, atomic::AtomicU64}};
 
 type Handle = usize;
+pub(super) type WriteBufferMarker = unsafe extern "C" fn(Handle, u32, Handle, u64, u32);
+const BUFFER_MARKER_EXTENSION: &std::ffi::CStr = c"VK_AMD_buffer_marker";
 struct Vulkan {
     create_instance: unsafe extern "C" fn(*const InstanceInfo, *const c_void, *mut Handle) -> i32,
     enumerate: unsafe extern "C" fn(Handle, *mut u32, *mut Handle) -> i32,
     properties: unsafe extern "C" fn(Handle, *mut Properties),
+    features: unsafe extern "C" fn(Handle, *mut [u32; 55]),
     memory: unsafe extern "C" fn(Handle, *mut MemoryProperties),
+    memory2: Option<unsafe extern "C" fn(Handle, *mut MemoryProperties2)>,
     queues: unsafe extern "C" fn(Handle, *mut u32, *mut QueueProperties),
     create_device:
         unsafe extern "C" fn(Handle, *const DeviceInfo, *const c_void, *mut Handle) -> i32,
+    device_proc: unsafe extern "C" fn(Handle, *const std::ffi::c_char) -> *const c_void,
     get_queue: unsafe extern "C" fn(Handle, u32, u32, *mut Handle),
     destroy_device: unsafe extern "C" fn(Handle, *const c_void),
+    create_cache: unsafe extern "C" fn(Handle, *const cache::CreateInfo, *const c_void, *mut Handle) -> i32,
+    cache_data: unsafe extern "C" fn(Handle, Handle, *mut usize, *mut u8) -> i32,
+    destroy_cache: unsafe extern "C" fn(Handle, Handle, *const c_void),
 }
 
 #[repr(C)]
@@ -57,11 +66,32 @@ struct Properties {
     pipeline_cache_uuid: [u8; 16],
     // VkPhysicalDeviceLimits starts on an 8-byte boundary. Its x86-64 ABI
     // places timestampPeriod 424 bytes into the structure.
-    limits_before_buffer_image_granularity: [u64; 6],
+    limits_before_buffer_ranges: [u64; 3],
+    max_uniform_buffer_range: u32,
+    max_storage_buffer_range: u32,
+    limits_before_buffer_image_granularity: [u64; 2],
     buffer_image_granularity: u64,
-    limits_before_timestamp_period: [u64; 46],
+    limits_before_buffer_alignments: [u64; 33],
+    min_uniform_buffer_offset_alignment: u64,
+    min_storage_buffer_offset_alignment: u64,
+    limits_before_timestamp_period: [u64; 11],
     timestamp_period: f32,
     remaining_limits_and_sparse_properties: [u8; 4096],
+}
+
+const _: () = {
+    assert!(std::mem::offset_of!(Properties, max_uniform_buffer_range) == 320);
+    assert!(std::mem::offset_of!(Properties, min_uniform_buffer_offset_alignment) == 616);
+    assert!(std::mem::offset_of!(Properties, min_storage_buffer_offset_alignment) == 624);
+    assert!(std::mem::offset_of!(Properties, timestamp_period) == 720);
+};
+
+#[derive(Clone, Copy)]
+pub(super) struct BufferBindingLimits {
+    pub uniform_range: u64,
+    pub storage_range: u64,
+    pub uniform_alignment: u64,
+    pub storage_alignment: u64,
 }
 
 #[repr(C)]
@@ -76,6 +106,21 @@ struct MemoryProperties {
     types: [[u32; 2]; 32],
     heap_count: u32,
     heaps: [MemoryHeap; 16],
+}
+
+#[repr(C)]
+struct MemoryProperties2 {
+    kind: u32,
+    next: *mut c_void,
+    properties: MemoryProperties,
+}
+
+#[repr(C)]
+struct MemoryBudget {
+    kind: u32,
+    next: *mut c_void,
+    budgets: [u64; 16],
+    usages: [u64; 16],
 }
 
 #[repr(C)]
@@ -116,11 +161,17 @@ pub(super) struct Adapter {
     pub name: String,
     pub vendor: u32,
     pub device: u32,
+    cache_uuid: [u8; 16],
     pub kind: u32,
     pub local_memory: u64,
     pub nonlocal_memory: u64,
+    pub memory_usage: [AtomicU64; 2],
+    pub memory_reservation: [AtomicU64; 2],
+    has_memory_budget: bool,
+    has_buffer_marker: bool,
     pub family: u32,
     pub buffer_image_granularity: u64,
+    binding_limits: BufferBindingLimits,
     timestamp_frequency: Option<u64>,
     indexing: Option<indexing::Limits>,
 }
@@ -144,11 +195,18 @@ fn backend() -> Option<&'static Backend> {
                 create_instance: load!("vkCreateInstance"),
                 enumerate: load!("vkEnumeratePhysicalDevices"),
                 properties: load!("vkGetPhysicalDeviceProperties"),
+                features: load!("vkGetPhysicalDeviceFeatures"),
                 memory: load!("vkGetPhysicalDeviceMemoryProperties"),
+                memory2: library.symbol("vkGetPhysicalDeviceMemoryProperties2")
+                    .map(|symbol| unsafe { std::mem::transmute(symbol) }),
                 queues: load!("vkGetPhysicalDeviceQueueFamilyProperties"),
                 create_device: load!("vkCreateDevice"),
+                device_proc: load!("vkGetDeviceProcAddr"),
                 get_queue: load!("vkGetDeviceQueue"),
                 destroy_device: load!("vkDestroyDevice"),
+                create_cache: load!("vkCreatePipelineCache"),
+                cache_data: load!("vkGetPipelineCacheData"),
+                destroy_cache: load!("vkDestroyPipelineCache"),
             };
             let mut instance = 0;
             // Keep the instance until process exit so adapter handles stay valid.
@@ -222,11 +280,24 @@ fn backend() -> Option<&'static Backend> {
                         name: String::from_utf8_lossy(&properties.name[..end]).into_owned(),
                         vendor: properties.vendor,
                         device: properties.device,
+                        cache_uuid: properties.pipeline_cache_uuid,
                         kind: properties.kind,
                         local_memory,
                         nonlocal_memory,
+                        memory_usage: Default::default(),
+                        memory_reservation: Default::default(),
+                        has_memory_budget: indexed && properties.api_version >= (1 << 22 | 1 << 12)
+                            && indexing::supports_extension(&library, physical, c"VK_EXT_memory_budget")
+                                == Some(true),
+                        has_buffer_marker: indexing::supports_extension(&library, physical, BUFFER_MARKER_EXTENSION) == Some(true),
                         family: family as u32,
                         buffer_image_granularity: properties.buffer_image_granularity,
+                        binding_limits: BufferBindingLimits {
+                            uniform_range: u64::from(properties.max_uniform_buffer_range),
+                            storage_range: u64::from(properties.max_storage_buffer_range),
+                            uniform_alignment: properties.min_uniform_buffer_offset_alignment.max(1),
+                            storage_alignment: properties.min_storage_buffer_offset_alignment.max(1),
+                        },
                         timestamp_frequency: (queues[family].timestamp_bits != 0
                             && properties.timestamp_period.is_finite()
                             && properties.timestamp_period > 0.0)
@@ -246,18 +317,63 @@ fn backend() -> Option<&'static Backend> {
         .as_ref()
 }
 
+impl Adapter {
+    pub(super) fn memory_budget(&self, segment: u32) -> u64 {
+        let fallback = if segment == 0 { self.local_memory } else { self.nonlocal_memory };
+        let Some(query) = backend().and_then(|backend| backend.vk.memory2)
+            .filter(|_| self.has_memory_budget)
+        else {
+            return fallback;
+        };
+        let mut budget = MemoryBudget {
+            kind: 1000237000,
+            next: ptr::null_mut(),
+            budgets: [0; 16],
+            usages: [0; 16],
+        };
+        let mut properties = MemoryProperties2 {
+            kind: 1000059006,
+            next: (&mut budget as *mut MemoryBudget).cast(),
+            properties: unsafe { std::mem::zeroed() },
+        };
+        unsafe { query(self.physical, &mut properties) };
+        if properties.properties.heap_count == 0 {
+            return fallback;
+        }
+        let mut total = 0u64;
+        for (heap, amount) in properties.properties.heaps.iter()
+            .take(properties.properties.heap_count as usize)
+            .zip(budget.budgets)
+        {
+            if u32::from(heap.flags & 1 == 0) == segment {
+                total = total.saturating_add(amount);
+            }
+        }
+        total
+    }
+}
+
 pub(super) fn adapters() -> &'static [Adapter] {
     backend().map_or(&[], |backend| backend.adapters.as_slice())
 }
 
 pub(super) struct Device {
     handle: Handle,
+    cache_header: [u8; 32],
+    lost: std::sync::atomic::AtomicBool,
+    fences: std::sync::Mutex<Vec<std::sync::Weak<super::fence::FenceProgress>>>,
     pub queue: Handle,
     pub timestamp_frequency: Option<u64>,
     pub indexing: Option<indexing::Limits>,
+    pub cube_arrays: bool,
+    pub pipeline_statistics: bool,
+    pub write_buffer_marker: Option<WriteBufferMarker>,
+    pub binding_limits: BufferBindingLimits,
 }
 
 impl Device {
+    pub(super) const REMOVED: i32 = 0x887a_0005u32 as i32; // DXGI_ERROR_DEVICE_REMOVED
+
     pub fn new(adapter: &Adapter) -> Option<Self> {
         let vk = &backend()?.vk;
         let queue_info = QueueInfo {
@@ -276,37 +392,111 @@ impl Device {
         };
         let mut handle = 0;
         let mut limits = adapter.indexing;
-        if let Some(indexing) = limits.as_ref() {
+        let mut supported = [0; 55];
+        unsafe { (vk.features)(adapter.physical, &mut supported) };
+        let mut core = limits.as_ref().map_or([0; 55], |indexing| indexing.core_features);
+        core[2] = supported[2]; // imageCubeArray
+        core[24] = supported[24]; // pipelineStatisticsQuery
+        let mut marker_enabled = adapter.has_buffer_marker;
+        let mut create = |info: &mut DeviceInfo, mutable: bool| {
+            // Keep the optional marker extension independent of descriptor indexing.
+            let mut extensions = Vec::new();
+            if mutable {
+                extensions.push(indexing::MUTABLE_EXTENSION.as_ptr());
+            }
+            if marker_enabled {
+                extensions.push(BUFFER_MARKER_EXTENSION.as_ptr());
+            }
+            info.extension_count = extensions.len() as u32;
+            info.extensions = extensions.as_ptr().cast();
+            let mut status = unsafe { (vk.create_device)(adapter.physical, info, ptr::null(), &mut handle) };
+            if status != 0 && marker_enabled {
+                marker_enabled = false;
+                info.extension_count -= 1;
+                status = unsafe { (vk.create_device)(adapter.physical, info, ptr::null(), &mut handle) };
+            }
+            status == 0
+        };
+        if limits.is_some() {
             let mut mutable = indexing::Mutable::new(true);
             let features = indexing::Features::enable(&mut mutable);
-            let extensions = [indexing::MUTABLE_EXTENSION.as_ptr()];
             info.next = (&features as *const indexing::Features).cast();
-            info.extensions = extensions.as_ptr().cast();
-            info.extension_count = 1;
-            info.features = indexing.core_features.as_ptr().cast();
-            if unsafe { (vk.create_device)(adapter.physical, &info, ptr::null(), &mut handle) } != 0
-            {
+            info.features = core.as_ptr().cast();
+            if !create(&mut info, true) {
                 limits = None;
             }
         }
         if limits.is_none() {
             info.next = ptr::null();
-            info.extensions = ptr::null();
-            info.extension_count = 0;
-            info.features = ptr::null();
-            if unsafe { (vk.create_device)(adapter.physical, &info, ptr::null(), &mut handle) } != 0
-            {
+            let mut fallback = [0u32; 55];
+            fallback[2] = core[2];
+            fallback[24] = core[24];
+            info.features = fallback.as_ptr().cast();
+            if !create(&mut info, false) {
                 return None;
             }
         }
+        let write_buffer_marker = if marker_enabled {
+            let address = unsafe { (vk.device_proc)(handle, c"vkCmdWriteBufferMarkerAMD".as_ptr()) };
+            (!address.is_null()).then(|| unsafe { std::mem::transmute::<_, WriteBufferMarker>(address) })
+        } else {
+            None
+        };
+        let mut cache_header = [0; 32];
+        for (word, value) in cache_header[..16].chunks_exact_mut(4).zip([32u32, 1, adapter.vendor, adapter.device]) {
+            word.copy_from_slice(&value.to_le_bytes());
+        }
+        cache_header[16..].copy_from_slice(&adapter.cache_uuid);
         let mut device = Self {
             handle,
+            cache_header,
+            lost: std::sync::atomic::AtomicBool::new(false),
+            fences: std::sync::Mutex::default(),
             queue: 0,
             timestamp_frequency: adapter.timestamp_frequency,
             indexing: limits,
+            cube_arrays: core[2] != 0,
+            pipeline_statistics: core[24] != 0,
+            write_buffer_marker,
+            binding_limits: adapter.binding_limits,
         };
         unsafe { (vk.get_queue)(handle, adapter.family, 0, &mut device.queue) };
         (device.queue != 0).then_some(device)
+    }
+
+    pub(super) fn observe_queue_result(&self, result: Result<(), i32>) -> bool {
+        if result == Err(-4) { // VK_ERROR_DEVICE_LOST
+            self.observe_hresult(Self::REMOVED);
+        }
+        result.is_ok()
+    }
+
+    pub(super) fn is_lost(&self) -> bool {
+        self.lost.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(super) fn observe_hresult(&self, result: i32) {
+        if result == Self::REMOVED && !self.lost.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            let fences = std::mem::take(&mut *self.fences.lock().unwrap());
+            for fence in fences.into_iter().filter_map(|fence| fence.upgrade()) {
+                super::fence::complete_removed(&fence);
+            }
+        }
+    }
+
+    pub(super) fn register_fence(&self, fence: &std::sync::Arc<super::fence::FenceProgress>) {
+        let mut fences = self.fences.lock().unwrap();
+        if self.is_lost() {
+            drop(fences);
+            super::fence::complete_removed(fence);
+        } else {
+            fences.retain(|fence| fence.strong_count() != 0);
+            fences.push(std::sync::Arc::downgrade(fence));
+        }
+    }
+
+    pub(super) fn removed_reason(&self) -> i32 {
+        if self.is_lost() { Self::REMOVED } else { 0 }
     }
 }
 

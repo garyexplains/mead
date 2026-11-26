@@ -33,7 +33,25 @@ pub(super) const EVENT_TAG: u32 = 0x8000_0000;
 pub(super) const MUTEX_TAG: u32 = 0x4000_0000;
 pub(super) const PIPE_TAG: u32 = 0x2000_0000;
 pub(super) const FILE_TAG: u32 = 0x1000_0000;
+const FILE_OVERLAPPED: u32 = 1;
+const FILE_SEQUENTIAL: u32 = 2;
+const FILE_TRANSFER_FLAGS: u32 = FILE_OVERLAPPED | FILE_SEQUENTIAL;
 pub(super) const MAX_TRANSFER: usize = 16 * 1024 * 1024;
+
+pub(super) fn disk_file_tag(mode: u32) -> u32 {
+    let mut tag = FILE_TAG;
+    if mode & crate::storage::FILE_SYNCHRONOUS_IO_NONALERT == 0 {
+        tag |= FILE_OVERLAPPED;
+    }
+    if mode & crate::storage::FILE_SEQUENTIAL_ONLY != 0 {
+        tag |= FILE_SEQUENTIAL;
+    }
+    tag
+}
+
+pub(super) fn is_disk_file_tag(tag: u32) -> bool {
+    tag & !FILE_TRANSFER_FLAGS == FILE_TAG
+}
 
 fn read_number<const N: usize>(socket: &mut UnixStream) -> io::Result<[u8; N]> {
     let mut bytes = [0; N];
@@ -543,8 +561,15 @@ fn duplicate_guest_object(socket: &mut UnixStream) -> io::Result<()> {
         crate::sync::restore_mutex(fd, access & !MUTEX_TAG)
     } else if access == PIPE_TAG {
         crate::storage::named_pipe::receive_connected(fd)
-    } else if access == FILE_TAG {
-        crate::storage::receive_disk_file(fd)
+    } else if is_disk_file_tag(access) {
+        let mut mode = 0;
+        if access & FILE_OVERLAPPED == 0 {
+            mode |= crate::storage::FILE_SYNCHRONOUS_IO_NONALERT;
+        }
+        if access & FILE_SEQUENTIAL != 0 {
+            mode |= crate::storage::FILE_SEQUENTIAL_ONLY;
+        }
+        crate::storage::receive_disk_file(fd, mode)
     } else {
         crate::storage::receive_duplicated_section(fd, access)
     };
@@ -635,6 +660,21 @@ fn receive(socket: &mut UnixStream) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn running_child_preserves_duplicated_disk_file_mode() {
+        let (parent, child) = UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || serve_running_child(child));
+        let mut gate = Gate::from_socket(parent);
+        for expected in [0x20, 0, 0x24, 0x4] {
+            let fd = std::fs::File::open("/proc/self/exe").unwrap().into();
+            let duplicate = gate.duplicate_object(disk_file_tag(expected), fd).unwrap();
+            assert_eq!(crate::storage::nt_file_scalar_information(duplicate, 16), Ok(u64::from(expected)));
+            assert_eq!(crate::storage::CloseHandle(duplicate), 1);
+        }
+        drop(gate);
+        assert_eq!(worker.join().unwrap().unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    }
 
     #[test]
     fn running_child_exports_section_and_closes_source_handle() {

@@ -401,6 +401,13 @@ struct Dc {
 }
 
 impl Dc {
+    fn logical_offset(&self) -> [i32; 2] {
+        [
+            self.viewport_origin[0].saturating_sub(self.window_origin[0]),
+            self.viewport_origin[1].saturating_sub(self.window_origin[1]),
+        ]
+    }
+
     fn new(hwnd: usize, clip: Rect, paint: bool) -> Self {
         Self {
             hwnd,
@@ -434,22 +441,61 @@ impl Dc {
         for &exclude in &self.excluded {
             visible = visible
                 .into_iter()
-                .flat_map(|rect| {
-                    let Some([l, t, r, b]) = intersection(rect, exclude) else {
-                        return [rect, [0; 4], [0; 4], [0; 4]];
-                    };
-                    [
-                        [rect[0], rect[1], rect[2], t],
-                        [rect[0], b, rect[2], rect[3]],
-                        [rect[0], t, l, b],
-                        [r, t, rect[2], b],
-                    ]
-                })
-                .filter(|rect| rect[0] < rect[2] && rect[1] < rect[3])
+                .flat_map(|rect| subtract_rect(rect, exclude))
                 .collect();
         }
         visible
     }
+}
+
+pub(super) fn subtract_rect(rect: Rect, exclude: Rect) -> impl Iterator<Item = Rect> {
+    let pieces = if let Some([l, t, r, b]) = intersection(rect, exclude) {
+        [
+            [rect[0], rect[1], rect[2], t],
+            [rect[0], b, rect[2], rect[3]],
+            [rect[0], t, l, b],
+            [r, t, rect[2], b],
+        ]
+    } else {
+        [rect, [0; 4], [0; 4], [0; 4]]
+    };
+    pieces.into_iter().filter(|rect| rect[0] < rect[2] && rect[1] < rect[3])
+}
+
+pub(super) fn inherit_buffer_clip(target: usize, buffer: usize, logical: Rect) -> Option<()> {
+    let mut gdi = gdi().lock().unwrap();
+    let target = gdi.dcs.get(&target)?;
+    let bounds = translate_rect(logical, target.logical_offset());
+    let local = |[left, top, right, bottom]: Rect| {
+        [
+            left.saturating_sub(bounds[0]), top.saturating_sub(bounds[1]),
+            right.saturating_sub(bounds[0]), bottom.saturating_sub(bounds[1]),
+        ]
+    };
+    let clip = intersection(target.clip, bounds).map(local).unwrap_or_default();
+    let excluded = target.excluded.iter().copied()
+        .filter_map(|rect| intersection(rect, bounds)).map(local).collect();
+    let buffer = gdi.dcs.get_mut(&buffer)?;
+    buffer.clip = clip;
+    buffer.excluded = excluded;
+    Some(())
+}
+
+pub(super) fn buffered_destination(
+    handle: usize, bounds: Rect, exclude: Rect,
+) -> Option<([i32; 2], Vec<Rect>)> {
+    let gdi = gdi().lock().unwrap();
+    let dc = gdi.dcs.get(&handle)?;
+    let offset = dc.logical_offset();
+    let bounds = translate_rect(bounds, offset);
+    let exclude = translate_rect(exclude, offset);
+    let visible = dc.visible_rectangles(bounds).into_iter()
+        .flat_map(|rect| subtract_rect(rect, exclude)).collect();
+    Some(([bounds[0], bounds[1]], visible))
+}
+
+fn translate_rect([left, top, right, bottom]: Rect, [x, y]: [i32; 2]) -> Rect {
+    [left.saturating_add(x), top.saturating_add(y), right.saturating_add(x), bottom.saturating_add(y)]
 }
 
 struct Gdi {
@@ -1004,6 +1050,21 @@ pub(super) fn select_object(hdc: usize, handle: usize) -> Option<usize> {
     Some(std::mem::replace(slot, handle))
 }
 
+pub(crate) fn with_native_bitmap(
+    handle: usize,
+    access: impl FnOnce(&mut [UnsafeCell<u32>], usize),
+) -> bool {
+    let mut gdi = gdi().lock().unwrap();
+    let Some(Object::Bitmap(bitmap)) = gdi.objects.get_mut(&handle) else {
+        return false;
+    };
+    let BitmapPixels::Native(pixels) = &mut bitmap.pixels else {
+        return false;
+    };
+    access(pixels, bitmap.width as usize);
+    true
+}
+
 pub(super) fn create_compatible_dc(hdc: usize) -> usize {
     let mut gdi = gdi().lock().unwrap();
     if hdc != 0 && !gdi.dcs.contains_key(&hdc) {
@@ -1049,14 +1110,20 @@ pub(super) unsafe fn create_dib_section(
     let planes = unsafe { info.add(12).cast::<u16>().read_unaligned() };
     let depth = unsafe { info.add(14).cast::<u16>().read_unaligned() };
     let compression = unsafe { info.add(16).cast::<u32>().read_unaligned() };
-    if x86 && width > 0 && planes == 1 && matches!(depth, 1 | 4 | 8 | 24) && compression == 0 {
+    if width > 0 && planes == 1 && compression == 0
+        && (depth == 1 || (x86 && matches!(depth, 4 | 8 | 24)))
+    {
         let Some(mut bitmap) = Bitmap::new(width, height) else {
             return 0;
         };
         let stride = (width as usize * depth as usize).div_ceil(32) * 4;
-        let Ok(mapping) =
-            mead_host::linux::ExecutableMapping::allocate_x86(stride * bitmap.height as usize, 0)
-        else {
+        let size = stride * bitmap.height as usize;
+        let mapping = if x86 {
+            mead_host::linux::ExecutableMapping::allocate_x86(size, 0)
+        } else {
+            mead_host::linux::ExecutableMapping::allocate(size, 0)
+        };
+        let Ok(mapping) = mapping else {
             return 0;
         };
         let color_count = unsafe { info.add(32).cast::<u32>().read_unaligned() };
@@ -1363,10 +1430,7 @@ fn with_canvas<T>(
     let mut windows = WINDOWS.lock().unwrap();
     let gdi = gdi().lock().unwrap();
     let dc = gdi.dcs.get(&hdc)?;
-    let origin = [
-        dc.viewport_origin[0].saturating_sub(dc.window_origin[0]),
-        dc.viewport_origin[1].saturating_sub(dc.window_origin[1]),
-    ];
+    let origin = dc.logical_offset();
     if dc.hwnd == 0 {
         let Some(Object::Bitmap(bitmap)) = gdi.objects.get(&dc.bitmap) else {
             return None;
@@ -1544,6 +1608,16 @@ pub(super) fn with_measurement<T>(hdc: usize, measure: impl FnOnce(&Canvas<'_>) 
     let canvas = Canvas::new(&mut pixel, 1, 1)?;
     select_font(&canvas, dc, &gdi);
     Some(measure(&canvas))
+}
+
+pub(crate) fn selected_logical_font(hdc: usize) -> Option<(String, u32, bool)> {
+    let gdi = gdi().lock().unwrap();
+    let dc = gdi.dcs.get(&hdc)?;
+    let Object::Font(font) = gdi.objects.get(&dc.font)? else {
+        return None;
+    };
+    let weight = i32::from_le_bytes(font.logical[16..20].try_into().unwrap());
+    Some((font.family.clone(), weight.clamp(0, 1000) as u32, font.italic))
 }
 
 pub(super) fn selected_font_name(hdc: usize) -> Option<String> {

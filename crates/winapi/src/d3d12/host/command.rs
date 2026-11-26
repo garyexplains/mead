@@ -11,9 +11,24 @@ struct Api {
     end: unsafe extern "C" fn(Handle) -> i32,
     submit: unsafe extern "C" fn(Handle, u32, *const SubmitInfo, Handle) -> i32,
     wait_idle: unsafe extern "C" fn(Handle) -> i32,
+    create_fence: unsafe extern "C" fn(Handle, *const FenceInfo, *const c_void, *mut Handle) -> i32,
+    destroy_fence: unsafe extern "C" fn(Handle, Handle, *const c_void),
+    fence_status: unsafe extern "C" fn(Handle, Handle) -> i32,
+    wait_fences: unsafe extern "C" fn(Handle, u32, *const Handle, u32, u64) -> i32,
+    create_query_pool: unsafe extern "C" fn(Handle, *const QueryPoolInfo, *const c_void, *mut Handle) -> i32,
+    destroy_query_pool: unsafe extern "C" fn(Handle, Handle, *const c_void),
+    reset_query_pool: unsafe extern "C" fn(Handle, Handle, u32, u32),
+    begin_query: unsafe extern "C" fn(Handle, Handle, u32, u32),
+    end_query: unsafe extern "C" fn(Handle, Handle, u32),
+    write_timestamp: unsafe extern "C" fn(Handle, u32, Handle, u32),
+    copy_query_results: unsafe extern "C" fn(Handle, Handle, u32, u32, Handle, u64, u64, u32),
+    query_results: unsafe extern "C" fn(Handle, Handle, u32, u32, usize, *mut u64, u64, u32) -> i32,
     clear_image: unsafe extern "C" fn(Handle, Handle, u32, *const [f32; 4], u32, *const [u32; 5]),
     fill_buffer: unsafe extern "C" fn(Handle, Handle, u64, u64, u32),
     copy_buffer: unsafe extern "C" fn(Handle, Handle, Handle, u32, *const BufferCopy),
+    copy_texture: unsafe extern "C" fn(Handle, Handle, u32, Handle, u32, u32, *const TextureCopy),
+    resolve_image: unsafe extern "C" fn(Handle, Handle, u32, Handle, u32, u32, *const TextureCopy),
+    blit_image: unsafe extern "C" fn(Handle, Handle, u32, Handle, u32, u32, *const ImageBlit, u32),
     upload_image: unsafe extern "C" fn(Handle, Handle, Handle, u32, u32, *const ImageCopy),
     download_image: unsafe extern "C" fn(Handle, Handle, u32, Handle, u32, *const ImageCopy),
     barrier: unsafe extern "C" fn(
@@ -47,15 +62,225 @@ fn api() -> Option<&'static Api> {
             end: load!("vkEndCommandBuffer"),
             submit: load!("vkQueueSubmit"),
             wait_idle: load!("vkQueueWaitIdle"),
+            create_fence: load!("vkCreateFence"),
+            destroy_fence: load!("vkDestroyFence"),
+            fence_status: load!("vkGetFenceStatus"),
+            wait_fences: load!("vkWaitForFences"),
+            create_query_pool: load!("vkCreateQueryPool"),
+            destroy_query_pool: load!("vkDestroyQueryPool"),
+            reset_query_pool: load!("vkCmdResetQueryPool"),
+            begin_query: load!("vkCmdBeginQuery"),
+            end_query: load!("vkCmdEndQuery"),
+            write_timestamp: load!("vkCmdWriteTimestamp"),
+            copy_query_results: load!("vkCmdCopyQueryPoolResults"),
+            query_results: load!("vkGetQueryPoolResults"),
             clear_image: load!("vkCmdClearColorImage"),
             fill_buffer: load!("vkCmdFillBuffer"),
             copy_buffer: load!("vkCmdCopyBuffer"),
+            copy_texture: load!("vkCmdCopyImage"),
+            resolve_image: load!("vkCmdResolveImage"),
+            blit_image: load!("vkCmdBlitImage"),
             upload_image: load!("vkCmdCopyBufferToImage"),
             download_image: load!("vkCmdCopyImageToBuffer"),
             barrier: load!("vkCmdPipelineBarrier"),
         })
     })
     .as_ref()
+}
+
+#[repr(C)]
+struct FenceInfo {
+    kind: u32,
+    next: *const c_void,
+    flags: u32,
+}
+
+/// Fence for an empty queue submission that signals after prior work.
+pub(in crate::d3d12) struct Completion {
+    api: &'static Api,
+    device: Handle,
+    fence: Handle,
+}
+
+impl Completion {
+    pub(in crate::d3d12) fn submit(device: &Device) -> Result<Self, i32> {
+        Self::submit_commands(device, &[])
+    }
+
+    fn submit_commands(device: &Device, commands: &[Handle]) -> Result<Self, i32> {
+        let api = api().ok_or(-3)?; // VK_ERROR_INITIALIZATION_FAILED
+        let info = FenceInfo { kind: 8, next: ptr::null(), flags: 0 };
+        let mut fence = 0;
+        let result = unsafe { (api.create_fence)(device.handle, &info, ptr::null(), &mut fence) };
+        if result != 0 {
+            return Err(result);
+        }
+        let info = SubmitInfo {
+            kind: 4, next: ptr::null(), wait_count: 0, wait_semaphores: ptr::null(),
+            wait_stages: ptr::null(), command_count: commands.len() as u32,
+            commands: commands.as_ptr(), signal_count: 0, signal_semaphores: ptr::null(),
+        };
+        let result = unsafe { (api.submit)(device.queue, 1, &info, fence) };
+        if result != 0 {
+            unsafe { (api.destroy_fence)(device.handle, fence, ptr::null()) };
+            return Err(result);
+        }
+        Ok(Self { api, device: device.handle, fence })
+    }
+
+    pub(in crate::d3d12) fn ready(&self) -> Result<bool, i32> {
+        match unsafe { (self.api.fence_status)(self.device, self.fence) } {
+            0 => Ok(true),
+            1 => Ok(false), // VK_NOT_READY
+            error => Err(error),
+        }
+    }
+}
+
+impl Drop for Completion {
+    fn drop(&mut self) {
+        unsafe {
+            (self.api.wait_fences)(self.device, 1, &self.fence, 1, u64::MAX);
+            (self.api.destroy_fence)(self.device, self.fence, ptr::null());
+        }
+    }
+}
+
+#[repr(C)]
+struct QueryPoolInfo {
+    kind: u32,
+    next: *const c_void,
+    flags: u32,
+    query_type: u32,
+    count: u32,
+    statistics: u32,
+}
+
+pub(in crate::d3d12) struct QueryPool {
+    api: &'static Api,
+    device: Handle,
+    handle: Handle,
+    stride: u64,
+}
+
+impl Drop for QueryPool {
+    fn drop(&mut self) {
+        unsafe { (self.api.destroy_query_pool)(self.device, self.handle, ptr::null()) };
+    }
+}
+
+impl QueryPool {
+    pub(in crate::d3d12) fn new(device: &Device, count: u32, statistics: bool) -> Option<Self> {
+        let api = api()?;
+        let info = QueryPoolInfo {
+            kind: 11, // VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO
+            next: ptr::null(),
+            flags: 0,
+            query_type: if statistics { 1 } else { 2 }, // PIPELINE_STATISTICS or TIMESTAMP
+            count,
+            statistics: if statistics { 0x7ff } else { 0 },
+        };
+        let mut handle = 0;
+        if unsafe { (api.create_query_pool)(device.handle, &info, ptr::null(), &mut handle) } != 0 {
+            return None;
+        }
+        Some(Self { api, device: device.handle, handle, stride: if statistics { 88 } else { 8 } })
+    }
+
+    pub(in crate::d3d12) fn record(&self, recording: &Recording, index: u32) {
+        unsafe {
+            (self.api.reset_query_pool)(recording.handle, self.handle, index, 1);
+            (self.api.write_timestamp)(recording.handle, 0x2000, self.handle, index);
+        }
+    }
+
+    pub(in crate::d3d12) fn stride(&self) -> u64 {
+        self.stride
+    }
+
+    pub(in crate::d3d12) fn begin(&self, recording: &Recording, index: u32) {
+        unsafe {
+            (self.api.reset_query_pool)(recording.handle, self.handle, index, 1);
+            (self.api.begin_query)(recording.handle, self.handle, index, 0);
+        }
+    }
+
+    pub(in crate::d3d12) fn end(&self, recording: &Recording, index: u32) {
+        unsafe { (self.api.end_query)(recording.handle, self.handle, index) };
+    }
+
+    pub(in crate::d3d12) fn resolve(
+        &self, recording: &Recording, start: u32, count: u32, buffer: Handle, offset: u64, stride: u64,
+    ) {
+        const WAIT_AND_64BIT: u32 = 3;
+        if stride > self.stride {
+            // PIPELINE_STATISTICS1 appends three amplification and mesh shader
+            // counters. Mead has no mesh shader stages, so these stay zero.
+            recording.fill_buffer(buffer, offset, u64::from(count) * stride, 0);
+        }
+        unsafe {
+            (self.api.copy_query_results)(
+                recording.handle, self.handle, start, count, buffer, offset, stride, WAIT_AND_64BIT,
+            );
+        }
+        recording.after_copy();
+    }
+}
+
+pub(in crate::d3d12) struct TimestampSubmission {
+    // The fence waits before the pool and command buffer are destroyed.
+    completion: Completion,
+    pool: QueryPool,
+    _recording: Recording,
+}
+
+impl TimestampSubmission {
+    pub(in crate::d3d12) fn submit(device: &Device, family: u32) -> Result<Self, i32> {
+        let pool = QueryPool::new(device, 1, false).ok_or(-3)?;
+        let recording = Recording::new(device, family).ok_or(-3)?;
+        pool.record(&recording, 0);
+        if !recording.close() {
+            return Err(-3);
+        }
+        let completion = Completion::submit_commands(device, &[recording.handle])?;
+        Ok(Self { completion, pool, _recording: recording })
+    }
+
+    pub(in crate::d3d12) fn read(&self) -> Result<Option<u64>, i32> {
+        if !self.completion.ready()? {
+            return Ok(None);
+        }
+        let pool = &self.pool;
+        let mut value = 0;
+        match unsafe { (pool.api.query_results)(pool.device, pool.handle, 0, 1, 8, &mut value, 8, 1) } {
+            0 => Ok(Some(value)),
+            1 => Ok(None),
+            error => Err(error),
+        }
+    }
+}
+
+pub(in crate::d3d12) fn clock_sample(device: &Device, family: u32) -> Option<(u64, u64)> {
+    let pool = QueryPool::new(device, 1, false)?;
+    let api = pool.api;
+    let recording = Recording::new(device, family)?;
+    pool.record(&recording, 0);
+    if !recording.close() {
+        return None;
+    }
+    let mut before = 0;
+    let mut after = 0;
+    // Bound the GPU measurement in the same clock domain as guest QPC.
+    unsafe { crate::host::QueryPerformanceCounter(&mut before) };
+    if !recording.submit(device) {
+        return None;
+    }
+    unsafe { crate::host::QueryPerformanceCounter(&mut after) };
+    let mut gpu = 0;
+    if unsafe { (api.query_results)(device.handle, pool.handle, 0, 1, 8, &mut gpu, 8, 1) } != 0 {
+        return None;
+    }
+    Some((gpu, (before + (after - before) / 2) as u64))
 }
 
 #[repr(C)]
@@ -119,6 +344,23 @@ pub(in crate::d3d12) struct ImageCopy {
     pub subresource: [u32; 4],
     pub origin: [i32; 3],
     pub extent: [u32; 3],
+}
+
+#[repr(C)]
+pub(in crate::d3d12) struct TextureCopy {
+    pub source_subresource: [u32; 4],
+    pub source_offset: [i32; 3],
+    pub dest_subresource: [u32; 4],
+    pub dest_offset: [i32; 3],
+    pub extent: [u32; 3],
+}
+
+#[repr(C)]
+struct ImageBlit {
+    source_subresource: [u32; 4],
+    source_offsets: [[i32; 3]; 2],
+    destination_subresource: [u32; 4],
+    destination_offsets: [[i32; 3]; 2],
 }
 
 #[repr(C)]
@@ -189,22 +431,49 @@ impl Recording {
     }
 
     pub(in crate::d3d12) fn initialize_image(&self, image: Handle, mips: u32) {
+        self.initialize_image_layers(image, mips, 1);
+    }
+
+    pub(in crate::d3d12) fn initialize_image_layers(&self, image: Handle, mips: u32, layers: u32) {
+        self.discard_image_range(image, [0, mips], [0, layers], 1);
+    }
+
+    pub(in crate::d3d12) fn discard_image(&self, image: Handle, mut first: u32, mut count: u32, mips: u32) {
+        // D3D12 indexes mips within each array slice. Vulkan describes a
+        // rectangle of mips and slices, so split at incomplete layer boundaries.
+        while count != 0 {
+            let (mip, layer) = (first % mips, first / mips);
+            let (mip_count, layer_count) = if mip == 0 && count >= mips {
+                (mips, count / mips)
+            } else {
+                (count.min(mips - mip), 1)
+            };
+            self.discard_image_range(image, [mip, mip_count], [layer, layer_count], 0x10000);
+            let used = mip_count * layer_count;
+            first += used;
+            count -= used;
+        }
+    }
+
+    fn discard_image_range(
+        &self, image: Handle, [first_mip, mips]: [u32; 2], [first_layer, layers]: [u32; 2], stage: u32,
+    ) {
         let barrier = ImageBarrier {
             kind: 45,
             next: ptr::null(),
-            source_access: 0,
+            source_access: if stage == 1 { 0 } else { 0x10000 },
             dest_access: 0x18000,
             old_layout: 0,
             new_layout: 1,
             source_queue: u32::MAX,
             dest_queue: u32::MAX,
             image,
-            range: [1, 0, mips, 0, 1],
+            range: [1, first_mip, mips, first_layer, layers],
         };
         unsafe {
             (self.api.barrier)(
                 self.handle,
-                1,
+                stage,
                 0x10000,
                 0,
                 0,
@@ -218,7 +487,11 @@ impl Recording {
     }
 
     pub(in crate::d3d12) fn zero_buffer(&self, buffer: Handle) {
-        unsafe { (self.api.fill_buffer)(self.handle, buffer, 0, u64::MAX, 0) };
+        self.fill_buffer(buffer, 0, u64::MAX, 0);
+    }
+
+    pub(in crate::d3d12) fn fill_buffer(&self, buffer: Handle, offset: u64, size: u64, value: u32) {
+        unsafe { (self.api.fill_buffer)(self.handle, buffer, offset, size, value) };
         self.after_copy();
     }
 
@@ -256,8 +529,63 @@ impl Recording {
         self.after_copy();
     }
 
+    pub(in crate::d3d12) fn copy_texture_layers(
+        &self, source: Handle, dest: Handle, width: u32, height: u32, mip_levels: u16, layers: u32,
+    ) {
+        let regions: Vec<_> = (0..u32::from(mip_levels))
+            .map(|mip| TextureCopy {
+                source_subresource: [1, mip, 0, layers],
+                source_offset: [0; 3],
+                dest_subresource: [1, mip, 0, layers],
+                dest_offset: [0; 3],
+                extent: [(width >> mip).max(1), (height >> mip).max(1), 1],
+            })
+            .collect();
+        self.copy_texture_regions(source, dest, &regions);
+    }
+
+    pub(in crate::d3d12) fn copy_texture_regions(
+        &self,
+        source: Handle,
+        dest: Handle,
+        regions: &[TextureCopy],
+    ) {
+        // Mead's D3D12 images remain in VK_IMAGE_LAYOUT_GENERAL.
+        unsafe {
+            (self.api.copy_texture)(
+                self.handle, source, 1, dest, 1, regions.len() as u32, regions.as_ptr(),
+            )
+        };
+        self.after_copy();
+    }
+
+    pub(in crate::d3d12) fn resolve_image(&self, source: Handle, dest: Handle, region: &TextureCopy) {
+        unsafe { (self.api.resolve_image)(self.handle, source, 1, dest, 1, 1, region) };
+        self.after_copy();
+    }
+
     pub(in crate::d3d12) fn clear_color(&self, image: Handle, mip: u32, color: &[f32; 4]) {
-        unsafe { (self.api.clear_image)(self.handle, image, 1, color, 1, &[1, mip, 1, 0, 1]) };
+        self.clear_color_layers(image, mip, color, [0, 1]);
+    }
+
+    pub(in crate::d3d12) fn clear_color_layers(
+        &self, image: Handle, mip: u32, color: &[f32; 4], [first, count]: [u32; 2],
+    ) {
+        unsafe { (self.api.clear_image)(self.handle, image, 1, color, 1, &[1, mip, 1, first, count]) };
+        self.after_copy();
+    }
+
+    pub(in crate::d3d12) fn blit_mip(
+        &self, image: Handle, level: u32, width: u32, height: u32, [first, count]: [u32; 2],
+    ) {
+        let offsets = |level: u32| [[0; 3], [(width >> level).max(1) as i32, (height >> level).max(1) as i32, 1]];
+        let region = ImageBlit {
+            source_subresource: [1, level - 1, first, count],
+            source_offsets: offsets(level - 1),
+            destination_subresource: [1, level, first, count],
+            destination_offsets: offsets(level),
+        };
+        unsafe { (self.api.blit_image)(self.handle, image, 1, image, 1, 1, &region, 1) };
         self.after_copy();
     }
 
@@ -347,19 +675,8 @@ impl Recording {
         if result == 0 { Ok(()) } else { Err(result) }
     }
 
-    pub(in crate::d3d12) fn submit(&self, queue: Handle) -> bool {
-        let submit = SubmitInfo {
-            kind: 4,
-            next: ptr::null(),
-            wait_count: 0,
-            wait_semaphores: ptr::null(),
-            wait_stages: ptr::null(),
-            command_count: 1,
-            commands: &self.handle,
-            signal_count: 0,
-            signal_semaphores: ptr::null(),
-        };
-        unsafe { (self.api.submit)(queue, 1, &submit, 0) == 0 && (self.api.wait_idle)(queue) == 0 }
+    pub(in crate::d3d12) fn submit(&self, device: &Device) -> bool {
+        !device.is_lost() && device.observe_queue_result(self.submit_waiting(device.queue, &[]))
     }
 
     pub(in crate::d3d12) fn close(&self) -> bool {

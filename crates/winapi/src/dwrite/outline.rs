@@ -233,6 +233,10 @@ impl Sink {
     }
 }
 
+fn oblique_x(x: f32, y: f32, simulations: u32) -> f32 {
+    if simulations & 2 != 0 { x + y / 3.0 } else { x }
+}
+
 pub(super) unsafe extern "win64" fn outline(
     this: *mut Object,
     em: f32,
@@ -248,7 +252,8 @@ pub(super) unsafe extern "win64" fn outline(
         return E_INVALIDARG;
     }
     let font = unsafe { face_bytes(&*this) };
-    if sfnt::font_type(font) != 1 {
+    let simulations = unsafe { super::face_simulations(this) };
+    if crate::user32::linux_fonts::sfnt_data(font, u32::from_le_bytes(*b"glyf")).is_none() {
         return E_NOTIMPL;
     }
     let Some([units, ..]) = sfnt::metrics(font) else {
@@ -301,6 +306,7 @@ pub(super) unsafe extern "win64" fn outline(
         for contour in contours {
             unsafe {
                 sink.contour(&contour, |[x, y]| {
+                    let x = oblique_x(x, y, simulations);
                     if sideways == 0 {
                         [origin + x * scale, -ascent_offset - y * scale]
                     } else {
@@ -315,4 +321,12 @@ pub(super) unsafe extern "win64" fn outline(
         pen += direction * advance;
     }
     0
+}
+
+
+#[test]
+fn oblique_simulation_shears_above_and_below_the_baseline() {
+    assert_eq!(oblique_x(10.0, 30.0, 2), 20.0);
+    assert_eq!(oblique_x(10.0, -6.0, 2), 8.0);
+    assert_eq!(oblique_x(10.0, 30.0, 0), 10.0);
 }

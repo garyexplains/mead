@@ -27,7 +27,7 @@ mod linux {
         if out.is_null() {
             return 0;
         }
-        out.write(start().elapsed().as_nanos() as i64);
+        out.write_unaligned(start().elapsed().as_nanos() as i64);
         1
     }
 
@@ -49,7 +49,7 @@ mod linux {
             .unwrap_or_default();
         let ticks = (elapsed.as_secs() + WINDOWS_TO_UNIX_EPOCH_SECS) * 10_000_000
             + u64::from(elapsed.subsec_nanos() / 100);
-        out.write(ticks);
+        out.write_unaligned(ticks);
     }
 
     pub unsafe fn GetCurrentProcessId() -> u32 {

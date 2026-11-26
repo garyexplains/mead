@@ -1,8 +1,10 @@
 //! Win64 IP Helper adapter enumeration backed by the Linux network namespace.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr::{null_mut, write_unaligned};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
 
 const AF_INET: u16 = 2;
 const AF_INET6: u16 = 23;
@@ -109,6 +111,60 @@ fn interfaces() -> Result<BTreeMap<u32, Interface>, u32> {
     Ok(result)
 }
 
+const DNS_SLOT: usize = 64;
+
+fn resolver_addresses(family: u32) -> Vec<Address> {
+    let mut addresses = Vec::new();
+    let config = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+    for line in config.lines() {
+        let mut fields = line
+            .split(['#', ';'])
+            .next()
+            .unwrap_or("")
+            .split_whitespace();
+        if fields.next() != Some("nameserver") {
+            continue;
+        }
+        let Some(server) = fields.next() else {
+            continue;
+        };
+        let (ip, scope) = server.split_once('%').unwrap_or((server, ""));
+        let mut bytes = [0; 28];
+        let address_family = match ip.parse::<std::net::IpAddr>() {
+            Ok(std::net::IpAddr::V4(ip)) => {
+                bytes[4..8].copy_from_slice(&ip.octets());
+                AF_INET
+            }
+            Ok(std::net::IpAddr::V6(ip)) => {
+                bytes[8..24].copy_from_slice(&ip.octets());
+                let index = scope.parse::<u32>().unwrap_or_else(|_| {
+                    std::ffi::CString::new(scope)
+                        .map_or(0, |name| unsafe { if_nametoindex(name.as_ptr()) })
+                });
+                bytes[24..28].copy_from_slice(&index.to_ne_bytes());
+                AF_INET6
+            }
+            Err(_) => continue,
+        };
+        if family != 0 && family != u32::from(address_family) {
+            continue;
+        }
+        bytes[..2].copy_from_slice(&address_family.to_ne_bytes());
+        bytes[2..4].copy_from_slice(&53u16.to_be_bytes());
+        if !addresses
+            .iter()
+            .any(|address: &Address| address.bytes == bytes)
+        {
+            addresses.push(Address {
+                bytes,
+                family: address_family,
+                prefix: 0,
+            });
+        }
+    }
+    addresses
+}
+
 // A Win64 IP_ADAPTER_ADDRESSES_LH followed by inline storage for its names.
 const ADAPTER_SIZE: usize = 448;
 const NAME_SPACE: usize = 16;
@@ -141,6 +197,26 @@ pub unsafe extern "win64" fn GetAdaptersAddresses(
         return 232; // ERROR_NO_DATA
     }
     let skip_unicast = flags & 1 != 0;
+    let servers = if flags & 8 == 0 {
+        resolver_addresses(family)
+    } else {
+        Vec::new()
+    };
+    // resolv.conf describes the namespace as a whole. Publish it once.
+    let dns_adapter = interfaces
+        .iter()
+        .find(|(_, interface)| interface.flags & (1 | 8) == 1)
+        .or_else(|| {
+            interfaces
+                .iter()
+                .find(|(_, interface)| interface.flags & 1 != 0)
+        })
+        .map(|(&index, _)| index);
+    let dns_size = if dns_adapter.is_some() {
+        servers.len() * DNS_SLOT
+    } else {
+        0
+    };
     let count = interfaces.len();
     let address_count = if skip_unicast {
         0
@@ -150,7 +226,8 @@ pub unsafe extern "win64" fn GetAdaptersAddresses(
             .map(|interface| interface.addresses.len())
             .sum()
     };
-    let Ok(needed) = u32::try_from(count * ADAPTER_SLOT + address_count * UNICAST_SLOT) else {
+    let Ok(needed) = u32::try_from(count * ADAPTER_SLOT + address_count * UNICAST_SLOT + dns_size)
+    else {
         return 8;
     };
     let capacity = unsafe { size.read_unaligned() };
@@ -160,6 +237,7 @@ pub unsafe extern "win64" fn GetAdaptersAddresses(
     }
     unsafe { output.write_bytes(0, needed as usize) };
     let mut address_offset = count * ADAPTER_SLOT;
+    let dns_offset = address_offset + address_count * UNICAST_SLOT;
     for (position, (index, interface)) in interfaces.into_iter().enumerate() {
         let adapter = unsafe { output.add(position * ADAPTER_SLOT) };
         let name = unsafe { adapter.add(ADAPTER_SIZE) };
@@ -194,6 +272,24 @@ pub unsafe extern "win64" fn GetAdaptersAddresses(
             );
             if position + 1 < count {
                 put(adapter, 8, adapter.add(ADAPTER_SLOT));
+            }
+        }
+        if dns_adapter == Some(index) && !servers.is_empty() {
+            unsafe {
+                let first = output.add(dns_offset);
+                put(adapter, 48, first);
+                for (position, server) in servers.iter().enumerate() {
+                    let node = first.add(position * DNS_SLOT);
+                    let socket = node.add(32);
+                    put(node, 0, 32u32);
+                    if position + 1 < servers.len() {
+                        put(node, 8, node.add(DNS_SLOT));
+                    }
+                    put(node, 16, socket);
+                    // 32 bytes of node followed by 28 bytes of sockaddr.
+                    put(node, 24, if server.family == AF_INET { 16u32 } else { 28 });
+                    put(socket, 0, server.bytes);
+                }
             }
         }
         let v4 = interface
@@ -259,6 +355,7 @@ fn adapter_buffer_contains_linked_unicast_addresses() {
     let range = buffer.as_ptr_range();
     let mut adapter = buffer.as_ptr();
     let mut found = false;
+    let mut dns_addresses = Vec::new();
     while !adapter.is_null() {
         assert!(range.contains(&adapter));
         let unicast = unsafe { adapter.add(24).cast::<*const u8>().read_unaligned() };
@@ -267,7 +364,150 @@ fn adapter_buffer_contains_linked_unicast_addresses() {
         assert!(range.contains(&socket));
         let family = unsafe { socket.cast::<u16>().read_unaligned() };
         found |= matches!(family, AF_INET | AF_INET6);
+        let mut dns = unsafe { adapter.add(48).cast::<*const u8>().read_unaligned() };
+        while !dns.is_null() {
+            assert!(range.contains(&dns));
+            let socket = unsafe { dns.add(16).cast::<*const u8>().read_unaligned() };
+            assert!(range.contains(&socket));
+            dns_addresses.push(unsafe { socket.cast::<[u8; 28]>().read_unaligned() });
+            dns = unsafe { dns.add(8).cast::<*const u8>().read_unaligned() };
+        }
         adapter = unsafe { adapter.add(8).cast::<*const u8>().read_unaligned() };
     }
     assert!(found);
+    let expected: Vec<_> = resolver_addresses(0)
+        .into_iter()
+        .map(|entry| entry.bytes)
+        .collect();
+    assert_eq!(dns_addresses, expected);
+}
+
+fn address_snapshot() -> Result<Vec<(u32, [u8; 28], u8)>, u32> {
+    let mut addresses = Vec::new();
+    for (index, interface) in interfaces()? {
+        addresses.extend(
+            interface
+                .addresses
+                .into_iter()
+                .map(|address| (index, address.bytes, address.prefix)),
+        );
+    }
+    addresses.sort_unstable();
+    Ok(addresses)
+}
+
+static ADDRESS_WATCHES: LazyLock<Mutex<HashMap<usize, Arc<usize>>>> =
+    LazyLock::new(Default::default);
+
+pub unsafe extern "win64" fn NotifyAddrChange(handle: *mut usize, overlapped: *mut usize) -> u32 {
+    let baseline = match address_snapshot() {
+        Ok(addresses) => addresses,
+        Err(error) => return error,
+    };
+    if overlapped.is_null() {
+        loop {
+            std::thread::sleep(Duration::from_millis(500));
+            match address_snapshot() {
+                Ok(current) if current == baseline => {}
+                Ok(_) => return 0,
+                Err(error) => return error,
+            }
+        }
+    }
+    if handle.is_null() {
+        return 87;
+    }
+    let guest_event = unsafe { overlapped.add(3).read_unaligned() } & !1;
+    let created = guest_event == 0;
+    let mut watches = ADDRESS_WATCHES.lock().unwrap();
+    let request = overlapped as usize;
+    if watches.contains_key(&request) {
+        return 87;
+    }
+    let guest_event = if created {
+        unsafe { crate::sync::CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) }
+    } else {
+        guest_event
+    };
+    let event = match crate::sync::duplicate_event_for_signal(guest_event) {
+        Ok(event) => event,
+        Err(error) => {
+            if created && guest_event != 0 {
+                crate::storage::CloseHandle(guest_event);
+            }
+            return error;
+        }
+    };
+    let registration = Arc::new(event);
+    let worker_registration = registration.clone();
+    let worker = std::thread::Builder::new()
+        .name("mead-address-watch".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_millis(500));
+                let current = address_snapshot();
+                let mut watches = ADDRESS_WATCHES.lock().unwrap();
+                if !watches
+                    .get(&request)
+                    .is_some_and(|entry| Arc::ptr_eq(entry, &worker_registration))
+                {
+                    break;
+                }
+                if current.as_ref().is_ok_and(|current| *current == baseline) {
+                    continue;
+                }
+                let status = current
+                    .err()
+                    .map_or(0, |error| 0xc007_0000 | error as usize);
+                unsafe { (request as *mut usize).write_unaligned(status) };
+                watches.remove(&request);
+                crate::sync::SetEvent(event);
+                break;
+            }
+            crate::storage::CloseHandle(event);
+        });
+    if worker.is_err() {
+        crate::storage::CloseHandle(event);
+        if created {
+            crate::storage::CloseHandle(guest_event);
+        }
+        return 8;
+    }
+    unsafe {
+        overlapped.write_unaligned(0x103); // STATUS_PENDING
+        overlapped.add(1).write_unaligned(0);
+        handle.write_unaligned(guest_event);
+    }
+    watches.insert(request, registration);
+    997 // ERROR_IO_PENDING
+}
+
+pub unsafe extern "win64" fn CancelIPChangeNotify(overlapped: *mut usize) -> i32 {
+    let mut watches = ADDRESS_WATCHES.lock().unwrap();
+    let Some(event) = watches.remove(&(overlapped as usize)) else {
+        mead_rt::set_guest_last_error(1168);
+        return 0;
+    };
+    unsafe { overlapped.write_unaligned(0xc000_0120) }; // STATUS_CANCELLED
+    crate::sync::SetEvent(*event);
+    1
+}
+
+#[cfg(test)]
+#[test]
+fn address_notification_can_be_cancelled_while_pending() {
+    let event = unsafe { crate::sync::CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+    assert_ne!(event, 0);
+    let mut handle = 0;
+    let mut overlapped = [0, 0, 0, event];
+    assert_eq!(
+        unsafe { NotifyAddrChange(&mut handle, overlapped.as_mut_ptr()) },
+        997
+    );
+    assert_eq!(overlapped[0], 0x103);
+    assert_eq!(crate::sync::WaitForSingleObject(event, 0), 0x102);
+    assert_eq!(unsafe { CancelIPChangeNotify(overlapped.as_mut_ptr()) }, 1);
+    assert_eq!(crate::sync::WaitForSingleObject(event, 0), 0);
+    assert_eq!(overlapped[0], 0xc000_0120);
+    assert_eq!(crate::storage::CloseHandle(event), 1);
 }

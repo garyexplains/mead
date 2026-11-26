@@ -139,8 +139,19 @@ pub extern "win64" fn _amsg_exit(code: i32) {
     std::process::exit(3);
 }
 
-/// Run-atexit-without-exit; nothing registered yet, so a no-op.
-pub extern "win64" fn _cexit() {}
+/// Run normal CRT cleanup and return to the caller.
+pub extern "win64" fn _cexit() {
+    crate::ucrt::run_thread_local_exe_atexit_callback();
+    let callbacks = std::mem::take(&mut *ONEXIT.lock().unwrap());
+    for entry in callbacks.into_iter().rev() {
+        let callback: unsafe extern "win64" fn() = unsafe { std::mem::transmute(entry) };
+        unsafe { callback() };
+    }
+    fflush(0);
+}
+
+/// Return without running normal CRT cleanup.
+pub extern "win64" fn _c_exit() {}
 
 pub extern "win64" fn _exit(exit_code: i32) {
     rt::log(format_args!("msvcrt!_exit(code={exit_code})"));
@@ -176,6 +187,7 @@ pub extern "win64" fn _XcptFilter(_xcode: u64, _info: *mut u8) -> i64 {
 
 #[inline(never)]
 pub unsafe extern "win64" fn exit(exit_code: i32) {
+    _cexit();
     trap_backtrace("msvcrt!exit");
     rt::log(format_args!("msvcrt!exit(code={exit_code})"));
     rt::set_guest_exit_code(exit_code as i64);
@@ -437,8 +449,41 @@ pub extern "win64" fn _onexit(function: usize) -> usize {
     function
 }
 
-pub extern "win64" fn __dllonexit(function: usize, _begin: *mut usize, _end: *mut usize) -> usize {
-    _onexit(function)
+pub extern "win64" fn atexit(function: usize) -> i32 {
+    if function == 0 {
+        return -1;
+    }
+    _onexit(function);
+    0
+}
+
+pub unsafe extern "win64" fn __dllonexit(
+    function: usize,
+    begin: *mut usize,
+    end: *mut usize,
+) -> usize {
+    if begin.is_null() || end.is_null() {
+        return 0;
+    }
+    let _lock = ONEXIT.lock().unwrap();
+    let first = unsafe { begin.read_unaligned() };
+    let last = unsafe { end.read_unaligned() };
+    let stride = size_of::<usize>();
+    if first == 0 || last < first || first % stride != 0 || last % stride != 0 {
+        return 0;
+    }
+    let used = last - first;
+    let Some(bytes) = used.checked_add(stride) else { return 0 };
+    let address = realloc(first, bytes);
+    if address == 0 {
+        return 0;
+    }
+    unsafe {
+        ((address + used) as *mut usize).write(function);
+        begin.write_unaligned(address);
+        end.write_unaligned(address + bytes);
+    }
+    function
 }
 
 // --- scalar conversions --------------------------------------------
@@ -1828,6 +1873,44 @@ pub extern "win64" fn toupper(value: i32) -> i32 {
 #[cfg(test)]
 mod startup_string_tests {
     use super::*;
+
+    #[test]
+    fn onexit_process_cleanup_runs_tls_then_callbacks_and_keeps_dll_table_separate() {
+        static CALLS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+        extern "win64" fn tls(_: usize, reason: u32, _: usize) {
+            CALLS.lock().unwrap().push(reason);
+        }
+        extern "win64" fn first() {
+            CALLS.lock().unwrap().push(1);
+        }
+        extern "win64" fn last() {
+            CALLS.lock().unwrap().push(2);
+        }
+        extern "win64" fn dll() {
+            CALLS.lock().unwrap().push(3);
+        }
+
+        crate::ucrt::register_thread_local_exe_atexit_callback(tls as *const () as usize);
+        assert_eq!(atexit(first as *const () as usize), 0);
+        assert_eq!(atexit(last as *const () as usize), 0);
+        assert_eq!(atexit(0), -1);
+
+        let mut start = unsafe { malloc(size_of::<usize>()) } as usize;
+        assert_ne!(start, 0);
+        let mut end = start;
+        let dll_callback = dll as *const () as usize;
+        assert_eq!(unsafe { __dllonexit(dll_callback, &mut start, &mut end) }, dll_callback);
+        assert_eq!(end - start, size_of::<usize>());
+        assert_eq!(unsafe { (start as *const usize).read() }, dll_callback);
+        free(start as *mut u8);
+
+        _c_exit();
+        assert!(CALLS.lock().unwrap().is_empty());
+        _cexit();
+        _cexit();
+        assert_eq!(*CALLS.lock().unwrap(), [0, 2, 1]);
+    }
 
     #[test]
     fn realloc_preserves_malloc_prefix() {

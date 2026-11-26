@@ -14,7 +14,6 @@ const IUNKNOWN: Guid = 0x46000000000000c00000000000000000_u128.to_le_bytes();
 const ISHELLFOLDER: Guid = shell_iid(0xe6);
 const IENUMIDLIST: Guid = shell_iid(0xf2);
 const INVALID: i32 = 0x8007_0057_u32 as i32;
-const NOT_IMPLEMENTED: i32 = 0x8000_4001_u32 as i32;
 const NO_INTERFACE: i32 = 0x8000_4002_u32 as i32;
 
 #[repr(C)]
@@ -198,11 +197,11 @@ unsafe extern "win64" fn enum_release(this: *mut EnumItems) -> u32 {
     refs
 }
 
-fn host_metadata(path: &str) -> std::io::Result<std::fs::Metadata> {
+pub(crate) fn host_metadata(path: &str) -> std::io::Result<std::fs::Metadata> {
     crate::storage::host_path(path).and_then(std::fs::metadata)
 }
 
-fn item_attributes(path: &str, metadata: &std::fs::Metadata) -> u32 {
+pub(crate) fn item_attributes(path: &str, metadata: &std::fs::Metadata) -> u32 {
     const FILESYSTEM: u32 = 0x4000_0000;
     const FOLDER: u32 = 0x2000_0000;
     const FILESYSANCESTOR: u32 = 0x1000_0000;
@@ -466,14 +465,60 @@ unsafe extern "win64" fn ui_object(
 }
 
 unsafe extern "win64" fn set_name(
-    _: &Folder,
+    this: &Folder,
     _: usize,
-    _: *const u16,
-    _: *const u16,
+    item: *const u16,
+    name: *const u16,
     _: u32,
     output: *mut usize,
 ) -> i32 {
-    unsafe { unsupported(output, NOT_IMPLEMENTED) }
+    if !output.is_null() {
+        unsafe { output.write_unaligned(0) };
+    }
+    let (Some(path), Some(name)) =
+        (unsafe { item_path(item) }, unsafe { mead_rt::wide_to_string(name) })
+    else {
+        return INVALID;
+    };
+    let Some((parent, old)) = path.rsplit_once('\\') else {
+        return INVALID;
+    };
+    let valid_component = |name: &str| {
+        !name.is_empty()
+            && !name.ends_with([' ', '.'])
+            && !name.chars().any(|ch| ch < ' ' || "\\/:*?\"<>|".contains(ch))
+    };
+    if !valid_component(old)
+        || !valid_component(&name)
+        || this.path.as_ref().is_none_or(|folder| {
+            !folder.trim_end_matches('\\').eq_ignore_ascii_case(parent)
+        })
+    {
+        return INVALID;
+    }
+
+    let target = format!("{parent}\\{name}");
+    let renamed = if output.is_null() { std::ptr::null_mut() } else { path_item(&target) };
+    if !output.is_null() && renamed.is_null() {
+        return INVALID;
+    }
+    let directory = &path[..parent.len() + 1];
+    let rename = || {
+        #[cfg(target_os = "linux")]
+        if let Some(result) = crate::storage::drives::rename_child(directory, old, &name) {
+            return result;
+        }
+        let parent = crate::storage::writable_host_path(directory)?;
+        crate::storage::rename_without_replacement(&parent.join(old), &parent.join(&name))
+    };
+    if let Err(error) = rename() {
+        crate::ole::CoTaskMemFree(renamed.cast());
+        return (0x8007_0000 | crate::storage::file_error(&error)) as i32;
+    }
+    if !output.is_null() {
+        unsafe { output.write_unaligned(renamed as usize) };
+    }
+    0
 }
 
 unsafe extern "win64" fn next(
@@ -520,6 +565,48 @@ unsafe extern "win64" fn clone_enum(this: &EnumItems, output: *mut usize) -> i32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folder_rename_returns_new_pidl_and_preserves_existing_destination() {
+        use std::fs;
+        let directory = std::env::temp_dir().join(format!("mead-shell-rename-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let source = directory.join("old.txt");
+        let taken = directory.join("taken.txt");
+        fs::write(&source, b"original").unwrap();
+        fs::write(&taken, b"unrelated").unwrap();
+
+        let guest_directory = directory.to_str().unwrap().replace('/', "\\");
+        let folder = new_folder(Some(guest_directory.clone())) as *mut Folder;
+        let item = path_item(&format!("{guest_directory}\\old.txt"));
+        let mut output = usize::MAX;
+        for (name, status) in [
+            ("taken.txt", 0x8007_00b7_u32 as i32),
+            ("..\\new.txt", INVALID),
+            ("new.txt", 0),
+        ] {
+            let name: Vec<_> = name.encode_utf16().chain([0]).collect();
+            assert_eq!(
+                unsafe { ((*folder).vtable.set_name)(&*folder, 0, item, name.as_ptr(), 0, &mut output) },
+                status
+            );
+            if status != 0 {
+                assert_eq!(output, 0);
+                assert_eq!(fs::read(&source).unwrap(), b"original");
+            }
+        }
+        assert_eq!(
+            unsafe { item_path(output as *const u16) }.unwrap(),
+            format!("{guest_directory}\\new.txt")
+        );
+        assert!(!source.exists());
+        assert_eq!(fs::read(directory.join("new.txt")).unwrap(), b"original");
+        assert_eq!(fs::read(taken).unwrap(), b"unrelated");
+        crate::ole::CoTaskMemFree(output as *mut u8);
+        crate::ole::CoTaskMemFree(item.cast());
+        unsafe { ((*folder).vtable.release)(folder) };
+        fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn desktop_folder_enumerates_drive_pidls() {

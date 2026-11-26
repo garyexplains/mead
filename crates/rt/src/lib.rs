@@ -205,6 +205,19 @@ impl Arena {
         self.sizes.lock().unwrap().get(&pointer).copied()
     }
 
+    /// Shorten a tracked block without moving its address.
+    pub fn shrink_tracked(&self, pointer: usize, length: usize) -> bool {
+        let mut sizes = self.sizes.lock().unwrap();
+        let Some(size) = sizes.get_mut(&pointer) else {
+            return false;
+        };
+        if length > *size {
+            return false;
+        }
+        *size = length;
+        true
+    }
+
     /// Forget a tracked allocation's size record.
     pub fn forget_tracked(&self, pointer: usize) {
         self.sizes.lock().unwrap().remove(&pointer);

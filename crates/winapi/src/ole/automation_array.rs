@@ -1,5 +1,6 @@
 use super::automation::{
     SysAllocStringByteLen, SysFreeString, SysStringByteLen, Variant, VariantClear, VariantCopy,
+    VariantInit, reference_interface,
 };
 use std::{
     alloc::{Layout, alloc_zeroed, dealloc},
@@ -10,8 +11,10 @@ const INVALID: i32 = 0x8007_0057_u32 as i32;
 const OOM: i32 = 0x8007_000e_u32 as i32;
 const BAD_INDEX: i32 = 0x8002_000b_u32 as i32;
 const LOCKED: i32 = 0x8002_000d_u32 as i32;
+const INTERFACE_FEATURES: u16 = 0x600; // FADF_UNKNOWN | FADF_DISPATCH
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct SafeArray {
     dimensions: u16,
     features: u16,
@@ -29,28 +32,97 @@ struct Vector {
     array: SafeArray,
 }
 
-fn vector_layout(bytes: usize) -> Option<(Layout, usize)> {
-    let (layout, offset) = Layout::new::<Vector>()
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Bound {
+    count: u32,
+    lower: i32,
+}
+
+fn vector_layout(dimensions: usize, bytes: usize) -> Option<(Layout, usize)> {
+    let (descriptor, _) = Layout::new::<Vector>()
+        .extend(Layout::array::<Bound>(dimensions.checked_sub(1)?).ok()?)
+        .ok()?;
+    let (layout, offset) = descriptor
         .extend(Layout::from_size_align(bytes, 8).ok()?)
         .ok()?;
     Some((layout.pad_to_align(), offset))
 }
 
 pub extern "win64" fn SafeArrayCreateVector(kind: u16, lower: i32, count: u32) -> *mut SafeArray {
+    create_array(kind, &[Bound { count, lower }], true)
+}
+
+pub unsafe extern "win64" fn InitVariantFromBuffer(
+    source: *const u8,
+    bytes: u32,
+    out: *mut u8,
+) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe { out.write_bytes(0, size_of::<Variant>()) };
+    if bytes != 0 && source.is_null() {
+        return INVALID;
+    }
+    let array = SafeArrayCreateVector(17, 0, bytes);
+    if array.is_null() {
+        return OOM;
+    }
+    unsafe {
+        if bytes != 0 {
+            ptr::copy_nonoverlapping(source, (*array).data, bytes as usize);
+        }
+        out.add(8).cast::<usize>().write_unaligned(array as usize);
+        out.cast::<u16>().write_unaligned(0x2011);
+    }
+    0
+}
+
+pub unsafe extern "win64" fn SafeArrayCreate(
+    kind: u16,
+    dimensions: u32,
+    bounds: *const [u32; 2],
+) -> *mut SafeArray {
+    if !(1..=u32::from(u16::MAX)).contains(&dimensions) || bounds.is_null() {
+        return ptr::null_mut();
+    }
+    let bounds: Vec<_> = (0..dimensions as usize)
+        .rev()
+        .map(|index| {
+            let [count, lower] = unsafe { bounds.add(index).read_unaligned() };
+            Bound {
+                count,
+                lower: lower as i32,
+            }
+        })
+        .collect();
+    create_array(kind, &bounds, false)
+}
+
+fn create_array(kind: u16, bounds: &[Bound], fixed: bool) -> *mut SafeArray {
     let (size, features) = match kind {
         16 | 17 => (1, 0),
         2 | 11 | 18 => (2, 0),
         3 | 4 | 10 | 19 | 22 | 23 => (4, 0),
         5..=7 | 20 | 21 => (8, 0),
         8 => (8, 0x100),
+        9 => (8, 0x400),  // FADF_DISPATCH
+        13 => (8, 0x200), // FADF_UNKNOWN
         12 => (24, 0x800),
         14 => (16, 0),
         _ => return ptr::null_mut(),
     };
-    if i32::try_from(i64::from(lower) + i64::from(count) - 1).is_err() {
+    let Some(count) = bounds.iter().try_fold(1usize, |total, bound| {
+        i32::try_from(i64::from(bound.lower) + i64::from(bound.count) - 1).ok()?;
+        total.checked_mul(bound.count as usize)
+    }) else {
         return ptr::null_mut();
-    }
-    let Some((layout, offset)) = vector_layout(size * count as usize) else {
+    };
+    let Some((layout, offset)) = count
+        .checked_mul(size)
+        .and_then(|bytes| vector_layout(bounds.len(), bytes))
+    else {
         return ptr::null_mut();
     };
     let allocation = unsafe { alloc_zeroed(layout) };
@@ -63,45 +135,139 @@ pub extern "win64" fn SafeArrayCreateVector(kind: u16, lower: i32, count: u32) -
             reserved: 0,
             vartype: u32::from(kind),
             array: SafeArray {
-                dimensions: 1,
-                features: features | 0x2090, // HAVEVARTYPE, FIXEDSIZE, CREATEVECTOR
+                dimensions: bounds.len() as u16,
+                features: features | 0x2080 | if fixed { 0x10 } else { 0 },
                 element_size: size as u32,
                 locks: 0,
                 data: allocation.add(offset),
-                count,
-                lower,
+                count: bounds[0].count,
+                lower: bounds[0].lower,
             },
         });
-        ptr::addr_of_mut!((*vector).array)
+        let array = ptr::addr_of_mut!((*vector).array);
+        ptr::copy_nonoverlapping(
+            bounds.as_ptr(),
+            ptr::addr_of_mut!((*array).count).cast(),
+            bounds.len(),
+        );
+        array
     }
 }
 
+unsafe fn array_bounds<'a>(array: *const SafeArray, dimensions: u16) -> &'a [Bound] {
+    unsafe {
+        std::slice::from_raw_parts(
+            ptr::addr_of!((*array).count).cast(),
+            usize::from(dimensions),
+        )
+    }
+}
+
+fn element_count(bounds: &[Bound]) -> Option<usize> {
+    bounds.iter().try_fold(1usize, |total, bound| {
+        total.checked_mul(bound.count as usize)
+    })
+}
+
 pub unsafe extern "win64" fn SafeArrayDestroy(array: *mut SafeArray) -> i32 {
-    let Some(array) = (unsafe { array.as_mut() }) else {
+    let Some(&descriptor) = (unsafe { array.as_ref() }) else {
         return 0;
     };
-    if array.locks != 0 {
+    if descriptor.locks != 0 {
         return LOCKED;
     }
-    if array.dimensions != 1 || array.features & 0x2090 != 0x2090 {
+    if descriptor.dimensions == 0 || descriptor.features & 0x2080 != 0x2080 {
         return INVALID;
     }
-    for index in 0..array.count as usize {
-        let data = unsafe { array.data.add(index * array.element_size as usize) };
-        if array.features & 0x100 != 0 {
+    let bounds = unsafe { array_bounds(array, descriptor.dimensions) };
+    let Some(count) = element_count(bounds) else {
+        return INVALID;
+    };
+    let Some((layout, _)) = count
+        .checked_mul(descriptor.element_size as usize)
+        .and_then(|bytes| vector_layout(bounds.len(), bytes))
+    else {
+        return INVALID;
+    };
+    unsafe { (*array).locks = 1 };
+    for index in 0..count {
+        let data = unsafe {
+            descriptor
+                .data
+                .add(index * descriptor.element_size as usize)
+        };
+        if descriptor.features & 0x100 != 0 {
             unsafe { SysFreeString(data.cast::<*mut u16>().read()) };
-        } else if array.features & 0x800 != 0 {
+        } else if descriptor.features & INTERFACE_FEATURES != 0 {
+            let previous = unsafe { data.cast::<usize>().replace(0) };
+            unsafe { reference_interface(previous, 2) };
+        } else if descriptor.features & 0x800 != 0 {
             let result = unsafe { VariantClear(data.cast()) };
             if result != 0 {
+                unsafe { (*array).locks = 0 };
                 return result;
             }
         }
     }
-    let Some((layout, _)) = vector_layout(array.element_size as usize * array.count as usize)
-    else {
+    unsafe { dealloc(array.cast::<u8>().sub(8), layout) };
+    0
+}
+
+pub unsafe extern "win64" fn SafeArrayCopy(
+    source: *const SafeArray,
+    out: *mut *mut SafeArray,
+) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe { out.write_unaligned(ptr::null_mut()) };
+    let Some(&descriptor) = (unsafe { source.as_ref() }) else {
+        return 0;
+    };
+    if descriptor.dimensions == 0 || descriptor.features & 0x2080 != 0x2080 {
+        return INVALID;
+    }
+    let mut kind = 0;
+    let status = unsafe { SafeArrayGetVartype(source, &mut kind) };
+    if status != 0 {
+        return status;
+    }
+    let bounds = unsafe { array_bounds(source, descriptor.dimensions) };
+    let Some(count) = element_count(bounds) else {
         return INVALID;
     };
-    unsafe { dealloc(ptr::from_mut(array).cast::<u8>().sub(8), layout) };
+    let copy = create_array(kind, bounds, descriptor.features & 0x10 != 0);
+    if copy.is_null() {
+        return OOM;
+    }
+    let mut elements = ptr::null_mut();
+    let status = unsafe { SafeArrayAccessData(source.cast_mut(), &mut elements) };
+    if status != 0 {
+        unsafe { SafeArrayDestroy(copy) };
+        return status;
+    }
+    let copy_data = unsafe { (*copy).data };
+    for index in 0..count {
+        let offset = index * descriptor.element_size as usize;
+        let data = unsafe { elements.add(offset) };
+        let value = if matches!(kind, 8 | 9 | 13) {
+            unsafe { data.cast::<*const u8>().read_unaligned() }
+        } else {
+            data
+        };
+        let status = unsafe { put_element(copy, &descriptor, copy_data.add(offset), value) };
+        if status != 0 {
+            unsafe {
+                SafeArrayUnaccessData(source.cast_mut());
+                SafeArrayDestroy(copy);
+            }
+            return status;
+        }
+    }
+    unsafe {
+        SafeArrayUnaccessData(source.cast_mut());
+        out.write_unaligned(copy);
+    }
     0
 }
 
@@ -163,18 +329,32 @@ pub unsafe extern "win64" fn SafeArrayGetVartype(array: *const SafeArray, out: *
 }
 
 pub unsafe extern "win64" fn SafeArrayAccessData(array: *mut SafeArray, out: *mut *mut u8) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    let status = unsafe { SafeArrayLock(array) };
+    if status == 0 {
+        unsafe { out.write_unaligned((*array).data) };
+    }
+    status
+}
+
+pub unsafe extern "win64" fn SafeArrayLock(array: *mut SafeArray) -> i32 {
     let Some(array) = (unsafe { array.as_mut() }) else {
         return INVALID;
     };
-    if out.is_null() || array.locks >= u16::MAX.into() {
-        return INVALID;
+    if array.locks >= u16::MAX.into() {
+        return 0x8000_ffff_u32 as i32;
     }
     array.locks += 1;
-    unsafe { out.write_unaligned(array.data) };
     0
 }
 
 pub unsafe extern "win64" fn SafeArrayUnaccessData(array: *mut SafeArray) -> i32 {
+    unsafe { SafeArrayUnlock(array) }
+}
+
+pub unsafe extern "win64" fn SafeArrayUnlock(array: *mut SafeArray) -> i32 {
     let Some(array) = (unsafe { array.as_mut() }) else {
         return INVALID;
     };
@@ -185,27 +365,137 @@ pub unsafe extern "win64" fn SafeArrayUnaccessData(array: *mut SafeArray) -> i32
     0
 }
 
+pub unsafe extern "win64" fn SafeArrayGetElemsize(array: *const SafeArray) -> u32 {
+    unsafe { array.as_ref() }.map_or(0, |array| array.element_size)
+}
+
+unsafe fn element_at(array: *const SafeArray, index: *const i32) -> Result<*mut u8, i32> {
+    let descriptor = unsafe { &*array };
+    if descriptor.dimensions == 0 || index.is_null() || descriptor.data.is_null() {
+        return Err(INVALID);
+    }
+    let bounds = unsafe { array_bounds(array, descriptor.dimensions) };
+    let mut cell = 0usize;
+    let mut stride = 1usize;
+    for (axis, bound) in bounds.iter().rev().enumerate() {
+        let coordinate = unsafe { index.add(axis).read_unaligned() };
+        let offset = i64::from(coordinate) - i64::from(bound.lower);
+        if !(0..i64::from(bound.count)).contains(&offset) {
+            return Err(BAD_INDEX);
+        }
+        let contribution = stride.checked_mul(offset as usize).ok_or(INVALID)?;
+        cell = cell.checked_add(contribution).ok_or(INVALID)?;
+        stride = stride.checked_mul(bound.count as usize).ok_or(INVALID)?;
+    }
+    let bytes = cell
+        .checked_mul(descriptor.element_size as usize)
+        .ok_or(INVALID)?;
+    Ok(unsafe { descriptor.data.add(bytes) })
+}
+
+pub unsafe extern "win64" fn SafeArrayPtrOfIndex(
+    array: *const SafeArray,
+    index: *const i32,
+    out: *mut *mut u8,
+) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    let Some(array) = (unsafe { array.as_ref() }) else {
+        return INVALID;
+    };
+    match unsafe { element_at(array, index) } {
+        Ok(element) => {
+            unsafe { out.write_unaligned(element) };
+            0
+        }
+        Err(status) => status,
+    }
+}
+
+pub unsafe extern "win64" fn SafeArrayGetElement(
+    array: *mut SafeArray,
+    index: *const i32,
+    out: *mut u8,
+) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    let Some(descriptor) = (unsafe { array.as_ref() }) else {
+        return INVALID;
+    };
+    let element = match unsafe { element_at(array, index) } {
+        Ok(element) => element,
+        Err(status) => return status,
+    };
+    let features = descriptor.features;
+    let size = descriptor.element_size as usize;
+    let mut data = ptr::null_mut();
+    let status = unsafe { SafeArrayAccessData(array, &mut data) };
+    if status != 0 {
+        return status;
+    }
+    let result = if features & 0x100 != 0 {
+        let text = unsafe { element.cast::<*const u16>().read() };
+        let copy = if text.is_null() {
+            ptr::null_mut()
+        } else {
+            unsafe { SysAllocStringByteLen(text.cast(), SysStringByteLen(text)) }
+        };
+        unsafe { out.cast::<*mut u16>().write_unaligned(copy) };
+        if !text.is_null() && copy.is_null() {
+            OOM
+        } else {
+            0
+        }
+    } else if features & INTERFACE_FEATURES != 0 {
+        let object = unsafe { element.cast::<usize>().read() };
+        unsafe {
+            reference_interface(object, 1);
+            out.cast::<usize>().write_unaligned(object);
+        }
+        0
+    } else if features & 0x40 != 0 {
+        INVALID
+    } else if features & 0x800 != 0 {
+        if out == element {
+            0
+        } else {
+            unsafe {
+                VariantInit(out.cast::<Variant>());
+                VariantCopy(out.cast::<Variant>(), element.cast::<Variant>())
+            }
+        }
+    } else {
+        unsafe { ptr::copy(element, out, size) };
+        0
+    };
+    unsafe { SafeArrayUnaccessData(array) };
+    result
+}
+
 pub unsafe extern "win64" fn SafeArrayPutElement(
     array: *mut SafeArray,
     index: *const i32,
     value: *const u8,
 ) -> i32 {
-    let Some(array) = (unsafe { array.as_mut() }) else {
+    let Some(&descriptor) = (unsafe { array.as_ref() }) else {
         return INVALID;
     };
-    if array.dimensions != 1 || index.is_null() || array.data.is_null() {
-        return INVALID;
-    }
-    let offset = i64::from(unsafe { index.read_unaligned() }) - i64::from(array.lower);
-    if !(0..i64::from(array.count)).contains(&offset) {
-        return BAD_INDEX;
-    }
-    let element = unsafe {
-        array
-            .data
-            .add(offset as usize * array.element_size as usize)
+    let element = match unsafe { element_at(array, index) } {
+        Ok(element) => element,
+        Err(status) => return status,
     };
-    if array.features & 0x100 != 0 {
+    unsafe { put_element(array, &descriptor, element, value) }
+}
+
+unsafe fn put_element(
+    array: *mut SafeArray,
+    descriptor: &SafeArray,
+    element: *mut u8,
+    value: *const u8,
+) -> i32 {
+    if descriptor.features & 0x100 != 0 {
         let copy = if value.is_null() {
             ptr::null_mut()
         } else {
@@ -217,12 +507,24 @@ pub unsafe extern "win64" fn SafeArrayPutElement(
         };
         let previous = unsafe { element.cast::<*mut u16>().replace(copy) };
         unsafe { SysFreeString(previous) };
-    } else if value.is_null() || array.features & 0x640 != 0 {
+    } else if descriptor.features & INTERFACE_FEATURES != 0 {
+        let mut data = ptr::null_mut();
+        let status = unsafe { SafeArrayAccessData(array, &mut data) };
+        if status != 0 {
+            return status;
+        }
+        unsafe {
+            reference_interface(value as usize, 1);
+            let previous = element.cast::<usize>().replace(value as usize);
+            reference_interface(previous, 2);
+            SafeArrayUnaccessData(array);
+        }
+    } else if value.is_null() || descriptor.features & 0x40 != 0 {
         return INVALID;
-    } else if array.features & 0x800 != 0 {
+    } else if descriptor.features & 0x800 != 0 {
         return unsafe { VariantCopy(element.cast::<Variant>(), value.cast()) };
     } else {
-        unsafe { ptr::copy(value, element, array.element_size as usize) };
+        unsafe { ptr::copy(value, element, descriptor.element_size as usize) };
     }
     0
 }
@@ -230,6 +532,162 @@ pub unsafe extern "win64" fn SafeArrayPutElement(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn variant_buffer_initializer_copies_bytes_and_supports_guid_extraction() {
+        let mut value = [0u64; 3];
+        let mut input = [0x6b; 16];
+        let mut output = [0; 16];
+        unsafe {
+            assert_eq!(
+                InitVariantFromBuffer(input.as_ptr(), 16, value.as_mut_ptr().cast()),
+                0
+            );
+            input.fill(0);
+            assert_eq!(
+                crate::ole::VariantToBuffer(value.as_ptr().cast(), output.as_mut_ptr(), 17),
+                0x8000_4005u32 as i32
+            );
+            assert_eq!(output, [0; 16]);
+            assert_eq!(
+                crate::ole::VariantToBuffer(value.as_ptr().cast(), output.as_mut_ptr(), 8),
+                0
+            );
+            assert_eq!(&output[..8], &[0x6b; 8]);
+            assert_eq!(&output[8..], &[0; 8]);
+            assert_eq!(
+                crate::ole::VariantToGUID(value.as_ptr().cast(), &mut output),
+                0
+            );
+            assert_eq!(output, [0x6b; 16]);
+            assert_eq!(VariantClear(value.as_mut_ptr().cast()), 0);
+            assert_eq!(value, [0; 3]);
+        }
+    }
+
+    #[test]
+    fn multidimensional_array_indexes_and_copies_with_nonzero_bounds() {
+        let bounds = [[2, (-3i32) as u32], [3, 7]];
+        unsafe {
+            let array = SafeArrayCreate(19, 2, bounds.as_ptr());
+            assert!(!array.is_null());
+            assert_eq!(SafeArrayGetDim(array), 2);
+            let variant = [0x2013u64, array as u64, 0];
+            assert_eq!(crate::ole::VariantGetElementCount(variant.as_ptr().cast()), 6);
+            assert_eq!(crate::ole::PropVariantGetElementCount(variant.as_ptr().cast()), 6);
+            assert_eq!(crate::ole::PropVariantGetElementCount([0u64; 3].as_ptr().cast()), 0);
+            let mut bound = 0;
+            assert_eq!(SafeArrayGetLBound(array, 1, &mut bound), 0);
+            assert_eq!(bound, -3);
+            assert_eq!(SafeArrayGetUBound(array, 2, &mut bound), 0);
+            assert_eq!(bound, 9);
+            let coordinates = [-2, 9];
+            assert_eq!(
+                SafeArrayPutElement(array, coordinates.as_ptr(), ptr::from_ref(&42u32).cast()),
+                0
+            );
+            let mut copy = ptr::null_mut();
+            assert_eq!(SafeArrayCopy(array, &mut copy), 0);
+            assert_eq!(SafeArrayDestroy(array), 0);
+            let mut output = 0u32;
+            assert_eq!(
+                SafeArrayGetElement(
+                    copy,
+                    coordinates.as_ptr(),
+                    ptr::from_mut(&mut output).cast()
+                ),
+                0
+            );
+            assert_eq!(output, 42);
+            assert_eq!(
+                SafeArrayGetElement(copy, [-2, 10].as_ptr(), ptr::from_mut(&mut output).cast()),
+                BAD_INDEX
+            );
+            assert_eq!(SafeArrayDestroy(copy), 0);
+        }
+    }
+
+    #[test]
+    fn interface_elements_balance_references_across_arrays_and_reads() {
+        #[repr(C)]
+        struct Object {
+            table: *const usize,
+            references: std::cell::Cell<u32>,
+        }
+        unsafe extern "win64" fn add_ref(this: &Object) -> u32 {
+            let count = this.references.get() + 1;
+            this.references.set(count);
+            count
+        }
+        unsafe extern "win64" fn release(this: &Object) -> u32 {
+            let count = this.references.get() - 1;
+            this.references.set(count);
+            count
+        }
+        let table = [
+            0,
+            add_ref as *const () as usize,
+            release as *const () as usize,
+        ];
+        let object = Object {
+            table: table.as_ptr(),
+            references: std::cell::Cell::new(1),
+        };
+        let pointer = ptr::from_ref(&object).cast();
+        for kind in [9, 13] {
+            let array = SafeArrayCreateVector(kind, 0, 1);
+            assert!(!array.is_null());
+            unsafe {
+                assert_eq!(SafeArrayPutElement(array, &0, pointer), 0);
+                assert_eq!(object.references.get(), 2);
+                let mut copy = ptr::null_mut();
+                assert_eq!(SafeArrayCopy(array, &mut copy), 0);
+                assert_eq!(object.references.get(), 3);
+                assert_eq!(SafeArrayPutElement(array, &0, ptr::null()), 0);
+                assert_eq!(object.references.get(), 2);
+                assert_eq!(SafeArrayDestroy(array), 0);
+                let mut returned = 0usize;
+                assert_eq!(
+                    SafeArrayGetElement(copy, &0, ptr::from_mut(&mut returned).cast()),
+                    0
+                );
+                assert_eq!(returned, pointer as usize);
+                assert_eq!(object.references.get(), 3);
+                assert_eq!(SafeArrayDestroy(copy), 0);
+                assert_eq!(object.references.get(), 2);
+                reference_interface(returned, 2);
+                assert_eq!(object.references.get(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn get_element_duplicates_bstr_and_keeps_bounds_errors() {
+        let array = SafeArrayCreateVector(8, -1, 1);
+        assert!(!array.is_null());
+        let original =
+            unsafe { super::super::automation::SysAllocStringLen([65u16, 0, 66].as_ptr(), 3) };
+        assert!(!original.is_null());
+        let mut result: *mut u16 = ptr::null_mut();
+        unsafe {
+            assert_eq!(SafeArrayPutElement(array, &-1, original.cast()), 0);
+            SysFreeString(original);
+            assert_eq!(
+                SafeArrayGetElement(array, &0, ptr::from_mut(&mut result).cast()),
+                BAD_INDEX
+            );
+            assert!(result.is_null());
+            assert_eq!(
+                SafeArrayGetElement(array, &-1, ptr::from_mut(&mut result).cast()),
+                0
+            );
+            assert!(!result.is_null());
+            assert_eq!(SafeArrayDestroy(array), 0);
+            assert_eq!(SysStringByteLen(result), 6);
+            assert_eq!(std::slice::from_raw_parts(result, 3), [65, 0, 66]);
+            SysFreeString(result);
+        }
+    }
 
     #[test]
     fn vector_tracks_element_type_bounds_and_locks() {
@@ -241,6 +699,7 @@ mod tests {
         unsafe {
             assert_eq!(SafeArrayGetVartype(array, &mut kind), 0);
             assert_eq!(kind, 19);
+            assert_eq!(SafeArrayGetElemsize(array), 4);
             assert_eq!(SafeArrayGetUBound(array, 1, &mut upper), 0);
             assert_eq!(upper, 0);
             assert_eq!(
@@ -248,9 +707,17 @@ mod tests {
                 0
             );
             assert_eq!(SafeArrayAccessData(array, &mut data), 0);
+            assert_eq!(SafeArrayLock(array), 0);
+            let mut element = ptr::null_mut();
+            assert_eq!(SafeArrayPtrOfIndex(array, &-1, &mut element), 0);
+            assert_eq!(element, data.add(4));
+            assert_eq!(SafeArrayPtrOfIndex(array, &1, &mut element), BAD_INDEX);
+            assert_eq!(element, data.add(4));
             assert_eq!(data.cast::<u32>().add(1).read(), 42);
             assert_eq!(SafeArrayDestroy(array), LOCKED);
             assert_eq!(SafeArrayUnaccessData(array), 0);
+            assert_eq!(SafeArrayDestroy(array), LOCKED);
+            assert_eq!(SafeArrayUnlock(array), 0);
             assert_eq!(SafeArrayDestroy(array), 0);
         }
     }

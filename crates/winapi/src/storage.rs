@@ -13,12 +13,13 @@ use mead_rt as rt;
 #[cfg(target_os = "linux")]
 pub(crate) mod drives;
 #[cfg(target_os = "linux")]
+pub(crate) mod file_attributes;
+#[cfg(target_os = "linux")]
 pub(crate) mod named_mapping;
 #[cfg(target_os = "linux")]
 pub mod named_pipe;
 #[cfg(target_os = "linux")]
 mod anonymous_mapping;
-#[cfg(target_os = "linux")]
 pub mod anonymous_pipe;
 #[cfg(target_os = "linux")]
 pub(crate) mod directory_changes;
@@ -132,6 +133,14 @@ pub(crate) const PROGRAM_FILES: &str = r"C:\Program Files";
 /// Handle namespace for real files. Console pseudo-handles live below this.
 const FILE_HANDLE_BASE: usize = 0x4000;
 
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileDisposition {
+    Keep,
+    DeletePending,
+    DeleteOnClose,
+}
+
 /// What a guest file handle refers to.
 enum HostFile {
     /// A host file plus the guest-visible path.
@@ -139,9 +148,11 @@ enum HostFile {
         file: File,
         path: String,
         #[cfg(target_os = "linux")]
-        delete_on_close: bool,
+        disposition: FileDisposition,
         #[cfg(target_os = "linux")]
         granted_access: u32,
+        #[cfg(target_os = "linux")]
+        mode: u32,
     },
     /// The console input stream.
     ConsoleIn,
@@ -172,7 +183,6 @@ fn with_file<T>(handle: usize, f: impl FnOnce(&mut HostFile) -> T) -> Option<T> 
     files.get_mut(index)?.as_mut().map(f)
 }
 
-#[cfg(target_os = "linux")]
 pub(crate) fn duplicate_file_handle(handle: usize) -> std::io::Result<usize> {
     match handle {
         mead_console::HSTD_INPUT => return Ok(push_file(HostFile::ConsoleIn)),
@@ -180,23 +190,105 @@ pub(crate) fn duplicate_file_handle(handle: usize) -> std::io::Result<usize> {
         mead_console::HSTD_ERROR => return Ok(push_file(HostFile::ConsoleErr)),
         _ => {}
     }
-    let copy = with_file(handle, |entry| {
+    let copy = with_file(handle, |entry| -> std::io::Result<HostFile> {
         Ok(match entry {
-            HostFile::Disk { file, path, delete_on_close: false, granted_access } => HostFile::Disk {
-                file: file.try_clone()?,
-                path: path.clone(),
-                delete_on_close: false,
-                granted_access: *granted_access,
-            },
-            HostFile::Disk { delete_on_close: true, .. } => {
+            #[cfg(target_os = "linux")]
+            HostFile::Disk { disposition, .. } if *disposition != FileDisposition::Keep => {
                 return Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
             }
+            HostFile::Disk {
+                file, path,
+                #[cfg(target_os = "linux")]
+                granted_access,
+                #[cfg(target_os = "linux")]
+                mode,
+                ..
+            } => HostFile::Disk {
+                file: file.try_clone()?,
+                path: path.clone(),
+                #[cfg(target_os = "linux")]
+                disposition: FileDisposition::Keep,
+                #[cfg(target_os = "linux")]
+                granted_access: *granted_access,
+                #[cfg(target_os = "linux")]
+                mode: *mode,
+            },
             HostFile::ConsoleIn => HostFile::ConsoleIn,
             HostFile::ConsoleOut => HostFile::ConsoleOut,
             HostFile::ConsoleErr => HostFile::ConsoleErr,
         })
     }).ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))??;
     Ok(push_file(copy))
+}
+
+pub(crate) fn is_crt_file_handle(handle: usize) -> bool {
+    if anonymous_pipe::flags(handle).is_some() {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    if named_pipe::contains(handle) {
+        return true;
+    }
+    is_console_handle(handle) || with_file(handle, |_| ()).is_some()
+}
+
+pub(crate) fn file_flush_target(handle: usize) -> std::io::Result<Option<File>> {
+    if is_console_handle(handle) {
+        return Ok(None);
+    }
+    with_file(handle, |entry| match entry {
+        HostFile::Disk {
+            file,
+            #[cfg(target_os = "linux")]
+            granted_access,
+            ..
+        } => {
+            #[cfg(target_os = "linux")]
+            if *granted_access & 6 == 0 { // FILE_WRITE_DATA | FILE_APPEND_DATA
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            file.try_clone().map(Some)
+        }
+        HostFile::ConsoleIn | HostFile::ConsoleOut | HostFile::ConsoleErr => Ok(None),
+    })
+    .unwrap_or_else(|| Err(std::io::ErrorKind::NotSeekable.into()))
+}
+
+pub(crate) fn crt_end_of_file(handle: usize) -> std::io::Result<bool> {
+    use std::io::{ErrorKind, Seek};
+    with_file(handle, |entry| match entry {
+        HostFile::Disk { file, .. } => {
+            Ok(file.stream_position()? == file.metadata()?.len())
+        }
+        _ => Err(ErrorKind::NotSeekable.into()),
+    })
+    .unwrap_or_else(|| Err(ErrorKind::NotSeekable.into()))
+}
+
+pub(crate) fn crt_seek(
+    handle: usize,
+    offset: i64,
+    origin: u32,
+    max_position: u64,
+) -> std::io::Result<u64> {
+    use std::io::{ErrorKind, Seek, SeekFrom};
+    with_file(handle, |entry| {
+        let HostFile::Disk { file, .. } = entry else {
+            return Err(ErrorKind::NotSeekable.into());
+        };
+        let base = match origin {
+            0 => 0,
+            1 => file.stream_position()?,
+            2 => file.metadata()?.len(),
+            _ => return Err(ErrorKind::InvalidInput.into()),
+        };
+        let position = base
+            .checked_add_signed(offset)
+            .filter(|&position| position <= max_position)
+            .ok_or(ErrorKind::InvalidInput)?;
+        file.seek(SeekFrom::Start(position))
+    })
+    .unwrap_or_else(|| Err(ErrorKind::NotSeekable.into()))
 }
 
 /// Register the three console pseudo-handles so file APIs can recognise them.
@@ -323,15 +415,15 @@ pub unsafe extern "win64" fn CreateFileW(
     }
     #[cfg(target_os = "linux")]
     if path.eq_ignore_ascii_case("NUL") || path.eq_ignore_ascii_case(r"\\.\NUL") {
-        return match std::fs::OpenOptions::new()
-            .read(wants_read || !wants_write)
-            .write(wants_write)
-            .open("/dev/null")
-        {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(wants_read || !wants_write).write(wants_write);
+        apply_file_open_mode(&mut options, _flags_and_attributes);
+        return match options.open("/dev/null") {
             Ok(file) => {
                 rt::set_guest_last_error(0);
-                push_file(HostFile::Disk { file, path: "NUL".into(), delete_on_close: false,
+                push_file(HostFile::Disk { file, path: "NUL".into(), disposition: FileDisposition::Keep,
                     granted_access: file_granted_access(desired_access, false),
+                    mode: file_open_mode(_flags_and_attributes),
                 })
             }
             Err(error) => {
@@ -341,6 +433,8 @@ pub unsafe extern "win64" fn CreateFileW(
         };
     }
     let mut options = std::fs::OpenOptions::new();
+    #[cfg(target_os = "linux")]
+    apply_file_open_mode(&mut options, _flags_and_attributes);
     options.read(wants_read || !wants_write);
     options.write(wants_write);
     match creation_disposition {
@@ -370,28 +464,50 @@ pub unsafe extern "win64" fn CreateFileW(
 
     const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
     let delete_on_close = _flags_and_attributes & FILE_FLAG_DELETE_ON_CLOSE != 0;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    #[cfg(windows)]
+    if desired_access & (0x0001_0000 | 0x100) != 0
+        || _flags_and_attributes & (FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_DELETE_ON_CLOSE) != 0
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let access = desired_access | if delete_on_close { 0x0001_0000 } else { 0 };
+        options.access_mode(access).share_mode(_share_mode).custom_flags(
+            _flags_and_attributes & (FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_DELETE_ON_CLOSE),
+        );
+    }
     let writing = wants_write || delete_on_close
         || matches!(creation_disposition, CREATE_NEW | CREATE_ALWAYS | OPEN_ALWAYS | TRUNCATE_EXISTING);
     let host = translated_path(&path, writing);
     match host.and_then(|host| {
         #[cfg(target_os = "linux")]
+        if wants_write || delete_on_close || matches!(creation_disposition, CREATE_ALWAYS | TRUNCATE_EXISTING) {
+            file_attributes::reject_readonly(&host)?;
+        }
+        #[cfg(target_os = "linux")]
         if creation_disposition == OPEN_EXISTING
-            && _flags_and_attributes & 0x0200_0000 != 0 // FILE_FLAG_BACKUP_SEMANTICS
+            && _flags_and_attributes & FILE_FLAG_BACKUP_SEMANTICS != 0
             && host.is_dir()
         {
             // Linux opens directory descriptors read-only. They still support futimens.
-            return File::open(host);
+            let mut directory = std::fs::OpenOptions::new();
+            apply_file_open_mode(&mut directory, _flags_and_attributes);
+            return directory.read(true).open(host);
         }
         options.open(host)
     }) {
         Ok(file) => {
+            #[cfg(target_os = "linux")]
+            advise_file_access(&file, _flags_and_attributes);
             let handle = push_file(HostFile::Disk {
                 file,
                 path: path.clone(),
                 #[cfg(target_os = "linux")]
-                delete_on_close,
+                disposition: if delete_on_close { FileDisposition::DeleteOnClose } else { FileDisposition::Keep },
                 #[cfg(target_os = "linux")]
                 granted_access: file_granted_access(desired_access, delete_on_close),
+                #[cfg(target_os = "linux")]
+                mode: file_open_mode(_flags_and_attributes),
             });
             rt::log(format_args!("CreateFileW({path:?}) -> handle {handle:#X}"));
             rt::set_guest_last_error(0);
@@ -448,7 +564,6 @@ pub unsafe extern "win64" fn ReadFile(
         rt::set_guest_last_error(87);
         return 0;
     }
-    #[cfg(target_os = "linux")]
     if let Some(result) = anonymous_pipe::read(
         handle,
         unsafe { std::slice::from_raw_parts_mut(buffer, bytes as usize) },
@@ -557,7 +672,6 @@ pub unsafe extern "win64" fn WriteFile(
         return 0;
     }
     let source = std::slice::from_raw_parts(buffer, bytes as usize);
-    #[cfg(target_os = "linux")]
     if let Some(result) = anonymous_pipe::write(handle, source) {
         return pipe_io_result(result, written);
     }
@@ -633,7 +747,6 @@ pub unsafe extern "win64" fn WriteFile(
     }
 }
 
-#[cfg(target_os = "linux")]
 fn pipe_io_result(result: Result<usize, u32>, transferred: *mut u32) -> i32 {
     match result {
         Ok(count) => {
@@ -647,6 +760,53 @@ fn pipe_io_result(result: Result<usize, u32>, transferred: *mut u32) -> i32 {
             0
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+const FILE_WRITE_THROUGH: u32 = 0x2;
+#[cfg(target_os = "linux")]
+pub(crate) const FILE_SEQUENTIAL_ONLY: u32 = 0x4;
+#[cfg(target_os = "linux")]
+pub(crate) const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
+#[cfg(target_os = "linux")]
+const LINUX_O_SYNC: i32 = 0x101000;
+#[cfg(target_os = "linux")]
+const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+#[cfg(target_os = "linux")]
+const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
+
+#[cfg(target_os = "linux")]
+fn advise_file_access(file: &File, flags: u32) {
+    use std::os::fd::AsRawFd;
+
+    unsafe extern "C" {
+        fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+    }
+    let advice = match flags & (FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_RANDOM_ACCESS) {
+        FILE_FLAG_SEQUENTIAL_SCAN => 2, // POSIX_FADV_SEQUENTIAL
+        FILE_FLAG_RANDOM_ACCESS => 1, // POSIX_FADV_RANDOM
+        _ => return,
+    };
+    unsafe { posix_fadvise(file.as_raw_fd(), 0, 0, advice) };
+}
+
+#[cfg(target_os = "linux")]
+fn apply_file_open_mode(options: &mut std::fs::OpenOptions, flags: u32) {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if file_open_mode(flags) & FILE_WRITE_THROUGH != 0 {
+        options.custom_flags(LINUX_O_SYNC);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn file_open_mode(flags: u32) -> u32 {
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
+    let synchronous = if flags & FILE_FLAG_OVERLAPPED == 0 { FILE_SYNCHRONOUS_IO_NONALERT } else { 0 };
+    let write_through = if flags & FILE_FLAG_WRITE_THROUGH != 0 { FILE_WRITE_THROUGH } else { 0 };
+    let sequential = if flags & FILE_FLAG_SEQUENTIAL_SCAN != 0 { FILE_SEQUENTIAL_ONLY } else { 0 };
+    synchronous | write_through | sequential
 }
 
 #[cfg(target_os = "linux")]
@@ -669,7 +829,7 @@ fn file_granted_access(requested: u32, delete_on_close: bool) -> u32 {
 }
 
 #[cfg(target_os = "linux")]
-fn descriptor_granted_access(file: &File) -> std::io::Result<u32> {
+fn descriptor_access_and_mode(file: &File) -> std::io::Result<(u32, u32)> {
     use std::os::fd::AsRawFd;
     unsafe extern "C" {
         fn fcntl(fd: i32, command: i32, ...) -> i32;
@@ -678,11 +838,13 @@ fn descriptor_granted_access(file: &File) -> std::io::Result<u32> {
     if flags == -1 {
         return Err(std::io::Error::last_os_error());
     }
-    Ok(match flags & 3 {
+    let access = match flags & 3 {
         0 => 0x0012_0089,
         1 => 0x0012_0116,
         _ => 0x0012_019f,
-    })
+    };
+    let mode = if flags & LINUX_O_SYNC != 0 { FILE_WRITE_THROUGH } else { 0 };
+    Ok((access, mode))
 }
 
 #[cfg(target_os = "linux")]
@@ -732,11 +894,11 @@ pub(crate) fn append_handles(handles: &mut Vec<usize>) {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn export_disk_file(handle: usize) -> std::io::Result<std::os::fd::OwnedFd> {
+pub(crate) fn export_disk_file(handle: usize) -> std::io::Result<(std::os::fd::OwnedFd, u32)> {
     use std::io::ErrorKind;
     use std::os::unix::fs::MetadataExt;
     with_file(handle, |entry| {
-        let HostFile::Disk { file, path, .. } = entry else {
+        let HostFile::Disk { file, path, mode, .. } = entry else {
             return Err(ErrorKind::Unsupported.into());
         };
         if path.is_empty() {
@@ -748,22 +910,29 @@ pub(crate) fn export_disk_file(handle: usize) -> std::io::Result<std::os::fd::Ow
         if !opened.is_file() || opened.dev() != current.dev() || opened.ino() != current.ino() {
             return Err(ErrorKind::PermissionDenied.into());
         }
-        Ok(file.try_clone()?.into())
+        Ok((file.try_clone()?.into(), *mode))
     }).unwrap_or_else(|| Err(ErrorKind::NotFound.into()))
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn receive_disk_file(fd: std::os::fd::OwnedFd) -> std::io::Result<usize> {
+pub(crate) fn receive_disk_file(fd: std::os::fd::OwnedFd, mode: u32) -> std::io::Result<usize> {
     let file = File::from(fd);
     if !file.metadata()?.is_file() {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
-    let granted_access = descriptor_granted_access(&file)?;
-    Ok(push_file(HostFile::Disk { file, path: String::new(), delete_on_close: false, granted_access }))
+    let (granted_access, descriptor_mode) = descriptor_access_and_mode(&file)?;
+    Ok(push_file(HostFile::Disk {
+        file, path: String::new(), disposition: FileDisposition::Keep, granted_access,
+        mode: descriptor_mode | (mode & (FILE_SYNCHRONOUS_IO_NONALERT | FILE_SEQUENTIAL_ONLY)),
+    }))
 }
 
 /// `CloseHandle` — close a guest file handle.
 pub extern "win64" fn CloseHandle(handle: usize) -> i32 {
+    #[cfg(target_os = "linux")]
+    if let Some(result) = crate::d3d12::close_shared_handle(handle) {
+        return result;
+    }
     #[cfg(target_os = "linux")]
     if named_pipe::close(handle) {
         crate::sync::io_completion::detach_file(handle);
@@ -785,7 +954,6 @@ pub extern "win64" fn CloseHandle(handle: usize) -> i32 {
     if let Some(result) = crate::kernel32::close_process_token(handle) {
         return result;
     }
-    #[cfg(target_os = "linux")]
     if let Some(result) = anonymous_pipe::close(handle) { return result; }
     #[cfg(target_os = "linux")]
     if named_mapping::close(handle) { return 1; }
@@ -826,7 +994,7 @@ pub extern "win64" fn CloseHandle(handle: usize) -> i32 {
         return 0;
     };
     #[cfg(target_os = "linux")]
-    if let HostFile::Disk { file, path, delete_on_close: true, .. } = &_entry {
+    if let HostFile::Disk { file, path, disposition: FileDisposition::DeleteOnClose | FileDisposition::DeletePending, .. } = &_entry {
         use std::os::unix::fs::MetadataExt;
         if let (Ok(open_file), Ok(host)) = (file.metadata(), writable_host_path(path)) {
             if std::fs::metadata(&host).is_ok_and(|current| {
@@ -959,7 +1127,8 @@ pub unsafe extern "win64" fn GetHandleInformation(handle: usize, flags: *mut u32
             || with_file(handle, |_| ()).is_some()
             || is_console_handle(handle)
             || crate::sync::contains_handle(handle)
-            || crate::kernel32::process_token(handle).is_some();
+            || crate::kernel32::process_token(handle).is_some()
+            || crate::d3d12::contains_shared_handle(handle);
         valid.then(|| u32::from(inherited_files::is_inheritable(handle)))
     });
     let Some(value) = value else {
@@ -987,8 +1156,11 @@ pub extern "win64" fn GetFileType(handle: usize) -> u32 {
             }
         };
     }
+    if anonymous_pipe::flags(handle).is_some() {
+        return 3; // FILE_TYPE_PIPE
+    }
     #[cfg(target_os = "linux")]
-    if named_pipe::contains(handle) || anonymous_pipe::flags(handle).is_some() {
+    if named_pipe::contains(handle) {
         return 3; // FILE_TYPE_PIPE
     }
     #[cfg(target_os = "linux")]
@@ -1002,24 +1174,73 @@ pub extern "win64" fn GetFileType(handle: usize) -> u32 {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn disk_device_information(handle: usize) -> Result<[u32; 2], u32> {
+    use std::{os::fd::AsRawFd, os::unix::fs::FileTypeExt};
+
+    const NAMED_PIPE: u32 = 0x11;
+    const CONSOLE: u32 = 0x50;
+    if named_pipe::contains(handle) || anonymous_pipe::flags(handle).is_some() {
+        return Ok([NAMED_PIPE, 0]);
+    }
+    if stdio_index(handle).is_some() {
+        let last_error = rt::guest_last_error();
+        let kind = GetFileType(handle);
+        rt::set_guest_last_error(last_error);
+        return match kind {
+            1 => Ok([8, 0x20]), // FILE_DEVICE_DISK_FILE_SYSTEM, FILE_DEVICE_IS_MOUNTED
+            2 => Ok([CONSOLE, 0]),
+            3 => Ok([NAMED_PIPE, 0]),
+            _ => Err(6),
+        };
+    }
+    with_file(handle, |host| {
+        let HostFile::Disk { file, path, .. } = host else { return Err(6) };
+        if path == "NUL" {
+            return Ok([0x15, 0]); // FILE_DEVICE_NULL
+        }
+        let kind = file.metadata().map_err(|error| file_error(&error))?.file_type();
+        if kind.is_fifo() || kind.is_socket() {
+            return Ok([NAMED_PIPE, 0]);
+        }
+        if kind.is_char_device() {
+            return Ok([0x22, 0]); // FILE_DEVICE_UNKNOWN
+        }
+        if kind.is_block_device() {
+            return Ok([7, 0]); // FILE_DEVICE_DISK
+        }
+        let space = VolumeSpace::read(|out| unsafe { libc::fstatvfs(file.as_raw_fd(), out) })
+            .map_err(|error| file_error(&error))?;
+        let read_only = space.read_only || (!path.is_empty() && drives::is_read_only(path));
+        Ok([8, 0x20 | if read_only { 2 } else { 0 }])
+    }).unwrap_or(Err(6))
+}
+
+fn path_attributes(_path: &std::path::Path, metadata: &std::fs::Metadata) -> u32 {
+    #[cfg(target_os = "linux")]
+    return file_attributes::for_path(_path, metadata);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes()
+    }
+}
+
 /// `GetFileAttributesW` — attributes of a host path.
 pub unsafe extern "win64" fn GetFileAttributesW(name: *const u16) -> u32 {
     let path = rt::wide_to_string(name).unwrap_or_default();
-    match host_path(&path).and_then(std::fs::metadata) {
-        Ok(metadata) => {
-            const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
-            const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
-            if metadata.is_dir() {
-                FILE_ATTRIBUTE_DIRECTORY
-            } else {
-                FILE_ATTRIBUTE_NORMAL
-            }
-        }
-        Err(_) => {
-            rt::set_guest_last_error(2); // ERROR_FILE_NOT_FOUND
-            0xFFFF_FFFF // INVALID_FILE_ATTRIBUTES
+    match host_path(&path).and_then(|host| Ok(path_attributes(&host, &host.metadata()?))) {
+        Ok(attributes) => attributes,
+        Err(error) => {
+            rt::set_guest_last_error(file_error(&error));
+            u32::MAX
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn file_volume_serial(device: u64) -> u32 {
+    device as u32 ^ (device >> 32) as u32
 }
 
 /// `GetFileInformationByHandle` — fill a `BY_HANDLE_FILE_INFORMATION`.
@@ -1034,48 +1255,175 @@ pub unsafe extern "win64" fn GetFileInformationByHandle(
     handle: usize,
     information: *mut u8,
 ) -> i32 {
-    rt::log(format_args!(
-        "GetFileInformationByHandle(handle={handle:#X}, info={information:?})"
-    ));
-    with_file(handle, |host| {
-        if let HostFile::Disk { file, path, .. } = host {
-            let Ok(_metadata) = file.metadata() else {
-                return 0;
-            };
-            let info = information as *mut u32;
-            let file_time = filetime(&_metadata);
-            info.write(0x80); // dwFileAttributes: FILE_ATTRIBUTE_NORMAL
-            info.add(1).write(file_time.0); // ftCreationTime low
-            info.add(2).write(file_time.1); // ftCreationTime high
-            info.add(3).write(file_time.0); // ftLastAccessTime low
-            info.add(4).write(file_time.1); // ftLastAccessTime high
-            info.add(5).write(file_time.0); // ftLastWriteTime low
-            info.add(6).write(file_time.1); // ftLastWriteTime high
-            info.add(7).write(0); // dwVolumeSerialNumber
-            info.add(8).write((_metadata.len() >> 32) as u32); // nFileSizeHigh
-            info.add(9).write(_metadata.len() as u32); // nFileSizeLow
-            info.add(10).write(1); // nNumberOfLinks
-            info.add(11).write(0); // nFileIndexHigh
-            info.add(12).write(0); // nFileIndexLow
-            let _ = path;
+    if information.is_null() {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+
+    let result = with_file(handle, |host| {
+        let HostFile::Disk { file, .. } = host else {
+            return Err(6);
+        };
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+
+            let metadata = file.metadata().map_err(|error| file_error(&error))?;
+            let [created, accessed, written] = file_timestamps(&metadata);
+            let device = metadata.dev();
+            let size = metadata.len();
+            let index = metadata.ino();
+            Ok([
+                file_attributes::for_handle(file, &metadata),
+                created as u32, (created >> 32) as u32,
+                accessed as u32, (accessed >> 32) as u32,
+                written as u32, (written >> 32) as u32,
+                file_volume_serial(device),
+                (size >> 32) as u32, size as u32,
+                metadata.nlink().min(u64::from(u32::MAX)) as u32,
+                (index >> 32) as u32, index as u32,
+            ])
         }
-        1
-    })
-    .unwrap_or(0)
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                #[link_name = "GetFileInformationByHandle"]
+                fn native_file_info(handle: std::os::windows::io::RawHandle, out: *mut u32) -> i32;
+            }
+            let mut info = [0u32; 13];
+            if unsafe { native_file_info(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+                Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(6) as u32)
+            } else {
+                Ok(info)
+            }
+        }
+    }).unwrap_or(Err(6));
+    match result {
+        Ok(info) => {
+            unsafe { information.cast::<[u32; 13]>().write_unaligned(info) };
+            1
+        }
+        Err(code) => {
+            rt::set_guest_last_error(code);
+            0
+        }
+    }
 }
 
 /// Windows FILETIME (low dword, high dword) for a file's timestamp.
-fn filetime(metadata: &std::fs::Metadata) -> (u32, u32) {
+fn file_timestamps(metadata: &std::fs::Metadata) -> [u64; 3] {
+    let ticks = |time| {
+        let (low, high) = filetime_from_system(time);
+        u64::from(low) | (u64::from(high) << 32)
+    };
+    let written = metadata.modified().map(ticks).unwrap_or(FILETIME_UNIX_EPOCH as u64);
+    [
+        metadata.created().map(ticks).unwrap_or(written),
+        metadata.accessed().map(ticks).unwrap_or(written),
+        written,
+    ]
+}
+
+const FILETIME_UNIX_EPOCH: i128 = 116_444_736_000_000_000;
+
+#[cfg(target_os = "linux")]
+fn file_basic_times(metadata: &std::fs::Metadata) -> [u64; 4] {
+    use std::os::unix::fs::MetadataExt;
+
+    let [created, accessed, modified] = file_timestamps(metadata);
+    let changed = FILETIME_UNIX_EPOCH
+        + i128::from(metadata.ctime()) * 10_000_000
+        + i128::from(metadata.ctime_nsec()) / 100;
+    [
+        created,
+        accessed,
+        modified,
+        changed.clamp(0, u64::MAX as i128) as u64,
+    ]
+}
+
+pub(crate) fn filetime_from_system(time: std::time::SystemTime) -> (u32, u32) {
     use std::time::UNIX_EPOCH;
-    let modified = metadata
-        .modified()
-        .unwrap_or(UNIX_EPOCH)
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
     // FILETIME counts 100 ns ticks from 1601-01-01.
-    const TICKS_1601_TO_1970: u64 = 116_444_736_000_000_000;
-    let ticks = TICKS_1601_TO_1970 + (modified.as_nanos() / 100) as u64;
-    ((ticks & 0xFFFF_FFFF) as u32, (ticks >> 32) as u32)
+    let ticks = match time.duration_since(UNIX_EPOCH) {
+        Ok(duration) => FILETIME_UNIX_EPOCH + (duration.as_nanos() / 100) as i128,
+        Err(error) => FILETIME_UNIX_EPOCH - error.duration().as_nanos().div_ceil(100) as i128,
+    }
+    .clamp(0, u64::MAX as i128) as u64;
+    (ticks as u32, (ticks >> 32) as u32)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn nt_file_scalar_information(handle: usize, class: u32) -> Result<u64, i32> {
+    use std::{io::Seek, os::unix::fs::MetadataExt};
+
+    with_file(handle, |host| {
+        let HostFile::Disk { file, granted_access, mode, .. } = host else {
+            return Err(0xc000_0008u32 as i32); // STATUS_INVALID_HANDLE
+        };
+        match class {
+            6 => file.metadata().map(|metadata| metadata.ino()),
+            8 => Ok(u64::from(*granted_access)),
+            14 => file.stream_position(),
+            16 => Ok(u64::from(*mode)),
+            _ => unreachable!(),
+        }
+        .map_err(|_| 0xc000_0001u32 as i32) // STATUS_UNSUCCESSFUL
+    }).unwrap_or(Err(0xc000_0008u32 as i32))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn nt_path_information(root: usize, name: &str) -> Result<[u64; 7], i32> {
+    const INVALID_HANDLE: i32 = 0xc000_0008u32 as i32;
+    let path = if root == 0 {
+        host_path(name)
+    } else {
+        if name.starts_with(['\\', '/']) || name.as_bytes().get(1) == Some(&b':') {
+            return Err(0xc000_003bu32 as i32); // STATUS_OBJECT_PATH_SYNTAX_BAD
+        }
+        let root_path = with_file(root, |host| {
+            let HostFile::Disk { file, path, .. } = host else { return Err(INVALID_HANDLE) };
+            if !file.metadata().is_ok_and(|metadata| metadata.is_dir()) {
+                return Err(0xc000_0103u32 as i32); // STATUS_NOT_A_DIRECTORY
+            }
+            Ok(path.clone())
+        }).unwrap_or(Err(INVALID_HANDLE))?;
+        host_path(&format!("{root_path}\\{name}"))
+    };
+    let fields = path.and_then(|path| {
+        let metadata = path.metadata()?;
+        Ok(network_open_fields(&metadata, path_attributes(&path, &metadata)))
+    });
+    fields.map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => 0xc000_0034u32 as i32, // STATUS_OBJECT_NAME_NOT_FOUND
+        std::io::ErrorKind::PermissionDenied => 0xc000_0022u32 as i32, // STATUS_ACCESS_DENIED
+        std::io::ErrorKind::NotADirectory => 0xc000_003au32 as i32, // STATUS_OBJECT_PATH_NOT_FOUND
+        _ => 0xc000_0001u32 as i32, // STATUS_UNSUCCESSFUL
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn network_open_fields(metadata: &std::fs::Metadata, attributes: u32) -> [u64; 7] {
+    use std::os::unix::fs::MetadataExt;
+
+    let [created, accessed, modified, changed] = file_basic_times(metadata);
+    [created, accessed, modified, changed, metadata.blocks() * 512, metadata.len(), u64::from(attributes)]
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn nt_file_network_open_information(handle: usize) -> Result<[u64; 7], i32> {
+    const INVALID_HANDLE: i32 = 0xc000_0008u32 as i32;
+    with_file(handle, |host| {
+        let HostFile::Disk { file, .. } = host else {
+            return Err(INVALID_HANDLE);
+        };
+        let metadata = file.metadata().map_err(|_| 0xc000_0001u32 as i32)?;
+        Ok(network_open_fields(&metadata, file_attributes::for_handle(file, &metadata)))
+    }).unwrap_or(Err(INVALID_HANDLE))
 }
 
 #[cfg(target_os = "linux")]
@@ -1088,7 +1436,7 @@ pub(crate) fn nt_file_all_information(handle: usize, output: &mut [u8]) -> (i32,
         return (0xc000_0004u32 as i32, 0); // STATUS_INFO_LENGTH_MISMATCH
     }
     with_file(handle, |host| {
-        let HostFile::Disk { file, path, delete_on_close, .. } = host else {
+        let HostFile::Disk { file, path, disposition, granted_access, mode } = host else {
             return (0xc000_0008u32 as i32, 0);
         };
         let Ok(metadata) = file.metadata() else {
@@ -1098,21 +1446,21 @@ pub(crate) fn nt_file_all_information(handle: usize, output: &mut [u8]) -> (i32,
         let available = (output.len() - FIXED_SIZE) / 2;
         let written = FIXED_SIZE + 2 * available.min(name.len());
         output[..written].fill(0);
-        let (low, high) = filetime(&metadata);
-        let time = (u64::from(low) | u64::from(high) << 32).to_le_bytes();
-        for field in output[..32].chunks_exact_mut(8) {
-            field.copy_from_slice(&time);
+        for (field, time) in output[..32].chunks_exact_mut(8).zip(file_basic_times(&metadata)) {
+            field.copy_from_slice(&time.to_le_bytes());
         }
         let is_directory = metadata.is_dir();
-        let attributes = if is_directory { 0x10u32 } else { 0x80 };
+        let attributes = file_attributes::for_handle(file, &metadata);
         output[32..36].copy_from_slice(&attributes.to_le_bytes());
         output[40..48].copy_from_slice(&(metadata.blocks() * 512).to_le_bytes());
         output[48..56].copy_from_slice(&metadata.len().to_le_bytes());
         output[56..60].copy_from_slice(&(metadata.nlink() as u32).to_le_bytes());
-        output[60] = u8::from(*delete_on_close);
+        output[60] = u8::from(*disposition != FileDisposition::Keep);
         output[61] = u8::from(is_directory);
         output[64..72].copy_from_slice(&metadata.ino().to_le_bytes());
+        output[76..80].copy_from_slice(&granted_access.to_le_bytes());
         output[80..88].copy_from_slice(&file.stream_position().unwrap_or(0).to_le_bytes());
+        output[88..92].copy_from_slice(&mode.to_le_bytes());
         output[NAME_OFFSET..FIXED_SIZE].copy_from_slice(&((name.len() * 2) as u32).to_le_bytes());
         for (slot, unit) in output[FIXED_SIZE..written].chunks_exact_mut(2).zip(name.iter()) {
             slot.copy_from_slice(&unit.to_le_bytes());
@@ -1122,8 +1470,28 @@ pub(crate) fn nt_file_all_information(handle: usize, output: &mut [u8]) -> (i32,
     }).unwrap_or((0xc000_0008u32 as i32, 0))
 }
 
-/// `GetFileInformationByHandleEx` — only the file-name and standard-info
-/// classes the guests ask for are answered.
+#[cfg(windows)]
+fn native_file_info_ex(file: &File, class: u32, output: &mut [u64]) -> Result<(), u32> {
+    unsafe {
+        native_file_info_ex_raw(file, class, output.as_mut_ptr().cast(), std::mem::size_of_val(output) as u32)
+    }
+}
+
+#[cfg(windows)]
+unsafe fn native_file_info_ex_raw(file: &File, class: u32, output: *mut u8, size: u32) -> Result<(), u32> {
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        #[link_name = "GetFileInformationByHandleEx"]
+        fn query(handle: RawHandle, class: u32, output: *mut u8, size: u32) -> i32;
+    }
+    if unsafe { query(file.as_raw_handle(), class, output, size) } == 0 {
+        Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(6) as u32)
+    } else {
+        Ok(())
+    }
+}
+
 pub unsafe extern "win64" fn GetFileInformationByHandleEx(
     handle: usize,
     info_class: u32,
@@ -1134,39 +1502,69 @@ pub unsafe extern "win64" fn GetFileInformationByHandleEx(
         rt::set_guest_last_error(87);
         return 0;
     }
+    #[cfg(target_os = "linux")]
+    if let Some((class, restart)) = match info_class {
+        10 | 11 => Some((37, info_class == 11)), // FileIdBothDirectoryInfo
+        14 | 15 => Some((2, info_class == 15)), // FileFullDirectoryInfo
+        19 | 20 => Some((60, info_class == 20)), // FileIdExtdDirectoryInfo
+        _ => None,
+    } {
+        let output = unsafe { std::slice::from_raw_parts_mut(information, size as usize) };
+        return match nt_directory::query(handle, class, None, restart, false, output) {
+            Ok(0) => {
+                rt::set_guest_last_error(234);
+                0
+            }
+            Ok(_) => 1,
+            Err((status, _)) => {
+                rt::set_guest_last_error(crate::ntdll::RtlNtStatusToDosError(status));
+                0
+            }
+        };
+    }
     let result = with_file(handle, |host| {
         let HostFile::Disk {
             file,
             path,
             #[cfg(target_os = "linux")]
-            delete_on_close,
+            disposition,
             ..
         } = host else { return Err(6) };
+        #[cfg(target_os = "linux")]
         let metadata = file.metadata().map_err(|error| file_error(&error))?;
-        let is_dir = metadata.is_dir();
         match info_class {
             0 if size >= 40 => { // FileBasicInfo
-                let (low, high) = filetime(&metadata);
-                let time = u64::from(low) | u64::from(high) << 32;
-                unsafe {
-                    information.cast::<[u64; 4]>().write_unaligned([time; 4]);
-                    information.add(32).cast::<u64>().write_unaligned(if is_dir { 0x10 } else { 0x80 });
-                }
+                #[cfg(target_os = "linux")]
+                let basic = {
+                    let [created, accessed, modified, changed] = file_basic_times(&metadata);
+                    [created, accessed, modified, changed, u64::from(file_attributes::for_handle(file, &metadata))]
+                };
+                #[cfg(windows)]
+                let basic = {
+                    let mut basic = [0u64; 5];
+                    native_file_info_ex(file, 0, &mut basic)?;
+                    basic
+                };
+                unsafe { information.cast::<[u64; 5]>().write_unaligned(basic) };
             }
             1 if size >= 24 => { // FileStandardInfo
                 #[cfg(target_os = "linux")]
-                let (blocks, links, pending) = {
+                {
                     use std::os::unix::fs::MetadataExt;
-                    (metadata.blocks() * 512, metadata.nlink() as u32, *delete_on_close)
-                };
-                #[cfg(not(target_os = "linux"))]
-                let (blocks, links, pending) = (metadata.len(), 1u32, false);
-                unsafe {
-                    information.cast::<[u64; 2]>().write_unaligned([blocks, metadata.len()]);
-                    information.add(16).cast::<u32>().write_unaligned(links);
-                    information.add(20).write(u8::from(pending));
-                    information.add(21).write(u8::from(is_dir));
-                    information.add(22).cast::<u16>().write_unaligned(0);
+                    let links = metadata.nlink().min(u64::from(u32::MAX)) as u32;
+                    unsafe {
+                        information.cast::<[u64; 2]>().write_unaligned([metadata.blocks() * 512, metadata.len()]);
+                        information.add(16).cast::<u32>().write_unaligned(links);
+                        information.add(20).write(u8::from(*disposition != FileDisposition::Keep));
+                        information.add(21).write(u8::from(metadata.is_dir()));
+                        information.add(22).cast::<u16>().write_unaligned(0);
+                    }
+                }
+                #[cfg(windows)]
+                {
+                    let mut standard = [0u64; 3];
+                    native_file_info_ex(file, 1, &mut standard)?;
+                    unsafe { information.cast::<[u64; 3]>().write_unaligned(standard) };
                 }
             }
             2 => { // FileNameInfo
@@ -1182,7 +1580,94 @@ pub unsafe extern "win64" fn GetFileInformationByHandleEx(
                     }
                 }
             }
-            0 | 1 => return Err(122),
+            7 => { // FileStreamInfo
+                #[cfg(target_os = "linux")]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if !metadata.is_file() {
+                        return Err(38); // ERROR_HANDLE_EOF
+                    }
+                    const PREFIX: u32 = 24;
+                    const NAME_BYTES: u32 = DEFAULT_DATA_STREAM.len() as u32 * 2;
+                    if size < PREFIX {
+                        return Err(122);
+                    }
+                    if size < PREFIX + NAME_BYTES {
+                        return Err(234);
+                    }
+                    unsafe {
+                        information.cast::<[u32; 2]>().write_unaligned([0, NAME_BYTES]);
+                        information.add(8).cast::<[u64; 2]>()
+                            .write_unaligned([metadata.len(), metadata.blocks() * 512]);
+                        for (index, unit) in DEFAULT_DATA_STREAM.encode_utf16().enumerate() {
+                            information.add(PREFIX as usize + index * 2).cast::<u16>()
+                                .write_unaligned(unit);
+                        }
+                    }
+                }
+                #[cfg(windows)]
+                unsafe { native_file_info_ex_raw(file, 7, information, size)? };
+            }
+            8 if size >= 16 => { // FileCompressionInfo
+                #[cfg(target_os = "linux")]
+                let compression = [compressed_file_size(&metadata), 0u64]; // COMPRESSION_FORMAT_NONE
+                #[cfg(windows)]
+                let compression = {
+                    let mut compression = [0u64; 2];
+                    native_file_info_ex(file, 8, &mut compression)?;
+                    compression
+                };
+                unsafe { information.cast::<[u64; 2]>().write_unaligned(compression) };
+            }
+            9 if size >= 8 => { // FileAttributeTagInfo
+                #[cfg(target_os = "linux")]
+                let tag = u64::from(file_attributes::for_handle(file, &metadata));
+                #[cfg(windows)]
+                let tag = {
+                    let mut tag = [0u64; 1];
+                    native_file_info_ex(file, 9, &mut tag)?;
+                    tag[0]
+                };
+                unsafe { information.cast::<u64>().write_unaligned(tag) };
+            }
+            17 | 23 if size >= 4 => { // FileAlignmentInfo / FileCaseSensitiveInfo
+                #[cfg(target_os = "linux")]
+                let value = {
+                    if info_class == 23 && !metadata.is_dir() {
+                        return Err(267); // ERROR_DIRECTORY
+                    }
+                    // Buffered I/O has byte alignment and DOS lookup is case-insensitive.
+                    0u32
+                };
+                #[cfg(windows)]
+                let value = {
+                    let mut value = 0u32;
+                    unsafe { native_file_info_ex_raw(file, info_class, std::ptr::from_mut(&mut value).cast(), 4)? };
+                    value
+                };
+                unsafe { information.cast::<u32>().write_unaligned(value) };
+            }
+            18 if size >= 24 => { // FileIdInfo
+                #[cfg(target_os = "linux")]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    // Linux provides a 64-bit inode, stored in the low half
+                    // of FILE_ID_128. Its volume serial matches the legacy API.
+                    let id = [u64::from(file_volume_serial(metadata.dev())), metadata.ino(), 0];
+                    unsafe { information.cast::<[u64; 3]>().write_unaligned(id) };
+                }
+                #[cfg(windows)]
+                {
+                    let mut id = [0u64; 3];
+                    native_file_info_ex(file, 18, &mut id)?;
+                    unsafe { information.cast::<[u64; 3]>().write_unaligned(id) };
+                }
+            }
+            #[cfg(windows)]
+            10 | 11 | 14 | 15 | 19 | 20 => {
+                unsafe { native_file_info_ex_raw(file, info_class, information, size)? };
+            }
+            0 | 1 | 8 | 9 | 17 | 18 | 23 => return Err(122),
             _ => return Err(87),
         }
         Ok(())
@@ -1196,12 +1681,186 @@ pub unsafe extern "win64" fn GetFileInformationByHandleEx(
     }
 }
 
+fn set_file_basic_info(handle: usize, basic: [u64; 5]) -> Result<(), u32> {
+    with_file(handle, |host| {
+        let HostFile::Disk {
+            file,
+            #[cfg(target_os = "linux")]
+            granted_access,
+            ..
+        } = host else { return Err(6) };
+
+        #[cfg(target_os = "linux")]
+        {
+            if *granted_access & 0x100 == 0 { // FILE_WRITE_ATTRIBUTES
+                return Err(5);
+            }
+            let [creation, access, write, change, attributes] = basic;
+            if creation != 0 || change != 0 {
+                return Err(50);
+            }
+            let mut times = std::fs::FileTimes::new();
+            for (ticks, modified) in [(access, false), (write, true)] {
+                if ticks == 0 {
+                    continue;
+                }
+                if ticks == u64::MAX || ticks == u64::MAX - 1 {
+                    return Err(50);
+                }
+                let time = crate::kernel32::file_time::system_time(ticks).ok_or(87u32)?;
+                times = if modified { times.set_modified(time) } else { times.set_accessed(time) };
+            }
+            if attributes as u32 != 0 {
+                file_attributes::set_for_handle(file, attributes as u32)
+                    .map_err(disk_resize_error)?;
+            }
+            if access != 0 || write != 0 {
+                file.set_times(times).map_err(|error| file_error(&error))?;
+            }
+            Ok(())
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::{AsRawHandle, RawHandle};
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                #[link_name = "SetFileInformationByHandle"]
+                fn native_set_file_info(file: RawHandle, class: u32, data: *const u64, size: u32) -> i32;
+            }
+            if unsafe { native_set_file_info(file.as_raw_handle(), 0, basic.as_ptr(), 40) } == 0 {
+                Err(disk_resize_error(std::io::Error::last_os_error()))
+            } else {
+                Ok(())
+            }
+        }
+    }).unwrap_or(Err(6))
+}
+
+fn set_file_case_sensitivity(handle: usize, flags: u32) -> Result<(), u32> {
+    if flags & !1 != 0 {
+        return Err(87);
+    }
+    with_file(handle, |host| {
+        let HostFile::Disk {
+            file,
+            #[cfg(target_os = "linux")]
+            granted_access,
+            ..
+        } = host else { return Err(6) };
+        #[cfg(target_os = "linux")]
+        {
+            if !file.metadata().map_err(|error| file_error(&error))?.is_dir() {
+                return Err(267);
+            }
+            if *granted_access & 0x100 == 0 {
+                return Err(5);
+            }
+            if flags == 0 { Ok(()) } else { Err(50) }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::{AsRawHandle, RawHandle};
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                #[link_name = "SetFileInformationByHandle"]
+                fn native_set_file_info(file: RawHandle, class: u32, data: *const u64, size: u32) -> i32;
+            }
+            if unsafe { native_set_file_info(file.as_raw_handle(), 23, &u64::from(flags), 4) } != 0 {
+                Ok(())
+            } else {
+                Err(disk_resize_error(std::io::Error::last_os_error()))
+            }
+        }
+    }).unwrap_or(Err(6))
+}
+
 pub unsafe extern "win64" fn SetFileInformationByHandle(
     _handle: usize,
     _class: u32,
     _information: *const u8,
     _size: u32,
 ) -> i32 {
+    if _class == 23 { // FileCaseSensitiveInfo
+        let result = if _information.is_null() || _size < 4 {
+            Err(87)
+        } else {
+            set_file_case_sensitivity(_handle, unsafe { _information.cast::<u32>().read_unaligned() })
+        };
+        return match result {
+            Ok(()) => 1,
+            Err(code) => {
+                rt::set_guest_last_error(code);
+                0
+            }
+        };
+    }
+    if _class == 0 { // FileBasicInfo
+        let result = if _information.is_null() || _size < 40 {
+            Err(87)
+        } else {
+            let basic = unsafe { _information.cast::<[u64; 5]>().read_unaligned() };
+            set_file_basic_info(_handle, basic)
+        };
+        return match result {
+            Ok(()) => 1,
+            Err(code) => {
+                rt::set_guest_last_error(code);
+                0
+            }
+        };
+    }
+    if matches!(_class, 5 | 6) { // FileAllocationInfo / FileEndOfFileInfo
+        if _information.is_null() || _size < 8 {
+            rt::set_guest_last_error(87);
+            return 0;
+        }
+        let size = unsafe { _information.cast::<i64>().read_unaligned() };
+        let result = u64::try_from(size)
+            .map_err(|_| 87)
+            .and_then(|size| {
+                if _class == 5 {
+                    set_disk_file_allocation(_handle, size)
+                } else {
+                    resize_disk_file(_handle, Some(size))
+                }
+            });
+        return match result {
+            Ok(()) => 1,
+            Err(code) => {
+                rt::set_guest_last_error(code);
+                0
+            }
+        };
+    }
+    #[cfg(windows)]
+    if _class == 4 { // FileDispositionInfo
+        use std::os::windows::io::{AsRawHandle, RawHandle};
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            #[link_name = "SetFileInformationByHandle"]
+            fn native_set_file_info(file: RawHandle, class: u32, data: *const u64, size: u32) -> i32;
+        }
+        let result = if _information.is_null() || _size < 1 {
+            Err(87)
+        } else {
+            let delete = u64::from(unsafe { _information.read() } != 0);
+            with_file(_handle, |host| {
+                let HostFile::Disk { file, .. } = host else { return Err(6) };
+                if unsafe { native_set_file_info(file.as_raw_handle(), 4, &delete, 1) } == 0 {
+                    Err(disk_resize_error(std::io::Error::last_os_error()))
+                } else {
+                    Ok(())
+                }
+            }).unwrap_or(Err(6))
+        };
+        return match result {
+            Ok(()) => 1,
+            Err(code) => {
+                rt::set_guest_last_error(code);
+                0
+            }
+        };
+    }
     #[cfg(target_os = "linux")]
     if matches!(_class, 3 | 4) {
         if _information.is_null() {
@@ -1211,12 +1870,28 @@ pub unsafe extern "win64" fn SetFileInformationByHandle(
         let result = if _class == 3 { // FileRenameInfo
             unsafe { rename_open_file(_handle, _information, _size) }
         } else if _size >= 1 { // FileDispositionInfo
-            with_file(_handle, |host| match host {
-                HostFile::Disk { delete_on_close, .. } => {
-                    *delete_on_close = unsafe { _information.read() } != 0;
-                    Ok(())
+            let delete = unsafe { _information.read() } != 0;
+            with_file(_handle, |host| {
+                let HostFile::Disk { file, path, disposition, granted_access, .. } = host else {
+                    return Err(6);
+                };
+                if delete {
+                    if *granted_access & 0x0001_0000 == 0 || path.is_empty() { // DELETE
+                        return Err(5);
+                    }
+                    writable_host_path(path).map_err(|error| file_error(&error))?;
+                    let metadata = file.metadata().map_err(|error| file_error(&error))?;
+                    if !metadata.is_file() {
+                        return Err(50);
+                    }
+                    if file_attributes::for_handle(file, &metadata) & 1 != 0 {
+                        return Err(5);
+                    }
                 }
-                _ => Err(6),
+                if *disposition != FileDisposition::DeleteOnClose {
+                    *disposition = if delete { FileDisposition::DeletePending } else { FileDisposition::Keep };
+                }
+                Ok(())
             }).unwrap_or(Err(6))
         } else {
             Err(87)
@@ -1274,7 +1949,7 @@ unsafe fn rename_open_file(handle: usize, information: *const u8, size: u32) -> 
 }
 
 #[cfg(target_os = "linux")]
-fn rename_without_replacement(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+pub(crate) fn rename_without_replacement(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
     use std::ffi::{CString, c_char, c_int};
     unsafe extern "C" {
         fn renameat2(fd_from: c_int, from: *const c_char, fd_to: c_int, to: *const c_char, flags: u32) -> c_int;
@@ -1290,6 +1965,24 @@ fn rename_without_replacement(from: &std::path::Path, to: &std::path::Path) -> s
 }
 
 /// Set access and modification times on an open disk file.
+pub unsafe extern "win64" fn GetFileTime(
+    handle: usize,
+    creation: *mut u8,
+    access: *mut u8,
+    write: *mut u8,
+) -> i32 {
+    let mut info = [0u32; 13];
+    if unsafe { GetFileInformationByHandle(handle, info.as_mut_ptr().cast()) } == 0 {
+        return 0;
+    }
+    for (pointer, field) in [(creation, 1), (access, 3), (write, 5)] {
+        if !pointer.is_null() {
+            unsafe { pointer.cast::<[u32; 2]>().write_unaligned([info[field], info[field + 1]]) };
+        }
+    }
+    1
+}
+
 pub unsafe extern "win64" fn SetFileTime(
     _handle: usize,
     _creation: *const u8,
@@ -1315,8 +2008,35 @@ pub unsafe extern "win64" fn SetFileTime(
         }
         return disk_file_result(_handle, |file| file.set_times(times));
     }
-    #[cfg(not(target_os = "linux"))]
-    1
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::{AsRawHandle, RawHandle};
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            #[link_name = "SetFileTime"]
+            fn native_set_file_time(
+                file: RawHandle, creation: *const u64, access: *const u64, write: *const u64,
+            ) -> i32;
+        }
+        let [creation, access, write] = [_creation, _access, _write]
+            .map(|pointer| (!pointer.is_null()).then(|| unsafe { pointer.cast::<u64>().read_unaligned() }));
+        let pointer = |value: &Option<u64>| value.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
+        let result = with_file(_handle, |host| {
+            let HostFile::Disk { file, .. } = host else { return Err(6) };
+            if unsafe { native_set_file_time(file.as_raw_handle(), pointer(&creation), pointer(&access), pointer(&write)) } == 0 {
+                Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(6) as u32)
+            } else {
+                Ok(())
+            }
+        }).unwrap_or(Err(6));
+        match result {
+            Ok(()) => 1,
+            Err(code) => {
+                rt::set_guest_last_error(code);
+                0
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1340,11 +2060,130 @@ fn disk_file_result(handle: usize, operation: impl FnOnce(&mut File) -> std::io:
 /// `DeleteFileW` — delete a host path.
 pub unsafe extern "win64" fn DeleteFileW(name: *const u16) -> i32 {
     let path = rt::wide_to_string(name).unwrap_or_default();
-    match writable_host_path(&path).and_then(std::fs::remove_file) {
+    match writable_host_path(&path).and_then(|host| {
+        #[cfg(target_os = "linux")]
+        file_attributes::reject_readonly(&host)?;
+        std::fs::remove_file(host)
+    }) {
         Ok(()) => 1,
-        Err(_) => {
-            rt::set_guest_last_error(2);
+        Err(error) => {
+            rt::set_guest_last_error(file_error(&error));
             0
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn move_file_no_replace(from: &std::path::Path, to: &std::path::Path, cross_drive: bool) -> std::io::Result<()> {
+    use std::io::{self, ErrorKind};
+    if !cross_drive {
+        match rename_without_replacement(from, to) {
+            Err(error) if error.kind() == ErrorKind::CrossesDevices => {}
+            result => return result,
+        }
+    }
+    // Cross-volume moves can copy regular files, but must leave directories in place.
+    let metadata = from.symlink_metadata()?;
+    if !metadata.is_file() {
+        return Err(ErrorKind::CrossesDevices.into());
+    }
+    let mut source = std::fs::File::open(from)?;
+    let mut target = std::fs::OpenOptions::new().write(true).create_new(true).open(to)?;
+    let result = (|| {
+        io::copy(&mut source, &mut target)?;
+        target.set_times(std::fs::FileTimes::new().set_modified(metadata.modified()?))?;
+        std::fs::remove_file(from)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(to);
+    }
+    result
+}
+
+pub unsafe extern "win64" fn GetLongPathNameW(
+    path: *const u16,
+    output: *mut u16,
+    capacity: u32,
+) -> u32 {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            #[link_name = "GetLongPathNameW"]
+            fn host_long_path(path: *const u16, output: *mut u16, capacity: u32) -> u32;
+        }
+        let result = unsafe { host_long_path(path, output, capacity) };
+        if result == 0 {
+            rt::set_guest_last_error(std::io::Error::last_os_error().raw_os_error().unwrap_or(2) as u32);
+        }
+        result
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Some(raw) = (unsafe { rt::wide_to_string(path) }).filter(|raw| !raw.is_empty()) else {
+            rt::set_guest_last_error(87);
+            return 0;
+        };
+        let result = drives::long_path(&raw).unwrap_or_else(|| {
+            host_path(&raw)?.metadata()?;
+            Ok(raw)
+        });
+        let long = match result {
+            Ok(long) => long,
+            Err(error) => {
+                rt::set_guest_last_error(file_error(&error));
+                return 0;
+            }
+        };
+        let units: Vec<_> = long.encode_utf16().chain([0]).collect();
+        if capacity < units.len() as u32 {
+            return units.len() as u32;
+        }
+        if output.is_null() {
+            rt::set_guest_last_error(87);
+            return 0;
+        }
+        unsafe { output.copy_from_nonoverlapping(units.as_ptr(), units.len()) };
+        units.len() as u32 - 1
+    }
+}
+
+pub unsafe extern "win64" fn MoveFileW(existing: *const u16, new_name: *const u16) -> i32 {
+    if existing.is_null() || new_name.is_null() {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            #[link_name = "MoveFileW"]
+            fn host_move_file(existing: *const u16, new_name: *const u16) -> i32;
+        }
+        let result = unsafe { host_move_file(existing, new_name) };
+        if result == 0 {
+            rt::set_guest_last_error(std::io::Error::last_os_error().raw_os_error().unwrap_or(2) as u32);
+        }
+        result
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let from = unsafe { rt::wide_to_string(existing) }.unwrap_or_default();
+        let to = unsafe { rt::wide_to_string(new_name) }.unwrap_or_default();
+        let result = drives::move_file(&from, &to).unwrap_or_else(|| {
+            move_file_no_replace(&writable_host_path(&from)?, &writable_host_path(&to)?, false)
+        });
+        match result {
+            Ok(()) => 1,
+            Err(error) => {
+                let code = match error.kind() {
+                    std::io::ErrorKind::AlreadyExists => 183,
+                    std::io::ErrorKind::CrossesDevices => 17,
+                    _ => file_error(&error),
+                };
+                rt::set_guest_last_error(code);
+                0
+            }
         }
     }
 }
@@ -1374,9 +2213,9 @@ pub unsafe extern "win64" fn MoveFileExW(
 #[derive(Clone, Debug)]
 struct SearchEntry {
     name: String,
-    is_dir: bool,
+    attributes: u32,
     size: u64,
-    ft: (u32, u32),
+    times: [u64; 3],
 }
 
 static SEARCH_HANDLES: std::sync::LazyLock<
@@ -1395,14 +2234,10 @@ unsafe fn write_find_data(data: *mut u8, entry: &SearchEntry) {
     // 0x14 ftLastWriteTime, 0x1C nFileSizeHigh, 0x20 nFileSizeLow,
     // 0x24 dwReserved0, 0x28 dwReserved1, 0x2C cFileName[260].
     std::ptr::write_bytes(data, 0, 592);
-    let attrs = if entry.is_dir { 0x10u32 } else { 0x80u32 };
-    data.cast::<u32>().write(attrs);
-    data.add(0x04).cast::<u32>().write(entry.ft.0);
-    data.add(0x08).cast::<u32>().write(entry.ft.1);
-    data.add(0x0C).cast::<u32>().write(entry.ft.0);
-    data.add(0x10).cast::<u32>().write(entry.ft.1);
-    data.add(0x14).cast::<u32>().write(entry.ft.0);
-    data.add(0x18).cast::<u32>().write(entry.ft.1);
+    data.cast::<u32>().write(entry.attributes);
+    for (index, time) in entry.times.into_iter().enumerate() {
+        data.add(4 + index * 8).cast::<u64>().write_unaligned(time);
+    }
     data.add(0x1C)
         .cast::<u32>()
         .write((entry.size >> 32) as u32);
@@ -1505,17 +2340,14 @@ pub unsafe extern "win64" fn FindFirstFileExW(
         let name = entry.file_name().to_string_lossy().into_owned();
         if wildcard_matches(&wanted, &name) {
             let meta = entry.metadata().ok();
-            let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
+            let attributes = meta.as_ref().map_or(0x80, |meta| path_attributes(&entry.path(), meta));
             let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-            let ft = meta
-                .as_ref()
-                .map(filetime)
-                .unwrap_or((0xD550_0000, 0x01DB_3A00));
+            let times = meta.as_ref().map(file_timestamps).unwrap_or([0; 3]);
             matched.push_back(SearchEntry {
                 name,
-                is_dir,
+                attributes,
                 size,
-                ft,
+                times,
             });
         }
     }
@@ -1561,19 +2393,47 @@ pub unsafe extern "win64" fn FindNextFileW(handle: usize, data: *mut u8) -> i32 
     }
 }
 
-/// `FlushFileBuffers` — flush buffered writes for a file or console handle.
+/// `FlushFileBuffers` — synchronize a writable disk handle's data and metadata.
 pub extern "win64" fn FlushFileBuffers(handle: usize) -> i32 {
-    if is_console_handle(handle) {
-        let _ = std::io::stdout().flush();
-        let _ = std::io::stderr().flush();
-        return 1;
-    }
-    let _ = with_file(handle, |host| {
-        if let HostFile::Disk { file, .. } = host {
-            let _ = file.flush();
+    match flush_disk_buffers(handle, false) {
+        Ok(()) => 1,
+        Err(code) => {
+            rt::set_guest_last_error(code);
+            0
         }
-    });
-    1
+    }
+}
+
+pub(crate) fn flush_disk_buffers(handle: usize, data_only: bool) -> Result<(), u32> {
+    let is_pipe = anonymous_pipe::flags(handle).is_some();
+    #[cfg(target_os = "linux")]
+    let is_pipe = is_pipe || named_pipe::contains(handle);
+    if is_pipe {
+        return Err(50); // ERROR_NOT_SUPPORTED
+    }
+
+    let result = match file_flush_target(handle) {
+        Ok(Some(file)) if data_only => file.metadata().and_then(|metadata| {
+            if metadata.is_dir() {
+                Err(std::io::ErrorKind::InvalidInput.into())
+            } else {
+                file.sync_data()
+            }
+        }),
+        Ok(Some(file)) => file.sync_all(),
+        Ok(None) => Err(std::io::ErrorKind::NotSeekable.into()),
+        Err(error) => Err(error),
+    };
+    result.map_err(|error| {
+        use std::io::ErrorKind;
+        match error.kind() {
+            ErrorKind::NotSeekable => 6, // ERROR_INVALID_HANDLE
+            ErrorKind::StorageFull => 112, // ERROR_DISK_FULL
+            ErrorKind::PermissionDenied => 5, // ERROR_ACCESS_DENIED
+            ErrorKind::InvalidInput => 87, // ERROR_INVALID_PARAMETER
+            _ => 29, // ERROR_WRITE_FAULT
+        }
+    })
 }
 
 /// `SetFilePointerEx` — seek within an open host file.
@@ -1619,17 +2479,14 @@ pub unsafe extern "win64" fn SetFilePointerEx(
     }
 }
 
-pub extern "win64" fn SetEndOfFile(_handle: usize) -> i32 {
-    #[cfg(target_os = "linux")]
-    {
-        use std::io::Seek;
-        return disk_file_result(_handle, |file| {
-            let position = file.stream_position()?;
-            file.set_len(position)
-        });
+pub extern "win64" fn SetEndOfFile(handle: usize) -> i32 {
+    match resize_disk_file(handle, None) {
+        Ok(()) => 1,
+        Err(code) => {
+            rt::set_guest_last_error(code);
+            0
+        }
     }
-    #[cfg(not(target_os = "linux"))]
-    1
 }
 
 pub unsafe extern "win64" fn GetFileAttributesExW(
@@ -1641,22 +2498,24 @@ pub unsafe extern "win64" fn GetFileAttributesExW(
         return 0;
     }
     let path = rt::wide_to_string(name).unwrap_or_default();
-    let Ok(metadata) = host_path(&path).and_then(std::fs::metadata) else {
-        rt::set_guest_last_error(2);
-        return 0;
+    let (host, metadata) = match host_path(&path).and_then(|host| {
+        let metadata = host.metadata()?;
+        Ok((host, metadata))
+    }) {
+        Ok(pair) => pair,
+        Err(error) => {
+            rt::set_guest_last_error(file_error(&error));
+            return 0;
+        }
     };
     // WIN32_FILE_ATTRIBUTE_DATA (36 bytes): dwFileAttributes, ftCreationTime, ftLastAccessTime, ftLastWriteTime, nFileSizeHigh, nFileSizeLow
     std::ptr::write_bytes(file_info, 0, 36);
-    let attrs = if metadata.is_dir() { 0x10u32 } else { 0x80u32 };
-    let ft = filetime(&metadata);
+    let attrs = path_attributes(&host, &metadata);
     let out = file_info.cast::<u32>();
-    out.write(attrs);
-    out.add(1).write(ft.0);
-    out.add(2).write(ft.1);
-    out.add(3).write(ft.0);
-    out.add(4).write(ft.1);
-    out.add(5).write(ft.0);
-    out.add(6).write(ft.1);
+    out.write_unaligned(attrs);
+    for (index, time) in file_timestamps(&metadata).into_iter().enumerate() {
+        file_info.add(4 + index * 8).cast::<u64>().write_unaligned(time);
+    }
     out.add(7).write((metadata.len() >> 32) as u32);
     out.add(8).write(metadata.len() as u32);
     1
@@ -1707,21 +2566,82 @@ pub unsafe extern "win64" fn FindFirstFileW(pattern: *const u16, data: *mut u8) 
     FindFirstFileExW(pattern, 0, data, 0, std::ptr::null_mut(), 0)
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) struct VolumeSpace {
+    pub total: u64,
+    pub available: u64,
+    pub free: u64,
+    pub unit: u64,
+    read_only: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl VolumeSpace {
+    fn read(query: impl FnOnce(*mut libc::statvfs) -> i32) -> std::io::Result<Self> {
+        let mut result = std::mem::MaybeUninit::uninit();
+        if query(result.as_mut_ptr()) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let result = unsafe { result.assume_init() };
+        Ok(Self {
+            total: result.f_blocks,
+            available: result.f_bavail,
+            free: result.f_bfree,
+            unit: if result.f_frsize == 0 { result.f_bsize } else { result.f_frsize },
+            read_only: result.f_flag & libc::ST_RDONLY != 0,
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn disk_volume_space(handle: usize) -> Result<VolumeSpace, u32> {
+    use std::os::fd::AsRawFd;
+    with_file(handle, |host| {
+        let HostFile::Disk { file, .. } = host else { return Err(6) };
+        VolumeSpace::read(|out| unsafe { libc::fstatvfs(file.as_raw_fd(), out) })
+            .map_err(|error| file_error(&error))
+    }).unwrap_or(Err(6))
+}
+
 pub unsafe extern "win64" fn GetDiskFreeSpaceExW(
     _dir: *const u16,
     free_caller: *mut u64,
     total_bytes: *mut u64,
     total_free: *mut u64,
 ) -> i32 {
+    #[cfg(target_os = "linux")]
+    let (available, total, free) = {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = unsafe { rt::wide_to_string(_dir) }.unwrap_or_else(|| ".".to_owned());
+        let space = host_path(&dir).and_then(|path| {
+            let host = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+            VolumeSpace::read(|out| unsafe { libc::statvfs(host.as_ptr(), out) })
+        });
+        let space = match space {
+            Ok(space) => space,
+            Err(error) => {
+                rt::set_guest_last_error(file_error(&error));
+                return 0;
+            }
+        };
+        (
+            space.available.saturating_mul(space.unit),
+            space.total.saturating_mul(space.unit),
+            space.free.saturating_mul(space.unit),
+        )
+    };
+    #[cfg(not(target_os = "linux"))]
     const TEN_GIB: u64 = 10 * 1024 * 1024 * 1024;
+    #[cfg(not(target_os = "linux"))]
+    let (available, total, free) = (TEN_GIB, TEN_GIB * 10, TEN_GIB);
     if !free_caller.is_null() {
-        free_caller.write(TEN_GIB);
+        free_caller.write_unaligned(available);
     }
     if !total_bytes.is_null() {
-        total_bytes.write(TEN_GIB * 10);
+        total_bytes.write_unaligned(total);
     }
     if !total_free.is_null() {
-        total_free.write(TEN_GIB);
+        total_free.write_unaligned(free);
     }
     1
 }
@@ -1742,6 +2662,23 @@ pub unsafe extern "win64" fn GetDiskFreeSpaceW(
         if !output.is_null() { unsafe { output.write(value) }; }
     }
     1
+}
+
+pub unsafe extern "win64" fn GetDiskFreeSpaceExA(
+    directory: *const u8, available: *mut u64, total: *mut u64, free: *mut u64,
+) -> i32 {
+    let wide = unsafe { ansi_path(directory) };
+    unsafe { GetDiskFreeSpaceExW(wide.as_ref().map_or(std::ptr::null(), |path| path.as_ptr()),
+        available, total, free) }
+}
+
+pub unsafe extern "win64" fn GetDiskFreeSpaceA(
+    directory: *const u8, sectors: *mut u32, sector_size: *mut u32,
+    free_clusters: *mut u32, total_clusters: *mut u32,
+) -> i32 {
+    let wide = unsafe { ansi_path(directory) };
+    unsafe { GetDiskFreeSpaceW(wide.as_ref().map_or(std::ptr::null(), |path| path.as_ptr()),
+        sectors, sector_size, free_clusters, total_clusters) }
 }
 
 pub unsafe extern "win64" fn SetCurrentDirectoryW(path: *const u16) -> i32 {
@@ -2280,32 +3217,106 @@ pub extern "win64" fn GetLogicalDrives() -> u32 {
 }
 
 pub unsafe extern "win64" fn GetLogicalDriveStringsW(size: u32, output: *mut u16) -> u32 {
+    unsafe { logical_drive_strings(size, output) }
+}
+
+pub unsafe extern "win64" fn GetLogicalDriveStringsA(size: u32, output: *mut u8) -> u32 {
+    unsafe { logical_drive_strings(size, output) }
+}
+
+unsafe fn logical_drive_strings<T: From<u8>>(size: u32, output: *mut T) -> u32 {
     let mask = GetLogicalDrives();
-    let mut units = Vec::new();
+    let required = mask.count_ones() * 4 + 1;
+    if output.is_null() || size < required {
+        return required;
+    }
+    let mut offset = 0;
     for index in 0..26 {
         if mask & (1 << index) != 0 {
-            units.extend([u16::from(b'A' + index), u16::from(b':'), u16::from(b'\\'), 0]);
+            for byte in [b'A' + index, b':', b'\\', 0] {
+                unsafe { output.add(offset).write_unaligned(T::from(byte)) };
+                offset += 1;
+            }
         }
     }
-    units.push(0);
-    if output.is_null() || size < units.len() as u32 {
-        return units.len() as u32;
-    }
-    unsafe { std::ptr::copy_nonoverlapping(units.as_ptr(), output, units.len()) };
-    units.len() as u32 - 1
+    unsafe { output.add(offset).write_unaligned(T::from(0)) };
+    required - 1
 }
 
 pub extern "win64" fn GetDriveTypeW(root_path: *const u16) -> u32 {
-    if root_path.is_null() {
-        return 3;
+    #[cfg(target_os = "linux")]
+    {
+        let root = if root_path.is_null() {
+            match drives::active_drive_root() {
+                Some(Ok(root)) => root,
+                Some(Err(_)) => return 1,
+                None => return 3,
+            }
+        } else {
+            let Some(path) = (unsafe { rt::wide_to_string(root_path) }) else { return 1 };
+            let Ok(root) = host_path(&path) else { return 1 };
+            root
+        };
+        if !root.is_dir() {
+            return 1; // DRIVE_NO_ROOT_DIR
+        }
+        return if matches!(drives::smb_connection(&root), Ok(Some(_))) {
+            4 // DRIVE_REMOTE
+        } else {
+            3 // DRIVE_FIXED
+        };
     }
-    let path = unsafe { rt::wide_to_string(root_path) }.unwrap_or_default();
-    if host_path(&path).is_ok_and(|root| root.is_dir()) { 3 } else { 1 }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if root_path.is_null() {
+            return 3;
+        }
+        let path = unsafe { rt::wide_to_string(root_path) }.unwrap_or_default();
+        if host_path(&path).is_ok_and(|root| root.is_dir()) { 3 } else { 1 }
+    }
 }
 
-pub extern "win64" fn SetFileAttributesW(_file_name: *const u16, _attributes: u32) -> i32 {
-    1
+pub unsafe extern "win64" fn GetDriveTypeA(root_path: *const u8) -> u32 {
+    let wide = unsafe { ansi_path(root_path) };
+    GetDriveTypeW(wide.as_ref().map_or(std::ptr::null(), |path| path.as_ptr()))
 }
+
+pub unsafe extern "win64" fn SetFileAttributesW(file_name: *const u16, attributes: u32) -> i32 {
+    #[cfg(target_os = "linux")]
+    {
+        let path = rt::wide_to_string(file_name).unwrap_or_default();
+        match writable_host_path(&path).and_then(|host| file_attributes::set(&host, attributes)) {
+            Ok(()) => 1,
+            Err(error) => {
+                rt::set_guest_last_error(if error.kind() == std::io::ErrorKind::Unsupported {
+                    50 // ERROR_NOT_SUPPORTED
+                } else {
+                    file_error(&error)
+                });
+                0
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            #[link_name = "SetFileAttributesW"]
+            fn native_set_attributes(name: *const u16, attributes: u32) -> i32;
+        }
+        let result = native_set_attributes(file_name, attributes);
+        if result == 0 {
+            rt::set_guest_last_error(std::io::Error::last_os_error().raw_os_error().unwrap_or(2) as u32);
+        }
+        result
+    }
+}
+
+pub(crate) const VOLUME_LABEL: &str = "MEAD";
+pub(crate) const VOLUME_SERIAL: u32 = 0x1234_5678;
+pub(crate) const VOLUME_MAX_COMPONENT: u32 = 255;
+pub(crate) const VOLUME_ATTRIBUTES: u32 = 0x0000_0003;
+pub(crate) const VOLUME_FILESYSTEM: &str = "NTFS";
 
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "win64" fn GetVolumeInformationW(
@@ -2319,27 +3330,87 @@ pub unsafe extern "win64" fn GetVolumeInformationW(
     fs_name_size: u32,
 ) -> i32 {
     if !vol_name.is_null() && vol_name_size > 0 {
-        let name: Vec<u16> = "MEAD".encode_utf16().collect();
+        let name: Vec<u16> = VOLUME_LABEL.encode_utf16().collect();
         let take = name.len().min((vol_name_size as usize).saturating_sub(1));
         std::ptr::copy_nonoverlapping(name.as_ptr(), vol_name, take);
         vol_name.add(take).write(0);
     }
     if !serial_number.is_null() {
-        serial_number.write(0x1234_5678);
+        serial_number.write(VOLUME_SERIAL);
     }
     if !max_component_len.is_null() {
-        max_component_len.write(255);
+        max_component_len.write(VOLUME_MAX_COMPONENT);
     }
     if !fs_flags.is_null() {
-        fs_flags.write(0x0000_0003);
+        fs_flags.write(VOLUME_ATTRIBUTES);
     }
     if !fs_name.is_null() && fs_name_size > 0 {
-        let fs: Vec<u16> = "NTFS".encode_utf16().collect();
+        let fs: Vec<u16> = VOLUME_FILESYSTEM.encode_utf16().collect();
         let take = fs.len().min((fs_name_size as usize).saturating_sub(1));
         std::ptr::copy_nonoverlapping(fs.as_ptr(), fs_name, take);
         fs_name.add(take).write(0);
     }
     1
+}
+
+pub unsafe extern "win64" fn GetVolumeInformationA(
+    root: *const u8,
+    label: *mut u8,
+    label_capacity: u32,
+    serial: *mut u32,
+    max_component: *mut u32,
+    flags: *mut u32,
+    filesystem: *mut u8,
+    filesystem_capacity: u32,
+) -> i32 {
+    let buffers = [(label, label_capacity, VOLUME_LABEL), (filesystem, filesystem_capacity, VOLUME_FILESYSTEM)];
+    if buffers.iter().any(|(output, capacity, value)| !output.is_null() && *capacity as usize <= value.len()) {
+        rt::set_guest_last_error(24); // ERROR_BAD_LENGTH
+        return 0;
+    }
+    let wide = unsafe { ansi_path(root) };
+    let result = unsafe { GetVolumeInformationW(
+        wide.as_ref().map_or(std::ptr::null(), |path| path.as_ptr()), std::ptr::null_mut(), 0,
+        serial, max_component, flags, std::ptr::null_mut(), 0,
+    ) };
+    if result != 0 {
+        for (output, _, value) in buffers {
+            if !output.is_null() {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(value.as_ptr(), output, value.len());
+                    output.add(value.len()).write(0);
+                }
+            }
+        }
+    }
+    result
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn GetVolumeInformationByHandleW(
+    file: usize,
+    vol_name: *mut u16,
+    vol_name_size: u32,
+    serial_number: *mut u32,
+    max_component_len: *mut u32,
+    fs_flags: *mut u32,
+    fs_name: *mut u16,
+    fs_name_size: u32,
+) -> i32 {
+    if disk_handle_access(file).is_none() {
+        rt::set_guest_last_error(6); // ERROR_INVALID_HANDLE
+        return 0;
+    }
+    if (!vol_name.is_null() && vol_name_size as usize <= VOLUME_LABEL.encode_utf16().count())
+        || (!fs_name.is_null() && fs_name_size as usize <= VOLUME_FILESYSTEM.encode_utf16().count())
+    {
+        rt::set_guest_last_error(24); // ERROR_BAD_LENGTH
+        return 0;
+    }
+    unsafe {
+        GetVolumeInformationW(std::ptr::null(), vol_name, vol_name_size, serial_number,
+            max_component_len, fs_flags, fs_name, fs_name_size)
+    }
 }
 
 pub unsafe extern "win64" fn GetVolumePathNameW(
@@ -2369,20 +3440,406 @@ pub unsafe extern "win64" fn GetVolumePathNameW(
     1
 }
 
+pub unsafe extern "win64" fn GetVolumePathNameA(
+    file: *const u8, output: *mut u8, capacity: u32,
+) -> i32 {
+    if file.is_null() || output.is_null() || capacity == 0 {
+        rt::set_guest_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    if capacity < 3 {
+        rt::set_guest_last_error(206); // ERROR_FILENAME_EXCED_RANGE
+        return 0;
+    }
+    let name = unsafe { ansi_path(file) };
+    let mut root = [0u16; 4];
+    let status = unsafe { GetVolumePathNameW(
+        name.as_ref().map_or(std::ptr::null(), |path| path.as_ptr()), root.as_mut_ptr(), 4,
+    ) };
+    if status != 0 {
+        let mut root = root.map(|unit| unit as u8);
+        let written = usize::min(capacity as usize, root.len());
+        root[written - 1] = 0;
+        unsafe { std::ptr::copy_nonoverlapping(root.as_ptr(), output, written) };
+    }
+    status
+}
+
+fn set_disk_file_allocation(handle: usize, length: u64) -> Result<(), u32> {
+    with_file(handle, |host| {
+        let HostFile::Disk {
+            file,
+            #[cfg(target_os = "linux")]
+            granted_access,
+            ..
+        } = host else { return Err(6) };
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            unsafe extern "C" {
+                fn fallocate(fd: i32, mode: i32, offset: i64, length: i64) -> i32;
+            }
+            if *granted_access & 2 == 0 {
+                return Err(5);
+            }
+            let size = file.metadata().map_err(disk_resize_error)?.len();
+            const KEEP_SIZE: i32 = 1;
+            if length != 0 && unsafe { fallocate(file.as_raw_fd(), KEEP_SIZE, 0, length as i64) } != 0 {
+                return Err(disk_resize_error(std::io::Error::last_os_error()));
+            }
+            if length <= size {
+                file.set_len(length).map_err(disk_resize_error)?;
+            }
+            Ok(())
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::{AsRawHandle, RawHandle};
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                #[link_name = "SetFileInformationByHandle"]
+                fn native_set_file_info(handle: RawHandle, class: u32, data: *const u64, size: u32) -> i32;
+            }
+            if unsafe { native_set_file_info(file.as_raw_handle(), 5, &length, 8) } == 0 {
+                Err(disk_resize_error(std::io::Error::last_os_error()))
+            } else {
+                Ok(())
+            }
+        }
+    }).unwrap_or(Err(6))
+}
+
+fn disk_resize_error(error: std::io::Error) -> u32 {
+    use std::io::ErrorKind;
+    #[cfg(windows)]
+    if let Some(code) = error.raw_os_error() {
+        return code as u32;
+    }
+    match error.kind() {
+        ErrorKind::StorageFull => 112,
+        ErrorKind::PermissionDenied => 5,
+        ErrorKind::InvalidInput => 87,
+        ErrorKind::Unsupported => 50,
+        _ => 29,
+    }
+}
+
+fn resize_disk_file(handle: usize, length: Option<u64>) -> Result<(), u32> {
+    use std::io::Seek;
+
+    with_file(handle, |host| {
+        let HostFile::Disk {
+            file,
+            #[cfg(target_os = "linux")]
+            granted_access,
+            ..
+        } = host else {
+            return Err(6);
+        };
+        #[cfg(target_os = "linux")]
+        if *granted_access & 2 == 0 { // FILE_WRITE_DATA
+            return Err(5);
+        }
+        let length = match length {
+            Some(length) => length,
+            None => file.stream_position().map_err(disk_resize_error)?,
+        };
+        file.set_len(length).map_err(disk_resize_error)
+    }).unwrap_or(Err(6))
+}
+
+pub(crate) fn crt_set_file_length(handle: usize, length: u64) -> Result<(), i32> {
+    resize_disk_file(handle, Some(length)).map_err(|code| match code {
+        5 | 6 => 9, // EBADF
+        32 | 33 => 13, // EACCES
+        39 | 112 => 28, // ENOSPC
+        87 => 22, // EINVAL
+        _ => 5, // EIO
+    })
+}
+
+pub(crate) fn disk_file_size(handle: usize) -> std::io::Result<u64> {
+    with_file(handle, |host| match host {
+        HostFile::Disk { file, .. } => file.metadata().map(|info| info.len()),
+        _ => Err(std::io::ErrorKind::NotSeekable.into()),
+    })
+    .unwrap_or_else(|| Err(std::io::ErrorKind::NotSeekable.into()))
+}
+
+pub fn supports_file_control(code: u32) -> bool {
+    matches!(code, 0x900c4 | 0x980c8 | 0x940cf)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn file_control(
+    handle: usize, code: u32, input: *const u8, size: u32, output: *mut u8, capacity: u32,
+) -> Result<u32, (u32, u32)> {
+    if code != 0x940cf {
+        return unsafe { modify_file_control(handle, code, input, size) }
+            .map(|()| 0)
+            .map_err(|code| (code, 0));
+    }
+    if input.is_null() || size < 16 || (capacity != 0 && output.is_null()) {
+        return Err((87, 0));
+    }
+    let [offset, length] = unsafe { input.cast::<[i64; 2]>().read_unaligned() };
+    let end = offset.checked_add(length).filter(|_| offset >= 0 && length >= 0).ok_or((87, 0))?;
+    unsafe { query_allocated_ranges(handle, offset, end, output, capacity) }
+}
+
+#[cfg(windows)]
+pub(crate) unsafe fn file_control(
+    handle: usize, code: u32, input: *const u8, size: u32, output: *mut u8, capacity: u32,
+) -> Result<u32, (u32, u32)> {
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        #[link_name = "DeviceIoControl"]
+        fn native_control(
+            handle: RawHandle, code: u32, input: *const u8, size: u32, output: *mut u8,
+            capacity: u32, written: *mut u32, overlapped: *mut u8,
+        ) -> i32;
+    }
+
+    let file = with_file(handle, |entry| match entry {
+        HostFile::Disk { file, .. } => file.try_clone().map_err(|error| (disk_resize_error(error), 0)),
+        _ => Err((6, 0)),
+    }).unwrap_or(Err((6, 0)))?;
+
+    let mut written = 0;
+    let result = unsafe {
+        native_control(file.as_raw_handle(), code, input, size, output, capacity, &mut written,
+            std::ptr::null_mut())
+    };
+    if result == 0 {
+        Err((disk_resize_error(std::io::Error::last_os_error()), written))
+    } else {
+        Ok(written)
+    }
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn query_allocated_ranges(
+    handle: usize, offset: i64, end: i64, output: *mut u8, capacity: u32,
+) -> Result<u32, (u32, u32)> {
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" {
+        fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
+    }
+
+    let (end, scan) = with_file(handle, |entry| {
+        let HostFile::Disk { file, granted_access, .. } = entry else { return Err((6, 0)) };
+        if *granted_access & 1 == 0 {
+            return Err((5, 0));
+        }
+        let metadata = file.metadata().map_err(|error| (disk_resize_error(error), 0))?;
+        if !metadata.is_file() {
+            return Err((1, 0));
+        }
+        let end = (end as u64).min(metadata.len()) as i64;
+        let scan = if offset < end && file_attributes::for_handle(file, &metadata) & 0x200 != 0 {
+            // Reopen the file description so SEEK_DATA and SEEK_HOLE never alter the guest cursor.
+            let path = format!("/proc/self/fd/{}", file.as_raw_fd());
+            Some(File::open(path).map_err(|error| (file_error(&error), 0))?)
+        } else {
+            None
+        };
+        Ok((end, scan))
+    }).unwrap_or(Err((6, 0)))?;
+
+    let mut position = offset;
+    let mut written = 0;
+    while position < end {
+        let (start, limit) = if let Some(file) = &scan {
+            const SEEK_DATA: i32 = 3;
+            const SEEK_HOLE: i32 = 4;
+            let data = unsafe { lseek(file.as_raw_fd(), position, SEEK_DATA) };
+            if data < 0 {
+                let error = std::io::Error::last_os_error();
+                match error.raw_os_error() {
+                    Some(6) => break, // ENXIO: no data at or after the offset.
+                    Some(22 | 95) => (position, end), // Treat the remaining bytes as allocated.
+                    _ => return Err((file_error(&error), written)),
+                }
+            } else if data >= end {
+                break;
+            } else {
+                let hole = unsafe { lseek(file.as_raw_fd(), data, SEEK_HOLE) };
+                if hole <= data {
+                    return Err((29, written));
+                }
+                (data, hole.min(end))
+            }
+        } else {
+            (position, end)
+        };
+
+        if capacity - written < 16 {
+            return Err((234, written));
+        }
+        unsafe { output.add(written as usize).cast::<[i64; 2]>().write_unaligned([start, limit - start]) };
+        written += 16;
+        position = limit;
+    }
+    Ok(written)
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn modify_file_control(handle: usize, code: u32, input: *const u8, size: u32) -> Result<(), u32> {
+    match code {
+        0x900c4 => unsafe { set_sparse_control(handle, input, size) },
+        0x980c8 => {
+            if input.is_null() || size < 16 {
+                return Err(87);
+            }
+            let [offset, end] = unsafe { input.cast::<[i64; 2]>().read_unaligned() };
+            if offset < 0 || end < offset {
+                return Err(87);
+            }
+            zero_file_range(handle, offset as u64, end as u64)
+        }
+        _ => Err(1),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn zero_file_range(handle: usize, offset: u64, end: u64) -> Result<(), u32> {
+    use std::os::{fd::AsRawFd, unix::fs::FileExt};
+    unsafe extern "C" {
+        fn fallocate(fd: i32, mode: i32, offset: i64, length: i64) -> i32;
+    }
+
+    with_file(handle, |entry| {
+        let HostFile::Disk { file, granted_access, .. } = entry else { return Err(6) };
+        if *granted_access & 2 == 0 {
+            return Err(5);
+        }
+        let metadata = file.metadata().map_err(disk_resize_error)?;
+        if !metadata.is_file() {
+            return Err(1);
+        }
+        let end = end.min(metadata.len());
+        if offset >= end {
+            return Ok(());
+        }
+        const KEEP_SIZE: i32 = 1;
+        const PUNCH_HOLE: i32 = 2;
+        const ZERO_RANGE: i32 = 16;
+        let mode = if file_attributes::for_handle(file, &metadata) & 0x200 != 0 {
+            PUNCH_HOLE
+        } else {
+            ZERO_RANGE
+        };
+        if unsafe { fallocate(file.as_raw_fd(), KEEP_SIZE | mode, offset as i64, (end - offset) as i64) } == 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if !matches!(error.kind(), std::io::ErrorKind::Unsupported | std::io::ErrorKind::InvalidInput) {
+            return Err(disk_resize_error(error));
+        }
+        let zeros = [0u8; 16 * 1024];
+        let mut position = offset;
+        while position < end {
+            let length = (end - position).min(zeros.len() as u64) as usize;
+            file.write_all_at(&zeros[..length], position).map_err(disk_resize_error)?;
+            position += length as u64;
+        }
+        Ok(())
+    }).unwrap_or(Err(6))
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn set_sparse_control(handle: usize, input: *const u8, size: u32) -> Result<(), u32> {
+    let sparse = if size == 0 {
+        true
+    } else if input.is_null() {
+        return Err(87);
+    } else {
+        unsafe { input.read() != 0 }
+    };
+    with_file(handle, |entry| {
+        let HostFile::Disk { file, granted_access, .. } = entry else { return Err(6) };
+        if *granted_access & 2 == 0 {
+            return Err(5);
+        }
+        let metadata = file.metadata().map_err(disk_resize_error)?;
+        if !metadata.is_file() {
+            return Err(1);
+        }
+        if !sparse && file_attributes::for_handle(file, &metadata) & 0x200 != 0
+            && compressed_file_size(&metadata) < metadata.len()
+        {
+            return Err(50);
+        }
+        file_attributes::set_sparse(file, sparse).map_err(disk_resize_error)
+    }).unwrap_or(Err(6))
+}
+
+#[cfg(target_os = "linux")]
+fn compressed_file_size(metadata: &std::fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    metadata.len().min(metadata.blocks().saturating_mul(512))
+}
+
+pub unsafe extern "win64" fn GetCompressedFileSizeA(path: *const u8, high: *mut u32) -> u32 {
+    let wide = unsafe { ansi_path(path) };
+    unsafe { GetCompressedFileSizeW(wide.as_ref().map_or(std::ptr::null(), |path| path.as_ptr()), high) }
+}
+
+pub unsafe extern "win64" fn GetCompressedFileSizeW(path: *const u16, high: *mut u32) -> u32 {
+    if path.is_null() {
+        rt::set_guest_last_error(87);
+        return u32::MAX;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let path = unsafe { rt::wide_to_string(path) }.unwrap_or_default();
+        let size = match host_path(&path).and_then(std::fs::metadata) {
+            Ok(metadata) if metadata.is_file() => compressed_file_size(&metadata),
+            Ok(_) => {
+                rt::set_guest_last_error(5);
+                return u32::MAX;
+            }
+            Err(error) => {
+                rt::set_guest_last_error(file_error(&error));
+                return u32::MAX;
+            }
+        };
+        if !high.is_null() {
+            unsafe { high.write_unaligned((size >> 32) as u32) };
+        }
+        if size as u32 == u32::MAX {
+            rt::set_guest_last_error(0);
+        }
+        size as u32
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            #[link_name = "GetCompressedFileSizeW"]
+            fn native_size(path: *const u16, high: *mut u32) -> u32;
+        }
+        let result = unsafe { native_size(path, high) };
+        if result == u32::MAX {
+            rt::set_guest_last_error(std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32);
+        }
+        result
+    }
+}
+
 pub unsafe extern "win64" fn GetFileSizeEx(handle: usize, size: *mut i64) -> i32 {
     if size.is_null() {
         rt::set_guest_last_error(87);
         return 0;
     }
-    match with_file(handle, |host| match host {
-        HostFile::Disk { file, .. } => file.metadata().ok().map(|info| info.len()),
-        _ => None,
-    }).flatten() {
-        Some(bytes) => {
+    match disk_file_size(handle) {
+        Ok(bytes) => {
             unsafe { size.write_unaligned(bytes as i64) };
             1
         }
-        None => {
+        Err(_) => {
             rt::set_guest_last_error(6);
             0
         }
@@ -2390,16 +3847,11 @@ pub unsafe extern "win64" fn GetFileSizeEx(handle: usize, size: *mut i64) -> i32
 }
 
 pub unsafe extern "win64" fn GetFileSize(handle: usize, file_size_high: *mut u32) -> u32 {
-    let size = with_file(handle, |host| match host {
-        HostFile::Disk { file, .. } => file.metadata().ok().map(|m| m.len()),
-        _ => Some(0),
-    })
-    .flatten()
-    .unwrap_or(0);
+    let size = disk_file_size(handle).unwrap_or(0);
     if !file_size_high.is_null() {
         file_size_high.write((size >> 32) as u32);
     }
-    (size & 0xFFFF_FFFF) as u32
+    size as u32
 }
 
 pub unsafe extern "win64" fn SetFilePointer(
@@ -2453,12 +3905,49 @@ pub unsafe extern "win64" fn MoveFileWithProgressW(
     MoveFileExW(existing, new_file, flags)
 }
 
-pub extern "win64" fn CreateHardLinkW(
-    _file_name: *const u16,
-    _existing_file_name: *const u16,
-    _security_attributes: *const u8,
+fn create_hard_link(source: &std::path::Path, destination: &std::path::Path) -> std::io::Result<()> {
+    if source.symlink_metadata()?.is_dir() {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    std::fs::hard_link(source, destination)
+}
+
+pub unsafe extern "win64" fn CreateHardLinkW(
+    file_name: *const u16,
+    existing_file_name: *const u16,
+    security_attributes: *const u8,
 ) -> i32 {
-    0
+    if !security_attributes.is_null() {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    let source = rt::wide_to_string(existing_file_name).unwrap_or_default();
+    let destination = rt::wide_to_string(file_name).unwrap_or_default();
+    if source.is_empty() || destination.is_empty() {
+        rt::set_guest_last_error(3);
+        return 0;
+    }
+    let link = || {
+        #[cfg(target_os = "linux")]
+        if let Some(result) = drives::hard_link(&source, &destination) {
+            return result;
+        }
+        create_hard_link(&writable_host_path(&source)?, &writable_host_path(&destination)?)
+    };
+    match link() {
+        Ok(()) => 1,
+        Err(error) => {
+            #[cfg(windows)]
+            let code = error.raw_os_error().map(|code| code as u32);
+            #[cfg(not(windows))]
+            let code = None;
+            rt::set_guest_last_error(code.unwrap_or_else(|| match error.kind() {
+                std::io::ErrorKind::CrossesDevices => 17,
+                _ => file_error(&error),
+            }));
+            0
+        }
+    }
 }
 
 pub extern "win64" fn CreateSymbolicLinkW(
@@ -2735,6 +4224,33 @@ pub extern "win64" fn FreeEnvironmentStringsW(_block: usize) -> i32 {
 #[cfg(test)]
 mod tests {
     #[cfg(target_os = "linux")]
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn move_file_preserves_existing_destinations_and_moves_cross_volume_files() {
+        let directory = std::env::temp_dir().join(format!("mead-move-file-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let source = directory.join("source");
+        let target = directory.join("target");
+        let occupied = directory.join("occupied");
+        std::fs::write(&source, b"source").unwrap();
+        std::fs::write(&occupied, b"existing").unwrap();
+        let wide = |path: &std::path::Path| path.to_str().unwrap().encode_utf16().chain([0]).collect::<Vec<_>>();
+        let from = wide(&source);
+        let existing = wide(&occupied);
+        assert_eq!(unsafe { MoveFileW(from.as_ptr(), existing.as_ptr()) }, 0);
+        assert_eq!(rt::guest_last_error(), 183);
+        assert_eq!(std::fs::read(&occupied).unwrap(), b"existing");
+        assert_eq!(std::fs::read(&source).unwrap(), b"source");
+        move_file_no_replace(&source, &target, true).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"source");
+        assert!(!source.exists());
+        let from = wide(&target);
+        let to = wide(&source);
+        assert_eq!(unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) }, 1);
+        assert!(!target.exists());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
     #[test]
     fn process_environment_preserves_drive_entries_and_empty_values() {
         let text = "=C:=C:\\Work\0Path=one\0PATH=two\0EMPTY=\0\0";
@@ -2809,6 +4325,231 @@ mod tests {
         assert_eq!(CloseHandle(duplicate), 1);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn file_information_reports_hard_link_identity() {
+        let path = std::env::temp_dir().join(format!("mead-file-id-{}", std::process::id()));
+        let link = path.with_extension("link");
+        std::fs::write(&path, b"data").unwrap();
+        std::fs::hard_link(&path, &link).unwrap();
+        unsafe {
+            let open = |path: &std::path::Path| {
+                let wide: Vec<_> = path.to_string_lossy().encode_utf16().chain([0]).collect();
+                CreateFileW(wide.as_ptr(), 0x8000_0000, 7, std::ptr::null(), 3, 0, 0)
+            };
+            let first = open(&path);
+            let second = open(&link);
+            let mut a = [0u32; 13];
+            let mut b = [0u32; 13];
+            assert_eq!(GetFileInformationByHandle(first, a.as_mut_ptr().cast()), 1);
+            assert_eq!(GetFileInformationByHandle(second, b.as_mut_ptr().cast()), 1);
+            assert_eq!(a[7], b[7]);
+            assert_eq!(a[9], 4);
+            assert_eq!(a[10], 2);
+            assert_eq!(b[10], 2);
+            assert_eq!(a[11..], b[11..]);
+            assert_ne!(a[11..], [0, 0]);
+            let mut extended = [u64::MAX; 4];
+            assert_eq!(GetFileInformationByHandleEx(first, 18, extended.as_mut_ptr().cast(), 23), 0);
+            assert_eq!(rt::guest_last_error(), 122);
+            assert_eq!(extended, [u64::MAX; 4]);
+            assert_eq!(GetFileInformationByHandleEx(first, 18, extended.as_mut_ptr().cast(), 32), 1);
+            assert_eq!(extended[0], u64::from(a[7]));
+            assert_eq!(extended[1], (u64::from(a[11]) << 32) | u64::from(a[12]));
+            assert_eq!(extended[2..], [0, u64::MAX]);
+            let mut extended_link = [0; 3];
+            assert_eq!(GetFileInformationByHandleEx(second, 18, extended_link.as_mut_ptr().cast(), 24), 1);
+            assert_eq!(extended_link, extended[..3]);
+            assert_eq!(GetFileInformationByHandle(first, std::ptr::null_mut()), 0);
+            assert_eq!(rt::guest_last_error(), 87);
+            assert_eq!(CloseHandle(first), 1);
+            assert_eq!(CloseHandle(second), 1);
+            assert_eq!(GetFileInformationByHandle(first, a.as_mut_ptr().cast()), 0);
+            assert_eq!(rt::guest_last_error(), 6);
+        }
+        std::fs::remove_file(link).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nt_disposition_requires_delete_access_and_removes_file_on_close() {
+        let path = std::env::temp_dir().join(format!("mead-disposition-{}", std::process::id()));
+        std::fs::write(&path, b"data").unwrap();
+        let wide: Vec<_> = path.to_string_lossy().encode_utf16().chain([0]).collect();
+        let mut status = [0usize; 2];
+        let delete = 1u8;
+        unsafe {
+            let open = |access| CreateFileW(wide.as_ptr(), access, 7, std::ptr::null(), 3, 0, 0);
+            let read = open(0x8000_0000);
+            assert_eq!(
+                crate::ntdll::NtSetInformationFile(read, status.as_mut_ptr().cast(), &delete, 1, 13) as u32,
+                0xc000_0022
+            );
+            assert_eq!(CloseHandle(read), 1);
+            let handle = open(0x8001_0000);
+            assert_eq!(
+                crate::ntdll::NtSetInformationFile(handle, status.as_mut_ptr().cast(), &delete, 1, 13),
+                0
+            );
+            assert_eq!(status[0] as u32, 0);
+            assert_eq!(status[1], 0);
+            assert!(path.is_file());
+            assert_eq!(CloseHandle(handle), 1);
+            assert!(!path.exists());
+
+            std::fs::write(&path, b"data").unwrap();
+            let handle = open(0x8001_0000);
+            assert_eq!(SetFileInformationByHandle(handle, 4, &delete, 1), 1);
+            let keep = 0u8;
+            assert_eq!(SetFileInformationByHandle(handle, 4, &keep, 1), 1);
+            assert_eq!(CloseHandle(handle), 1);
+            assert!(path.is_file());
+
+            let handle = CreateFileW(wide.as_ptr(), 0x8000_0000, 7, std::ptr::null(), 3, 0x0400_0000, 0);
+            assert_ne!(handle, usize::MAX);
+            assert_eq!(SetFileInformationByHandle(handle, 4, &keep, 1), 1);
+            let mut info = [0u8; 24];
+            assert_eq!(GetFileInformationByHandleEx(handle, 1, info.as_mut_ptr(), 24), 1);
+            assert_eq!(info[20], 1);
+            assert_eq!(CloseHandle(handle), 1);
+            assert!(!path.exists());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn zero_data_preserves_file_length_offset_and_surrounding_bytes() {
+        let path = std::env::temp_dir().join(format!("mead-zero-range-{}", std::process::id()));
+        std::fs::write(&path, [7u8; 12_288]).unwrap();
+        let wide: Vec<_> = path.to_string_lossy().encode_utf16().chain([0]).collect();
+        let handle = unsafe { CreateFileW(wide.as_ptr(), 0xc000_0000, 7, std::ptr::null(), 3, 0, 0) };
+        assert_ne!(handle, usize::MAX);
+        unsafe {
+            assert_eq!(SetFilePointerEx(handle, 19, std::ptr::null_mut(), 0), 1);
+            assert_eq!(modify_file_control(handle, 0x900c4, std::ptr::null(), 0), Ok(()));
+            let range = [4096i64, 8192];
+            assert_eq!(modify_file_control(handle, 0x980c8, range.as_ptr().cast(), 16), Ok(()));
+            let requested = [0i64, 12_288];
+            let mut allocated = [[-1i64; 2]; 2];
+            let mut returned = 0;
+            assert_eq!(crate::kernel32::DeviceIoControl(
+                handle, 0x940cf, requested.as_ptr().cast(), 16, allocated.as_mut_ptr().cast(),
+                16, &mut returned, std::ptr::null_mut(),
+            ), 0);
+            assert_eq!(rt::guest_last_error(), 234);
+            assert_eq!(returned, 16);
+            assert_eq!(allocated, [[0, 4096], [-1, -1]]);
+            assert_eq!(crate::kernel32::DeviceIoControl(
+                handle, 0x940cf, requested.as_ptr().cast(), 16, allocated.as_mut_ptr().cast(),
+                32, &mut returned, std::ptr::null_mut(),
+            ), 1);
+            assert_eq!(returned, 32);
+            assert_eq!(allocated, [[0, 4096], [8192, 4096]]);
+            let mut range_status = [usize::MAX; 2];
+            allocated.fill([-1, -1]);
+            rt::set_guest_last_error(1234);
+            assert_eq!(
+                crate::ntdll::NtFsControlFile(
+                    handle, 0, 0, 0, range_status.as_mut_ptr().cast(), 0x940cf,
+                    requested.as_ptr().cast(), 16, allocated.as_mut_ptr().cast(), 16,
+                ) as u32,
+                0x8000_0005
+            );
+            assert_eq!(range_status[0] as u32, 0x8000_0005);
+            assert_eq!(range_status[1], 16);
+            assert_eq!(allocated, [[0, 4096], [-1, -1]]);
+            assert_eq!(rt::guest_last_error(), 1234);
+            let mut position = 0;
+            assert_eq!(SetFilePointerEx(handle, 0, &mut position, 1), 1);
+            assert_eq!(position, 19);
+            let range = [12_287i64, 20_000];
+            let mut status = [usize::MAX; 2];
+            assert_eq!(crate::ntdll::NtFsControlFile(handle, 0, 0, 0, status.as_mut_ptr().cast(),
+                0x980c8, range.as_ptr().cast(), 16, std::ptr::null_mut(), 0), 0);
+            assert_eq!(status[1], 0);
+        }
+        let contents = std::fs::read(&path).unwrap();
+        assert_eq!(contents.len(), 12_288);
+        assert!(contents[..4096].iter().all(|&byte| byte == 7));
+        assert!(contents[4096..8192].iter().all(|&byte| byte == 0));
+        assert!(contents[8192..12_287].iter().all(|&byte| byte == 7));
+        assert_eq!(contents[12_287], 0);
+        assert_eq!(CloseHandle(handle), 1);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn compressed_size_reports_storage_for_sparse_files() {
+        use std::os::unix::fs::MetadataExt;
+        let path = std::env::temp_dir().join(format!("mead-compressed-size-{}", std::process::id()));
+        let file = File::create(&path).unwrap();
+        file.set_len(1 << 30).unwrap();
+        drop(file);
+        let wide: Vec<_> = path.to_string_lossy().encode_utf16().chain([0]).collect();
+        let ansi = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        let expected = std::fs::metadata(&path).unwrap().blocks() * 512;
+        assert!(expected < 1 << 30);
+        let mut high = u32::MAX;
+        assert_eq!(unsafe { GetCompressedFileSizeW(wide.as_ptr(), &mut high) }, expected as u32);
+        assert_eq!(high, 0);
+        assert_eq!(unsafe { GetCompressedFileSizeA(ansi.as_ptr().cast(), &mut high) }, expected as u32);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(unsafe { GetCompressedFileSizeW(wide.as_ptr(), &mut high) }, u32::MAX);
+        assert_eq!(rt::guest_last_error(), 2);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn write_through_disk_modes_use_synchronous_host_io() {
+        let path: Vec<_> = "/proc/self/exe".encode_utf16().chain([0]).collect();
+        for (flags, expected) in [
+            (0x8000_0000, 0x22),
+            (0xc000_0000, 0x2),
+            (0x8800_0000, 0x26),
+            (0xc800_0000, 0x6),
+        ] {
+            let handle = unsafe { CreateFileW(path.as_ptr(), 0x8000_0000, 3, std::ptr::null(), 3, flags, 0) };
+            assert_ne!(handle, usize::MAX);
+            assert_eq!(nt_file_scalar_information(handle, 16), Ok(expected));
+            let fd = with_file(handle, |host| {
+                let HostFile::Disk { file, .. } = host else { unreachable!() };
+                let (_, mode) = descriptor_access_and_mode(file).unwrap();
+                assert_eq!(mode, FILE_WRITE_THROUGH);
+                file.try_clone().unwrap().into()
+            }).unwrap();
+            let imported = receive_disk_file(fd, file_open_mode(flags)).unwrap();
+            assert_eq!(nt_file_scalar_information(imported, 16), Ok(expected));
+            assert_eq!(CloseHandle(imported), 1);
+            assert_eq!(CloseHandle(handle), 1);
+        }
+    }
+
+    #[test]
+    fn ansi_drive_queries_match_wide_drive_queries() {
+        let capacity = unsafe { GetLogicalDriveStringsW(0, std::ptr::null_mut()) };
+        let mut wide = vec![0xffff; capacity as usize];
+        let mut ansi = vec![0xff; capacity as usize];
+        unsafe {
+            assert_eq!(GetLogicalDriveStringsA(capacity - 1, ansi.as_mut_ptr()), capacity);
+            assert!(ansi.iter().all(|&byte| byte == 0xff));
+            assert_eq!(GetLogicalDriveStringsA(capacity, ansi.as_mut_ptr()), capacity - 1);
+            assert_eq!(GetLogicalDriveStringsW(capacity, wide.as_mut_ptr()), capacity - 1);
+            assert!(wide.iter().copied().eq(ansi.iter().copied().map(u16::from)));
+            assert_eq!(GetDriveTypeA(std::ptr::null()), GetDriveTypeW(std::ptr::null()));
+            let mut root = [0; 4];
+            let mut wide_root = [0; 4];
+            let path = c"C:\\";
+            let wide_path = ansi_path(path.as_ptr().cast()).unwrap();
+            assert_eq!(GetVolumePathNameA(path.as_ptr().cast(), root.as_mut_ptr(), 4), 1);
+            assert_eq!(GetVolumePathNameW(wide_path.as_ptr(), wide_root.as_mut_ptr(), 4), 1);
+            assert_eq!(root.map(u16::from), wide_root);
+            assert_eq!(GetVolumePathNameA(path.as_ptr().cast(), root.as_mut_ptr(), 3), 1);
+            assert_eq!(&root[..3], b"C:\0");
+        }
+    }
+
     #[test]
     fn file_round_trip_uses_the_host_filesystem() {
         let path = std::env::temp_dir().join("mead-storage-test.bin");
@@ -2826,6 +4567,97 @@ mod tests {
         };
         assert_ne!(handle, usize::MAX);
         let payload = b"mead";
+        #[cfg(target_os = "linux")]
+        {
+            let mut info = [u64::MAX; 5];
+            let mut status = [0usize; 2];
+            let query = |class, size, info: &mut [u64; 5], status: &mut [usize; 2]| unsafe {
+                crate::ntdll::NtQueryVolumeInformationFile(
+                    handle, status.as_mut_ptr().cast(), info.as_mut_ptr().cast(), size, class,
+                )
+            };
+            assert_eq!(query(7, 31, &mut info, &mut status) as u32, 0xc000_0004);
+            assert_eq!(status[1], 0);
+            assert_eq!(info, [u64::MAX; 5]);
+            assert_eq!(query(7, 32, &mut info, &mut status), 0);
+            assert_eq!(status, [0, 32]);
+            assert!(info[1] <= info[2] && info[2] <= info[0]);
+            let unit = (info[3] & u64::from(u32::MAX)) * (info[3] >> 32);
+            assert!(unit > 0);
+            assert_eq!(info[4], u64::MAX);
+            let directory: Vec<u16> = std::env::temp_dir().to_string_lossy()
+                .encode_utf16().chain([0]).collect();
+            let mut total = 0;
+            assert_eq!(unsafe { GetDiskFreeSpaceExW(
+                directory.as_ptr(), std::ptr::null_mut(), &mut total, std::ptr::null_mut(),
+            ) }, 1);
+            assert_eq!(total, info[0] * unit);
+            let ansi_directory = std::ffi::CString::new(std::env::temp_dir().to_string_lossy().as_bytes()).unwrap();
+            let mut ansi_total = 0;
+            assert_eq!(unsafe { GetDiskFreeSpaceExA(
+                ansi_directory.as_ptr().cast(), std::ptr::null_mut(), &mut ansi_total, std::ptr::null_mut(),
+            ) }, 1);
+            assert_eq!(ansi_total, total);
+            let (mut sectors, mut sector_size, mut clusters) = (0, 0, 0);
+            assert_eq!(unsafe { GetDiskFreeSpaceA(
+                ansi_directory.as_ptr().cast(), &mut sectors, &mut sector_size, std::ptr::null_mut(), &mut clusters,
+            ) }, 1);
+            assert_eq!(clusters, (total / (u64::from(sectors) * u64::from(sector_size))).min(u64::from(u32::MAX)) as u32);
+            let mut ansi_label = [0u8; 5];
+            assert_eq!(unsafe { GetVolumeInformationA(
+                std::ptr::null(), ansi_label.as_mut_ptr(), ansi_label.len() as u32,
+                std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0,
+            ) }, 1);
+            assert_eq!(&ansi_label, b"MEAD\0");
+            assert_eq!(query(3, 24, &mut info, &mut status), 0);
+            assert_eq!(status, [0, 24]);
+            assert_eq!(info[2], info[3]);
+            assert_eq!(query(5, 16, &mut info, &mut status) as u32, 0x8000_0005);
+            assert_eq!(status[1], 16);
+            assert_eq!(query(5, 20, &mut info, &mut status), 0);
+            assert_eq!(status, [0, 20]);
+            assert_eq!(info[0], (u64::from(VOLUME_MAX_COMPONENT) << 32) | u64::from(VOLUME_ATTRIBUTES));
+            assert_eq!(info[1] as u32, 8);
+            assert_eq!(info[1] >> 32, 0x0054_004e); // NT
+            assert_eq!(info[2] as u32, 0x0053_0046); // FS
+            assert_eq!(query(1, 26, &mut info, &mut status), 0);
+            assert_eq!(status, [0, 26]);
+            assert_eq!(info[0], 0);
+            assert_eq!(info[1], (8 << 32) | u64::from(VOLUME_SERIAL));
+            assert_eq!(info[2], 0x0041_0045_004d_0000); // MEA after SupportsObjects
+            assert_eq!(info[3] as u16, b'D' as u16);
+            let mut label = [0xffffu16; 5];
+            let mut filesystem = [0xffffu16; 5];
+            let mut serial = 0;
+            let mut max_component = 0;
+            let mut flags = 0;
+            let mut volume_by_handle = |file, capacity, output: &mut [u16; 5]| unsafe {
+                GetVolumeInformationByHandleW(file, output.as_mut_ptr(), capacity,
+                    &mut serial, &mut max_component, &mut flags, filesystem.as_mut_ptr(), 5)
+            };
+            assert_eq!(volume_by_handle(handle, 4, &mut label), 0);
+            assert_eq!(rt::guest_last_error(), 24);
+            assert_eq!(label, [0xffff; 5]);
+            assert_eq!(volume_by_handle(usize::MAX, 5, &mut label), 0);
+            assert_eq!(rt::guest_last_error(), 6);
+            assert_eq!(volume_by_handle(handle, 5, &mut label), 1);
+            assert_eq!(String::from_utf16(&label[..4]).unwrap(), VOLUME_LABEL);
+            assert_eq!(String::from_utf16(&filesystem[..4]).unwrap(), VOLUME_FILESYSTEM);
+            assert_eq!((label[4], filesystem[4]), (0, 0));
+            assert_eq!((serial, max_component, flags), (VOLUME_SERIAL, VOLUME_MAX_COMPONENT, VOLUME_ATTRIBUTES));
+            assert_eq!(query(4, 8, &mut info, &mut status), 0);
+            assert_eq!(status, [0, 8]);
+            assert_eq!(info[0], (0x20u64 << 32) | 8);
+            let (mut reader, mut writer) = (0, 0);
+            assert_eq!(unsafe { anonymous_pipe::CreatePipe(&mut reader, &mut writer, std::ptr::null(), 0) }, 1);
+            assert_eq!(unsafe { crate::ntdll::NtQueryVolumeInformationFile(
+                reader, status.as_mut_ptr().cast(), info.as_mut_ptr().cast(), 8, 4,
+            ) }, 0);
+            assert_eq!(status, [0, 8]);
+            assert_eq!(info[0], 0x11);
+            assert_eq!(CloseHandle(reader), 1);
+            assert_eq!(CloseHandle(writer), 1);
+        }
         let mut written = 0u32;
         assert_eq!(
             unsafe {
@@ -2840,18 +4672,222 @@ mod tests {
             1
         );
         assert_eq!(written, 4);
+        #[cfg(target_os = "linux")]
+        {
+            let mut returned = u32::MAX;
+            assert_eq!(unsafe {
+                crate::kernel32::DeviceIoControl(handle, 0x900c4, std::ptr::null(), 0,
+                    std::ptr::null_mut(), 0, &mut returned, std::ptr::null_mut())
+            }, 1);
+            assert_eq!(returned, 0);
+            assert_eq!(unsafe { GetFileAttributesW(path_wide.as_ptr()) }, 0x200);
+            let clear = 0u8;
+            let mut status = [usize::MAX; 2];
+            rt::set_guest_last_error(1234);
+            assert_eq!(unsafe {
+                crate::ntdll::NtFsControlFile(handle, 0, 0, 0, status.as_mut_ptr().cast(),
+                    0x900c4, &clear, 1, std::ptr::null_mut(), 0)
+            }, 0);
+            assert_eq!(status[0] as u32, 0);
+            assert_eq!(status[1], 0);
+            assert_eq!(rt::guest_last_error(), 1234);
+            assert_eq!(unsafe { GetFileAttributesW(path_wide.as_ptr()) }, 0x80);
+        }
+        assert_eq!(FlushFileBuffers(handle), 1);
+        #[cfg(target_os = "linux")]
+        {
+            let mut status = [usize::MAX; 2];
+            rt::set_guest_last_error(1234);
+            assert_eq!(unsafe { crate::ntdll::NtFlushBuffersFile(handle, status.as_mut_ptr().cast()) }, 0);
+            assert_eq!(status[0] as u32, 0);
+            assert_eq!(status[1], 0);
+            assert_eq!(rt::guest_last_error(), 1234);
+            for (flags, expected) in [(0, 0), (4, 0), (1, 0xc000_00bbu32), (8, 0xc000_000du32)] {
+                assert_eq!(unsafe {
+                    crate::ntdll::NtFlushBuffersFileEx(handle, flags, std::ptr::null(), 0, status.as_mut_ptr().cast())
+                } as u32, expected);
+                assert_eq!(status[0] as u32, expected);
+                assert_eq!(status[1], 0);
+                assert_eq!(rt::guest_last_error(), 1234);
+            }
+            let expected = 0xc000_0008u32;
+            assert_eq!(unsafe { crate::ntdll::NtFlushBuffersFile(usize::MAX, status.as_mut_ptr().cast()) } as u32, expected);
+            assert_eq!(status[0] as u32, expected);
+            assert_eq!(status[1], 0);
+            assert_eq!(rt::guest_last_error(), 1234);
+        }
         let mut info = [0xab; 40];
         assert_eq!(unsafe { GetFileInformationByHandleEx(handle, 1, info.as_mut_ptr(), 24) }, 1);
         assert_eq!(u64::from_le_bytes(info[8..16].try_into().unwrap()), 4);
         assert_eq!(info[24..], [0xab; 16]);
         #[cfg(target_os = "linux")]
         {
+            let requested = [
+                0,
+                FILETIME_UNIX_EPOCH as u64 + 123 * 10_000_000,
+                FILETIME_UNIX_EPOCH as u64 + 456 * 10_000_000,
+                0,
+                0,
+            ];
+            assert_eq!(unsafe { SetFileInformationByHandle(handle, 0, requested.as_ptr().cast(), 40) }, 1);
+            let mut basic = [0u64; 5];
+            assert_eq!(unsafe { GetFileInformationByHandleEx(handle, 0, basic.as_mut_ptr().cast(), 40) }, 1);
+            assert_eq!(basic[1], FILETIME_UNIX_EPOCH as u64 + 123 * 10_000_000);
+            assert_eq!(basic[2], FILETIME_UNIX_EPOCH as u64 + 456 * 10_000_000);
+            assert_ne!(basic[3], basic[2]);
+            let mut accessed = 0u64;
+            let mut written = 0u64;
+            assert_eq!(unsafe {
+                GetFileTime(handle, std::ptr::null_mut(), std::ptr::from_mut(&mut accessed).cast(),
+                    std::ptr::from_mut(&mut written).cast())
+            }, 1);
+            assert_eq!([accessed, written], [requested[1], requested[2]]);
+            let mut find_data = [0u32; 148];
+            let search = unsafe { FindFirstFileW(path_wide.as_ptr(), find_data.as_mut_ptr().cast()) };
+            assert_ne!(search, usize::MAX);
+            assert_eq!(FindClose(search), 1);
+            let mut attrs = [0u32; 9];
+            assert_eq!(unsafe { GetFileAttributesExW(path_wide.as_ptr(), 0, attrs.as_mut_ptr().cast()) }, 1);
+            for (index, expected) in basic[..3].iter().enumerate() {
+                assert_eq!(u64::from(find_data[1 + index * 2]) | u64::from(find_data[2 + index * 2]) << 32, *expected);
+                assert_eq!(u64::from(attrs[1 + index * 2]) | u64::from(attrs[2 + index * 2]) << 32, *expected);
+            }
+            let attributes = [0u64, 0, 0, 0, 0x22];
+            let mut io_status = [0usize; 2];
+            rt::set_guest_last_error(1234);
+            for (length, expected) in [(39, 0xc000_0004u32), (40, 0)] {
+                assert_eq!(unsafe {
+                    crate::ntdll::NtSetInformationFile(
+                        handle, io_status.as_mut_ptr().cast(), attributes.as_ptr().cast(), length, 4,
+                    )
+                } as u32, expected);
+                assert_eq!(io_status[0] as u32, expected);
+                assert_eq!(io_status[1], 0);
+                assert_eq!(rt::guest_last_error(), 1234);
+            }
+            assert_eq!(unsafe { GetFileAttributesW(path_wide.as_ptr()) }, 0x22);
+            let mut tag = [u32::MAX; 3];
+            assert_eq!(unsafe { GetFileInformationByHandleEx(handle, 9, tag.as_mut_ptr().cast(), 7) }, 0);
+            assert_eq!(rt::guest_last_error(), 122);
+            assert_eq!(tag, [u32::MAX; 3]);
+            assert_eq!(unsafe { GetFileInformationByHandleEx(handle, 9, tag.as_mut_ptr().cast(), 12) }, 1);
+            assert_eq!(tag, [0x22, 0, u32::MAX]);
+            let normal = [0u64, 0, 0, 0, 0x80];
+            assert_eq!(unsafe { SetFileInformationByHandle(handle, 0, normal.as_ptr().cast(), 40) }, 1);
+            assert_eq!(unsafe { GetFileAttributesW(path_wide.as_ptr()) }, 0x80);
+            assert_eq!(unsafe { GetFileInformationByHandleEx(handle, 0, basic.as_mut_ptr().cast(), 40) }, 1);
+            assert_eq!(basic[1], requested[1]);
+            assert_eq!(basic[2], requested[2]);
+            let mut alignment = [u32::MAX; 2];
+            assert_eq!(unsafe { GetFileInformationByHandleEx(handle, 17, alignment.as_mut_ptr().cast(), 3) }, 0);
+            assert_eq!(rt::guest_last_error(), 122);
+            assert_eq!(alignment, [u32::MAX; 2]);
+            assert_eq!(unsafe { GetFileInformationByHandleEx(handle, 17, alignment.as_mut_ptr().cast(), 8) }, 1);
+            assert_eq!(alignment, [0, u32::MAX]);
+            let mut stream = [0xabu8; 40];
+            assert_eq!(unsafe { GetFileInformationByHandleEx(handle, 7, stream.as_mut_ptr(), 37) }, 0);
+            assert_eq!(rt::guest_last_error(), 234);
+            assert_eq!(stream, [0xab; 40]);
+            assert_eq!(unsafe { GetFileInformationByHandleEx(handle, 7, stream.as_mut_ptr(), 40) }, 1);
+            assert_eq!(u32::from_le_bytes(stream[..4].try_into().unwrap()), 0);
+            assert_eq!(u32::from_le_bytes(stream[4..8].try_into().unwrap()), 14);
+            assert_eq!(u64::from_le_bytes(stream[8..16].try_into().unwrap()), 4);
+            let name: Vec<_> = stream[24..38].chunks_exact(2)
+                .map(|unit| u16::from_le_bytes(unit.try_into().unwrap())).collect();
+            assert_eq!(String::from_utf16(&name).unwrap(), "::$DATA");
+            assert_eq!(stream[38..], [0xab; 2]);
+            for (nt_class, win32_class, bytes_written) in [
+                (17, 17, 4),
+                (22, 7, 38),
+                (35, 9, 8),
+                (59, 18, 24),
+                (28, 8, 16),
+            ] {
+                let mut nt = [0xabu8; 48];
+                let mut win32 = nt;
+                let mut io_status = [0usize; 2];
+                rt::set_guest_last_error(1234);
+                assert_eq!(unsafe {
+                    crate::ntdll::NtQueryInformationFile(
+                        handle, io_status.as_mut_ptr().cast(), nt.as_mut_ptr(), 48, nt_class,
+                    )
+                }, 0);
+                assert_eq!(io_status, [0, bytes_written]);
+                assert_eq!(rt::guest_last_error(), 1234);
+                assert_eq!(unsafe {
+                    GetFileInformationByHandleEx(handle, win32_class, win32.as_mut_ptr(), 48)
+                }, 1);
+                if nt_class == 28 {
+                    assert_eq!(u64::from_le_bytes(nt[..8].try_into().unwrap()), 4);
+                    assert_eq!(nt[8..16], [0; 8]);
+                    assert!(nt[16..].iter().all(|&byte| byte == 0xab));
+                }
+                assert_eq!(nt, win32);
+            }
             let mut all = [0xab; 104];
             let (status, used) = nt_file_all_information(handle, &mut all);
             assert_eq!(status as u32, 0x8000_0005); // The fixed fields fit.
             assert_eq!(used, all.len());
+            assert_eq!(u32::from_le_bytes(all[76..80].try_into().unwrap()), disk_handle_access(handle).unwrap());
+            assert_eq!(u32::from_le_bytes(all[88..92].try_into().unwrap()), 0x20);
+            for (field, expected) in all[..32].chunks_exact(8).zip(basic) {
+                assert_eq!(u64::from_le_bytes(field.try_into().unwrap()), expected);
+            }
             assert_eq!(u64::from_le_bytes(all[48..56].try_into().unwrap()), 4);
             assert!(u32::from_le_bytes(all[96..100].try_into().unwrap()) > 4);
+            let mut network = [0xabu8; 64];
+            let mut io_status = [usize::MAX; 2];
+            let query_network = |network: &mut [u8], io_status: &mut [usize; 2]| unsafe {
+                crate::ntdll::NtQueryInformationFile(
+                    handle, io_status.as_mut_ptr().cast(), network.as_mut_ptr(), network.len() as u32, 34,
+                )
+            };
+            assert_eq!(query_network(&mut network[..55], &mut io_status) as u32, 0xc000_0004);
+            assert_eq!(io_status[1], 0);
+            assert_eq!(network, [0xab; 64]);
+            assert_eq!(query_network(&mut network, &mut io_status), 0);
+            assert_eq!(io_status[0] as u32, 0);
+            assert_eq!(io_status[1], 56);
+            assert_eq!(network[..32], all[..32]);
+            assert_eq!(network[32..48], all[40..56]);
+            assert_eq!(network[48..52], all[32..36]);
+            assert_eq!(network[52..56], [0; 4]);
+            assert_eq!(network[56..], [0xab; 8]);
+            let position = 4i64;
+            let mut status = [usize::MAX; 2];
+            for (class, value, length) in [(14, position, 4), (19, 65_536, 4), (20, 6, 6), (20, 4, 4)] {
+                rt::set_guest_last_error(1234);
+                assert_eq!(unsafe {
+                    crate::ntdll::NtSetInformationFile(
+                        handle, status.as_mut_ptr().cast(), std::ptr::from_ref(&value).cast(), 8, class,
+                    )
+                }, 0);
+                assert_eq!(status[0] as u32, 0);
+                assert_eq!(status[1], 0);
+                assert_eq!(rt::guest_last_error(), 1234);
+                assert_eq!(std::fs::metadata(&path).unwrap().len(), length);
+            }
+            for (class, length, expected) in [
+                (6, 8, {
+                    use std::os::unix::fs::MetadataExt;
+                    std::fs::metadata(&path).unwrap().ino()
+                }),
+                (8, 4, u64::from(disk_handle_access(handle).unwrap())),
+                (16, 4, 0x20),
+                (14, 8, position as u64),
+            ] {
+                let mut output = [0xabu8; 12];
+                let mut status = [0usize; 2];
+                assert_eq!(unsafe {
+                    crate::ntdll::NtQueryInformationFile(
+                        handle, status.as_mut_ptr().cast(), output.as_mut_ptr(), length, class,
+                    )
+                }, 0);
+                let length = length as usize;
+                assert_eq!(status, [0, length]);
+                assert_eq!(&output[..length], &expected.to_le_bytes()[..length]);
+                assert!(output[length..].iter().all(|&byte| byte == 0xab));
+            }
         }
         let mut overlapped = [0u64, 0, 1, 0]; // Read from offset one.
         let mut data = [0u8; 2];
@@ -2862,11 +4898,58 @@ mod tests {
         );
         assert_eq!(data, *b"ea");
         assert_eq!(read, 2);
+        let length = |length: &i64| std::ptr::from_ref(length).cast::<u8>();
+        let mut position = 0;
+        assert_eq!(unsafe { SetFilePointerEx(handle, 4, &mut position, 0) }, 1);
+        assert_eq!(position, 4);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(unsafe { SetFileInformationByHandle(handle, 5, length(&65_536), 8) }, 1);
+            let metadata = std::fs::metadata(&path).unwrap();
+            assert_eq!(metadata.len(), 4);
+            assert!(metadata.blocks() * 512 >= 65_536);
+            assert_eq!(unsafe { SetFileInformationByHandle(handle, 5, length(&2), 8) }, 1);
+            assert_eq!(std::fs::read(&path).unwrap(), b"me");
+            assert_eq!(unsafe { SetFileInformationByHandle(handle, 6, length(&4), 8) }, 1);
+        }
+        assert_eq!(unsafe { SetFileInformationByHandle(handle, 6, length(&2), 7) }, 0);
+        assert_eq!(rt::guest_last_error(), 87);
+        assert_eq!(unsafe { SetFileInformationByHandle(handle, 6, length(&-1), 8) }, 0);
+        assert_eq!(rt::guest_last_error(), 87);
+        assert_eq!(unsafe { SetFileInformationByHandle(handle, 6, length(&2), 8) }, 1);
+        assert_eq!(std::fs::read(&path).unwrap(), b"me");
+        assert_eq!(unsafe { SetFileInformationByHandle(handle, 6, length(&4), 8) }, 1);
+        assert_eq!(unsafe { SetFilePointerEx(handle, 0, &mut position, 1) }, 1);
+        assert_eq!(position, 4);
         assert_eq!(overlapped[1..3], [2, 3]);
+        assert_eq!(unsafe { SetFilePointerEx(handle, 2, &mut position, 0) }, 1);
+        assert_eq!(SetEndOfFile(handle), 1);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 2);
+        assert_eq!(unsafe { SetFilePointerEx(handle, 4, &mut position, 0) }, 1);
+        assert_eq!(SetEndOfFile(handle), 1);
+        assert_eq!(unsafe { SetFilePointerEx(handle, 0, &mut position, 1) }, 1);
+        assert_eq!(position, 4);
+
         assert_eq!(CloseHandle(handle), 1);
+        assert_eq!(FlushFileBuffers(handle), 0);
+        assert_eq!(rt::guest_last_error(), 6);
+        assert_eq!(FlushFileBuffers(mead_console::HSTD_OUTPUT), 0);
+        assert_eq!(rt::guest_last_error(), 6);
+        let readonly = unsafe {
+            CreateFileW(path_wide.as_ptr(), 0x8000_0000, 3, std::ptr::null(), 3, 0, 0)
+        };
+        assert_ne!(readonly, usize::MAX);
+        assert_eq!(SetEndOfFile(readonly), 0);
+        assert_eq!(rt::guest_last_error(), 5);
+        assert_eq!(FlushFileBuffers(readonly), 0);
+        assert_eq!(rt::guest_last_error(), 5);
+        assert_eq!(unsafe { SetFileInformationByHandle(readonly, 6, length(&0), 8) }, 0);
+        assert_eq!(rt::guest_last_error(), 5);
+        assert_eq!(CloseHandle(readonly), 1);
 
         let contents = std::fs::read(&path).expect("file written");
-        assert_eq!(contents, b"mead");
+        assert_eq!(contents, b"me\0\0");
         let _ = std::fs::remove_file(&path);
     }
 }
@@ -2929,6 +5012,9 @@ pub unsafe extern "win64" fn PathCanonicalizeW(output: *mut u16, path: *const u1
 }
 
 #[cfg(target_os = "linux")]
+const DEFAULT_DATA_STREAM: &str = "::$DATA";
+
+#[cfg(target_os = "linux")]
 pub unsafe extern "win64" fn FindFirstStreamW(
     path: *const u16, level: i32, output: *mut u8, flags: u32,
 ) -> usize {
@@ -2944,7 +5030,7 @@ pub unsafe extern "win64" fn FindFirstStreamW(
     };
     unsafe {
         output.cast::<u64>().write_unaligned(size);
-        for (index, unit) in "::$DATA".encode_utf16().chain([0]).enumerate() {
+        for (index, unit) in DEFAULT_DATA_STREAM.encode_utf16().chain([0]).enumerate() {
             output.add(8 + index * 2).cast::<u16>().write_unaligned(unit);
         }
     }
@@ -2961,9 +5047,38 @@ pub extern "win64" fn FindNextStreamW(handle: usize, output: *mut u8) -> i32 {
     0
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn shell_stream_aliases_enumerate_and_close_default_data_stream() {
+    type First = unsafe extern "win64" fn(*const u16, i32, *mut u8, u32) -> usize;
+    type Next = extern "win64" fn(usize, *mut u8) -> i32;
+    let first: First = unsafe {
+        std::mem::transmute(crate::resolve_function("FindFirstStreamWStub").unwrap())
+    };
+    let next: Next = unsafe {
+        std::mem::transmute(crate::resolve_function("FindNextStreamWStub").unwrap())
+    };
+    let path: Vec<u16> = "/proc/self/exe".encode_utf16().chain([0]).collect();
+    let mut result = [0; 600];
+    let handle = unsafe { first(path.as_ptr(), 0, result.as_mut_ptr(), 0) };
+    assert_ne!(handle, usize::MAX);
+    let size = u64::from_le_bytes(result[..8].try_into().unwrap());
+    assert_eq!(size, std::fs::metadata("/proc/self/exe").unwrap().len());
+    let name: Vec<u16> = result[8..].chunks_exact(2)
+        .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
+        .take_while(|&unit| unit != 0)
+        .collect();
+    assert_eq!(String::from_utf16(&name).unwrap(), DEFAULT_DATA_STREAM);
+    assert_eq!(next(handle, result.as_mut_ptr()), 0);
+    assert_eq!(rt::guest_last_error(), 38);
+    assert_eq!(FindClose(handle), 1);
+    assert_eq!(next(handle, result.as_mut_ptr()), 0);
+    assert_eq!(rt::guest_last_error(), 6);
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) mod inherited_files {
-    use super::{HostFile, FILES, FILE_HANDLE_BASE};
+    use super::{FileDisposition, HostFile, FILES, FILE_HANDLE_BASE};
     use std::collections::BTreeSet;
     use std::io;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -3055,9 +5170,9 @@ pub(crate) mod inherited_files {
         let mut descriptors: Vec<OwnedFd> = Vec::new();
         let mut exported = Vec::new();
         for &handle in &selected {
-            if let Some(Some(HostFile::Disk { file, .. })) = files.get(handle - FILE_HANDLE_BASE) {
+            if let Some(Some(HostFile::Disk { file, mode, .. })) = files.get(handle - FILE_HANDLE_BASE) {
                 let descriptor = file.try_clone()?;
-                exported.push(format!("{handle}:{}", descriptor.as_raw_fd()));
+                exported.push(format!("{handle}.{mode}:{}", descriptor.as_raw_fd()));
                 descriptors.push(descriptor.into());
             } else if super::section_inheritable(handle) {
                 let (descriptor, access) = super::export_section(handle)?;
@@ -3102,6 +5217,20 @@ pub(crate) mod inherited_files {
             } else {
                 (handle.strip_prefix('p').unwrap_or(handle), None)
             };
+            let (handle, mode) = if !pipe && section_access.is_none() {
+                match handle.split_once('.') {
+                    Some((handle, mode)) => {
+                        let Ok(mode) = mode.parse::<u32>() else { continue };
+                        if mode & !(super::FILE_WRITE_THROUGH | super::FILE_SEQUENTIAL_ONLY | super::FILE_SYNCHRONOUS_IO_NONALERT) != 0 {
+                            continue;
+                        }
+                        (handle, mode)
+                    }
+                    None => (handle, super::file_open_mode(0)),
+                }
+            } else {
+                (handle, 0)
+            };
             let (Ok(handle), Ok(fd)) = (handle.parse::<usize>(), fd.parse::<i32>()) else {
                 continue;
             };
@@ -3137,8 +5266,11 @@ pub(crate) mod inherited_files {
                 files.resize_with(index + 1, || None);
             }
             if files[index].is_none() {
-                let Ok(granted_access) = super::descriptor_granted_access(&file) else { continue };
-                files[index] = Some(HostFile::Disk { file, path, delete_on_close: false, granted_access });
+                let Ok((granted_access, descriptor_mode)) = super::descriptor_access_and_mode(&file) else { continue };
+                files[index] = Some(HostFile::Disk {
+                    file, path, disposition: FileDisposition::Keep, granted_access,
+                    mode: (mode & (super::FILE_SYNCHRONOUS_IO_NONALERT | super::FILE_SEQUENTIAL_ONLY)) | descriptor_mode,
+                });
                 inherited.push(handle);
             }
         }

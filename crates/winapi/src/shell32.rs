@@ -8,6 +8,8 @@ use mead_rt as rt;
 #[cfg(target_os = "linux")]
 pub(crate) mod item_id;
 #[cfg(target_os = "linux")]
+pub use item_id::{filesystem_item_units, item_path, SHGetPathFromIDListA, SHGetPathFromIDListEx};
+#[cfg(target_os = "linux")]
 pub(crate) mod folder;
 
 /// `ShellExecuteW` — report that no mead shell handler is registered.
@@ -30,8 +32,17 @@ pub unsafe extern "win64" fn ShellExecuteW(
     31 // SE_ERR_NOASSOC
 }
 
-/// DragAcceptFiles: "no files dropped, ever" — guest keeps running.
-pub extern "win64" fn DragAcceptFiles(_hwnd: usize) {}
+/// Register or unregister the window as a recipient of WM_DROPFILES.
+pub extern "win64" fn DragAcceptFiles(hwnd: usize, accept: i32) {
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_EX_ACCEPTFILES: isize = 0x10;
+    if crate::user32::IsWindow(hwnd) == 0 {
+        return;
+    }
+    let style = crate::user32::GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    let next = (style & !WS_EX_ACCEPTFILES) | if accept != 0 { WS_EX_ACCEPTFILES } else { 0 };
+    crate::user32::SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+}
 
 #[cfg(target_os = "linux")]
 pub unsafe extern "win64" fn SHGetFolderPathA(
@@ -237,16 +248,216 @@ pub extern "win64" fn ShellAboutW(
     1
 }
 
-pub extern "win64" fn DragQueryFileW(
-    _hdrop: usize,
-    _ifile: u32,
-    _file: *mut u16,
-    _cch: u32,
+pub unsafe extern "win64" fn DragQueryFileW(
+    hdrop: usize,
+    index: u32,
+    file: *mut u16,
+    capacity: u32,
 ) -> u32 {
-    0
+    let size = crate::kernel32::GlobalSize(hdrop);
+    if hdrop == 0 || size == 0 {
+        return 0;
+    }
+    let block = unsafe { std::slice::from_raw_parts(hdrop as *const u8, size) };
+    unsafe { query_drop_file_w(block, index, file, capacity) }
 }
 
-pub extern "win64" fn DragFinish(_hdrop: usize) {}
+pub unsafe extern "win64" fn DragQueryFileA(
+    hdrop: usize,
+    index: u32,
+    file: *mut u8,
+    capacity: u32,
+) -> u32 {
+    let size = crate::kernel32::GlobalSize(hdrop);
+    if hdrop == 0 || size == 0 {
+        return 0;
+    }
+    let block = unsafe { std::slice::from_raw_parts(hdrop as *const u8, size) };
+    unsafe { query_drop_file_a(block, index, file, capacity) }
+}
+
+/// Read a DROPFILES block using the allocation bounds supplied by the guest heap.
+///
+/// A non-null output with nonzero capacity must be writable for that many UTF-16
+/// units and must not overlap the block.
+pub unsafe fn query_drop_file_w(
+    block: &[u8],
+    index: u32,
+    file: *mut u16,
+    capacity: u32,
+) -> u32 {
+    match drop_file(block, index) {
+        DropFile::Count(count) => count,
+        DropFile::Missing => 0,
+        DropFile::Wide(bytes) => unsafe {
+            copy_drop_filename(wide_drop_units(bytes), bytes.len() / 2, file, capacity)
+        },
+        DropFile::Ansi(bytes) => {
+            let name = String::from_utf8_lossy(bytes);
+            let units = name.encode_utf16();
+            unsafe { copy_drop_filename(units.clone(), units.count(), file, capacity) }
+        }
+    }
+}
+
+/// Query a filename in Mead's guest ANSI code page, UTF-8.
+///
+/// A non-null output with nonzero capacity must be writable for that many bytes
+/// and must not overlap the block.
+pub unsafe fn query_drop_file_a(
+    block: &[u8],
+    index: u32,
+    file: *mut u8,
+    capacity: u32,
+) -> u32 {
+    let name = match drop_file(block, index) {
+        DropFile::Count(count) => return count,
+        DropFile::Missing => return 0,
+        DropFile::Wide(bytes) => std::char::decode_utf16(wide_drop_units(bytes))
+            .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect::<String>()
+            .into(),
+        DropFile::Ansi(bytes) => String::from_utf8_lossy(bytes),
+    };
+    unsafe { copy_drop_filename(name.bytes(), name.len(), file, capacity) }
+}
+
+enum DropFile<'a> {
+    Count(u32),
+    Missing,
+    Wide(&'a [u8]),
+    Ansi(&'a [u8]),
+}
+
+fn wide_drop_units(bytes: &[u8]) -> impl Iterator<Item = u16> + '_ {
+    bytes.chunks_exact(2).map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
+}
+
+fn drop_file(block: &[u8], index: u32) -> DropFile<'_> {
+    let Some(header) = block.first_chunk::<20>() else {
+        return DropFile::Missing;
+    };
+    let offset = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
+    let wide = u32::from_le_bytes(header[16..].try_into().unwrap()) != 0;
+    if offset < header.len() || offset >= block.len() {
+        return DropFile::Missing;
+    }
+    let width = if wide { 2 } else { 1 };
+    let mut files = block[offset..].chunks_exact(width);
+    let mut start = offset;
+    let mut count = 0;
+    while let Some(length) = files.by_ref().position(|unit| unit.iter().all(|&byte| byte == 0)) {
+        if length == 0 {
+            return if index == u32::MAX { DropFile::Count(count) } else { DropFile::Missing };
+        }
+        let end = start + length * width;
+        if count == index {
+            let bytes = &block[start..end];
+            return if wide { DropFile::Wide(bytes) } else { DropFile::Ansi(bytes) };
+        }
+        count += 1;
+        start = end + width;
+    }
+    DropFile::Missing
+}
+
+unsafe fn copy_drop_filename<T: Default>(
+    units: impl Iterator<Item = T>,
+    length: usize,
+    file: *mut T,
+    capacity: u32,
+) -> u32 {
+    if file.is_null() || capacity == 0 {
+        return length as u32;
+    }
+    let copied = length.min(capacity as usize - 1);
+    for (index, unit) in units.take(copied).enumerate() {
+        unsafe { file.add(index).write_unaligned(unit) };
+    }
+    unsafe { file.add(copied).write_unaligned(T::default()) };
+    copied as u32
+}
+
+pub extern "win64" fn DragFinish(hdrop: usize) {
+    crate::kernel32::GlobalFree(hdrop);
+}
+
+pub unsafe extern "win64" fn DragQueryPoint(hdrop: usize, point: *mut i32) -> i32 {
+    let size = crate::kernel32::GlobalSize(hdrop);
+    if hdrop == 0 || size < 20 {
+        return 0;
+    }
+    let header = unsafe { &*(hdrop as *const [u8; 20]) };
+    unsafe { query_drop_point(header, point) }
+}
+
+/// Read the mouse coordinates and client-area flag from a DROPFILES header.
+///
+/// A non-null point must be writable for two i32 values and must not overlap
+/// the header.
+pub unsafe fn query_drop_point(header: &[u8; 20], point: *mut i32) -> i32 {
+    if point.is_null() {
+        return 0;
+    }
+    let x = i32::from_le_bytes(header[4..8].try_into().unwrap());
+    let y = i32::from_le_bytes(header[8..12].try_into().unwrap());
+    let nonclient = header[12..16] != [0; 4];
+    unsafe {
+        point.write_unaligned(x);
+        point.add(1).write_unaligned(y);
+    }
+    i32::from(!nonclient)
+}
+
+#[cfg(test)]
+#[test]
+fn drop_point_preserves_coordinates_for_nonclient_drops() {
+    let mut header = [0; 20];
+    header[4..8].copy_from_slice(&(-42_i32).to_le_bytes());
+    header[8..12].copy_from_slice(&135_i32.to_le_bytes());
+    let mut point = [0; 2];
+    unsafe {
+        assert_eq!(query_drop_point(&header, point.as_mut_ptr()), 1);
+        assert_eq!(point, [-42, 135]);
+        header[12] = 1;
+        point.fill(0);
+        assert_eq!(query_drop_point(&header, point.as_mut_ptr()), 0);
+        assert_eq!(point, [-42, 135]);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn drop_file_query_handles_both_encodings_and_truncation() {
+    for wide in [false, true] {
+        let mut block = vec![0; 24];
+        block[0] = 24;
+        block[16] = u8::from(wide);
+        let paths = "first\0sécond\0\0";
+        if wide {
+            block.extend(paths.encode_utf16().flat_map(u16::to_le_bytes));
+        } else {
+            block.extend_from_slice(paths.as_bytes());
+        }
+        let mut output = [u16::MAX; 4];
+        unsafe {
+            assert_eq!(query_drop_file_w(&block, u32::MAX, output.as_mut_ptr(), 4), 2);
+            assert_eq!(output, [u16::MAX; 4]);
+            assert_eq!(query_drop_file_w(&block, 1, std::ptr::null_mut(), 0), 6);
+            assert_eq!(query_drop_file_w(&block, 1, output.as_mut_ptr(), 4), 3);
+            assert_eq!(output, ['s' as u16, 'é' as u16, 'c' as u16, 0]);
+            assert_eq!(query_drop_file_w(&block, 2, output.as_mut_ptr(), 4), 0);
+            let mut ansi = [0xff; 5];
+            assert_eq!(query_drop_file_a(&block, u32::MAX, ansi.as_mut_ptr(), 5), 2);
+            assert_eq!(ansi, [0xff; 5]);
+            assert_eq!(query_drop_file_a(&block, 1, std::ptr::null_mut(), 0), 7);
+            assert_eq!(query_drop_file_a(&block, 1, ansi.as_mut_ptr(), 5), 4);
+            assert_eq!(&ansi, "séc\0".as_bytes());
+            block.pop();
+            assert_eq!(query_drop_file_w(&block, u32::MAX, std::ptr::null_mut(), 0), 0);
+        }
+    }
+}
 
 pub extern "win64" fn SHAddToRecentDocs(_flags: u32, _pv: *const u8) {}
 
@@ -288,10 +499,11 @@ pub extern "win64" fn GetVDMCurrentDirectoriesStub(_cch: u32, _buf: *mut u8) -> 
     0
 }
 
-pub extern "win64" fn MessageBeepStub(_kind: u32) -> i32 {
-    1
+pub extern "win64" fn MessageBeepStub(kind: u32) -> i32 {
+    crate::user32::MessageBeep(kind)
 }
 
+#[cfg(not(target_os = "linux"))]
 pub extern "win64" fn WNetCancelConnection2WStub(
     _name: *const u16,
     _flags: u32,
@@ -300,6 +512,7 @@ pub extern "win64" fn WNetCancelConnection2WStub(
     0
 }
 
+#[cfg(not(target_os = "linux"))]
 pub extern "win64" fn WNetAddConnection2WStub(
     _nr: *const u8,
     _pass: *const u16,
@@ -309,6 +522,145 @@ pub extern "win64" fn WNetAddConnection2WStub(
     0
 }
 
+#[cfg(target_os = "linux")]
+fn network_drive_letter(name: &str) -> Option<u8> {
+    let [letter, b':'] = name.as_bytes() else { return None };
+    letter.is_ascii_alphabetic().then(|| letter.to_ascii_uppercase())
+}
+
+#[cfg(target_os = "linux")]
+fn network_status(result: Result<(), u32>) -> u32 {
+    match result {
+        Ok(()) => 0,
+        Err(error) => {
+            mead_rt::set_guest_last_error(error);
+            error
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn WNetCancelConnection2W(name: *const u16, flags: u32, _: i32) -> u32 {
+    network_status((|| {
+        if flags & !1 != 0 {
+            return Err(50); // ERROR_NOT_SUPPORTED
+        }
+        let name = unsafe { mead_rt::wide_to_string(name) }.ok_or(487u32)?;
+        let drive = network_drive_letter(&name).ok_or(2250u32)?;
+        crate::storage::drives::disconnect_smb(drive, flags & 1 != 0)
+    })())
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn WNetCancelConnection2A(name: *const u8, flags: u32, force: i32) -> u32 {
+    let name = unsafe { crate::storage::ansi_path(name) };
+    unsafe { WNetCancelConnection2W(name.as_ref().map_or(std::ptr::null(), |name| name.as_ptr()), flags, force) }
+}
+
+#[cfg(target_os = "linux")]
+const SMB_PROVIDER_NAME: &str = "Microsoft Windows Network";
+
+#[cfg(target_os = "linux")]
+pub unsafe fn add_mounted_network_drive(
+    resource_type: u32, local: *const u16, remote: *const u16, provider: *const u16,
+    password: *const u16, username: *const u16, flags: u32,
+) -> u32 {
+    network_status((|| {
+        if !matches!(flags, 0 | 1 | 4) || !password.is_null() || !username.is_null() {
+            return Err(50); // Use the host mount's credentials.
+        }
+        if unsafe { mead_rt::wide_to_string(provider) }
+            .is_some_and(|name| !name.eq_ignore_ascii_case(SMB_PROVIDER_NAME))
+        {
+            return Err(1204); // ERROR_BAD_PROVIDER
+        }
+        if resource_type > 1 {
+            return Err(66); // ERROR_BAD_DEV_TYPE
+        }
+        let name = unsafe { mead_rt::wide_to_string(local) }.ok_or(1200u32)?;
+        let drive = network_drive_letter(&name).ok_or(1200u32)?;
+        let remote = unsafe { mead_rt::wide_to_string(remote) }.ok_or(67u32)?;
+        crate::storage::drives::connect_smb(drive, &remote, flags & 1 != 0)
+    })())
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn WNetAddConnection2W(
+    resource: *const u8, password: *const u16, username: *const u16, flags: u32,
+) -> u32 {
+    if resource.is_null() {
+        return network_status(Err(487));
+    }
+    unsafe {
+        let field = |offset| resource.add(offset).cast::<*const u16>().read_unaligned();
+        add_mounted_network_drive(
+            resource.add(4).cast::<u32>().read_unaligned(),
+            field(16), field(24), field(40), password, username, flags,
+        )
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe fn add_mounted_network_drive_a(
+    resource_type: u32, local: *const u8, remote: *const u8, provider: *const u8,
+    password: *const u8, username: *const u8, flags: u32,
+) -> u32 {
+    if !password.is_null() || !username.is_null() {
+        return network_status(Err(50));
+    }
+    let local = unsafe { crate::storage::ansi_path(local) };
+    let remote = unsafe { crate::storage::ansi_path(remote) };
+    let provider = unsafe { crate::storage::ansi_path(provider) };
+    let wide_ptr = |name: &Option<Vec<u16>>| name.as_ref().map_or(std::ptr::null(), |name| name.as_ptr());
+    unsafe {
+        add_mounted_network_drive(
+            resource_type, wide_ptr(&local), wide_ptr(&remote), wide_ptr(&provider),
+            std::ptr::null(), std::ptr::null(), flags,
+        )
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn WNetAddConnection2A(
+    resource: *const u8, password: *const u8, username: *const u8, flags: u32,
+) -> u32 {
+    if resource.is_null() {
+        return network_status(Err(487));
+    }
+    unsafe {
+        let field = |offset| resource.add(offset).cast::<*const u8>().read_unaligned();
+        add_mounted_network_drive_a(
+            resource.add(4).cast::<u32>().read_unaligned(),
+            field(16), field(24), field(40), password, username, flags,
+        )
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn WNetAddConnectionW(
+    remote: *const u16, password: *const u16, local: *const u16,
+) -> u32 {
+    unsafe { add_mounted_network_drive(1, local, remote, std::ptr::null(), password, std::ptr::null(), 1) }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn WNetAddConnectionA(
+    remote: *const u8, password: *const u8, local: *const u8,
+) -> u32 {
+    unsafe { add_mounted_network_drive_a(1, local, remote, std::ptr::null(), password, std::ptr::null(), 1) }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn WNetCancelConnectionW(name: *const u16, force: i32) -> u32 {
+    unsafe { WNetCancelConnection2W(name, 0, force) }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn WNetCancelConnectionA(name: *const u8, force: i32) -> u32 {
+    unsafe { WNetCancelConnection2A(name, 0, force) }
+}
+
+#[cfg(not(target_os = "linux"))]
 pub extern "win64" fn WNetGetConnectionWStub(
     _local: *const u16,
     _remote: *mut u16,
@@ -317,7 +669,335 @@ pub extern "win64" fn WNetGetConnectionWStub(
     1200 // ERROR_BAD_DEVICE
 }
 
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn WNetGetConnectionW(
+    local: *const u16,
+    remote: *mut u16,
+    length: *mut u32,
+) -> u32 {
+    let local = unsafe { mead_rt::wide_to_string(local) };
+    unsafe { get_network_connection(local.as_deref(), remote, length, |name| name.encode_utf16().chain([0]).collect()) }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn WNetGetConnectionA(
+    local: *const u8, remote: *mut u8, length: *mut u32,
+) -> u32 {
+    let local = (!local.is_null()).then(|| unsafe { std::ffi::CStr::from_ptr(local.cast()) }.to_string_lossy());
+    unsafe { get_network_connection(local.as_deref(), remote, length, |name| name.bytes().chain([0]).collect()) }
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn get_network_connection<T: Copy>(
+    local: Option<&str>, remote: *mut T, length: *mut u32, encode: impl FnOnce(&str) -> Vec<T>,
+) -> u32 {
+    network_status((|| {
+        let local = local.ok_or(487u32)?;
+        if length.is_null() {
+            return Err(487);
+        }
+        let capacity = unsafe { length.read_unaligned() };
+        if remote.is_null() && capacity != 0 {
+            return Err(487);
+        }
+        let letter = network_drive_letter(local).ok_or(1200u32)?;
+        let name = crate::storage::drives::network_connection(letter)?;
+        unsafe { write_network_string(encode(&name), remote, length, capacity) }
+    })())
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn write_network_string<T: Copy>(
+    name: Vec<T>, output: *mut T, length: *mut u32, capacity: u32,
+) -> Result<(), u32> {
+    if capacity < name.len() as u32 {
+        unsafe { length.write_unaligned(name.len() as u32) };
+        return Err(234); // ERROR_MORE_DATA
+    }
+    for (index, value) in name.into_iter().enumerate() {
+        unsafe { output.add(index).write_unaligned(value) };
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn get_network_user<T: Copy>(
+    name: Option<&str>, output: *mut T, length: *mut u32, encode: impl FnOnce(&str) -> Vec<T>,
+) -> u32 {
+    network_status((|| {
+        if length.is_null() {
+            return Err(487);
+        }
+        let capacity = unsafe { length.read_unaligned() };
+        if output.is_null() && capacity != 0 {
+            return Err(487);
+        }
+        if let Some(name) = name.filter(|name| !name.is_empty()) {
+            let drive = network_drive_letter(name).ok_or(2250u32)?;
+            return match crate::storage::drives::network_connection(drive) {
+                Ok(_) => Err(50), // SMB authentication belongs to the host mount.
+                Err(1200 | 1201) => Err(2250),
+                Err(status) => Err(status),
+            };
+        }
+        let user = encode(crate::kernel32::GUEST_PROFILE_USER);
+        unsafe { write_network_string(user, output, length, capacity) }
+    })())
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn WNetGetUserA(name: *const u8, output: *mut u8, length: *mut u32) -> u32 {
+    let name = (!name.is_null()).then(|| unsafe { std::ffi::CStr::from_ptr(name.cast()) }.to_string_lossy());
+    unsafe { get_network_user(name.as_deref(), output, length, |user| user.bytes().chain([0]).collect()) }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn WNetGetUserW(name: *const u16, output: *mut u16, length: *mut u32) -> u32 {
+    let name = unsafe { mead_rt::wide_to_string(name) };
+    unsafe { get_network_user(name.as_deref(), output, length, |user| user.encode_utf16().chain([0]).collect()) }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn network_user_sizes_buffers_and_uses_the_guest_profile() {
+    unsafe {
+        let mut length = 0;
+        assert_eq!(WNetGetUserW(std::ptr::null(), std::ptr::null_mut(), &mut length), 234);
+        let mut name = vec![0xffff; length as usize];
+        assert_eq!(WNetGetUserW([0].as_ptr(), name.as_mut_ptr(), &mut length), 0);
+        assert_eq!(String::from_utf16(&name[..name.len() - 1]).unwrap(), "Default");
+        assert_eq!(name.last(), Some(&0));
+
+        let mut ansi = [0xff; 8];
+        assert_eq!(WNetGetUserA(std::ptr::null(), ansi.as_mut_ptr(), &mut length), 0);
+        assert_eq!(&ansi, b"Default\0");
+        assert_eq!(WNetGetUserA(c"invalid".as_ptr().cast(), ansi.as_mut_ptr(), &mut length), 2250);
+    }
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn get_network_provider<T: Copy>(
+    network: u32, output: *mut T, length: *mut u32, encode: impl FnOnce(&str) -> Vec<T>,
+) -> u32 {
+    network_status((|| {
+        if output.is_null() || length.is_null() {
+            return Err(487); // ERROR_INVALID_ADDRESS
+        }
+        if network >> 16 != 2 { // WNNC_NET_LANMAN
+            return Err(1222); // ERROR_NO_NETWORK
+        }
+        let capacity = unsafe { length.read_unaligned() };
+        unsafe { write_network_string(encode(SMB_PROVIDER_NAME), output, length, capacity) }
+    })())
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn WNetGetProviderNameA(network: u32, output: *mut u8, length: *mut u32) -> u32 {
+    unsafe { get_network_provider(network, output, length, |name| name.bytes().chain([0]).collect()) }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn WNetGetProviderNameW(network: u32, output: *mut u16, length: *mut u32) -> u32 {
+    unsafe { get_network_provider(network, output, length, |name| name.encode_utf16().chain([0]).collect()) }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe fn network_provider_information(
+    provider: *const u8, output: *mut u8, wide: bool, pointer_size: usize,
+) -> u32 {
+    network_status((|| {
+        if provider.is_null() || output.is_null() {
+            return Err(487);
+        }
+        let name = if wide {
+            unsafe { mead_rt::wide_to_string(provider.cast()) }.ok_or(1204u32)?
+        } else {
+            unsafe { std::ffi::CStr::from_ptr(provider.cast()) }.to_string_lossy().into_owned()
+        };
+        if !name.eq_ignore_ascii_case(SMB_PROVIDER_NAME) {
+            return Err(1204); // ERROR_BAD_PROVIDER
+        }
+        let size = if pointer_size == 4 { 32 } else { 40 };
+        if unsafe { output.cast::<u32>().read_unaligned() } < size {
+            return Err(87); // WN_BAD_VALUE
+        }
+        let network_offset = 16 + pointer_size;
+        unsafe {
+            output.write_bytes(0, size as usize);
+            output.cast::<u32>().write_unaligned(size);
+            output.add(4).cast::<u32>().write_unaligned(0x0001_0000); // Mead provider version
+            output.add(network_offset).cast::<u16>().write_unaligned(2); // LAN Manager
+            output.add(network_offset + 8).cast::<u32>().write_unaligned(0x03ff_ffff & !(1 << 2));
+        }
+        Ok(())
+    })())
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn WNetGetNetworkInformationA(provider: *const u8, output: *mut u8) -> u32 {
+    unsafe { network_provider_information(provider, output, false, 8) }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn WNetGetNetworkInformationW(provider: *const u16, output: *mut u8) -> u32 {
+    unsafe { network_provider_information(provider.cast(), output, true, 8) }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe fn network_universal_name(
+    path: *const u8, level: u32, output: *mut u8, size: *mut u32, wide: bool, pointer_size: usize,
+) -> u32 {
+    network_status((|| {
+        if path.is_null() || size.is_null() {
+            return Err(487);
+        }
+        let count = match level {
+            1 => 1,
+            2 => 3,
+            _ => return Err(124), // ERROR_INVALID_LEVEL
+        };
+        let path = if wide {
+            unsafe { mead_rt::wide_to_string(path.cast()) }.ok_or(1200u32)?
+        } else {
+            unsafe { std::ffi::CStr::from_ptr(path.cast()) }.to_string_lossy().into_owned()
+        };
+        let drive = path.get(..2).and_then(network_drive_letter).ok_or(1200u32)?;
+        let connection = crate::storage::drives::network_connection(drive)?;
+        let absolute = crate::storage::drives::absolute(&path).ok_or(1200u32)?
+            .map_err(|_| 1200u32)?;
+        let remaining = absolute.get(2..).ok_or(1200u32)?;
+        let universal = format!("{connection}{remaining}");
+        unsafe { write_network_names(&[&universal, &connection, remaining][..count], output, size, wide, pointer_size) }
+    })())
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn write_network_names(
+    names: &[&str], output: *mut u8, size: *mut u32, wide: bool, pointer_size: usize,
+) -> Result<(), u32> {
+    let strings: Vec<Vec<u8>> = names.iter().map(|name| {
+        if wide {
+            name.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect()
+        } else {
+            name.bytes().chain([0]).collect()
+        }
+    }).collect();
+    let header = names.len() * pointer_size;
+    let required = header + strings.iter().map(Vec::len).sum::<usize>();
+    if (unsafe { size.read_unaligned() } as usize) < required {
+        unsafe { size.write_unaligned(required as u32) };
+        return Err(234);
+    }
+    if output.is_null() {
+        return Err(487);
+    }
+    let mut offset = header;
+    for (index, string) in strings.iter().enumerate() {
+        let address = output.wrapping_add(offset) as usize;
+        let pointer = unsafe { output.add(index * pointer_size) };
+        if pointer_size == 4 {
+            unsafe { pointer.cast::<u32>().write_unaligned(address as u32) };
+        } else {
+            unsafe { pointer.cast::<usize>().write_unaligned(address) };
+        }
+        unsafe { std::ptr::copy_nonoverlapping(string.as_ptr(), output.add(offset), string.len()) };
+        offset += string.len();
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn WNetGetUniversalNameW(
+    path: *const u16, level: u32, output: *mut u8, size: *mut u32,
+) -> u32 {
+    unsafe { network_universal_name(path.cast(), level, output, size, true, 8) }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn WNetGetUniversalNameA(
+    path: *const u8, level: u32, output: *mut u8, size: *mut u32,
+) -> u32 {
+    unsafe { network_universal_name(path, level, output, size, false, 8) }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn ansi_network_drive_exports_validate_guest_arguments() {
+    unsafe {
+        let mut length = 0;
+        assert_eq!(WNetGetConnectionA(c"not a drive".as_ptr().cast(), std::ptr::null_mut(), &mut length), 1200);
+        assert_eq!(WNetCancelConnection2A(c"not a drive".as_ptr().cast(), 0, 0), 2250);
+        assert_eq!(WNetAddConnection2A(std::ptr::null(), std::ptr::null(), std::ptr::null(), 0), 487);
+        assert_eq!(mead_rt::guest_last_error(), 487);
+        assert_eq!(WNetAddConnectionA(std::ptr::null(), std::ptr::null(), c"not a drive".as_ptr().cast()), 1200);
+        assert_eq!(WNetCancelConnectionA(c"not a drive".as_ptr().cast(), 0), 2250);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn smb_provider_name_reports_character_capacity_and_copies_terminator() {
+    let mut output = [0xffffu16; 32];
+    let mut length = 1;
+    unsafe {
+        assert_eq!(WNetGetProviderNameW(0x20000, output.as_mut_ptr(), &mut length), 234);
+        assert_eq!(length as usize, SMB_PROVIDER_NAME.len() + 1);
+        assert_eq!(output[0], 0xffff);
+        assert_eq!(WNetGetProviderNameW(0x20000, output.as_mut_ptr(), &mut length), 0);
+        assert_eq!(mead_rt::wide_to_string(output.as_ptr()).as_deref(), Some(SMB_PROVIDER_NAME));
+        assert_eq!(WNetGetProviderNameW(0x30000, output.as_mut_ptr(), &mut length), 1222);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn smb_provider_information_uses_the_guest_structure_size() {
+    let mut output = [0xffu8; 48];
+    let provider = c"Microsoft Windows Network".as_ptr().cast();
+    unsafe {
+        let base = output.as_mut_ptr();
+        base.cast::<u32>().write_unaligned(31);
+        assert_eq!(network_provider_information(provider, base, false, 4), 87);
+        base.cast::<u32>().write_unaligned(48);
+        assert_eq!(network_provider_information(provider, base, false, 4), 0);
+        assert_eq!(base.cast::<u32>().read_unaligned(), 32);
+        assert_eq!(base.add(20).cast::<u16>().read_unaligned(), 2);
+        assert_eq!(output[32], 0xff);
+        base.cast::<u32>().write_unaligned(40);
+        assert_eq!(WNetGetNetworkInformationA(provider, base), 0);
+        assert_eq!(base.add(24).cast::<u16>().read_unaligned(), 2);
+        assert_eq!(base.add(32).cast::<u32>().read_unaligned(), 0x03ff_fffb);
+        assert_eq!(output[40], 0xff);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn universal_name_packs_guest_pointers_and_counts_bytes() {
+    let mut buffer = [0u8; 128];
+    let base = buffer.as_mut_ptr();
+    let mut size = 0;
+    let names = [r"\\s\share\é", r"\\s\share", r"\é"];
+    unsafe {
+        assert_eq!(write_network_names(&names, base, &mut size, true, 8), Err(234));
+        assert_eq!(size as usize, 24 + names.iter().map(|name| (name.encode_utf16().count() + 1) * 2).sum::<usize>());
+        assert_eq!(write_network_names(&names, base, &mut size, true, 8), Ok(()));
+        let mut offset = 24;
+        for (index, name) in names.into_iter().enumerate() {
+            assert_eq!(base.add(index * 8).cast::<usize>().read_unaligned(), base.add(offset) as usize);
+            for unit in name.encode_utf16().chain([0]) {
+                assert_eq!(base.add(offset).cast::<u16>().read_unaligned(), unit);
+                offset += 2;
+            }
+        }
+        assert_eq!(write_network_names(&names[..1], base, &mut size, false, 4), Ok(()));
+        assert_eq!(base.cast::<u32>().read_unaligned(), base.add(4) as usize as u32);
+        assert_eq!(&buffer[4..4 + names[0].len()], names[0].as_bytes());
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
+#[cfg(not(target_os = "linux"))]
 pub extern "win64" fn LookupAccountSidWStub(
     _system: *const u16,
     _sid: *const u8,
@@ -330,6 +1010,7 @@ pub extern "win64" fn LookupAccountSidWStub(
     0
 }
 
+#[cfg(not(target_os = "linux"))]
 pub extern "win64" fn FindFirstStreamWStub(
     _file: *const u16,
     _level: u32,
@@ -339,6 +1020,7 @@ pub extern "win64" fn FindFirstStreamWStub(
     usize::MAX // INVALID_HANDLE_VALUE
 }
 
+#[cfg(not(target_os = "linux"))]
 pub extern "win64" fn FindNextStreamWStub(_handle: usize, _data: *mut u8) -> i32 {
     0
 }
@@ -357,13 +1039,18 @@ pub unsafe extern "win64" fn QueryFullProcessImageNameWStub(
     exe_name: *mut u16,
     size: *mut u32,
 ) -> i32 {
-    if size.is_null() {
-        return 0;
+    #[cfg(target_os = "linux")]
+    return unsafe { crate::kernel32::QueryFullProcessImageNameW(_process, _flags, exe_name, size) };
+    #[cfg(not(target_os = "linux"))]
+    {
+        if size.is_null() {
+            return 0;
+        }
+        let cap = size.read();
+        let written = crate::kernel32::GetModuleFileNameW(0, exe_name, cap);
+        size.write(written);
+        1
     }
-    let cap = size.read();
-    let written = crate::kernel32::GetModuleFileNameW(0, exe_name, cap);
-    size.write(written);
-    1
 }
 
 pub extern "win64" fn WldpStub(_a: usize, _b: usize, _c: usize, _d: usize) -> i32 {

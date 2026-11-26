@@ -2,8 +2,8 @@
 
 use std::path::PathBuf;
 use std::sync::{
-    atomic::{AtomicU32, Ordering},
-    LazyLock,
+    Arc, LazyLock, Mutex,
+    atomic::{AtomicI64, AtomicU32, Ordering},
 };
 
 const CUSTOMIZE_IID: &str = "1AD2FDE63F1675499C8CA69F1BA37034";
@@ -11,6 +11,13 @@ const NO_INTERFACE: i32 = 0x8000_4002u32 as i32;
 const NOT_IMPLEMENTED: i32 = 0x8000_4001u32 as i32;
 const INVALID: i32 = 0x8007_0057u32 as i32;
 const CANCELLED: i32 = 0x8007_04c7u32 as i32;
+const PROPERTY_STORE_HANDLER: u128 = 0x86f5521091abc8a4439c15230384e1a4;
+const FOS_OVERWRITEPROMPT: u32 = 2;
+const FOS_PICKFOLDERS: u32 = 0x20;
+const FOS_ALLOWMULTISELECT: u32 = 0x200;
+const FOS_DONTADDTORECENT: u32 = 0x0200_0000;
+const DIALOG_FOLDERS: &str = r"HKCU\Software\Mead\FileDialogFolders";
+const FAIL: i32 = 0x8000_4005u32 as i32;
 const OPEN_CLASS: &str = "9C5A1CDC8AE8DE4DA5A160F82A20AEF7";
 const SAVE_CLASS: &str = "F3E2B4C021BA73478DBA335EC946EB8B";
 const DIALOG_IID: &str = "3651F8427EDB9C4385F1E4075D135FC8";
@@ -18,12 +25,16 @@ const OPEN_IID: &str = "88727CD5ADD46847BE029D969532D960";
 const SAVE_IID: &str = "23CDBC84DE5FDB4CAEA4AF64B83D78AB";
 const SHELL_IID: &str = "1E6D824318E7EE42BC55A1E261C37BFE";
 const ARRAY_IID: &str = "6DA73EB6851F6F45A19C48159EFA858B";
+const ENUM_IID: &str = "3390627063E3284AA5670DB78006E6D7";
 const UNKNOWN_IID: &str = "0000000000000000C000000000000046";
+const DIALOG_IDLE: i64 = i64::MIN;
+const DIALOG_SHOWING: i64 = i64::MIN + 1;
 
 #[repr(C)]
 struct Object {
     table: *const usize,
     references: AtomicU32,
+    show_status: AtomicI64,
     kind: Kind,
 }
 
@@ -31,7 +42,34 @@ enum Kind {
     Dialog(Dialog),
     Customize(usize),
     Item(String),
-    Array(String),
+    Array(ShellItems),
+    Enumerator(ShellItems, Mutex<usize>),
+}
+
+#[derive(Clone)]
+enum ShellItems {
+    Paths(Arc<[String]>),
+    Single(Arc<super::bind_context::GuestObject>),
+}
+
+impl ShellItems {
+    fn len(&self) -> usize {
+        match self {
+            Self::Paths(paths) => paths.len(),
+            Self::Single(_) => 1,
+        }
+    }
+
+    unsafe fn get(&self, index: usize) -> Option<usize> {
+        match self {
+            Self::Paths(paths) => paths.get(index).map(|path| object(Kind::Item(path.clone()))),
+            Self::Single(item) if index == 0 => {
+                unsafe { item.call(1, 0) };
+                Some(item.0)
+            }
+            Self::Single(_) => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -41,12 +79,64 @@ struct Dialog {
     file_type: u32,
     filters: Vec<(String, String)>,
     title: String,
+    accept_label: String,
     name: String,
     extension: String,
+    default_properties: Option<Arc<super::bind_context::GuestObject>>,
+    collected_properties: Option<Option<Arc<super::bind_context::GuestObject>>>,
     folder: Option<String>,
-    result: Option<String>,
+    default_folder: Option<String>,
+    places: Vec<(PathBuf, bool)>,
+    client_guid: Option<u128>,
+    result: Option<Arc<[String]>>,
     listeners: Vec<(u32, usize)>,
     next_cookie: u32,
+}
+
+impl Dialog {
+    fn picker_filters(&self) -> Vec<(String, String)> {
+        let mut filters = self.filters.clone();
+        if let Some(index) = self.file_type.checked_sub(1).map(|index| index as usize)
+            .filter(|&index| index < filters.len())
+        {
+            // Zenity selects the first filter. Keep the other entries in order.
+            filters[..=index].rotate_right(1);
+        }
+        filters
+    }
+
+    fn settings_name(&self) -> Option<String> {
+        let application = mead_rt::guest_args().into_iter().next()?;
+        if application.is_empty() {
+            return None;
+        }
+        let kind = if self.save { "save" } else { "open" };
+        Some(match self.client_guid {
+            Some(guid) => format!("{kind}:{guid:032x}:{application}"),
+            None => format!("{kind}:default:{application}"),
+        })
+    }
+
+    fn initial_folder(&self) -> Option<String> {
+        if let Some(path) = &self.folder {
+            return Some(path.clone());
+        }
+        let remembered = self.settings_name().and_then(|name| {
+            crate::advapi32::installer_registry_string(DIALOG_FOLDERS, &name).ok().flatten()
+        }).filter(|path| crate::storage::host_path(path).is_ok_and(|path| path.is_dir()));
+        remembered.or_else(|| self.default_folder.clone())
+    }
+
+    fn remember_folder(&self, folder: String) {
+        if self.options & FOS_DONTADDTORECENT != 0 {
+            return;
+        }
+        if let Some(name) = self.settings_name() {
+            let _ = crate::advapi32::installer_registry_write_strings(vec![
+                (DIALOG_FOLDERS.to_owned(), name, folder),
+            ]);
+        }
+    }
 }
 
 fn object(kind: Kind) -> usize {
@@ -56,10 +146,12 @@ fn object(kind: Kind) -> usize {
         Kind::Customize(_) => CUSTOMIZE_TABLE.as_ptr(),
         Kind::Item(_) => ITEM_TABLE.as_ptr(),
         Kind::Array(_) => ARRAY_TABLE.as_ptr(),
+        Kind::Enumerator(..) => ENUM_TABLE.as_ptr(),
     };
     Box::into_raw(Box::new(Object {
         table,
         references: AtomicU32::new(1),
+        show_status: AtomicI64::new(DIALOG_IDLE),
         kind,
     })) as usize
 }
@@ -85,7 +177,6 @@ pub(super) unsafe fn create(
     let dialog = object(Kind::Dialog(Dialog {
         save,
         options: if save { 0x802 } else { 0x1800 },
-        file_type: 1,
         ..Dialog::default()
     }));
     let status = unsafe { query(dialog, iid, out) };
@@ -106,10 +197,75 @@ pub(crate) unsafe fn item_from_path(path: *const u16, iid: *const u8, out: *mut 
         return INVALID;
     }
     let path = unsafe { mead_rt::wide_to_string(path) }.unwrap_or_default();
+    unsafe { query_item(path, iid, out) }
+}
+
+unsafe fn query_item(path: String, iid: *const u8, out: *mut usize) -> i32 {
     let item = object(Kind::Item(path));
     let status = unsafe { query(item, iid, out) };
     unsafe { release(item) };
     status
+}
+
+pub unsafe extern "win64" fn SHCreateItemFromIDList(
+    item: *const u16,
+    iid: *const u8,
+    out: *mut usize,
+) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe { out.write_unaligned(0) };
+    let Some(path) = (unsafe { crate::shell32::item_id::item_path(item) }) else {
+        return INVALID;
+    };
+    if iid.is_null() {
+        return INVALID;
+    }
+    unsafe { query_item(path, iid, out) }
+}
+
+pub unsafe extern "win64" fn SHCreateShellItemArrayFromIDLists(
+    count: u32,
+    items: *const *const u16,
+    out: *mut usize,
+) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe { out.write_unaligned(0) };
+    if count == 0 || items.is_null() {
+        return INVALID;
+    }
+    let mut paths = Vec::new();
+    if paths.try_reserve_exact(count as usize).is_err() {
+        return 0x8007_000e_u32 as i32; // E_OUTOFMEMORY
+    }
+    for index in 0..count as usize {
+        let item = unsafe { items.add(index).read_unaligned() };
+        let Some(path) = (unsafe { crate::shell32::item_id::item_path(item) }) else {
+            return INVALID;
+        };
+        paths.push(path);
+    }
+    unsafe { publish(Kind::Array(ShellItems::Paths(paths.into())), out) }
+}
+
+pub unsafe extern "win64" fn SHCreateShellItemArrayFromShellItem(
+    item: usize, iid: *const u8, out: *mut usize,
+) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe { out.write_unaligned(0) };
+    if item == 0 || iid.is_null() {
+        return INVALID;
+    }
+    if !matches!(unsafe { super::format_guid_raw(iid) }.as_str(), ARRAY_IID | UNKNOWN_IID) {
+        return NO_INTERFACE;
+    }
+    let item = Arc::new(unsafe { super::bind_context::GuestObject::retain(item) });
+    unsafe { publish(Kind::Array(ShellItems::Single(item)), out) }
 }
 
 unsafe extern "win64" fn query(this: usize, iid_ptr: *const u8, out: *mut usize) -> i32 {
@@ -134,6 +290,7 @@ unsafe extern "win64" fn query(this: usize, iid_ptr: *const u8, out: *mut usize)
             }
             Kind::Item(_) => iid == SHELL_IID,
             Kind::Array(_) => iid == ARRAY_IID,
+            Kind::Enumerator(..) => iid == ENUM_IID,
             Kind::Customize(_) => iid == CUSTOMIZE_IID,
         };
     mead_rt::log(format_args!(
@@ -217,77 +374,145 @@ unsafe extern "win64" fn unadvise(this: usize, cookie: u32) -> i32 {
 }
 
 unsafe extern "win64" fn show(this: usize, _parent: usize) -> i32 {
+    unsafe { show_with(this, |closed| show_dialog(this, closed)) }
+}
+
+unsafe fn show_with(this: usize, run: impl FnOnce(&dyn Fn() -> bool) -> i32) -> i32 {
+    let status = unsafe { &(*(this as *const Object)).show_status };
+    if status
+        .compare_exchange(DIALOG_IDLE, DIALOG_SHOWING, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return FAIL;
+    }
+    unsafe { add_ref(this) };
+    let closed = || status.load(Ordering::Acquire) != DIALOG_SHOWING;
+    let result = run(&closed);
+    let result = match status.compare_exchange(
+        DIALOG_SHOWING, DIALOG_IDLE, Ordering::AcqRel, Ordering::Acquire,
+    ) {
+        Ok(_) => result,
+        Err(code) => {
+            unsafe { dialog(this) }.result = None;
+            status.store(DIALOG_IDLE, Ordering::Release);
+            code as i32
+        }
+    };
+    unsafe { release(this) };
+    result
+}
+
+unsafe extern "win64" fn close(this: usize, result: i32) -> i32 {
+    let status = unsafe { &(*(this as *const Object)).show_status };
+    match status.compare_exchange(DIALOG_SHOWING, i64::from(result), Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => 0,
+        Err(_) => FAIL,
+    }
+}
+
+unsafe fn show_dialog(this: usize, closed: &dyn Fn() -> bool) -> i32 {
     let dialog = unsafe { dialog(this) };
     dialog.result = None;
+    let pick_folders = dialog.options & FOS_PICKFOLDERS != 0;
+    let multiple = !dialog.save && dialog.options & FOS_ALLOWMULTISELECT != 0;
     mead_rt::log(format_args!("File dialog Show(save={})", dialog.save));
     let selected = if let Some(path) = std::env::var_os("MEAD_FILE_DIALOG_PATH") {
         let path = PathBuf::from(path);
         if path.is_absolute() {
-            Some(path)
+            Some(vec![path])
         } else {
-            crate::storage::host_path(&path.to_string_lossy()).ok()
+            crate::storage::host_path(&path.to_string_lossy()).ok().map(|path| vec![path])
         }
     } else {
         let initial = dialog
-            .folder
-            .as_deref()
-            .and_then(|path| crate::storage::host_path(path).ok())
+            .initial_folder()
+            .and_then(|path| crate::storage::host_path(&path).ok())
+            .filter(|path| !pick_folders || path.is_dir())
             .or_else(|| crate::storage::host_path("C:\\").ok());
+        let title = if !dialog.title.is_empty() {
+            &dialog.title
+        } else if pick_folders {
+            "Open Folder"
+        } else if dialog.save {
+            "Save As"
+        } else {
+            "Open"
+        };
         let initial = if let Some(dir) = initial {
-            if dialog.name.is_empty() {
-                format!("{}/", dir.display())
+            if pick_folders || dialog.name.is_empty() {
+                dir.join("").to_string_lossy().into_owned()
             } else {
                 dir.join(&dialog.name).to_string_lossy().into_owned()
             }
         } else {
             dialog.name.clone()
         };
-        let title = if dialog.title.is_empty() {
-            if dialog.save {
-                "Save As"
-            } else {
-                "Open"
-            }
-        } else {
-            &dialog.title
-        };
-        mead_host::linux_dialogs::choose_file(dialog.save, title, &initial, &dialog.filters)
+        let filters = if pick_folders { Vec::new() } else { dialog.picker_filters() };
+        mead_host::linux_dialogs::choose_paths(
+            dialog.save && !pick_folders, pick_folders, multiple, title, &initial,
+            &filters, &dialog.accept_label, &dialog.places, Some(closed),
+        )
     };
-    let Some(mut selected) = selected else {
+    if closed() {
+        return CANCELLED;
+    }
+    let Some(selected) = selected else {
         return CANCELLED;
     };
-    if dialog.save && selected.extension().is_none() && !dialog.extension.is_empty() {
-        selected.set_extension(&dialog.extension);
-    }
-    if (dialog.options & 0x20 != 0 && !selected.is_dir())
-        || (!dialog.save && dialog.options & 0x20 == 0 && !selected.is_file())
-    {
+    let Some(results) = selected_paths(dialog, selected, pick_folders, closed) else {
+        return CANCELLED;
+    };
+    if closed() {
         return CANCELLED;
     }
-    if dialog.save
-        && dialog.options & 2 != 0
-        && selected.exists()
-        && mead_host::linux_dialogs::message(
-            "Save As",
-            &format!("Replace {}?", selected.display()),
-            0x34,
-        ) != Some(6)
-    {
-        return CANCELLED;
-    }
-    dialog.result = crate::user32::dialog_guest_path(&selected, dialog.save);
-    if dialog.result.is_none() {
-        return CANCELLED;
-    }
+    dialog.result = Some(results.clone());
     let listeners = dialog.listeners.clone();
     for (_, listener) in listeners {
         let status = unsafe { event_method(listener, 3, this) } as i32;
+        if closed() {
+            return CANCELLED;
+        }
         if status != 0 {
             unsafe { self::dialog(this) }.result = None;
             return if status < 0 { status } else { CANCELLED };
         }
     }
+    if let Ok(path) = crate::storage::host_path(&results[0]) {
+        let folder = if pick_folders { Some(path.as_path()) } else { path.parent() };
+        if let Some(folder) = folder.and_then(|path| crate::user32::dialog_guest_path(path, false)) {
+            unsafe { self::dialog(this) }.remember_folder(folder);
+        }
+    }
     0
+}
+
+fn selected_paths(
+    dialog: &Dialog,
+    selected: Vec<PathBuf>,
+    pick_folders: bool,
+    closed: &dyn Fn() -> bool,
+) -> Option<Arc<[String]>> {
+    if selected.is_empty() {
+        return None;
+    }
+    let mut results = Vec::with_capacity(selected.len());
+    for mut path in selected {
+        if dialog.save && path.extension().is_none() && !dialog.extension.is_empty() {
+            path.set_extension(&dialog.extension);
+        }
+        if (pick_folders && !path.is_dir()) || (!dialog.save && !pick_folders && !path.is_file()) {
+            return None;
+        }
+        if dialog.save && dialog.options & FOS_OVERWRITEPROMPT != 0 && path.exists()
+            && mead_host::linux_dialogs::message_with_close(
+                "Save As", &format!("Replace {}?", path.display()), 0x34, Some(closed),
+            ) != Some(6)
+        {
+            return None;
+        }
+        results.push(crate::user32::dialog_guest_path(&path, dialog.save)?);
+    }
+    Some(results.into())
 }
 
 #[repr(C)]
@@ -300,9 +525,8 @@ unsafe extern "win64" fn types(this: usize, count: u32, filters: *const Filter) 
     if count > 1024 || (count != 0 && filters.is_null()) {
         return INVALID;
     }
-    let dialog = unsafe { dialog(this) };
-    dialog.filters = (0..count as usize)
-        .filter_map(|index| {
+    let filters: Option<Vec<_>> = (0..count as usize)
+        .map(|index| {
             let filter = unsafe { &*filters.add(index) };
             let label = unsafe { mead_rt::wide_to_string(filter.label) }?;
             let pattern = unsafe { mead_rt::wide_to_string(filter.patterns) }?;
@@ -314,6 +538,12 @@ unsafe extern "win64" fn types(this: usize, count: u32, filters: *const Filter) 
             Some((label, patterns))
         })
         .collect();
+    let Some(filters) = filters else {
+        return INVALID;
+    };
+    let dialog = unsafe { dialog(this) };
+    dialog.file_type = if filters.is_empty() { 0 } else { 1 };
+    dialog.filters = filters;
     0
 }
 
@@ -334,7 +564,28 @@ macro_rules! integer_property {
 }
 
 integer_property!(set_options, get_options, options);
-integer_property!(set_type, get_type, file_type);
+
+unsafe extern "win64" fn set_type(this: usize, index: u32) -> i32 {
+    let dialog = unsafe { dialog(this) };
+    if dialog.filters.is_empty() {
+        return FAIL;
+    }
+    dialog.file_type = index.clamp(1, dialog.filters.len() as u32);
+    0
+}
+
+unsafe extern "win64" fn get_type(this: usize, out: *mut u32) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe { out.write_unaligned(dialog(this).file_type) };
+    0
+}
+
+extern "win64" fn set_filter(_: usize, _: usize) -> i32 {
+    // IShellItemFilter was removed from the common dialog in Windows 7.
+    NOT_IMPLEMENTED
+}
 
 macro_rules! text_property {
     ($set:ident, $field:ident) => {
@@ -350,19 +601,95 @@ macro_rules! text_property {
 
 text_property!(set_name, name);
 text_property!(set_title, title);
+text_property!(set_ok_label, accept_label);
 text_property!(set_extension, extension);
 
-unsafe extern "win64" fn set_folder(this: usize, item: *const Object) -> i32 {
-    let Some(item) = (unsafe { item.as_ref() }) else {
+unsafe fn item_folder(item: *const Object) -> Option<String> {
+    let item = unsafe { item.as_ref() }?;
+    if item.table != ITEM_TABLE.as_ptr() {
+        return None;
+    }
+    match &item.kind {
+        Kind::Item(path) => Some(path.clone()),
+        _ => None,
+    }
+}
+
+unsafe extern "win64" fn set_default_folder(this: usize, item: *const Object) -> i32 {
+    if item.is_null() {
+        unsafe { dialog(this) }.default_folder = None;
+        return 0;
+    }
+    let Some(path) = (unsafe { item_folder(item) }) else {
         return INVALID;
     };
-    if item.table != ITEM_TABLE.as_ptr() {
+    unsafe { dialog(this) }.default_folder = Some(path);
+    0
+}
+
+unsafe extern "win64" fn set_folder(this: usize, item: *const Object) -> i32 {
+    let Some(path) = (unsafe { item_folder(item) }) else {
+        return INVALID;
+    };
+    unsafe { dialog(this) }.folder = Some(path);
+    0
+}
+
+unsafe fn shell_item_path(item: usize) -> Result<String, i32> {
+    if item == 0 {
+        return Err(INVALID);
+    }
+    const SIGDN_FILESYSPATH: usize = 0x8005_8000;
+    let table = unsafe { (item as *const *const usize).read() };
+    let get_display_name = unsafe { table.add(5).read() };
+    let mut text = 0usize;
+    let status = unsafe {
+        crate::user32::call_guest_win64(
+            get_display_name, item, SIGDN_FILESYSPATH, std::ptr::from_mut(&mut text) as usize, 0,
+        )
+    } as i32;
+    if status < 0 {
+        return Err(status);
+    }
+    let path = unsafe { mead_rt::wide_to_string(text as *const u16) };
+    super::CoTaskMemFree(text as *mut u8);
+    path.ok_or(INVALID)
+}
+
+unsafe extern "win64" fn add_place(this: usize, item: usize, placement: u32) -> i32 {
+    if placement > 1 {
         return INVALID;
     }
-    let Kind::Item(path) = &item.kind else {
+    let path = match unsafe { shell_item_path(item) }.and_then(|path| {
+        crate::storage::host_path(&path).map_err(|error| (0x8007_0000 | crate::storage::file_error(&error)) as i32)
+    }) {
+        Ok(path) if path.is_dir() => path,
+        Ok(_) => return INVALID,
+        Err(status) => return status,
+    };
+    let places = &mut unsafe { dialog(this) }.places;
+    places.retain(|(existing, _)| existing != &path);
+    places.push((path, placement == 1)); // FDAP_TOP
+    0
+}
+
+unsafe extern "win64" fn set_save_as_item(this: usize, item: usize) -> i32 {
+    let path = match unsafe { shell_item_path(item) } {
+        Ok(path) => path,
+        Err(status) => return status,
+    };
+    let host = match crate::storage::host_path(&path) {
+        Ok(host) => host,
+        Err(error) => return (0x8007_0000 | crate::storage::file_error(&error)) as i32,
+    };
+    let Some(name) = host.file_name().and_then(|name| name.to_str()) else { return INVALID };
+    let Some(folder) = host.parent().and_then(|parent| crate::user32::dialog_guest_path(parent, false))
+    else {
         return INVALID;
     };
-    unsafe { dialog(this) }.folder = Some(path.clone());
+    let state = unsafe { dialog(this) };
+    state.folder = Some(folder);
+    state.name = name.to_owned();
     0
 }
 
@@ -372,6 +699,10 @@ unsafe fn write_text(text: &str, out: *mut usize) -> i32 {
     }
     let units: Vec<_> = text.encode_utf16().chain([0]).collect();
     let address = super::CoTaskMemAlloc(units.len() * 2);
+    if address == 0 {
+        unsafe { out.write_unaligned(0) };
+        return 0x8007_000eu32 as i32; // E_OUTOFMEMORY
+    }
     unsafe {
         std::ptr::copy_nonoverlapping(units.as_ptr(), address as *mut u16, units.len());
         out.write_unaligned(address);
@@ -383,56 +714,522 @@ unsafe extern "win64" fn get_name(this: usize, out: *mut usize) -> i32 {
     unsafe { write_text(&dialog(this).name, out) }
 }
 
+unsafe extern "win64" fn item_bind(
+    this: usize,
+    context: usize,
+    handler: *const u8,
+    iid: *const u8,
+    out: *mut usize,
+) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe { out.write_unaligned(0) };
+    if handler.is_null() || iid.is_null() {
+        return INVALID;
+    }
+    let Kind::Item(path) = (unsafe { &(*(this as *const Object)).kind }) else {
+        return INVALID;
+    };
+    const ENUM_ITEMS_HANDLER: u128 = 0x398086845ed15aaa4924285094f60519;
+    const STREAM_HANDLER: u128 = 0x83cbc416ca9217a4499a7c101cebb3ab;
+    match unsafe { handler.cast::<u128>().read_unaligned() } {
+        PROPERTY_STORE_HANDLER => return unsafe { super::property_store::open(path, iid, out) },
+        STREAM_HANDLER => return unsafe { super::file_stream::open(path, context, iid, out) },
+        ENUM_ITEMS_HANDLER => {}
+        _ => return NO_INTERFACE,
+    }
+    if !matches!(unsafe { super::format_guid_raw(iid) }.as_str(), ENUM_IID | UNKNOWN_IID) {
+        return NO_INTERFACE;
+    }
+    let entries = match crate::storage::host_path(path).and_then(std::fs::read_dir) {
+        Ok(entries) => entries,
+        Err(error) => return (0x8007_0000 | crate::storage::file_error(&error)) as i32,
+    };
+    let separator = if path.starts_with('/') { '/' } else { '\\' };
+    let parent = path.trim_end_matches(['/', '\\']);
+    let mut children = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => return (0x8007_0000 | crate::storage::file_error(&error)) as i32,
+        };
+        let filename = entry.file_name();
+        if let Some(name) = filename.to_str().filter(|name| !name.contains('\\')) {
+            children.push(format!("{parent}{separator}{name}"));
+        }
+    }
+    children.sort_unstable();
+    unsafe { publish(Kind::Enumerator(ShellItems::Paths(children.into()), Mutex::new(0)), out) }
+}
+
+unsafe extern "win64" fn item_parent(this: usize, out: *mut usize) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe { out.write_unaligned(0) };
+    let Kind::Item(path) = (unsafe { &(*(this as *const Object)).kind }) else {
+        return INVALID;
+    };
+    let path = path.replace('/', "\\");
+    let Some((parent, _)) = path.trim_end_matches('\\').rsplit_once('\\') else {
+        return INVALID;
+    };
+    let parent = if parent.ends_with(':') || parent.is_empty() {
+        format!("{parent}\\")
+    } else {
+        parent.to_owned()
+    };
+    unsafe { publish(Kind::Item(parent), out) }
+}
+
+unsafe extern "win64" fn item_attributes(this: usize, mask: u32, out: *mut u32) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe { out.write_unaligned(0) };
+    let Kind::Item(path) = (unsafe { &(*(this as *const Object)).kind }) else {
+        return INVALID;
+    };
+    let attributes = match path_attributes(path, mask) {
+        Ok(attributes) => attributes,
+        Err(status) => return status,
+    };
+    unsafe { out.write_unaligned(attributes) };
+    i32::from(attributes != mask)
+}
+
+fn path_attributes(path: &str, mask: u32) -> Result<u32, i32> {
+    let metadata = crate::shell32::folder::host_metadata(path)
+        .map_err(|error| (0x8007_0000 | crate::storage::file_error(&error)) as i32)?;
+    Ok(crate::shell32::folder::item_attributes(path, &metadata) & mask)
+}
+
+unsafe extern "win64" fn item_compare(
+    this: usize,
+    other: usize,
+    hint: u32,
+    order: *mut i32,
+) -> i32 {
+    if other == 0 || order.is_null() {
+        return INVALID;
+    }
+    unsafe { order.write_unaligned(0) };
+    let Kind::Item(path) = (unsafe { &(*(this as *const Object)).kind }) else {
+        return INVALID;
+    };
+    type GetDisplayName = unsafe extern "win64" fn(usize, u32, *mut usize) -> i32;
+    let table = unsafe { (other as *const *const usize).read() };
+    let get_name: GetDisplayName = unsafe { std::mem::transmute(table.add(5).read()) };
+    let compare_name = |form| {
+        let mut name = 0;
+        let status = unsafe { get_name(other, form, &mut name) };
+        if status < 0 {
+            return Err(status);
+        }
+        let text = unsafe { mead_rt::wide_to_string(name as *const u16) };
+        super::CoTaskMemFree(name as *mut u8);
+        let text = text.ok_or(INVALID)?;
+        Ok(path.to_lowercase().cmp(&text.to_lowercase()) as i32)
+    };
+    let comparison = compare_name(0x8004_c000).and_then(|result| {
+        if result != 0 && hint & 0x2000_0000 != 0 {
+            compare_name(0x8005_8000)
+        } else {
+            Ok(result)
+        }
+    });
+    match comparison {
+        Ok(result) => {
+            unsafe { order.write_unaligned(result) };
+            i32::from(result != 0)
+        }
+        Err(status) => status,
+    }
+}
+
 unsafe extern "win64" fn display_name(this: usize, form: u32, out: *mut usize) -> i32 {
     let Kind::Item(path) = (unsafe { &(*(this as *const Object)).kind }) else {
         return INVALID;
     };
+    unsafe { filesystem_display_name(path, form, out) }
+}
+
+pub(crate) unsafe fn filesystem_display_name(path: &str, form: u32, out: *mut usize) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe { out.write_unaligned(0) };
+    let trimmed = path.trim_end_matches(['\\', '/']);
+    let name = trimmed.rsplit(['\\', '/']).next().filter(|name| !name.is_empty()).unwrap_or(path);
     let text = match form {
-        0 => path.rsplit(['\\', '/']).next().unwrap_or(path),
-        0x8005_8000 | 0x8002_8000 => path,
+        // Normal display and parent-relative forms use the final component.
+        0 | 0x8001_8001 | 0x8003_1001 | 0x8007_c001 | 0x8008_0001 | 0x8009_4001 => name,
+        0x8005_8000 | 0x8002_8000 | 0x8004_c000 => path,
         _ => return NOT_IMPLEMENTED,
     };
     unsafe { write_text(text, out) }
 }
 
 unsafe extern "win64" fn get_result(this: usize, out: *mut usize) -> i32 {
-    let Some(path) = (unsafe { dialog(this) }).result.clone() else {
-        return INVALID;
-    };
-    unsafe { publish(Kind::Item(path), out) }
-}
-
-unsafe extern "win64" fn get_results(this: usize, out: *mut usize) -> i32 {
-    let Some(path) = (unsafe { dialog(this) }).result.clone() else {
-        return INVALID;
-    };
-    unsafe { publish(Kind::Array(path), out) }
-}
-
-unsafe extern "win64" fn count(_this: usize, out: *mut u32) -> i32 {
     if out.is_null() {
         return INVALID;
     }
-    unsafe { out.write_unaligned(1) };
+    unsafe { out.write_unaligned(0) };
+    if unsafe { (*(this as *const Object)).show_status.load(Ordering::Acquire) } > DIALOG_SHOWING {
+        return FAIL;
+    }
+    match unsafe { dialog(this) }.result.as_deref() {
+        Some([path]) => unsafe { publish(Kind::Item(path.clone()), out) },
+        _ => FAIL,
+    }
+}
+
+unsafe extern "win64" fn get_current_selection(this: usize, out: *mut usize) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe { out.write_unaligned(0) };
+    if unsafe { (*(this as *const Object)).show_status.load(Ordering::Acquire) } > DIALOG_SHOWING {
+        return FAIL;
+    }
+    match unsafe { dialog(this) }.result.as_deref().and_then(|paths| paths.first()) {
+        Some(path) => unsafe { publish(Kind::Item(path.clone()), out) },
+        None => FAIL,
+    }
+}
+
+unsafe extern "win64" fn set_properties(this: usize, store: usize) -> i32 {
+    if store == 0 {
+        return INVALID;
+    }
+    let store = Arc::new(unsafe { super::bind_context::GuestObject::retain(store) });
+    let previous = unsafe { dialog(this) }.default_properties.replace(store);
+    drop(previous);
+    0
+}
+
+unsafe extern "win64" fn set_collected_properties(this: usize, list: usize, _: i32) -> i32 {
+    let list = (list != 0).then(|| Arc::new(unsafe { super::bind_context::GuestObject::retain(list) }));
+    let previous = unsafe { dialog(this) }.collected_properties.replace(list);
+    drop(previous);
+    0
+}
+
+unsafe extern "win64" fn get_properties(this: usize, out: *mut usize) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe { out.write_unaligned(0) };
+    let dialog = unsafe { dialog(this) };
+    let Some(list) = dialog.collected_properties.clone() else {
+        return FAIL;
+    };
+    let source = dialog.default_properties.clone();
+    unsafe {
+        super::property_store::snapshot_for_dialog(
+            list.as_deref().map_or(0, |list| list.0),
+            source.as_deref().map_or(0, |store| store.0),
+            out,
+        )
+    }
+}
+
+unsafe extern "win64" fn apply_properties(
+    _: usize, item: usize, source: usize, _: usize, sink: usize,
+) -> i32 {
+    use super::{bind_context::GuestObject, property_store};
+    use property_store::invoke;
+
+    if item == 0 || source == 0 {
+        return INVALID;
+    }
+    if sink != 0 {
+        let status = unsafe { invoke(sink, 3, [0; 3]) }; // StartOperations
+        if status < 0 {
+            return status;
+        }
+    }
+    let status = (|| {
+        if let Some(path) = unsafe { item_folder(item as *const Object) } {
+            return unsafe { property_store::apply_to_path(source, &path) };
+        }
+        let iid = 0x930c3160189b2eab4307919f7e9fb0d3u128.to_le_bytes(); // IShellItem2
+        let mut item2 = 0;
+        let status = unsafe {
+            invoke(item, 0, [iid.as_ptr() as usize, std::ptr::from_mut(&mut item2) as usize, 0])
+        };
+        if status < 0 {
+            return status;
+        }
+        if item2 == 0 {
+            return NO_INTERFACE;
+        }
+        let item2 = GuestObject(item2);
+        let iid = property_store::PROPERTY_STORE.to_le_bytes();
+        let mut destination = 0;
+        let status = unsafe {
+            invoke(item2.0, 8, [2, iid.as_ptr() as usize, std::ptr::from_mut(&mut destination) as usize])
+        }; // GetPropertyStore(GPS_READWRITE)
+        if status < 0 {
+            return status;
+        }
+        if destination == 0 {
+            return NO_INTERFACE;
+        }
+        let destination = GuestObject(destination);
+        unsafe { property_store::apply_to_store(source, destination.0) }
+    })();
+    if sink != 0 {
+        unsafe { invoke(sink, 4, [status as u32 as usize, 0, 0]) }; // FinishOperations
+    }
+    status
+}
+
+unsafe extern "win64" fn get_results(this: usize, out: *mut usize) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe { out.write_unaligned(0) };
+    if unsafe { (*(this as *const Object)).show_status.load(Ordering::Acquire) } > DIALOG_SHOWING {
+        return FAIL;
+    }
+    let Some(paths) = (unsafe { dialog(this) }).result.clone() else {
+        return FAIL;
+    };
+    unsafe { publish(Kind::Array(ShellItems::Paths(paths)), out) }
+}
+
+unsafe extern "win64" fn count(this: usize, out: *mut u32) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    let Kind::Array(paths) = (unsafe { &(*(this as *const Object)).kind }) else {
+        return INVALID;
+    };
+    unsafe { out.write_unaligned(paths.len() as u32) };
     0
 }
 
 unsafe extern "win64" fn at(this: usize, index: u32, out: *mut usize) -> i32 {
-    let Kind::Array(path) = (unsafe { &(*(this as *const Object)).kind }) else {
-        return INVALID;
-    };
-    if index != 0 {
+    if out.is_null() {
         return INVALID;
     }
-    unsafe { publish(Kind::Item(path.clone()), out) }
+    unsafe { out.write_unaligned(0) };
+    let Kind::Array(paths) = (unsafe { &(*(this as *const Object)).kind }) else {
+        return INVALID;
+    };
+    let Some(item) = (unsafe { paths.get(index as usize) }) else {
+        return INVALID;
+    };
+    unsafe { out.write_unaligned(item) };
+    0
+}
+
+unsafe extern "win64" fn array_bind(
+    this: usize, _: usize, handler: *const u8, iid: *const u8, out: *mut usize,
+) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe { out.write_unaligned(0) };
+    if handler.is_null() || iid.is_null() {
+        return INVALID;
+    }
+    const DATA_OBJECT_HANDLER: u128 = 0xc4e84f0c39d5e683455ced24b8c0bd9f;
+    if unsafe { handler.cast::<u128>().read_unaligned() } != DATA_OBJECT_HANDLER {
+        return NO_INTERFACE;
+    }
+    match unsafe { &(*(this as *const Object)).kind } {
+        Kind::Array(ShellItems::Paths(paths)) if !paths.is_empty() => {
+            unsafe { super::drop_data::create(paths, iid, out) }
+        }
+        _ => NO_INTERFACE,
+    }
+}
+
+unsafe extern "win64" fn array_property_store(this: usize, flags: u32, iid: *const u8, out: *mut usize) -> i32 {
+    if let Err(status) = unsafe { super::property_store::validate_request(flags, iid, out) } {
+        return status;
+    }
+    let Kind::Array(items) = (unsafe { &(*(this as *const Object)).kind }) else {
+        return INVALID;
+    };
+    match items {
+        ShellItems::Paths(paths) => unsafe { super::property_store::open_array(paths, flags, iid, out) },
+        ShellItems::Single(item) => {
+            let handler = PROPERTY_STORE_HANDLER.to_le_bytes();
+            let table = unsafe { (item.0 as *const *const usize).read() };
+            type Bind = unsafe extern "win64" fn(usize, usize, *const u8, *const u8, *mut usize) -> i32;
+            let bind: Bind = unsafe { std::mem::transmute(table.add(3).read()) };
+            unsafe { bind(item.0, 0, handler.as_ptr(), iid, out) }
+        }
+    }
+}
+
+unsafe extern "win64" fn array_property_descriptions(
+    this: usize, key: *const u8, iid: *const u8, out: *mut usize,
+) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe { out.write_unaligned(0) };
+    if key.is_null() || iid.is_null() {
+        return INVALID;
+    }
+    let Kind::Array(ShellItems::Paths(paths)) = (unsafe { &(*(this as *const Object)).kind }) else {
+        return NO_INTERFACE;
+    };
+    const PROPERTY_LIST_FORMAT: u128 = 0x1b214ce2c7ae258248fea406c9944a21;
+    const NOT_FOUND: i32 = 0x8007_0490u32 as i32;
+    if unsafe { key.cast::<u128>().read_unaligned() } != PROPERTY_LIST_FORMAT || paths.is_empty() {
+        return NOT_FOUND;
+    }
+    // Mead's filesystem items all share these property descriptions.
+    let text = match unsafe { key.add(16).cast::<u32>().read_unaligned() } {
+        2 => concat!(
+            "prop:System.FileName;System.FileExtension;System.ItemPathDisplay;System.Size;",
+            "System.FileAttributes;System.DateModified;System.DateCreated;System.DateAccessed"
+        ),
+        4 | 8 => "prop:System.FileName;System.Size;System.DateModified",
+        5 | 6 => "prop:System.FileName",
+        _ => return NOT_FOUND,
+    };
+    let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    unsafe { super::property_store::PSGetPropertyDescriptionListFromString(wide.as_ptr(), iid, out) }
+}
+
+unsafe extern "win64" fn array_attributes(this: usize, flags: u32, mask: u32, out: *mut u32) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe { out.write_unaligned(0) };
+    let Kind::Array(paths) = (unsafe { &(*(this as *const Object)).kind }) else {
+        return INVALID;
+    };
+    let paths = match paths {
+        ShellItems::Paths(paths) => paths,
+        ShellItems::Single(item) => {
+            let table = unsafe { (item.0 as *const *const usize).read() };
+            let method = unsafe { table.add(6).read() };
+            return unsafe { crate::user32::call_guest_win64(method, item.0, mask as usize, out as usize, 0) } as i32;
+        }
+    };
+    const AND: u32 = 1;
+    const OR: u32 = 2;
+    const ALL_ITEMS: u32 = 0x4000;
+    let mode = flags & 3;
+    if paths.len() > 1 && !matches!(mode, AND | OR) {
+        return INVALID;
+    }
+    let mut attributes = 0;
+    for (index, path) in paths.iter().enumerate() {
+        let current = match path_attributes(path, mask) {
+            Ok(current) => current,
+            Err(status) => return status,
+        };
+        attributes = match (index, mode) {
+            (0, _) => current,
+            (_, AND) => attributes & current,
+            (_, OR) => attributes | current,
+            _ => unreachable!(),
+        };
+        if flags & ALL_ITEMS == 0
+            && ((mode == AND && attributes == 0) || (mode == OR && attributes == mask))
+        {
+            break;
+        }
+    }
+    unsafe { out.write_unaligned(attributes) };
+    i32::from(attributes != mask)
+}
+
+unsafe extern "win64" fn enum_items(this: usize, out: *mut usize) -> i32 {
+    let Kind::Array(paths) = (unsafe { &(*(this as *const Object)).kind }) else {
+        return INVALID;
+    };
+    unsafe { publish(Kind::Enumerator(paths.clone(), Mutex::new(0)), out) }
+}
+
+unsafe extern "win64" fn enum_next(
+    this: usize,
+    requested: u32,
+    out: *mut usize,
+    fetched: *mut u32,
+) -> i32 {
+    if out.is_null() || (fetched.is_null() && requested != 1) {
+        return INVALID;
+    }
+    let Kind::Enumerator(paths, cursor) = (unsafe { &(*(this as *const Object)).kind }) else {
+        return INVALID;
+    };
+    let paths = paths.clone();
+    let (start, count) = {
+        let mut cursor = cursor.lock().unwrap();
+        let start = *cursor;
+        let count = (requested as usize).min(paths.len() - start);
+        *cursor += count;
+        (start, count)
+    };
+    for index in 0..count {
+        let item = unsafe { paths.get(start + index) }.unwrap();
+        unsafe { out.add(index).write_unaligned(item) };
+    }
+    if !fetched.is_null() {
+        unsafe { fetched.write_unaligned(count as u32) };
+    }
+    i32::from(count == 0)
+}
+
+unsafe extern "win64" fn enum_skip(this: usize, requested: u32) -> i32 {
+    let Kind::Enumerator(paths, cursor) = (unsafe { &(*(this as *const Object)).kind }) else {
+        return INVALID;
+    };
+    let mut cursor = cursor.lock().unwrap();
+    let count = (requested as usize).min(paths.len() - *cursor);
+    *cursor += count;
+    i32::from(count != requested as usize)
+}
+
+unsafe extern "win64" fn enum_reset(this: usize) -> i32 {
+    let Kind::Enumerator(_, cursor) = (unsafe { &(*(this as *const Object)).kind }) else {
+        return INVALID;
+    };
+    *cursor.lock().unwrap() = 0;
+    0
+}
+
+unsafe extern "win64" fn enum_clone(this: usize, out: *mut usize) -> i32 {
+    let Kind::Enumerator(paths, cursor) = (unsafe { &(*(this as *const Object)).kind }) else {
+        return INVALID;
+    };
+    let position = *cursor.lock().unwrap();
+    unsafe { publish(Kind::Enumerator(paths.clone(), Mutex::new(position)), out) }
 }
 
 unsafe extern "win64" fn get_folder(this: usize, out: *mut usize) -> i32 {
     let path = unsafe { dialog(this) }
-        .folder
-        .clone()
+        .initial_folder()
         .unwrap_or_else(|| "C:\\".into());
     unsafe { publish(Kind::Item(path), out) }
+}
+
+unsafe extern "win64" fn set_client_guid(this: usize, guid: *const u128) -> i32 {
+    if guid.is_null() {
+        return INVALID;
+    }
+    unsafe { dialog(this) }.client_guid = Some(unsafe { guid.read_unaligned() });
+    0
+}
+
+unsafe extern "win64" fn clear_client_data(this: usize) -> i32 {
+    let Some(name) = (unsafe { dialog(this) }).settings_name() else {
+        return 0;
+    };
+    match crate::advapi32::remove_registry_value(DIALOG_FOLDERS, &name) {
+        Ok(()) => 0,
+        Err(error) => (0x8007_0000 | error as u32) as i32,
+    }
 }
 
 fn dialog_table<const N: usize>() -> [usize; N] {
@@ -446,18 +1243,24 @@ fn dialog_table<const N: usize>() -> [usize; N] {
         (5, set_type as *const ()),
         (7, advise as *const ()),
         (8, unadvise as *const ()),
-        (14, get_result as *const ()),
+        (14, get_current_selection as *const ()),
         (6, get_type as *const ()),
         (9, set_options as *const ()),
         (10, get_options as *const ()),
-        (11, set_folder as *const ()),
+        (11, set_default_folder as *const ()),
         (12, set_folder as *const ()),
         (13, get_folder as *const ()),
         (15, set_name as *const ()),
         (16, get_name as *const ()),
         (17, set_title as *const ()),
+        (18, set_ok_label as *const ()),
         (20, get_result as *const ()),
+        (21, add_place as *const ()),
         (22, set_extension as *const ()),
+        (23, close as *const ()),
+        (24, set_client_guid as *const ()),
+        (25, clear_client_data as *const ()),
+        (26, set_filter as *const ()),
     ] {
         table[index] = method as usize;
     }
@@ -467,19 +1270,29 @@ fn dialog_table<const N: usize>() -> [usize; N] {
 static OPEN_TABLE: LazyLock<[usize; 29]> = LazyLock::new(|| {
     let mut table = dialog_table();
     table[27] = get_results as *const () as usize;
+    // Zenity exposes the selection when it returns, including during OnFileOk.
+    table[28] = get_results as *const () as usize;
     table
 });
-static SAVE_TABLE: LazyLock<[usize; 32]> = LazyLock::new(dialog_table);
+static SAVE_TABLE: LazyLock<[usize; 32]> = LazyLock::new(|| {
+    let mut table = dialog_table();
+    table[27] = set_save_as_item as *const () as usize;
+    table[28] = set_properties as *const () as usize;
+    table[29] = set_collected_properties as *const () as usize;
+    table[30] = get_properties as *const () as usize;
+    table[31] = apply_properties as *const () as usize;
+    table
+});
 static ITEM_TABLE: LazyLock<[usize; 8]> = LazyLock::new(|| {
     [
         query as *const (),
         add_ref as *const (),
         release as *const (),
-        unsupported as *const (),
-        unsupported as *const (),
+        item_bind as *const (),
+        item_parent as *const (),
         display_name as *const (),
-        unsupported as *const (),
-        unsupported as *const (),
+        item_attributes as *const (),
+        item_compare as *const (),
     ]
     .map(|method| method as usize)
 });
@@ -488,13 +1301,26 @@ static ARRAY_TABLE: LazyLock<[usize; 10]> = LazyLock::new(|| {
         query as *const (),
         add_ref as *const (),
         release as *const (),
-        unsupported as *const (),
-        unsupported as *const (),
-        unsupported as *const (),
-        unsupported as *const (),
+        array_bind as *const (),
+        array_property_store as *const (),
+        array_property_descriptions as *const (),
+        array_attributes as *const (),
         count as *const (),
         at as *const (),
-        unsupported as *const (),
+        enum_items as *const (),
+    ]
+    .map(|method| method as usize)
+});
+
+static ENUM_TABLE: LazyLock<[usize; 7]> = LazyLock::new(|| {
+    [
+        query as *const (),
+        add_ref as *const (),
+        release as *const (),
+        enum_next as *const (),
+        enum_skip as *const (),
+        enum_reset as *const (),
+        enum_clone as *const (),
     ]
     .map(|method| method as usize)
 });
@@ -508,3 +1334,421 @@ static CUSTOMIZE_TABLE: LazyLock<[usize; 30]> = LazyLock::new(|| {
     ]);
     table
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dialog_uses_the_requested_one_based_filter_as_picker_default() {
+        let picker = object(Kind::Dialog(Dialog::default()));
+        unsafe {
+            let mut index = 99;
+            assert_eq!(get_type(picker, &mut index), 0);
+            assert_eq!(index, 0);
+            assert_eq!(set_type(picker, 1), FAIL);
+            let name: Vec<u16> = "Text\0".encode_utf16().collect();
+            let text: Vec<u16> = "*.txt\0".encode_utf16().collect();
+            let all: Vec<u16> = "*.*\0".encode_utf16().collect();
+            let filters = [
+                Filter { label: name.as_ptr(), patterns: text.as_ptr() },
+                Filter { label: name.as_ptr(), patterns: all.as_ptr() },
+            ];
+            assert_eq!(types(picker, 2, filters.as_ptr()), 0);
+            assert_eq!(set_type(picker, 2), 0);
+            assert_eq!(get_type(picker, &mut index), 0);
+            assert_eq!(index, 2);
+            assert_eq!(dialog(picker).picker_filters()[0].1, "*");
+            assert_eq!(dialog(picker).filters[0].1, "*.txt");
+            assert_eq!(release(picker), 0);
+        }
+    }
+
+    #[test]
+    fn file_dialog_close_returns_requested_status_and_discards_selection() {
+        let picker = object(Kind::Dialog(Dialog::default()));
+        unsafe {
+            let table = (*(picker as *const Object)).table;
+            let close: unsafe extern "win64" fn(usize, i32) -> i32 =
+                std::mem::transmute(*table.add(23));
+            assert_eq!(close(picker, 0), FAIL);
+            for code in [0, CANCELLED] {
+                let result = show_with(picker, |closed| {
+                    assert!(!closed());
+                    dialog(picker).result = Some(Arc::from([r"C:\selected.txt".into()]));
+                    assert_eq!(close(picker, code), 0);
+                    assert!(closed());
+                    let mut selection = usize::MAX;
+                    assert_eq!(get_results(picker, &mut selection), FAIL);
+                    assert_eq!(selection, 0);
+                    INVALID
+                });
+                assert_eq!(result, code);
+                let mut selection = usize::MAX;
+                assert_eq!(get_results(picker, &mut selection), FAIL);
+                assert_eq!(selection, 0);
+            }
+            assert_eq!(release(picker), 0);
+        }
+    }
+
+    #[test]
+    fn shell_folder_binds_to_a_filesystem_item_enumerator() {
+        let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let folder = object(Kind::Item(directory.to_string_lossy().into_owned()));
+        let handler = 0x398086845ed15aaa4924285094f60519_u128.to_le_bytes();
+        let iid = 0xd7e60680b70d67a54a28e36370629033_u128.to_le_bytes();
+        unsafe {
+            let table = (*(folder as *const Object)).table;
+            let bind: unsafe extern "win64" fn(usize, usize, *const u8, *const u8, *mut usize) -> i32 =
+                std::mem::transmute(*table.add(3));
+            let mut enumerator = usize::MAX;
+            assert_eq!(bind(folder, 0, iid.as_ptr(), iid.as_ptr(), &mut enumerator), NO_INTERFACE);
+            assert_eq!(enumerator, 0);
+            assert_eq!(bind(folder, 0, handler.as_ptr(), iid.as_ptr(), &mut enumerator), 0);
+            assert_eq!(release(folder), 0);
+            let expected = directory.join("Cargo.toml");
+            let mut found = false;
+            let mut item = 0;
+            while enum_next(enumerator, 1, &mut item, std::ptr::null_mut()) == 0 {
+                let Kind::Item(path) = &(*(item as *const Object)).kind else { unreachable!() };
+                found |= crate::storage::host_path(path).unwrap() == expected;
+                assert_eq!(release(item), 0);
+            }
+            assert!(found);
+            assert_eq!(release(enumerator), 0);
+        }
+    }
+
+    #[test]
+    fn client_guid_persists_and_clears_dialog_folder() {
+        const PHASE: &str = "MEAD_DIALOG_SETTINGS_TEST_PHASE";
+        if let Ok(phase) = std::env::var(PHASE) {
+            mead_rt::set_guest_args(vec![r"C:\app.exe".into()]);
+            let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+            let picker = object(Kind::Dialog(Dialog {
+                default_folder: Some(r"C:\fallback".into()),
+                ..Dialog::default()
+            }));
+            unsafe {
+                let table = (*(picker as *const Object)).table;
+                let set: unsafe extern "win64" fn(usize, *const u128) -> i32 =
+                    std::mem::transmute(*table.add(24));
+                let clear: unsafe extern "win64" fn(usize) -> i32 =
+                    std::mem::transmute(*table.add(25));
+                assert_eq!(set(picker, &123), 0);
+                if phase == "write" {
+                    dialog(picker).remember_folder(directory.to_string_lossy().into_owned());
+                } else {
+                    assert_eq!(dialog(picker).initial_folder().as_deref(), directory.to_str());
+                    assert_eq!(set(picker, &456), 0);
+                    assert_eq!(dialog(picker).initial_folder().as_deref(), Some(r"C:\fallback"));
+                    assert_eq!(set(picker, &123), 0);
+                    dialog(picker).folder = Some(r"C:\explicit".into());
+                    assert_eq!(dialog(picker).initial_folder().as_deref(), Some(r"C:\explicit"));
+                    dialog(picker).folder = None;
+                    assert_eq!(clear(picker), 0);
+                    assert_eq!(clear(picker), 0);
+                    assert_eq!(dialog(picker).initial_folder().as_deref(), Some(r"C:\fallback"));
+                }
+                assert_eq!(release(picker), 0);
+            }
+            return;
+        }
+        let directory = std::env::temp_dir().join(format!(
+            "mead-file-dialog-settings-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        for phase in ["write", "read"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "ole::file_dialog::tests::client_guid_persists_and_clears_dialog_folder"])
+                .env(PHASE, phase)
+                .env("MEAD_CONFIG_DIR", &directory)
+                .output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn dialog_vtable_preserves_explicit_folder_and_accept_label() {
+        unsafe {
+            let picker = object(Kind::Dialog(Dialog::default()));
+            let default = object(Kind::Item(r"C:\default".into()));
+            let explicit = object(Kind::Item(r"C:\explicit".into()));
+            let table = (*(picker as *const Object)).table;
+            let set_default: unsafe extern "win64" fn(usize, *const Object) -> i32 =
+                std::mem::transmute(*table.add(11));
+            let set_folder: unsafe extern "win64" fn(usize, *const Object) -> i32 =
+                std::mem::transmute(*table.add(12));
+            let set_ok_label: unsafe extern "win64" fn(usize, *const u16) -> i32 =
+                std::mem::transmute(*table.add(18));
+            assert_eq!(set_default(picker, default as *const Object), 0);
+            assert_eq!(dialog(picker).initial_folder().as_deref(), Some(r"C:\default"));
+            assert_eq!(set_folder(picker, explicit as *const Object), 0);
+            assert_eq!(set_default(picker, std::ptr::null()), 0);
+            assert_eq!(dialog(picker).initial_folder().as_deref(), Some(r"C:\explicit"));
+            let label: Vec<u16> = "Select Folder".encode_utf16().chain([0]).collect();
+            assert_eq!(set_ok_label(picker, label.as_ptr()), 0);
+            assert_eq!(dialog(picker).accept_label, "Select Folder");
+            assert_eq!(release(default), 0);
+            assert_eq!(release(explicit), 0);
+            assert_eq!(release(picker), 0);
+        }
+    }
+
+    #[test]
+    fn save_dialog_initializes_name_and_folder_from_shell_item() {
+        let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let item = object(Kind::Item(directory.join("Cargo.toml").to_string_lossy().into_owned()));
+        let picker = object(Kind::Dialog(Dialog { save: true, ..Dialog::default() }));
+        unsafe {
+            let table = (*(picker as *const Object)).table;
+            let set_item: unsafe extern "win64" fn(usize, usize) -> i32 =
+                std::mem::transmute(*table.add(27));
+            assert_eq!(set_item(picker, item), 0);
+            assert_eq!(release(item), 0);
+            assert_eq!(set_item(picker, 0), INVALID);
+            let mut name = 0;
+            assert_eq!(get_name(picker, &mut name), 0);
+            assert_eq!(mead_rt::wide_to_string(name as *const u16).as_deref(), Some("Cargo.toml"));
+            super::super::CoTaskMemFree(name as *mut u8);
+            let mut folder = 0;
+            assert_eq!(get_folder(picker, &mut folder), 0);
+            let Kind::Item(path) = &(*(folder as *const Object)).kind else { unreachable!() };
+            assert_eq!(crate::storage::host_path(path).unwrap(), directory);
+            assert_eq!(release(folder), 0);
+            assert_eq!(release(picker), 0);
+        }
+    }
+
+    #[test]
+    fn open_dialog_exposes_multiple_selections_as_a_shell_item_array() {
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let paths = [source.join("Cargo.toml"), source.join("src/lib.rs")];
+        let picker = object(Kind::Dialog(Dialog { options: FOS_ALLOWMULTISELECT, ..Dialog::default() }));
+        unsafe {
+            type Get = unsafe extern "win64" fn(usize, *mut usize) -> i32;
+            let table = (*(picker as *const Object)).table;
+            let selected: Get = std::mem::transmute(*table.add(28));
+            let results: Get = std::mem::transmute(*table.add(27));
+            let mut array = usize::MAX;
+            assert_eq!(selected(picker, &mut array), FAIL);
+            assert_eq!(array, 0);
+            let state = dialog(picker);
+            state.result = selected_paths(state, paths.to_vec(), false, &|| false);
+            assert_eq!(get_result(picker, &mut array), FAIL);
+            for get in [selected, results] {
+                assert_eq!(get(picker, &mut array), 0);
+                let mut length = 0;
+                assert_eq!(count(array, &mut length), 0);
+                assert_eq!(length, 2);
+                for (index, expected) in paths.iter().enumerate() {
+                    let mut item = 0;
+                    assert_eq!(at(array, index as u32, &mut item), 0);
+                    let Kind::Item(path) = &(*(item as *const Object)).kind else { unreachable!() };
+                    assert_eq!(crate::storage::host_path(path).unwrap(), *expected);
+                    assert_eq!(release(item), 0);
+                }
+                assert_eq!(release(array), 0);
+            }
+            assert_eq!(release(picker), 0);
+        }
+    }
+
+    #[test]
+    fn single_item_array_preserves_shell_item_identity_and_lifetime() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let item = object(Kind::Item(path.to_string_lossy().into_owned()));
+        let iid = 0x8b85fa9e15489ca1456f1f85b63ea76du128.to_le_bytes();
+        unsafe {
+            let mut array = 0;
+            assert_eq!(SHCreateShellItemArrayFromShellItem(item, iid.as_ptr(), &mut array), 0);
+            assert_eq!(release(item), 1);
+            let mut length = 0;
+            assert_eq!(count(array, &mut length), 0);
+            assert_eq!(length, 1);
+            let mut retrieved = 0;
+            assert_eq!(at(array, 0, &mut retrieved), 0);
+            assert_eq!(retrieved, item);
+            assert_eq!(release(retrieved), 1);
+            let mut flags = 0;
+            assert_eq!(array_attributes(array, 1, 0x2000_0000, &mut flags), 0);
+            assert_eq!(flags, 0x2000_0000);
+            let mut enumerator = 0;
+            assert_eq!(enum_items(array, &mut enumerator), 0);
+            assert_eq!(release(array), 0);
+            assert_eq!(enum_next(enumerator, 1, &mut retrieved, std::ptr::null_mut()), 0);
+            assert_eq!(retrieved, item);
+            assert_eq!(release(enumerator), 0);
+            assert_eq!(release(retrieved), 0);
+        }
+    }
+
+    #[test]
+    fn shell_array_property_store_sums_sizes_and_marks_different_names() {
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let files = [source.join("Cargo.toml"), source.join("src/lib.rs")];
+        let paths: Vec<_> = files.iter().map(|path| path.to_string_lossy().into_owned()).collect();
+        let array = object(Kind::Array(ShellItems::Paths(paths.into())));
+        let iid = 0x99cfbd1dbacd028d44468cf2886d8eebu128.to_le_bytes();
+        let mut store = 0;
+        unsafe {
+            let table = (*(array as *const Object)).table;
+            let get_store: unsafe extern "win64" fn(usize, u32, *const u8, *mut usize) -> i32 =
+                std::mem::transmute(*table.add(4));
+            assert_eq!(get_store(array, 0, iid.as_ptr(), &mut store), 0);
+            assert_eq!(release(array), 0);
+            let table = *(store as *const *const usize);
+            let get: unsafe extern "win64" fn(usize, *const u8, *mut u8) -> i32 =
+                std::mem::transmute(*table.add(5));
+            let mut key = [0; 20];
+            key[..16].copy_from_slice(&0xaceb9e8c6002f1a5101a47efb725f130u128.to_le_bytes());
+            key[16] = 12;
+            let mut value = [0; 24];
+            assert_eq!(get(store, key.as_ptr(), value.as_mut_ptr()), 0);
+            assert_eq!(u16::from_le_bytes(value[..2].try_into().unwrap()), 21);
+            let size = files.iter().map(|file| file.metadata().unwrap().len()).sum::<u64>();
+            assert_eq!(u64::from_le_bytes(value[8..16].try_into().unwrap()), size);
+
+            key[..16].copy_from_slice(&0xb98e24d9c75987bd4806f75a41cf5ae0u128.to_le_bytes());
+            key[16] = 100;
+            assert_eq!(get(store, key.as_ptr(), value.as_mut_ptr()), 0);
+            assert_eq!(u16::from_le_bytes(value[..2].try_into().unwrap()), 0x101f);
+            assert_eq!(u32::from_le_bytes(value[8..12].try_into().unwrap()), 2);
+            let entries = u64::from_le_bytes(value[16..24].try_into().unwrap()) as *const *const u16;
+            assert_eq!(mead_rt::wide_to_string(*entries).as_deref(), Some("Multiple"));
+            assert_eq!(mead_rt::wide_to_string(*entries.add(1)).as_deref(), Some("Values"));
+            assert_eq!(super::super::PropVariantClear(value.as_mut_ptr()), 0);
+            assert_eq!(value, [0; 24]);
+            let release_store: unsafe extern "win64" fn(usize) -> u32 = std::mem::transmute(*table.add(2));
+            assert_eq!(release_store(store), 0);
+        }
+    }
+
+    #[test]
+    fn shell_array_returns_full_details_description_list() {
+        let array = object(Kind::Array(ShellItems::Paths(Arc::from([
+            r"C:\first.txt".into(),
+            r"C:\second.txt".into(),
+        ]))));
+        let mut key = [0u8; 20];
+        key[..16].copy_from_slice(&0x1b214ce2c7ae258248fea406c9944a21u128.to_le_bytes());
+        key[16..].copy_from_slice(&2u32.to_le_bytes());
+        let iid = 0x0e44d36719017f814b26c39b1f9fc1d0u128.to_le_bytes();
+        let mut list = 0;
+        unsafe {
+            let descriptions: unsafe extern "win64" fn(usize, *const u8, *const u8, *mut usize) -> i32 =
+                std::mem::transmute(ARRAY_TABLE[5]);
+            assert_eq!(descriptions(array, key.as_ptr(), iid.as_ptr(), &mut list), 0);
+            let table = (list as *const *const usize).read();
+            let count: unsafe extern "win64" fn(usize, *mut u32) -> i32 =
+                std::mem::transmute(table.add(3).read());
+            let release_list: unsafe extern "win64" fn(usize) -> u32 =
+                std::mem::transmute(table.add(2).read());
+            let mut total = 0;
+            assert_eq!(count(list, &mut total), 0);
+            assert_eq!(total, 8);
+            assert_eq!(release_list(list), 0);
+            key[16..].copy_from_slice(&u32::MAX.to_le_bytes());
+            assert_eq!(descriptions(array, key.as_ptr(), iid.as_ptr(), &mut list), 0x8007_0490u32 as i32);
+            assert_eq!(list, 0);
+            assert_eq!(release(array), 0);
+        }
+    }
+
+    #[test]
+    fn shell_array_aggregates_requested_attributes() {
+        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let array = object(Kind::Array(ShellItems::Paths(Arc::new([
+            directory.to_string_lossy().into_owned(),
+            directory.join("Cargo.toml").to_string_lossy().into_owned(),
+        ]))));
+        const FOLDER: u32 = 0x2000_0000;
+        let mut result = 0;
+        unsafe {
+            let attributes: unsafe extern "win64" fn(usize, u32, u32, *mut u32) -> i32 =
+                std::mem::transmute((*(array as *const Object)).table.add(6).read());
+            assert_eq!(attributes(array, 1, FOLDER, &mut result), 1);
+            assert_eq!(result, 0);
+            assert_eq!(attributes(array, 2 | 0x4000, FOLDER, &mut result), 0);
+            assert_eq!(result, FOLDER);
+            assert_eq!(release(array), 0);
+        }
+    }
+
+    #[test]
+    fn shell_array_enumerator_owns_snapshot_and_clones_position() {
+        let array = object(Kind::Array(ShellItems::Paths(Arc::new(["first".into(), "second".into()]))));
+        let mut enumerator = 0;
+        let mut duplicate = 0;
+        let mut items = [0; 3];
+        let mut fetched = 0;
+        unsafe {
+            let enumerate: unsafe extern "win64" fn(usize, *mut usize) -> i32 =
+                std::mem::transmute((*(array as *const Object)).table.add(9).read());
+            assert_eq!(enumerate(array, &mut enumerator), 0);
+            assert_eq!(release(array), 0);
+
+            let iid = 0xd7e60680b70d67a54a28e36370629033_u128.to_le_bytes();
+            let mut interface = 0;
+            assert_eq!(query(enumerator, iid.as_ptr(), &mut interface), 0);
+            assert_eq!(interface, enumerator);
+            assert_eq!(release(interface), 1);
+
+            assert_eq!(enum_next(enumerator, 1, items.as_mut_ptr(), &mut fetched), 0);
+            assert_eq!(fetched, 1);
+            assert_eq!(enum_clone(enumerator, &mut duplicate), 0);
+            assert_eq!(enum_skip(enumerator, 2), 1);
+            assert_eq!(enum_next(enumerator, 1, items.as_mut_ptr(), &mut fetched), 1);
+            assert_eq!(fetched, 0);
+            assert_eq!(enum_next(duplicate, 2, items.as_mut_ptr().add(1), &mut fetched), 0);
+            assert_eq!(fetched, 1);
+            assert_eq!(items[2], 0);
+            for (item, expected) in items[..2].iter().copied().zip(["first", "second"]) {
+                assert!(matches!(&(*(item as *const Object)).kind, Kind::Item(path) if path == expected));
+                assert_eq!(release(item), 0);
+            }
+            assert_eq!(enum_reset(enumerator), 0);
+            assert_eq!(enum_next(enumerator, 3, items.as_mut_ptr(), &mut fetched), 0);
+            assert_eq!(fetched, 2);
+            release(items[0]);
+            release(items[1]);
+            assert_eq!(release(duplicate), 0);
+            assert_eq!(release(enumerator), 0);
+        }
+    }
+
+    #[test]
+    fn shell_item_parent_attributes_and_comparison() {
+        let file = std::path::absolute(file!()).unwrap();
+        let file = if file.is_file() {
+            file
+        } else {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/ole/file_dialog.rs")
+        };
+        let item = object(Kind::Item(file.to_string_lossy().into_owned()));
+        let same = object(Kind::Item(file.to_string_lossy().to_uppercase()));
+        let mut parent = 0;
+        let mut attributes = 0;
+        let mut order = 0;
+        unsafe {
+            assert_eq!(item_parent(item, &mut parent), 0);
+            let Kind::Item(path) = &(*(parent as *const Object)).kind else {
+                panic!("expected a shell item");
+            };
+            assert_eq!(path.replace('\\', "/"), file.parent().unwrap().to_string_lossy());
+            assert_eq!(item_attributes(item, 0x4040_0000, &mut attributes), 0);
+            assert_eq!(attributes, 0x4040_0000);
+            assert_eq!(item_attributes(item, 0x6000_0000, &mut attributes), 1);
+            assert_eq!(attributes, 0x4000_0000);
+            assert_eq!(item_compare(item, same, 0, &mut order), 0);
+            assert_eq!(order, 0);
+            assert_eq!(item_compare(item, parent, 0, &mut order), 1);
+            assert_ne!(order, 0);
+            release(parent);
+            release(same);
+            release(item);
+        }
+    }
+}

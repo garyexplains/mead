@@ -8,7 +8,7 @@ thread_local! {
 }
 
 pub(super) fn dispatch<T>(message: u32, key: usize, data: isize, call: impl FnOnce() -> T) -> T {
-    if !matches!(message, 0x100 | 0x101) {
+    if !matches!(message, 0x100 | 0x101 | super::WM_SYSKEYDOWN | super::WM_SYSKEYUP) {
         return call();
     }
     let previous = CURRENT.replace(Some((key as u32, data as usize)));
@@ -27,20 +27,62 @@ pub(super) fn key_state(key: i32) -> i16 {
     (i16::from(value & 0x80) << 8) | i16::from(value & 1)
 }
 
+pub(super) fn dequeue(message: u32, key: usize, data: usize) {
+    if !matches!(message, 0x100 | 0x101 | 0x104 | 0x105) {
+        return;
+    }
+    let mut state = STATE.get();
+    let down = matches!(message, 0x100 | 0x104);
+    if down {
+        for (index, flag) in [
+            (0x10, super::linux_edit::KEY_SHIFT),
+            (0x11, super::linux_edit::KEY_CONTROL),
+            (0x12, super::KEY_ALT_CONTEXT),
+        ] {
+            state[index] = (state[index] & 1) | if data & flag != 0 { 0x80 } else { 0 };
+        }
+    }
+    if let Some(value) = state.get_mut(key) {
+        *value = (*value & 1) | if down { 0x80 } else { 0 };
+    }
+    STATE.set(state);
+}
+
+#[cfg(test)]
+#[test]
+fn dequeued_x86_keys_keep_modifier_state_until_release() {
+    std::thread::spawn(|| {
+        dequeue(0x100, b'A' as usize, super::linux_edit::KEY_CONTROL | super::linux_edit::KEY_SHIFT);
+        assert!(key_state(0x11) < 0);
+        assert!(key_state(0x10) < 0);
+        dequeue(0x101, b'A' as usize, 0);
+        assert_eq!(key_state(b'A' as i32), 0);
+        assert!(key_state(0x11) < 0);
+        dequeue(0x101, 0x11, 0);
+        assert_eq!(key_state(0x11), 0);
+        assert!(key_state(0x10) < 0);
+        dequeue(0x101, 0x10, 0);
+        assert_eq!(key_state(0x10), 0);
+    }).join().unwrap();
+}
+
 pub(super) unsafe fn get_state(state: *mut u8) -> i32 {
     if state.is_null() {
         return 0;
     }
     let mut bytes = STATE.get();
-    if let Some((key, data)) = CURRENT.get() {
-        if let Some(value) = bytes.get_mut(key as usize) {
+    if let Some((virtual_key, data)) = CURRENT.get() {
+        if let Some(value) = bytes.get_mut(virtual_key as usize) {
             *value = (*value & 1) | if data & 0x8000_0000 == 0 { 0x80 } else { 0 };
         }
         for (key, flag) in [
             (0x10, super::linux_edit::KEY_SHIFT),
             (0x11, super::linux_edit::KEY_CONTROL),
+            (0x12, super::KEY_ALT_CONTEXT),
         ] {
-            bytes[key] = (bytes[key] & 1) | if data & flag != 0 { 0x80 } else { 0 };
+            if key != virtual_key as usize {
+                bytes[key] = (bytes[key] & 1) | if data & flag != 0 { 0x80 } else { 0 };
+            }
         }
     }
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), state, bytes.len()) };

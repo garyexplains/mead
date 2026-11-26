@@ -91,7 +91,7 @@ fn add_bitmap(bar: &mut Bar, count: usize, pointer: isize) -> isize {
     let image = if args[0] == 0 {
         super::linux_gdi::bitmap_image(args[1])
     } else if args[1] <= 0xffff {
-        unsafe { linux_toolbar_bitmap::resource(args[1] as *const u16) }
+        unsafe { linux_toolbar_bitmap::resource(args[0], args[1] as *const u16) }
     } else {
         None
     };

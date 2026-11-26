@@ -79,7 +79,7 @@ pub(in crate::d3d12) struct Pipeline {
 }
 
 impl Pipeline {
-    pub(in crate::d3d12) fn new(device: &Device, layout: Handle, words: &[u32]) -> Option<Self> {
+    pub(in crate::d3d12) fn new(device: &Device, layout: Handle, words: &[u32], cache: Handle) -> Option<Self> {
         let api = api()?;
         let mut module = 0;
         let info = ModuleInfo {
@@ -110,7 +110,7 @@ impl Pipeline {
             },
         };
         let mut handle = 0;
-        let result = unsafe { (api.create)(device.handle, 0, 1, &info, ptr::null(), &mut handle) };
+        let result = unsafe { (api.create)(device.handle, cache, 1, &info, ptr::null(), &mut handle) };
         unsafe { (api.destroy_shader)(device.handle, module, ptr::null()) };
         (result == 0).then_some(Self {
             api,

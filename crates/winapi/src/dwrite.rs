@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::{
     ptr,
     sync::{
-        OnceLock,
+        Mutex, OnceLock,
         atomic::{AtomicU32, Ordering},
     },
 };
@@ -78,6 +78,27 @@ const PARAMS: u128 = guid(
     [0x82, 0xee, 0xd9, 0xec, 0x34, 0x68, 0x8e, 0x75],
 );
 
+const TYPOGRAPHY: u128 = guid(
+    0x55f1112b,
+    0x1dc2,
+    0x4b3c,
+    [0x95, 0x41, 0xf4, 0x68, 0x94, 0xed, 0x85, 0xb6],
+);
+
+const NUMBER_SUBSTITUTION: u128 = guid(
+    0x14885cc9,
+    0xbab0,
+    0x4f90,
+    [0xb6, 0xed, 0x5c, 0x36, 0x6a, 0x2c, 0xd0, 0x3d],
+);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FontFeature {
+    tag: u32,
+    parameter: u32,
+}
+
 struct Vtable<const N: usize>([*const (); N]);
 // These arrays hold immutable pointers to Win64 ABI functions.
 unsafe impl<const N: usize> Sync for Vtable<N> {}
@@ -91,11 +112,17 @@ macro_rules! vtable {
 }
 
 mod format;
+mod bitmap_target;
+mod gdi_interop;
+use gdi_interop::gdi_interop;
 mod raster;
+mod analyzer;
+mod shaping;
+use analyzer::text_analyzer;
 use raster::glyph_analysis;
 mod custom;
 use custom::{custom_collection, custom_file, register_collection, register_file, unregister_collection, unregister_file};
-use format::{text_format, text_layout};
+use format::{layout::{create_ellipsis, gdi_layout}, text_format, text_layout};
 
 enum Font {
     Installed(&'static InstalledFile),
@@ -157,16 +184,26 @@ enum Payload {
     MemoryLoader(Arc<Font>),
     Stream(Arc<[u8]>, u64),
     Factory(custom::Loaders),
+    GdiInterop,
+    BitmapTarget(Mutex<bitmap_target::Target>),
     Format(format::TextFormat),
     Layout(format::layout::Layout),
     GlyphAnalysis(raster::Analysis),
+    TextAnalyzer,
     Collection(Families),
     Family(Families, Arc<FontFamily>),
     List(Families, Arc<FontFamily>, Vec<Arc<Font>>),
     Font(Families, Arc<FontFamily>, Arc<Font>),
-    Face(Arc<Font>, Arc<[u8]>),
+    Face(Arc<Font>, Arc<[u8]>, u32, u32),
     Strings(String),
     Params(RenderingParams),
+    Typography(Mutex<Vec<FontFeature>>),
+    Ellipsis(format::layout::Ellipsis),
+    NumberSubstitution {
+        _method: u32,
+        _locale: Option<String>,
+        _ignore_user_override: bool,
+    },
 }
 
 #[repr(C)]
@@ -183,10 +220,13 @@ impl Payload {
             Self::MemoryLoader(_) => (LOADER, LOADER_VTABLE.0.as_ptr()),
             Self::Loader => (LOCAL_LOADER, LOADER_VTABLE.0.as_ptr()),
             Self::Stream(..) => (STREAM, STREAM_VTABLE.0.as_ptr()),
+            Self::TextAnalyzer => (analyzer::IID, analyzer::VTABLE.0.as_ptr()),
             Self::GlyphAnalysis(_) => (raster::IID, raster::VTABLE.0.as_ptr()),
             Self::Layout(_) => (format::layout::IID, format::layout::VTABLE.0.as_ptr()),
             Self::Format(_) => (format::IID, format::TEXT_FORMAT_VTABLE.0.as_ptr()),
             Self::Factory(_) => (FACTORY, FACTORY_VTABLE.0.as_ptr()),
+            Self::BitmapTarget(_) => (bitmap_target::IID, bitmap_target::VTABLE.0.as_ptr()),
+            Self::GdiInterop => (gdi_interop::IID, gdi_interop::VTABLE.0.as_ptr()),
             Self::Collection(_) => (COLLECTION, COLLECTION_VTABLE.0.as_ptr()),
             Self::Family(..) => (FAMILY, FAMILY_VTABLE.0.as_ptr()),
             Self::List(..) => (LIST, LIST_VTABLE.0.as_ptr()),
@@ -194,6 +234,9 @@ impl Payload {
             Self::Face(..) => (FACE, FACE_VTABLE.0.as_ptr()),
             Self::Strings(_) => (STRINGS, STRINGS_VTABLE.0.as_ptr()),
             Self::Params(_) => (PARAMS, PARAMS_VTABLE.0.as_ptr()),
+            Self::Ellipsis(_) => (format::layout::INLINE_IID, format::layout::INLINE_VTABLE.0.as_ptr()),
+            Self::Typography(_) => (TYPOGRAPHY, TYPOGRAPHY_VTABLE.0.as_ptr()),
+            Self::NumberSubstitution { .. } => (NUMBER_SUBSTITUTION, NUMBER_SUBSTITUTION_VTABLE.0.as_ptr()),
         }
     }
 }
@@ -574,42 +617,80 @@ param!(cleartype, f32);
 param!(geometry, u32);
 param!(mode, u32);
 
-macro_rules! unsupported {
-    ($name:ident($($arg:ident: $ty:ty),* $(,)?) -> object) => {
-        unsafe extern "win64" fn $name(_this: *mut Object, $($arg:$ty,)* out: *mut *mut Object) -> i32 {
-            if !out.is_null() { unsafe { out.write_unaligned(ptr::null_mut()) }; }
-            trace_unsupported(stringify!($name));
-            E_NOTIMPL
-        }
-    };
-    ($name:ident($($arg:ident: $ty:ty),* $(,)?)) => {
-        unsafe extern "win64" fn $name(_this: *mut Object, $($arg:$ty),*) -> i32 {
-            trace_unsupported(stringify!($name));
-            E_NOTIMPL
-        }
-    };
+unsafe extern "win64" fn create_typography(
+    _this: *mut Object,
+    out: *mut *mut Object,
+) -> i32 {
+    unsafe { create(out, Payload::Typography(Mutex::new(Vec::new()))) }
 }
 
-fn trace_unsupported(method: &str) {
-    if std::env::var_os("MEAD_TRACE_ISOLATED_CHILD").is_some() {
-        mead_rt::log(format_args!("DirectWrite method unavailable: {method}"));
+unsafe extern "win64" fn add_font_feature(this: *mut Object, feature: FontFeature) -> i32 {
+    let Payload::Typography(features) = (unsafe { &(*this).payload }) else {
+        return E_INVALIDARG;
+    };
+    let mut features = features.lock().unwrap();
+    if features.try_reserve(1).is_err() {
+        return 0x8007_000e_u32 as i32; // E_OUTOFMEMORY
+    }
+    features.push(feature);
+    0
+}
+
+unsafe extern "win64" fn font_feature_count(this: *mut Object) -> u32 {
+    let Payload::Typography(features) = (unsafe { &(*this).payload }) else {
+        return 0;
+    };
+    features.lock().unwrap().len() as u32
+}
+
+unsafe extern "win64" fn get_font_feature(
+    this: *mut Object,
+    index: u32,
+    out: *mut FontFeature,
+) -> i32 {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    let Payload::Typography(features) = (unsafe { &(*this).payload }) else {
+        return E_INVALIDARG;
+    };
+    let Some(feature) = features.lock().unwrap().get(index as usize).copied() else {
+        return E_INVALIDARG;
+    };
+    unsafe { out.write_unaligned(feature) };
+    0
+}
+
+unsafe extern "win64" fn substitution(
+    _factory: *mut Object,
+    method: u32,
+    locale: *const u16,
+    ignore_user_override: i32,
+    out: *mut *mut Object,
+) -> i32 {
+    const NONE: u32 = 2;
+    const TRADITIONAL: u32 = 4;
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    unsafe { out.write_unaligned(ptr::null_mut()) };
+    let name = unsafe { mead_rt::wide_to_string(locale) };
+    let supported = name.as_deref().is_some_and(|name| analyzer::native_digit_zero(name).is_some());
+    if method > TRADITIONAL
+        || (method != NONE && !supported
+            && unsafe { crate::kernel32::linux_nls::IsValidLocaleName(locale) } == 0)
+    {
+        return E_INVALIDARG;
+    }
+    unsafe {
+        create(out, Payload::NumberSubstitution {
+            _method: method,
+            _locale: name,
+            _ignore_user_override: ignore_user_override != 0,
+        })
     }
 }
-unsupported!(new_object() -> object);
-unsupported!(
-    gdi_layout(
-        _text: usize,
-        _count: u32,
-        _format: usize,
-        _width: f32,
-        _height: f32,
-        _dpi: f32,
-        _transform: usize,
-        _natural: i32,
-    ) -> object
-);
-unsupported!(from_object(_source: usize) -> object);
-unsupported!(substitution(_method: u32, _locale: usize, _override: i32) -> object);
+
 unsafe extern "win64" fn has_character(this: *mut Object, codepoint: u32, out: *mut i32) -> i32 {
     if out.is_null() {
         return E_INVALIDARG;
@@ -645,7 +726,7 @@ unsafe extern "win64" fn font_face(this: *mut Object, out: *mut *mut Object) -> 
     if sfnt::font_type(&bytes) == 6 {
         return DWRITE_E_FILEFORMAT;
     }
-    unsafe { create(out, Payload::Face(font.clone(), bytes)) }
+    unsafe { create(out, Payload::Face(font.clone(), bytes, 0, 0)) }
 }
 
 unsafe extern "win64" fn create_face(
@@ -664,7 +745,7 @@ unsafe extern "win64" fn create_face(
     if count == 0 || files.is_null() || kind > 7 || simulations & !3 != 0 {
         return E_INVALIDARG;
     }
-    if count != 1 || index != 0 || simulations != 0 {
+    if count != 1 || simulations & 1 != 0 {
         return E_NOTIMPL;
     }
     let file = unsafe { files.read_unaligned() };
@@ -679,11 +760,14 @@ unsafe extern "win64" fn create_face(
     if actual != kind || actual > 2 {
         return DWRITE_E_FILEFORMAT;
     }
-    unsafe { create(out, Payload::Face(font.clone(), bytes)) }
+    let Some(bytes) = sfnt::select_face(bytes, index) else {
+        return E_INVALIDARG;
+    };
+    unsafe { create(out, Payload::Face(font.clone(), bytes, index, simulations)) }
 }
 
 unsafe fn face_bytes<'a>(this: &'a Object) -> &'a [u8] {
-    let Payload::Face(.., bytes) = &this.payload else {
+    let Payload::Face(_, bytes, ..) = &this.payload else {
         unreachable!()
     };
     bytes
@@ -691,6 +775,16 @@ unsafe fn face_bytes<'a>(this: &'a Object) -> &'a [u8] {
 
 unsafe extern "win64" fn get_face_type(this: *mut Object) -> u32 {
     sfnt::font_type(unsafe { face_bytes(&*this) })
+}
+
+unsafe extern "win64" fn get_face_index(this: *mut Object) -> u32 {
+    let Payload::Face(_, _, index, _) = (unsafe { &(*this).payload }) else { return 0 };
+    *index
+}
+
+unsafe extern "win64" fn face_simulations(this: *mut Object) -> u32 {
+    let Payload::Face(_, _, _, simulations) = (unsafe { &(*this).payload }) else { return 0 };
+    *simulations
 }
 
 unsafe extern "win64" fn face_metrics(this: *mut Object, out: *mut [u16; 10]) {
@@ -777,7 +871,7 @@ unsafe extern "win64" fn font_from_face(
     if face.is_null() || unsafe { (*face).vtable } != FACE_VTABLE.0.as_ptr() {
         return E_INVALIDARG;
     }
-    let Payload::Face(font, _) = (unsafe { &(*face).payload }) else { unreachable!() };
+    let Payload::Face(font, ..) = (unsafe { &(*face).payload }) else { unreachable!() };
     let families = unsafe { collection_families(this) };
     let Some(family) = families.iter().find(|family| family.fonts.iter().any(|entry| {
         match (&**entry, &**font) {
@@ -802,7 +896,7 @@ unsafe extern "win64" fn get_files(this: *mut Object, count: *mut u32, files: *m
     if capacity < 1 {
         return E_INSUFFICIENT_BUFFER;
     }
-    let Payload::Face(font, _) = (unsafe { &(*this).payload }) else { return E_INVALIDARG };
+    let Payload::Face(font, ..) = (unsafe { &(*this).payload }) else { return E_INVALIDARG };
     unsafe { create_file(font.clone(), files) }
 }
 
@@ -992,7 +1086,60 @@ unsafe extern "win64" fn design_metrics(
     0
 }
 
-unsupported!(recommended_mode(_em: f32, _dpi: f32, _measure: u32, _params: usize, _out: *mut u32));
+unsafe extern "win64" fn recommended_mode(
+    this: *mut Object,
+    em: f32,
+    pixels_per_dip: f32,
+    measuring: u32,
+    params: *const Object,
+    out: *mut u32,
+) -> i32 {
+    const DEFAULT: u32 = 0;
+    const GDI_CLASSIC: u32 = 2;
+    const GDI_NATURAL: u32 = 3;
+    const NATURAL: u32 = 4;
+    const NATURAL_SYMMETRIC: u32 = 5;
+    const OUTLINE: u32 = 6;
+    const SYMMETRIC_SMOOTHING: u16 = 8;
+
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    unsafe { out.write_unaligned(DEFAULT) };
+    if params.is_null() {
+        return E_INVALIDARG;
+    }
+    // Accept any guest IDWriteRenderingParams implementation.
+    let table = unsafe { (*params).vtable };
+    let get_mode: unsafe extern "win64" fn(*const Object) -> u32 =
+        unsafe { std::mem::transmute(table.add(7).read()) };
+    let override_mode = unsafe { get_mode(params) };
+    let pixels_per_em = em * pixels_per_dip;
+    let result = if override_mode != DEFAULT {
+        override_mode
+    } else if pixels_per_em >= 100.0 {
+        OUTLINE
+    } else {
+        match measuring {
+            0 => {
+                let bytes = unsafe { face_bytes(&*this) };
+                if pixels_per_em > 20.0
+                    || sfnt::gasp_flags(bytes, pixels_per_em) & SYMMETRIC_SMOOTHING != 0
+                {
+                    NATURAL_SYMMETRIC
+                } else {
+                    NATURAL
+                }
+            }
+            1 => GDI_CLASSIC,
+            2 => GDI_NATURAL,
+            _ => DEFAULT,
+        }
+    };
+    unsafe { out.write_unaligned(result) };
+    0
+}
+
 fn pixel_aligned_metric(value: i32, scale: f32) -> i32 {
     let rounded = (value as f32 * scale + 0.5).floor();
     (rounded / scale + 0.5).floor() as i32
@@ -1063,8 +1210,10 @@ unsafe extern "win64" fn gdi_glyph_metrics(
 
 vtable!(FACTORY_VTABLE, 24; system_collection, custom_collection, register_collection, unregister_collection,
     file_reference, custom_file, create_face, default_params, monitor_params, custom_params,
-    register_file, unregister_file, text_format, new_object, new_object, text_layout, gdi_layout, from_object,
-    new_object, substitution, glyph_analysis);
+    register_file, unregister_file, text_format, create_typography, gdi_interop, text_layout, gdi_layout, create_ellipsis,
+    text_analyzer, substitution, glyph_analysis);
+vtable!(NUMBER_SUBSTITUTION_VTABLE, 3;);
+vtable!(TYPOGRAPHY_VTABLE, 6; add_font_feature, font_feature_count, get_font_feature);
 vtable!(FILE_VTABLE, 6; reference_key, file_loader, analyze_file);
 vtable!(LOADER_VTABLE, 7; create_stream, path_length, path_from_key, last_write_from_key);
 vtable!(STREAM_VTABLE, 7; read_fragment, release_fragment, stream_size, stream_last_write);
@@ -1073,7 +1222,7 @@ vtable!(FAMILY_VTABLE, 9; parent_collection, font_count, font_at, family_names, 
 vtable!(LIST_VTABLE, 6; parent_collection, font_count, font_at);
 vtable!(FONT_VTABLE, 14; font_family, font_weight, font_stretch, font_style, font_flags,
     face_names, informational, font_flags, metrics, has_character, font_face);
-vtable!(FACE_VTABLE, 18; get_face_type, get_files, font_flags, font_flags, font_flags, face_metrics,
+vtable!(FACE_VTABLE, 18; get_face_type, get_files, get_face_index, face_simulations, font_flags, face_metrics,
     glyph_count, design_metrics, glyph_indices, try_font_table, release_font_table,
     outline, recommended_mode, gdi_metrics, gdi_glyph_metrics);
 vtable!(STRINGS_VTABLE, 9; string_count, find_locale, locale_length, locale, value_length, value);
@@ -1082,6 +1231,131 @@ vtable!(PARAMS_VTABLE, 8; gamma, contrast, cleartype, geometry, mode);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn number_substitution_factory_validates_and_copies_settings() {
+        type CreateSubstitution = unsafe extern "win64" fn(
+            *mut Object, u32, *const u16, i32, *mut *mut Object,
+        ) -> i32;
+
+        unsafe {
+            let mut factory = ptr::null_mut();
+            assert_eq!(DWriteCreateFactory(0, &FACTORY, &mut factory), 0);
+            let make: CreateSubstitution = std::mem::transmute((*factory).vtable.add(22).read());
+            let mut substitution = factory;
+            assert_eq!(make(factory, 4, ptr::null(), 0, &mut substitution), E_INVALIDARG);
+            assert!(substitution.is_null());
+            assert_eq!(make(factory, 5, ptr::null(), 0, &mut substitution), E_INVALIDARG);
+            assert_eq!(make(factory, 2, ptr::null(), 0, &mut substitution), 0);
+            assert_eq!(release(substitution), 0);
+            let mut locale: Vec<_> = "en-US".encode_utf16().chain([0]).collect();
+            assert_eq!(make(factory, 3, locale.as_ptr(), 1, &mut substitution), 0);
+            locale.fill(0);
+            let mut interface = ptr::null_mut();
+            assert_eq!(query(substitution, &NUMBER_SUBSTITUTION, &mut interface), 0);
+            assert_eq!(interface, substitution);
+            assert!(matches!(&(*substitution).payload,
+                Payload::NumberSubstitution {
+                    _method: 3, _locale: Some(locale), _ignore_user_override: true,
+                } if locale == "en-US"));
+            assert_eq!(release(interface), 1);
+            assert_eq!(release(substitution), 0);
+            assert_eq!(release(factory), 0);
+        }
+    }
+
+    #[test]
+    fn recommended_mode_uses_gasp_pixel_size_and_explicit_override() {
+        // One SFNT table, with symmetric smoothing enabled from 15 pixels.
+        let mut sfnt = vec![0; 40];
+        sfnt[4..6].copy_from_slice(&1u16.to_be_bytes());
+        sfnt[12..16].copy_from_slice(b"gasp");
+        sfnt[20..24].copy_from_slice(&28u32.to_be_bytes());
+        sfnt[24..28].copy_from_slice(&12u32.to_be_bytes());
+        sfnt[28..].copy_from_slice(&[0, 1, 0, 2, 0, 14, 0, 0, 255, 255, 0, 8]);
+        let bytes: Arc<[u8]> = sfnt.into();
+        let font = Arc::new(Font::Memory(
+            InstalledFont {
+                family: "Test".into(),
+                full_name: "Test".into(),
+                style: "Regular".into(),
+                bold: false,
+                italic: false,
+            },
+            bytes.clone(),
+        ));
+        unsafe {
+            let mut face = ptr::null_mut();
+            let mut params = ptr::null_mut();
+            let mut explicit = ptr::null_mut();
+            assert_eq!(create(&mut face, Payload::Face(font, bytes, 0, 0)), 0);
+            assert_eq!(default_params(ptr::null_mut(), &mut params), 0);
+            assert_eq!(custom_params(ptr::null_mut(), 2.2, 1.0, 1.0, 1, 1, &mut explicit), 0);
+            let get_mode: unsafe extern "win64" fn(
+                *mut Object, f32, f32, u32, *const Object, *mut u32,
+            ) -> i32 = std::mem::transmute((*face).vtable.add(15).read());
+            let mut mode = u32::MAX;
+            assert_eq!(get_mode(face, 10.0, 1.0, 0, ptr::null(), &mut mode), E_INVALIDARG);
+            assert_eq!(mode, 0);
+            for (em, density, measuring, settings, expected) in [
+                (10.0, 1.0, 0, params, 4),
+                (10.0, 1.5, 0, params, 5),
+                (10.0, 1.0, 1, params, 2),
+                (10.0, 1.0, 2, params, 3),
+                (50.0, 2.0, 1, params, 6),
+                (50.0, 2.0, 1, explicit, 1),
+            ] {
+                assert_eq!(get_mode(face, em, density, measuring, settings, &mut mode), 0);
+                assert_eq!(mode, expected);
+            }
+            assert_eq!(release(explicit), 0);
+            assert_eq!(release(params), 0);
+            assert_eq!(release(face), 0);
+        }
+    }
+
+    #[test]
+    fn typography_factory_preserves_feature_order_and_parameters() {
+        unsafe {
+            let mut factory = ptr::null_mut();
+            assert_eq!(DWriteCreateFactory(0, &FACTORY, &mut factory), 0);
+            let create: unsafe extern "win64" fn(*mut Object, *mut *mut Object) -> i32 =
+                std::mem::transmute((*factory).vtable.add(16).read());
+            let mut typography = ptr::null_mut();
+            assert_eq!(create(factory, &mut typography), 0);
+
+            let mut interface = ptr::null_mut();
+            assert_eq!(query(typography, &TYPOGRAPHY, &mut interface), 0);
+            assert_eq!(interface, typography);
+            assert_eq!(release(interface), 1);
+            let table = (*typography).vtable;
+            let add: unsafe extern "win64" fn(*mut Object, FontFeature) -> i32 =
+                std::mem::transmute(table.add(3).read());
+            let count: unsafe extern "win64" fn(*mut Object) -> u32 =
+                std::mem::transmute(table.add(4).read());
+            let get: unsafe extern "win64" fn(*mut Object, u32, *mut FontFeature) -> i32 =
+                std::mem::transmute(table.add(5).read());
+
+            assert_eq!(count(typography), 0);
+            let features = [1, 0].map(|parameter| FontFeature {
+                tag: u32::from_le_bytes(*b"liga"),
+                parameter,
+            });
+            for feature in features {
+                assert_eq!(add(typography, feature), 0);
+            }
+            assert_eq!(count(typography), 2);
+            let mut feature = FontFeature { tag: 0, parameter: 0 };
+            for (index, expected) in features.into_iter().enumerate() {
+                assert_eq!(get(typography, index as u32, &mut feature), 0);
+                assert_eq!(feature, expected);
+            }
+            assert_eq!(get(typography, 2, &mut feature), E_INVALIDARG);
+            assert_eq!(release(typography), 0);
+            assert_eq!(release(factory), 0);
+        }
+    }
+
 
     #[test]
     fn font_stream_keeps_fragments_alive_until_released() {

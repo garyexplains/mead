@@ -55,10 +55,14 @@ struct Xlib {
     XDefaultVisual: unsafe extern "C" fn(usize, i32) -> usize,
     XDefaultDepth: unsafe extern "C" fn(usize, i32) -> i32,
     XDefaultGC: unsafe extern "C" fn(usize, i32) -> usize,
+    XCreateGC: unsafe extern "C" fn(usize, usize, usize, *mut std::ffi::c_void) -> usize,
+    XFreeGC: unsafe extern "C" fn(usize, usize) -> i32,
+    XSetFunction: unsafe extern "C" fn(usize, usize, i32) -> i32,
     XCreateImage: unsafe extern "C" fn(usize, usize, u32, i32, i32, *mut u8, u32, u32, i32, i32) -> *mut XImage,
     XDestroyImage: unsafe extern "C" fn(*mut XImage) -> i32,
     XCreatePixmap: unsafe extern "C" fn(usize, usize, u32, u32, u32) -> usize,
     XFreePixmap: unsafe extern "C" fn(usize, usize) -> i32,
+    XFillRectangle: unsafe extern "C" fn(usize, usize, usize, i32, i32, u32, u32) -> i32,
     XCopyArea: unsafe extern "C" fn(usize, usize, usize, usize, i32, i32, u32, u32, i32, i32) -> i32,
     XPutImage: unsafe extern "C" fn(usize, usize, usize, *mut XImage, i32, i32, i32, i32, u32, u32) -> i32,
     XOpenDisplay: unsafe extern "C" fn(name: *const u8) -> usize,
@@ -83,6 +87,7 @@ struct Xlib {
     XMoveResizeWindow: unsafe extern "C" fn(usize, usize, i32, i32, u32, u32) -> i32,
     XMapWindow: unsafe extern "C" fn(display: usize, window: usize) -> i32,
     XUnmapWindow: unsafe extern "C" fn(display: usize, window: usize) -> i32,
+    XBell: unsafe extern "C" fn(display: usize, percent: i32) -> i32,
     XFlush: unsafe extern "C" fn(display: usize) -> i32,
     XSync: unsafe extern "C" fn(display: usize, discard: i32) -> i32,
     XDestroyWindow: unsafe extern "C" fn(display: usize, window: usize) -> i32,
@@ -115,10 +120,14 @@ fn resolve() -> Option<Xlib> {
         XDefaultVisual: transmute_symbol(&library, "XDefaultVisual")?,
         XDefaultDepth: transmute_symbol(&library, "XDefaultDepth")?,
         XDefaultGC: transmute_symbol(&library, "XDefaultGC")?,
+        XCreateGC: transmute_symbol(&library, "XCreateGC")?,
+        XFreeGC: transmute_symbol(&library, "XFreeGC")?,
+        XSetFunction: transmute_symbol(&library, "XSetFunction")?,
         XCreateImage: transmute_symbol(&library, "XCreateImage")?,
         XDestroyImage: transmute_symbol(&library, "XDestroyImage")?,
         XCreatePixmap: transmute_symbol(&library, "XCreatePixmap")?,
         XFreePixmap: transmute_symbol(&library, "XFreePixmap")?,
+        XFillRectangle: transmute_symbol(&library, "XFillRectangle")?,
         XCopyArea: transmute_symbol(&library, "XCopyArea")?,
         XPutImage: transmute_symbol(&library, "XPutImage")?,
         XOpenDisplay: transmute_symbol(&library, "XOpenDisplay")?,
@@ -132,6 +141,7 @@ fn resolve() -> Option<Xlib> {
         XMoveResizeWindow: transmute_symbol(&library, "XMoveResizeWindow")?,
         XMapWindow: transmute_symbol(&library, "XMapWindow")?,
         XUnmapWindow: transmute_symbol(&library, "XUnmapWindow")?,
+        XBell: transmute_symbol(&library, "XBell")?,
         XFlush: transmute_symbol(&library, "XFlush")?,
         XSync: transmute_symbol(&library, "XSync")?,
         XDestroyWindow: transmute_symbol(&library, "XDestroyWindow")?,
@@ -235,6 +245,7 @@ pub fn create_window(title: &str, width: u32, height: u32, visible: bool) -> Opt
     const BUTTON_RELEASE_MASK: i64 = 0x0000_0008;
     const POINTER_MOTION_MASK: i64 = 0x0000_0040;
     const EXPOSURE_MASK: i64 = 0x0000_8000;
+    const VISIBILITY_CHANGE_MASK: i64 = 0x0001_0000;
     const STRUCTURE_NOTIFY_MASK: i64 = 0x0002_0000;
     const FOCUS_CHANGE_MASK: i64 = 0x0020_0000;
     unsafe {
@@ -247,6 +258,7 @@ pub fn create_window(title: &str, width: u32, height: u32, visible: bool) -> Opt
                 | BUTTON_RELEASE_MASK
                 | POINTER_MOTION_MASK
                 | EXPOSURE_MASK
+                | VISIBILITY_CHANGE_MASK
                 | STRUCTURE_NOTIFY_MASK
                 | FOCUS_CHANGE_MASK,
         );
@@ -360,6 +372,16 @@ pub fn set_title(window: HostWindow, title: &str) {
 pub fn pump() {
     let Some(state) = state() else { return };
     unsafe { (state.lib.XFlush)(state.display) };
+}
+
+/// Request the desktop bell at its configured volume.
+pub fn bell() -> bool {
+    let Some(state) = state() else { return false };
+    unsafe {
+        (state.lib.XBell)(state.display, 0);
+        (state.lib.XFlush)(state.display);
+    }
+    true
 }
 
 /// Destroy a host window.
@@ -489,10 +511,11 @@ pub enum HostEventKind {
     MouseDown,
     MouseUp,
     MouseMove,
-    KeyDown { text: Option<char>, shift: bool, control: bool },
-    KeyUp,
+    KeyDown { text: Option<char>, shift: bool, control: bool, alt: bool },
+    KeyUp { alt: bool },
     Focus(bool),
     Expose,
+    VisibilityChanged,
     Resize { width: u32, height: u32 },
 }
 
@@ -521,6 +544,9 @@ const X_MOTION_NOTIFY: i32 = 6;
 const X_FOCUS_IN: i32 = 9;
 const X_FOCUS_OUT: i32 = 10;
 const X_EXPOSE: i32 = 12;
+const X_VISIBILITY_NOTIFY: i32 = 15;
+const X_UNMAP_NOTIFY: i32 = 18;
+const X_MAP_NOTIFY: i32 = 19;
 const X_CONFIGURE_NOTIFY: i32 = 22;
 const X_CLIENT_MESSAGE: i32 = 33;
 
@@ -599,8 +625,9 @@ pub fn poll_events() -> Vec<HostEvent> {
             match event_type {
                 X_KEY_PRESS | X_KEY_RELEASE => {
                     let keysym = (state.lib.XLookupKeysym)(event.as_ptr(), 0);
+                    let modifiers = little_u32(&event, 80);
+                    let alt = modifiers & 8 != 0; // X11 Mod1
                     let kind = if event_type == X_KEY_PRESS {
-                        let modifiers = little_u32(&event, 80);
                         let mut effective_modifiers = 0;
                         let mut symbol = keysym;
                         (state.lib.XkbLookupKeySym)(state.display, little_u32(&event, 84) as u8,
@@ -618,9 +645,9 @@ pub fn poll_events() -> Vec<HostEvent> {
                         } else {
                             None
                         };
-                        HostEventKind::KeyDown { text, shift: modifiers & 1 != 0, control: modifiers & 4 != 0 }
+                        HostEventKind::KeyDown { text, shift: modifiers & 1 != 0, control: modifiers & 4 != 0, alt }
                     } else {
-                        HostEventKind::KeyUp
+                        HostEventKind::KeyUp { alt }
                     };
                     events.push(HostEvent {
                         kind,
@@ -670,6 +697,12 @@ pub fn poll_events() -> Vec<HostEvent> {
                     y: little_i32(&event, OFFSET_Y),
                         modifiers: little_u32(&event, 80),
                 }),
+                X_VISIBILITY_NOTIFY | X_UNMAP_NOTIFY | X_MAP_NOTIFY => {
+                    let xid = if event_type == X_VISIBILITY_NOTIFY { xid } else { little_usize(&event, 40) };
+                    events.push(HostEvent {
+                        kind: HostEventKind::VisibilityChanged, xid, param: 0, x: 0, y: 0, modifiers: 0,
+                    });
+                }
                 X_EXPOSE | X_CONFIGURE_NOTIFY => {
                     let (xid, kind) = if event_type == X_EXPOSE {
                         (xid, HostEventKind::Expose)
@@ -723,4 +756,117 @@ pub fn hwnd_for_xid(xid: usize) -> Option<usize> {
 /// non-blocking fallback behavior.
 pub fn has_guest_windows() -> bool {
     !GUEST_WINDOWS.lock().unwrap().is_empty()
+}
+
+pub fn sync_guest_frames() {
+    if let Some(state) = state() {
+        unsafe { (state.lib.XSync)(state.display, 0) };
+    }
+}
+
+/// Compose opaque retained window surfaces into a new retained frame.
+#[derive(Debug, PartialEq)]
+pub struct CompositionLayer {
+    pub source: usize,
+    pub offset: [i32; 2],
+    pub clip: Option<[i32; 4]>,
+    pub rounded_clips: Vec<RoundedClip>,
+    pub invert_colors: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RoundedClip {
+    pub bounds: [f32; 4],
+    pub radii: [[f32; 2]; 4],
+}
+
+impl RoundedClip {
+    pub fn horizontal_span(&self, row: i64) -> (i64, i64) {
+        let [left, top, right, bottom] = self.bounds;
+        let y = row as f32 + 0.5;
+        let inset = |[top_rx, top_ry]: [f32; 2], [bottom_rx, bottom_ry]: [f32; 2]| {
+            let (rx, ry, distance) = if y < top + top_ry {
+                (top_rx, top_ry, top + top_ry - y)
+            } else if y > bottom - bottom_ry {
+                (bottom_rx, bottom_ry, y - (bottom - bottom_ry))
+            } else {
+                return 0.0;
+            };
+            if ry == 0.0 { return 0.0; }
+            rx * (1.0 - (1.0 - (distance / ry).powi(2)).max(0.0).sqrt())
+        };
+        let left = left + inset(self.radii[0], self.radii[2]);
+        let right = right - inset(self.radii[1], self.radii[3]);
+        ((left - 0.5).ceil() as i64, (right - 0.5).ceil() as i64)
+    }
+}
+
+pub fn compose_guest_frames(
+    hwnd: usize,
+    width: u32,
+    height: u32,
+    layers: &[CompositionLayer],
+) -> bool {
+    let Some(state) = state() else { return false };
+    let mut windows = GUEST_WINDOWS.lock().unwrap();
+    let Some(target) = windows.get(&hwnd).map(|window| window.host) else { return false };
+    let count = u64::from(width) * u64::from(height);
+    if count == 0 || count > 16_777_216 || width > 16384 || height > 16384 {
+        return false;
+    }
+    let frames = layers.iter().map(|layer| {
+        let frame = windows.get(&layer.source)?.frame.as_ref()?;
+        Some((frame, layer))
+    }).collect::<Option<Vec<_>>>();
+    let Some(frames) = frames else { return false };
+    let pixmap = unsafe {
+        let depth = (state.lib.XDefaultDepth)(state.display, state.screen);
+        (state.lib.XCreatePixmap)(state.display, target.xid, width, height, depth as u32)
+    };
+    if pixmap == 0 {
+        return false;
+    }
+    let frame = RetainedFrame { pixmap, width, height };
+    unsafe {
+        let gc = (state.lib.XCreateGC)(state.display, pixmap, 0, std::ptr::null_mut());
+        if gc == 0 {
+            return false;
+        }
+        (state.lib.XFillRectangle)(state.display, pixmap, gc, 0, 0, width, height);
+        for (source, layer) in frames {
+            let [x, y] = layer.offset;
+            let [clip_left, clip_top, clip_right, clip_bottom] =
+                layer.clip.unwrap_or([0, 0, width as i32, height as i32]);
+            let left = i64::from(x.max(clip_left)).max(0);
+            let top = i64::from(y.max(clip_top)).max(0);
+            let right = (i64::from(x) + i64::from(source.width)).min(i64::from(clip_right)).min(i64::from(width));
+            let bottom = (i64::from(y) + i64::from(source.height)).min(i64::from(clip_bottom)).min(i64::from(height));
+            if right <= left || bottom <= top {
+                continue;
+            }
+            let function = if layer.invert_colors { 12 } else { 3 }; // GXcopyInverted / GXcopy
+            (state.lib.XSetFunction)(state.display, gc, function);
+            if layer.rounded_clips.is_empty() {
+                (state.lib.XCopyArea)(state.display, source.pixmap, pixmap, gc,
+                    (left - i64::from(x)) as i32, (top - i64::from(y)) as i32,
+                    (right - left) as u32, (bottom - top) as u32, left as i32, top as i32);
+                continue;
+            }
+            for row in top..bottom {
+                let (start, end) = layer.rounded_clips.iter().fold((left, right), |(start, end), clip| {
+                    let (lo, hi) = clip.horizontal_span(row);
+                    (start.max(lo), end.min(hi))
+                });
+                if start < end {
+                    (state.lib.XCopyArea)(state.display, source.pixmap, pixmap, gc,
+                        (start - i64::from(x)) as i32, (row - i64::from(y)) as i32,
+                        (end - start) as u32, 1, start as i32, row as i32);
+                }
+            }
+        }
+        (state.lib.XFreeGC)(state.display, gc);
+    }
+    frame.blit(state, target);
+    windows.get_mut(&hwnd).unwrap().frame = Some(frame);
+    true
 }

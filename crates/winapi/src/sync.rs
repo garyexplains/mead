@@ -90,6 +90,10 @@ unsafe extern "system" {
         initial_owner: i32,
         name: *const u8,
     ) -> *mut std::ffi::c_void;
+    #[link_name = "OpenMutexW"]
+    fn host_open_mutex_w(access: u32, inherit: i32, name: *const u16) -> *mut std::ffi::c_void;
+    #[link_name = "OpenMutexA"]
+    fn host_open_mutex_a(access: u32, inherit: i32, name: *const u8) -> *mut std::ffi::c_void;
     #[link_name = "CreateWaitableTimerExW"]
     fn host_create_waitable_timer_ex_w(
         security: *const u8,
@@ -134,6 +138,14 @@ unsafe extern "system" {
         handles: *const *mut std::ffi::c_void,
         wait_all: i32,
         timeout_ms: u32,
+    ) -> u32;
+    #[link_name = "WaitForMultipleObjectsEx"]
+    fn host_wait_for_multiple_objects_ex(
+        count: u32,
+        handles: *const *mut std::ffi::c_void,
+        wait_all: i32,
+        timeout_ms: u32,
+        alertable: i32,
     ) -> u32;
     #[link_name = "CloseHandle"]
     fn host_close_handle(handle: *mut std::ffi::c_void) -> i32;
@@ -253,25 +265,35 @@ pub unsafe extern "win64" fn WaitOnAddress(
         let (lock, condition) = &*waiter;
         let mut guard = lock.lock().unwrap();
         let start = Instant::now();
-        loop {
+        let result = loop {
             let Some(current) = (unsafe { address_value(address, address_size) }) else {
                 rt::set_guest_last_error(87);
-                return 0;
+                break 0;
             };
             if current != expected {
-                return 1;
+                break 1;
             }
             let remaining = timeout.map(|timeout| timeout.saturating_sub(start.elapsed()));
             if remaining == Some(Duration::ZERO) {
                 rt::set_guest_last_error(1460); // ERROR_TIMEOUT
-                return 0;
+                break 0;
             }
             let wait = remaining
                 .unwrap_or(MAX_UNSIGNALED_SLEEP)
                 .min(MAX_UNSIGNALED_SLEEP);
-            let (new_guard, _) = condition.wait_timeout(guard, wait).unwrap();
+            let (new_guard, wake) = condition.wait_timeout(guard, wait).unwrap();
             guard = new_guard;
+            if !wake.timed_out() {
+                break 1;
+            }
+        };
+        drop(guard);
+        let mut waiters = ADDRESS_WAITERS.lock().unwrap();
+        if std::sync::Arc::strong_count(&waiter) == 2 {
+            waiters.remove(&(address as usize));
         }
+        drop(waiter);
+        result
     }
 }
 
@@ -286,8 +308,8 @@ pub unsafe extern "win64" fn WakeByAddressSingle(address: *mut u8) {
         .lock()
         .unwrap()
         .get(&(address as usize))
-        .cloned()
     {
+        let _guard = waiter.0.lock().unwrap();
         waiter.1.notify_one();
     }
 }
@@ -303,8 +325,8 @@ pub unsafe extern "win64" fn WakeByAddressAll(address: *mut u8) {
         .lock()
         .unwrap()
         .get(&(address as usize))
-        .cloned()
     {
+        let _guard = waiter.0.lock().unwrap();
         waiter.1.notify_all();
     }
 }
@@ -707,9 +729,9 @@ fn create_mutex(initial_owner: i32, name: Option<String>) -> usize {
     handle
 }
 
-#[cfg(target_os = "linux")]
-pub unsafe extern "win64" fn OpenMutexW(_access: u32, _inherit: i32, name: *const u16) -> usize {
-    let Some(name) = (unsafe { rt::wide_to_string(name) }).filter(|name| !name.is_empty()) else {
+#[cfg(not(windows))]
+fn open_named_mutex(name: Option<String>) -> usize {
+    let Some(name) = name.filter(|name| !name.is_empty()) else {
         rt::set_guest_last_error(87);
         return 0;
     };
@@ -717,6 +739,24 @@ pub unsafe extern "win64" fn OpenMutexW(_access: u32, _inherit: i32, name: *cons
         rt::set_guest_last_error(2);
         0
     })
+}
+
+pub unsafe extern "win64" fn OpenMutexW(_access: u32, _inherit: i32, name: *const u16) -> usize {
+    #[cfg(windows)]
+    {
+        return track_native_handle(unsafe { host_open_mutex_w(_access, _inherit, name) });
+    }
+    #[cfg(not(windows))]
+    open_named_mutex(unsafe { rt::wide_to_string(name) })
+}
+
+pub unsafe extern "win64" fn OpenMutexA(_access: u32, _inherit: i32, name: *const u8) -> usize {
+    #[cfg(windows)]
+    {
+        return track_native_handle(unsafe { host_open_mutex_a(_access, _inherit, name) });
+    }
+    #[cfg(not(windows))]
+    open_named_mutex((!name.is_null()).then(|| unsafe { crate::kernel32::ms_string(name) }))
 }
 
 /// `ReleaseMutex` — the guest always owns the mutex it releases.
@@ -1118,6 +1158,17 @@ pub unsafe extern "win64" fn WaitForMultipleObjects(
     }
 }
 
+pub unsafe extern "win64" fn WaitForMultipleObjectsEx(
+    count: u32, handles: *const usize, wait_all: i32, timeout_ms: u32, _alertable: i32,
+) -> u32 {
+    #[cfg(windows)]
+    return unsafe {
+        host_wait_for_multiple_objects_ex(count, handles.cast(), wait_all, timeout_ms, _alertable)
+    };
+    #[cfg(not(windows))]
+    unsafe { WaitForMultipleObjects(count, handles, wait_all, timeout_ms) }
+}
+
 /// `MsgWaitForMultipleObjectsEx` — winit's pacing primitive.
 ///
 /// With a timer handle present, sleeps until the timer fires (or the timeout
@@ -1166,7 +1217,13 @@ pub unsafe extern "win64" fn MsgWaitForMultipleObjectsEx(
 
 mod srw;
 #[cfg(target_os = "linux")]
-pub use srw::SleepConditionVariableCS;
+pub use srw::{SleepConditionVariableCS, sleep_condition_variable_cs32};
+#[cfg(target_os = "linux")]
+pub use srw::{
+    acquire_srw_exclusive32, acquire_srw_shared32, initialize_srw_lock32,
+    release_srw_exclusive32, release_srw_shared32, sleep_condition_variable_srw32,
+    try_acquire_srw_exclusive32, try_acquire_srw_shared32,
+};
 pub use srw::{
     AcquireSRWLockExclusive, AcquireSRWLockShared, InitializeConditionVariable,
     InitializeSRWLock, ReleaseSRWLockExclusive, ReleaseSRWLockShared,
@@ -1180,69 +1237,149 @@ const INIT_ONCE_INIT_FAILED: u32 = 4;
 static INIT_ONCE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static INIT_ONCE_CHANGED: std::sync::Condvar = std::sync::Condvar::new();
 
-pub unsafe extern "win64" fn InitOnceBeginInitialize(
-    init_once: *mut usize,
-    flags: u32,
-    pending: *mut i32,
-    context: *mut usize,
-) -> i32 {
-    if init_once.is_null() || pending.is_null() || !matches!(flags, 0 | INIT_ONCE_CHECK_ONLY | INIT_ONCE_ASYNC) {
-        rt::set_guest_last_error(87);
-        return 0;
+unsafe fn read_once(address: *mut u8, pe32: bool) -> usize {
+    unsafe {
+        if pe32 { address.cast::<u32>().read_unaligned() as usize }
+        else { address.cast::<usize>().read_unaligned() }
+    }
+}
+
+unsafe fn write_once(address: *mut u8, pe32: bool, value: usize) {
+    unsafe {
+        if pe32 { address.cast::<u32>().write_unaligned(value as u32) }
+        else { address.cast::<usize>().write_unaligned(value) }
+    }
+}
+
+/// A successful result contains the published context, or None for the initializer.
+pub unsafe fn begin_init_once(address: *mut u8, flags: u32, pe32: bool) -> Result<Option<usize>, u32> {
+    if address.is_null() || !matches!(flags, 0 | INIT_ONCE_CHECK_ONLY | INIT_ONCE_ASYNC) {
+        return Err(87);
     }
     let mut lock = INIT_ONCE_LOCK.lock().unwrap();
+    let in_progress = if flags == INIT_ONCE_ASYNC { 3 } else { 1 };
     loop {
-        let value = unsafe { init_once.read() };
-        let in_progress = if flags == INIT_ONCE_ASYNC { 3 } else { 1 };
+        let value = unsafe { read_once(address, pe32) };
         match value & 3 {
-            2 => {
-                unsafe { pending.write(0) };
-                if !context.is_null() {
-                    unsafe { context.write(value & !3) };
-                }
-                return 1;
-            }
-            _ if flags == INIT_ONCE_CHECK_ONLY => {
-                rt::set_guest_last_error(31);
-                return 0;
-            }
-            0 => unsafe { init_once.write(in_progress) },
+            2 => return Ok(Some(value & !3)),
+            _ if flags == INIT_ONCE_CHECK_ONLY => return Err(31),
+            0 => unsafe { write_once(address, pe32, in_progress) },
             1 if in_progress == 1 => {
                 lock = INIT_ONCE_CHANGED.wait(lock).unwrap();
                 continue;
             }
             3 if in_progress == 3 => {}
-            _ => {
-                rt::set_guest_last_error(87);
-                return 0;
-            }
+            _ => return Err(87),
         }
-        unsafe { pending.write(1) };
-        return 1;
+        return Ok(None);
     }
 }
 
-pub unsafe extern "win64" fn InitOnceComplete(
-    init_once: *mut usize,
-    flags: u32,
-    context: usize,
-) -> i32 {
-    if init_once.is_null() || context & 3 != 0
+pub unsafe fn complete_init_once(address: *mut u8, flags: u32, context: usize, pe32: bool) -> Result<(), u32> {
+    if address.is_null() || context & 3 != 0
         || !matches!(flags, 0 | INIT_ONCE_ASYNC | INIT_ONCE_INIT_FAILED)
         || (flags == INIT_ONCE_INIT_FAILED && context != 0)
     {
-        rt::set_guest_last_error(87);
-        return 0;
+        return Err(87);
     }
     let _lock = INIT_ONCE_LOCK.lock().unwrap();
     let expected = if flags == INIT_ONCE_ASYNC { 3 } else { 1 };
-    if unsafe { init_once.read() } != expected {
-        rt::set_guest_last_error(31);
+    if unsafe { read_once(address, pe32) } != expected {
+        return Err(31);
+    }
+    let value = if flags == INIT_ONCE_INIT_FAILED { 0 } else { context | 2 };
+    unsafe { write_once(address, pe32, value) };
+    INIT_ONCE_CHANGED.notify_all();
+    Ok(())
+}
+
+pub unsafe extern "win64" fn InitOnceInitialize(address: *mut usize) {
+    if !address.is_null() {
+        unsafe { address.write_unaligned(0) };
+    }
+}
+
+pub unsafe extern "win64" fn InitOnceBeginInitialize(
+    init_once: *mut usize, flags: u32, pending: *mut i32, context: *mut usize,
+) -> i32 {
+    if pending.is_null() {
+        rt::set_guest_last_error(87);
         return 0;
     }
-    unsafe { init_once.write(if flags == INIT_ONCE_INIT_FAILED { 0 } else { context | 2 }) };
-    INIT_ONCE_CHANGED.notify_all();
-    1
+    match unsafe { begin_init_once(init_once.cast(), flags, false) } {
+        Ok(value) => {
+            unsafe { pending.write_unaligned(i32::from(value.is_none())) };
+            if let (Some(value), false) = (value, context.is_null()) {
+                unsafe { context.write_unaligned(value) };
+            }
+            1
+        }
+        Err(error) => {
+            rt::set_guest_last_error(error);
+            0
+        }
+    }
+}
+
+pub unsafe extern "win64" fn InitOnceComplete(init_once: *mut usize, flags: u32, context: usize) -> i32 {
+    match unsafe { complete_init_once(init_once.cast(), flags, context, false) } {
+        Ok(()) => 1,
+        Err(error) => {
+            rt::set_guest_last_error(error);
+            0
+        }
+    }
+}
+
+pub fn run_once_status(error: u32) -> u32 {
+    if error == 87 { 0xc000_000d } else { 0xc000_0001 }
+}
+
+pub unsafe extern "win64" fn RtlRunOnceBeginInitialize(
+    address: *mut usize, flags: u32, context: *mut usize,
+) -> u32 {
+    match unsafe { begin_init_once(address.cast(), flags, false) } {
+        Ok(None) => 0x103, // STATUS_PENDING
+        Ok(Some(value)) => {
+            if !context.is_null() {
+                unsafe { context.write_unaligned(value) };
+            }
+            0
+        }
+        Err(error) => run_once_status(error),
+    }
+}
+
+pub unsafe extern "win64" fn RtlRunOnceComplete(address: *mut usize, flags: u32, context: usize) -> u32 {
+    unsafe { complete_init_once(address.cast(), flags, context, false) }
+        .map_or_else(run_once_status, |()| 0)
+}
+
+pub unsafe extern "win64" fn RtlRunOnceExecuteOnce(
+    address: *mut usize,
+    callback: Option<unsafe extern "win64" fn(*mut usize, usize, *mut usize) -> i32>,
+    parameter: usize,
+    context: *mut usize,
+) -> u32 {
+    let Some(callback) = callback else { return run_once_status(87) };
+    let result = unsafe { RtlRunOnceBeginInitialize(address, 0, context) };
+    if result != 0x103 {
+        return result;
+    }
+    let mut value = 0;
+    let status = if unsafe { callback(address, parameter, &mut value) } != 0 {
+        unsafe { RtlRunOnceComplete(address, 0, value) }
+    } else {
+        run_once_status(31)
+    };
+    if status == 0 {
+        if !context.is_null() {
+            unsafe { context.write_unaligned(value) };
+        }
+    } else {
+        unsafe { RtlRunOnceComplete(address, INIT_ONCE_INIT_FAILED, 0) };
+    }
+    status
 }
 
 pub unsafe extern "win64" fn InitOnceExecuteOnce(
@@ -1440,7 +1577,7 @@ mod tests {
     fn named_mutex_can_be_opened_until_its_last_handle_closes() {
         let name: Vec<_> = "MeadMutexLifetimeTest".encode_utf16().chain([0]).collect();
         let first = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
-        let second = unsafe { OpenMutexW(0x100000, 0, name.as_ptr()) };
+        let second = unsafe { OpenMutexA(0x100000, 0, c"MeadMutexLifetimeTest".as_ptr().cast()) };
         assert_ne!(first, 0);
         assert_ne!(second, 0);
         assert_ne!(first, second);

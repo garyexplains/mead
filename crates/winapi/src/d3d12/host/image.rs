@@ -93,6 +93,41 @@ pub(in crate::d3d12) struct Image {
     pub handle: Handle,
     memory: Option<Arc<HeapMemory>>,
     format: u32,
+    pub cube_compatible: bool,
+}
+
+pub(in crate::d3d12) fn uint_clear_pixel(format: u32, [r, g, b, a]: [u32; 4]) -> Option<([u8; 8], usize)> {
+    let mut pixel = [0u8; 8];
+    let bytes = match format {
+        10 => {
+            for (channel, value) in pixel.chunks_exact_mut(2).zip([r, g, b, a]) {
+                channel.copy_from_slice(&(value as u16).to_le_bytes());
+            }
+            8
+        }
+        28 | 29 => {
+            pixel[..4].copy_from_slice(&[r as u8, g as u8, b as u8, a as u8]);
+            4
+        }
+        41 => {
+            pixel[..4].copy_from_slice(&r.to_le_bytes());
+            4
+        }
+        49 => {
+            pixel[..2].copy_from_slice(&[r as u8, g as u8]);
+            2
+        }
+        61 => {
+            pixel[0] = r as u8;
+            1
+        }
+        87 | 91 => {
+            pixel[..4].copy_from_slice(&[b as u8, g as u8, r as u8, a as u8]);
+            4
+        }
+        _ => return None,
+    };
+    Some((pixel, bytes))
 }
 
 pub(in crate::d3d12) fn vk_format(dxgi: u32) -> Option<u32> {
@@ -126,6 +161,10 @@ pub(in crate::d3d12) fn format_support(physical: Handle, dxgi: u32) -> (u32, u32
     }
     if optimal & 0x80 != 0 {
         support |= 0x20 | 0x4000; // TEXTURE2D, RENDER_TARGET
+        if [2, 4, 8, 16, 32].into_iter().any(|count| color_sample_count_supported(physical, dxgi, count)) {
+            // MULTISAMPLE_RESOLVE, MULTISAMPLE_RENDERTARGET, MULTISAMPLE_LOAD
+            support |= 0x0004_0000 | 0x0020_0000 | 0x0040_0000;
+        }
     }
     if optimal & 0x100 != 0 {
         support |= 0x8000; // BLENDABLE
@@ -138,6 +177,26 @@ pub(in crate::d3d12) fn format_support(physical: Handle, dxgi: u32) -> (u32, u32
         support |= 0x80000; // DISPLAY
     }
     (support, extra)
+}
+
+pub(in crate::d3d12) fn supports_mip_blits(physical: Handle, dxgi: u32) -> bool {
+    let Some((api, format)) = api().zip(vk_format(dxgi)) else {
+        return false;
+    };
+    let mut native = [0; 3];
+    unsafe { (api.format_properties)(physical, format, &mut native) };
+    // Optimal images need blit source, blit destination, and linear filtering.
+    native[1] & 0x1c00 == 0x1c00
+}
+
+pub(in crate::d3d12) fn color_sample_count_supported(physical: Handle, dxgi: u32, samples: u32) -> bool {
+    let Some((api, format)) = api().zip(vk_format(dxgi)) else { return false };
+    if !matches!(samples, 1 | 2 | 4 | 8 | 16 | 32) {
+        return false;
+    }
+    let mut props = FormatProperties::default();
+    let result = unsafe { (api.properties)(physical, format, 1, 0, 0x17, 0, &mut props) };
+    result == 0 && props.samples & samples != 0
 }
 
 pub(in crate::d3d12) fn pixel_size(dxgi: u32) -> Option<u32> {
@@ -155,7 +214,8 @@ impl Image {
         device: &Device,
         physical: Handle,
         desc: &Desc,
-        alias: bool,
+        flags: u32,
+        layers: u32,
     ) -> Option<(Self, Requirements)> {
         let api = api()?;
         let extent = [u32::try_from(desc.width).ok()?, desc.height, 1];
@@ -165,7 +225,6 @@ impl Image {
             | if desc.flags & 8 == 0 { 0x4 } else { 0 }
             | if desc.flags & 4 != 0 { 0x8 } else { 0 }
             | if desc.flags & 1 != 0 { 0x10 } else { 0 };
-        let flags = if alias { 0x400 } else { 0 }; // VK_IMAGE_CREATE_ALIAS_BIT
         let mut props = FormatProperties::default();
         if unsafe { (api.properties)(physical, format, 1, 0, usage, flags, &mut props) } != 0
             || extent
@@ -173,7 +232,8 @@ impl Image {
                 .zip(props.extent)
                 .any(|(size, max)| size > max)
             || u32::from(desc.mip_levels) > props.mips
-            || props.samples & 1 == 0
+            || layers == 0 || layers > props.layers
+            || props.samples & desc.samples == 0
         {
             return None;
         }
@@ -185,8 +245,8 @@ impl Image {
             format,
             extent,
             mips: u32::from(desc.mip_levels),
-            layers: 1,
-            samples: 1,
+            layers,
+            samples: desc.samples,
             tiling: 0,
             usage,
             sharing: 0,
@@ -200,6 +260,7 @@ impl Image {
             handle: 0,
             memory: None,
             format,
+            cube_compatible: flags & 0x10 != 0,
         };
         if unsafe { (api.create)(device.handle, &info, ptr::null(), &mut image.handle) } != 0 {
             return None;
@@ -209,12 +270,16 @@ impl Image {
         Some((image, requirements))
     }
 
+    pub(in crate::d3d12) fn device_local_memory(&self) -> Option<bool> {
+        self.memory.as_ref().map(|memory| memory.device_local)
+    }
+
     pub(in crate::d3d12) fn allocation_requirements(
         device: &Device,
         physical: Handle,
         desc: &Desc,
     ) -> Option<(u64, u64)> {
-        let (_, requirements) = Self::unbound(device, physical, desc, true)?;
+        let (_, requirements) = Self::unbound_d3d12(device, physical, desc, 0x400)?;
         Some((requirements.size, requirements.alignment))
     }
 
@@ -233,7 +298,41 @@ impl Image {
     }
 
     pub(in crate::d3d12) fn new(device: &Device, physical: Handle, desc: &Desc) -> Option<Self> {
-        let (image, requirements) = Self::unbound(device, physical, desc, false)?;
+        Self::new_array(device, physical, desc, 1)
+    }
+
+    pub(in crate::d3d12) fn new_array(
+        device: &Device, physical: Handle, desc: &Desc, layers: u32,
+    ) -> Option<Self> {
+        Self::new_with_flags(device, physical, desc, layers, 0)
+    }
+
+    pub(in crate::d3d12) fn new_cube(
+        device: &Device, physical: Handle, desc: &Desc, layers: u32,
+    ) -> Option<Self> {
+        Self::new_with_flags(device, physical, desc, layers, 0x10) // CUBE_COMPATIBLE
+    }
+
+    fn unbound_d3d12(
+        device: &Device, physical: Handle, desc: &Desc, flags: u32,
+    ) -> Option<(Self, Requirements)> {
+        let layers = u32::from(desc.depth);
+        if desc.width == u64::from(desc.height) && desc.samples == 1 && layers >= 6 && desc.flags & 8 == 0 {
+            if let Some(image) = Self::unbound(device, physical, desc, flags | 0x10, layers) {
+                return Some(image);
+            }
+        }
+        Self::unbound(device, physical, desc, flags, layers)
+    }
+
+    pub(in crate::d3d12) fn new_d3d12(device: &Device, physical: Handle, desc: &Desc) -> Option<Self> {
+        let (image, requirements) = Self::unbound_d3d12(device, physical, desc, 0)?;
+        let memory = HeapMemory::new(device, physical, &requirements, 1).ok()?;
+        image.bind(requirements, memory, 0)
+    }
+
+    fn new_with_flags(device: &Device, physical: Handle, desc: &Desc, layers: u32, flags: u32) -> Option<Self> {
+        let (image, requirements) = Self::unbound(device, physical, desc, flags, layers)?;
         let memory = HeapMemory::new(device, physical, &requirements, 1).ok()?;
         image.bind(requirements, memory, 0)
     }
@@ -245,25 +344,39 @@ impl Image {
         memory: Arc<HeapMemory>,
         offset: u64,
     ) -> Option<Self> {
-        let (image, requirements) = Self::unbound(device, physical, desc, true)?;
+        let (image, requirements) = Self::unbound_d3d12(device, physical, desc, 0x400)?;
         image.bind(requirements, memory, offset)
     }
 
-    pub(in crate::d3d12) fn view(
-        &self,
-        first_mip: u32,
-        mips: u32,
-        components: [u32; 4],
+    pub(in crate::d3d12) fn view_layers(
+        &self, first_mip: u32, mips: u32, components: [u32; 4],
+        layers: [u32; 2], array: bool,
+    ) -> Option<ImageView> {
+        self.view_with_type(first_mip, mips, components, layers, if array { 5 } else { 1 })
+    }
+
+    pub(in crate::d3d12) fn view_cube(
+        &self, first_mip: u32, mips: u32, layers: [u32; 2], array: bool,
+    ) -> Option<ImageView> {
+        if !self.cube_compatible {
+            return None;
+        }
+        self.view_with_type(first_mip, mips, [0; 4], layers, if array { 6 } else { 3 })
+    }
+
+    fn view_with_type(
+        &self, first_mip: u32, mips: u32, components: [u32; 4],
+        [first_layer, layers]: [u32; 2], view_type: u32,
     ) -> Option<ImageView> {
         let info = ViewInfo {
             kind: 15,
             next: ptr::null(),
             flags: 0,
             image: self.handle,
-            view_type: 1,
+            view_type,
             format: self.format,
             components,
-            range: [1, first_mip, mips, 0, 1],
+            range: [1, first_mip, mips, first_layer, layers],
         };
         let mut handle = 0;
         if unsafe { (self.api.create_view)(self.device, &info, ptr::null(), &mut handle) } != 0 {

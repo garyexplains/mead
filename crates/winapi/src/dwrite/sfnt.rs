@@ -12,8 +12,59 @@ fn u32_at(bytes: &[u8], offset: usize) -> Option<u32> {
     ))
 }
 
+pub(super) fn select_face(bytes: std::sync::Arc<[u8]>, index: u32) -> Option<std::sync::Arc<[u8]>> {
+    if !bytes.starts_with(b"ttcf") {
+        return (index == 0).then_some(bytes);
+    }
+    let count = u32_at(&bytes, 8)?;
+    if index >= count {
+        return None;
+    }
+    let entry = 12usize.checked_add((index as usize).checked_mul(4)?)?;
+    let offset = u32_at(&bytes, entry)? as usize;
+    let directory = bytes.get(offset..)?;
+    if !matches!(directory.get(..4), Some(b"\0\x01\0\0" | b"true" | b"OTTO")) {
+        return None;
+    }
+    let tables = usize::from(u16_at(directory, 4)?);
+    for record in directory.get(12..12 + tables * 16)?.chunks_exact(16) {
+        let start = u32_at(record, 8)? as usize;
+        let size = u32_at(record, 12)? as usize;
+        bytes.get(start..start.checked_add(size)?)?;
+    }
+    if index == 0 {
+        return Some(bytes);
+    }
+    // The SFNT readers and HarfBuzz use collection face zero. Select the
+    // requested directory in the private copy, retaining absolute offsets.
+    let mut selected = bytes.to_vec();
+    selected.copy_within(entry..entry + 4, 12);
+    Some(selected.into())
+}
+
 fn table<'a>(bytes: &'a [u8], tag: &[u8; 4]) -> Option<&'a [u8]> {
     sfnt_data(bytes, u32::from_le_bytes(*tag))
+}
+
+pub(super) fn gasp_flags(bytes: &[u8], pixels_per_em: f32) -> u16 {
+    let Some(data) = table(bytes, b"gasp") else {
+        return 0;
+    };
+    if !matches!(u16_at(data, 0), Some(0 | 1)) {
+        return 0;
+    }
+    let count = usize::from(u16_at(data, 2).unwrap_or(0));
+    let Some(ranges) = data.get(4..4 + count * 4) else {
+        return 0;
+    };
+    let mut flags = 0;
+    for range in ranges.chunks_exact(4) {
+        flags = u16::from_be_bytes([range[2], range[3]]);
+        if pixels_per_em <= f32::from(u16::from_be_bytes([range[0], range[1]])) {
+            break;
+        }
+    }
+    flags
 }
 
 pub(super) fn metadata(bytes: &[u8]) -> Option<mead_host::linux_canvas::InstalledFont> {
@@ -217,6 +268,52 @@ pub(super) fn horizontal_advance(bytes: &[u8], glyph: u16) -> Option<u32> {
         .map(|(advance, _)| advance)
 }
 
+pub(super) fn horizontal_kerning(bytes: &[u8], left: u16, right: u16) -> i32 {
+    table(bytes, b"kern")
+        .and_then(|data| kerning_value(data, left, right))
+        .unwrap_or(0)
+}
+
+fn kerning_value(mut data: &[u8], left: u16, right: u16) -> Option<i32> {
+    if u16_at(data, 0)? != 0 {
+        return None;
+    }
+    let count = u16_at(data, 2)?;
+    data = data.get(4..)?;
+    let key = (u32::from(left) << 16) | u32::from(right);
+    let mut adjustment = 0;
+    for _ in 0..count {
+        let length = usize::from(u16_at(data, 2)?);
+        if length < 6 {
+            return None;
+        }
+        let subtable = data.get(..length)?;
+        data = data.get(length..)?;
+        let coverage = u16_at(subtable, 4)?;
+        // Format 0, horizontal, with neither minimum nor cross-stream values.
+        if u16_at(subtable, 0)? != 0 || coverage & !8 != 1 {
+            continue;
+        }
+        let count = usize::from(u16_at(subtable, 6)?);
+        let pairs = subtable.get(14..14 + count * 6)?;
+        let (mut first, mut end) = (0, count);
+        while first < end {
+            let middle = first + (end - first) / 2;
+            let offset = middle * 6;
+            match u32_at(pairs, offset)?.cmp(&key) {
+                std::cmp::Ordering::Less => first = middle + 1,
+                std::cmp::Ordering::Greater => end = middle,
+                std::cmp::Ordering::Equal => {
+                    let value = i32::from(u16_at(pairs, offset + 4)? as i16);
+                    adjustment = if coverage & 8 != 0 { value } else { adjustment + value };
+                    break;
+                }
+            }
+        }
+    }
+    Some(adjustment)
+}
+
 pub(super) fn glyph_record(bytes: &[u8], glyph: u16) -> Option<&[u8]> {
     if glyph >= glyph_count(bytes) {
         return None;
@@ -286,4 +383,50 @@ mod tests {
         assert_eq!(format12(&map, 0x1f603), None);
         assert_eq!(format12(&map[..27], 0x1f601), None);
     }
+}
+
+
+#[cfg(test)]
+mod kerning_tests {
+    use super::*;
+
+    #[test]
+    fn horizontal_pairs_handle_signed_adjustments_and_truncation() {
+        let data: Vec<_> = [
+            0u16, 1, // Table version and subtable count.
+            0, 26, 1, // Subtable version, length, and horizontal coverage.
+            2, 12, 1, 0, // Pair count and search fields.
+            1, 2, (-40i16) as u16,
+            1, 3, 10,
+        ].into_iter().flat_map(u16::to_be_bytes).collect();
+        assert_eq!(kerning_value(&data, 1, 2), Some(-40));
+        assert_eq!(kerning_value(&data, 1, 3), Some(10));
+        assert_eq!(kerning_value(&data, 3, 1), Some(0));
+        assert_eq!(kerning_value(&data[..data.len() - 1], 1, 2), None);
+    }
+}
+
+
+#[test]
+fn selects_nonzero_collection_face_without_modifying_original() {
+    let mut bytes = vec![0; 84];
+    bytes[..4].copy_from_slice(b"ttcf");
+    bytes[4..8].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    bytes[8..12].copy_from_slice(&2u32.to_be_bytes());
+    for (index, offset) in [20usize, 48].into_iter().enumerate() {
+        let entry = 12 + index * 4;
+        bytes[entry..entry + 4].copy_from_slice(&(offset as u32).to_be_bytes());
+        bytes[offset..offset + 4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        bytes[offset + 4..offset + 6].copy_from_slice(&1u16.to_be_bytes());
+        bytes[offset + 12..offset + 16].copy_from_slice(b"test");
+        let data = 76 + index * 4;
+        bytes[offset + 20..offset + 24].copy_from_slice(&(data as u32).to_be_bytes());
+        bytes[offset + 24..offset + 28].copy_from_slice(&4u32.to_be_bytes());
+        bytes[data] = index as u8 + 1;
+    }
+    let original: std::sync::Arc<[u8]> = bytes.into();
+    let selected = select_face(original.clone(), 1).unwrap();
+    assert_eq!(table(&original, b"test"), Some(&[1, 0, 0, 0][..]));
+    assert_eq!(table(&selected, b"test"), Some(&[2, 0, 0, 0][..]));
+    assert!(select_face(original, 2).is_none());
 }

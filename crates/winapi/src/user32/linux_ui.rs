@@ -30,6 +30,7 @@ pub(super) struct WindowUi {
     pub(super) theme: (Option<String>, Option<String>),
     pub(super) theme_texture: u32,
     pub(super) scroll: HashMap<i32, super::linux_scroll::ScrollInfo>,
+    pub(super) flat_scroll: Option<[i32; 12]>,
     pub(super) menu: usize,
     pub(super) font: usize,
     pub(super) size: (u32, u32),

@@ -14,14 +14,14 @@ type Rect = [i32; 4];
 
 #[repr(C)]
 pub(super) struct GlyphRun {
-    face: *mut Object,
-    em: f32,
-    count: u32,
-    glyphs: *const u16,
-    advances: *const f32,
-    offsets: *const Point,
-    sideways: i32,
-    direction: u32,
+    pub(super) face: *mut Object,
+    pub(super) em: f32,
+    pub(super) count: u32,
+    pub(super) glyphs: *const u16,
+    pub(super) advances: *const f32,
+    pub(super) offsets: *const Point,
+    pub(super) sideways: i32,
+    pub(super) direction: u32,
 }
 
 #[repr(C)]
@@ -265,7 +265,7 @@ unsafe fn analysis<'a>(this: *mut Object) -> &'a Analysis {
     analysis
 }
 
-unsafe extern "win64" fn alpha_bounds(this: *mut Object, kind: u32, out: *mut Rect) -> i32 {
+pub(super) unsafe extern "win64" fn alpha_bounds(this: *mut Object, kind: u32, out: *mut Rect) -> i32 {
     if out.is_null() {
         return E_INVALIDARG;
     }
@@ -283,7 +283,7 @@ unsafe extern "win64" fn alpha_bounds(this: *mut Object, kind: u32, out: *mut Re
     }
 }
 
-unsafe extern "win64" fn alpha_texture(
+pub(super) unsafe extern "win64" fn alpha_texture(
     this: *mut Object,
     kind: u32,
     bounds: *const Rect,

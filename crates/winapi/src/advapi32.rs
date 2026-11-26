@@ -38,6 +38,9 @@ fn with_registry<T>(
     #[cfg(target_os = "linux")]
     return registry_file::access(write, |store| {
         if !write {
+            // Keep the system TCP/IP key available to registry watchers on
+            // existing prefixes as well as newly initialized ones.
+            store.entry(TCPIP_PARAMETERS.into()).or_default();
             // Windows enumerates installed font names and filenames through this key.
             let fonts = crate::user32::linux_fonts::fonts();
             if !fonts.is_empty() {
@@ -61,6 +64,33 @@ fn with_registry<T>(
         static STORE: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registry::new()));
         let _ = write;
         operation(&mut STORE.lock().unwrap())
+    }
+}
+
+#[cfg(target_os = "linux")]
+const TCPIP_PARAMETERS: &str = r"HKLM\system\currentcontrolset\services\tcpip\parameters";
+
+#[cfg(target_os = "linux")]
+fn add_tcpip_defaults(values: &mut HashMap<String, RegValue>) {
+    let config = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+    let mut servers = Vec::new();
+    let mut search = Vec::new();
+    for line in config.lines() {
+        let mut fields = line.split(['#', ';']).next().unwrap_or("").split_whitespace();
+        match fields.next() {
+            Some("nameserver") => servers.extend(fields.take(1)),
+            Some("search") => search = fields.collect(),
+            Some("domain") => search = fields.take(1).collect(),
+            _ => {}
+        }
+    }
+    for (name, value) in [("nameserver", servers.join(" ")), ("searchlist", search.join(","))] {
+        if !value.is_empty() {
+            values.entry(name.into()).or_insert_with(|| RegValue {
+                kind: 1,
+                bytes: value.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect(),
+            });
+        }
     }
 }
 
@@ -145,6 +175,17 @@ pub fn installer_registry_write_strings(entries: Vec<(String, String, String)>) 
         }
         Ok(())
     }).map_err(|status| std::io::Error::other(format!("Mead registry write failed ({status})")))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn remove_registry_value(path: &str, name: &str) -> Result<(), i32> {
+    let path = installer_key(path);
+    with_registry(true, |store| {
+        if let Some(values) = store.get_mut(&path) {
+            values.remove(&name.to_ascii_lowercase());
+        }
+        Ok(())
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -416,6 +457,10 @@ pub unsafe extern "win64" fn RegQueryValueExW(
         .unwrap_or_default()
         .to_ascii_lowercase();
     let val = match with_registry(false, |store| {
+        #[cfg(target_os = "linux")]
+        if path == TCPIP_PARAMETERS && matches!(name.as_str(), "nameserver" | "searchlist") {
+            add_tcpip_defaults(store.entry(path.clone()).or_default());
+        }
         let value = store.get(&path).and_then(|values| values.get(&name)).cloned();
         #[cfg(target_os = "linux")]
         let value = value.or_else(|| {
@@ -502,6 +547,11 @@ fn registry_watch_snapshot(
     path: &str, recursive: bool, filter: u32,
 ) -> Result<(bool, Registry), i32> {
     registry_file::access(false, |store| {
+        if path == TCPIP_PARAMETERS || recursive && TCPIP_PARAMETERS.strip_prefix(path)
+            .is_some_and(|suffix| suffix.starts_with('\\'))
+        {
+            add_tcpip_defaults(store.entry(TCPIP_PARAMETERS.into()).or_default());
+        }
         let mut snapshot = Registry::new();
         for (key, values) in store.iter() {
             let child = key.strip_prefix(path).and_then(|suffix| suffix.strip_prefix('\\'));
@@ -521,7 +571,9 @@ pub extern "win64" fn RegNotifyChangeKeyValue(
     key: usize, subtree: i32, filter: u32, event: usize, asynchronous: i32,
 ) -> i32 {
     const THREAD_AGNOSTIC: u32 = 0x1000_0000;
-    const SUPPORTED: u32 = 1 | 4; // Names and value changes
+    // Attribute and security bits are accepted. The registry currently
+    // models key existence and values, so those are the changes it emits.
+    const SUPPORTED: u32 = 0xf;
     if filter & SUPPORTED == 0 || filter & !(SUPPORTED | THREAD_AGNOSTIC) != 0 {
         return 87;
     }
@@ -553,6 +605,7 @@ pub extern "win64" fn RegNotifyChangeKeyValue(
         Ok(event) => event,
         Err(error) => return error as i32,
     };
+    crate::sync::ResetEvent(event);
     if std::thread::Builder::new().name("mead-registry-watch".into()).spawn(move || {
         let _ = wait();
         crate::sync::SetEvent(event);
@@ -1009,3 +1062,11 @@ mod security_info_tests {
 
 #[cfg(target_os = "linux")]
 pub(crate) mod security_descriptor;
+#[cfg(target_os = "linux")]
+pub use security_descriptor::{
+    LookupAccountNameA, LookupAccountNameW,
+    LookupAccountSidA, LookupAccountSidLocalA, LookupAccountSidLocalW, LookupAccountSidW,
+};
+
+#[cfg(target_os = "linux")]
+pub(crate) mod file_security;

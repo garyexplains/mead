@@ -61,7 +61,7 @@ impl Descriptor {
 
 // The caller must supply readable memory for the structure. When Mead owns the
 // buffer, also check offsets and lengths against the tracked allocation.
-unsafe fn acl_extent(acl: *const u8, available: usize) -> Option<(u16, usize, usize)> {
+pub(super) unsafe fn acl_extent(acl: *const u8, available: usize) -> Option<(u16, usize, usize)> {
     if acl.is_null() || available < 8 {
         return None;
     }
@@ -153,6 +153,203 @@ pub unsafe extern "win64" fn IsValidSid(sid: *const u8) -> i32 {
 
 pub unsafe extern "win64" fn GetLengthSid(sid: *const u8) -> u32 {
     unsafe { sid_length(sid, usize::MAX) }.unwrap_or(0) as u32
+}
+
+pub unsafe extern "win64" fn LookupAccountSidW(
+    system: *const u16,
+    sid: *const u8,
+    name: *mut u16,
+    name_size: *mut u32,
+    domain: *mut u16,
+    domain_size: *mut u32,
+    use_type: *mut u32,
+) -> i32 {
+    let system = unsafe { mead_rt::wide_to_string(system) };
+    unsafe {
+        lookup_account_sid(
+            system.as_deref(), sid, (name, name_size), (domain, domain_size), use_type,
+        )
+    }
+}
+
+pub unsafe extern "win64" fn LookupAccountSidA(
+    system: *const u8,
+    sid: *const u8,
+    name: *mut u8,
+    name_size: *mut u32,
+    domain: *mut u8,
+    domain_size: *mut u32,
+    use_type: *mut u32,
+) -> i32 {
+    let system = (!system.is_null())
+        .then(|| unsafe { std::ffi::CStr::from_ptr(system.cast()) }.to_string_lossy());
+    unsafe {
+        lookup_account_sid(
+            system.as_deref(), sid, (name, name_size), (domain, domain_size), use_type,
+        )
+    }
+}
+
+pub unsafe extern "win64" fn LookupAccountSidLocalW(
+    sid: *const u8,
+    name: *mut u16,
+    name_size: *mut u32,
+    domain: *mut u16,
+    domain_size: *mut u32,
+    use_type: *mut u32,
+) -> i32 {
+    unsafe { lookup_account_sid(None, sid, (name, name_size), (domain, domain_size), use_type) }
+}
+
+pub unsafe extern "win64" fn LookupAccountSidLocalA(
+    sid: *const u8,
+    name: *mut u8,
+    name_size: *mut u32,
+    domain: *mut u8,
+    domain_size: *mut u32,
+    use_type: *mut u32,
+) -> i32 {
+    unsafe { lookup_account_sid(None, sid, (name, name_size), (domain, domain_size), use_type) }
+}
+
+struct Account {
+    sid: &'static [u8],
+    name: &'static str,
+    domain: &'static str,
+    kind: u32,
+}
+
+const ACCOUNTS: &[Account] = &[
+    Account { sid: &crate::kernel32::GUEST_USER_SID, name: "Default", domain: "MEAD", kind: 1 },
+    Account { sid: &[1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0], name: "Everyone", domain: "", kind: 5 },
+    Account { sid: &[1, 1, 0, 0, 0, 0, 0, 5, 11, 0, 0, 0], name: "Authenticated Users", domain: "NT AUTHORITY", kind: 5 },
+    Account { sid: &[1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0], name: "SYSTEM", domain: "NT AUTHORITY", kind: 5 },
+    Account { sid: &[1, 1, 0, 0, 0, 0, 0, 5, 19, 0, 0, 0], name: "LOCAL SERVICE", domain: "NT AUTHORITY", kind: 5 },
+    Account { sid: &[1, 1, 0, 0, 0, 0, 0, 5, 20, 0, 0, 0], name: "NETWORK SERVICE", domain: "NT AUTHORITY", kind: 5 },
+    Account { sid: &[1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 32, 2, 0, 0], name: "Administrators", domain: "BUILTIN", kind: 4 },
+    Account { sid: &[1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 33, 2, 0, 0], name: "Users", domain: "BUILTIN", kind: 4 },
+];
+
+fn local_account_system(system: Option<&str>) -> bool {
+    let system = system.unwrap_or("").trim_start_matches('\\');
+    system.is_empty() || system == "." || system.eq_ignore_ascii_case("MEAD")
+}
+
+unsafe fn lookup_account_sid<T: From<u8>>(
+    system: Option<&str>,
+    sid: *const u8,
+    (name, name_size): (*mut T, *mut u32),
+    (domain, domain_size): (*mut T, *mut u32),
+    use_type: *mut u32,
+) -> i32 {
+    if name_size.is_null() || domain_size.is_null() || use_type.is_null() {
+        return fail(87); // ERROR_INVALID_PARAMETER
+    }
+    let Some(length) = (unsafe { sid_length(sid, usize::MAX) }) else {
+        return fail(1337); // ERROR_INVALID_SID
+    };
+    if !local_account_system(system) {
+        return fail(1722); // RPC_S_SERVER_UNAVAILABLE
+    }
+    let sid = unsafe { std::slice::from_raw_parts(sid, length) };
+    let Some(&Account { name: account, domain: authority, kind, .. }) =
+        ACCOUNTS.iter().find(|account| account.sid == sid)
+    else {
+        return fail(1332); // ERROR_NONE_MAPPED
+    };
+    // Mead's account and authority names are ASCII in both guest encodings.
+    let name_len = account.len() as u32;
+    let domain_len = authority.len() as u32;
+    if name.is_null() || domain.is_null()
+        || unsafe { name_size.read_unaligned() } <= name_len
+        || unsafe { domain_size.read_unaligned() } <= domain_len
+    {
+        unsafe {
+            name_size.write_unaligned(name_len + 1);
+            domain_size.write_unaligned(domain_len + 1);
+        }
+        return fail(122); // ERROR_INSUFFICIENT_BUFFER
+    }
+    for (output, text) in [(name, account), (domain, authority)] {
+        for (index, unit) in text.bytes().chain([0]).enumerate() {
+            unsafe { output.add(index).write_unaligned(T::from(unit)) };
+        }
+    }
+    unsafe {
+        name_size.write_unaligned(name_len);
+        domain_size.write_unaligned(domain_len);
+        use_type.write_unaligned(kind);
+    }
+    1
+}
+
+pub unsafe extern "win64" fn LookupAccountNameW(
+    system: *const u16, name: *const u16, sid: *mut u8, sid_size: *mut u32,
+    domain: *mut u16, domain_size: *mut u32, use_type: *mut u32,
+) -> i32 {
+    let system = unsafe { mead_rt::wide_to_string(system) };
+    let name = unsafe { mead_rt::wide_to_string(name) };
+    unsafe {
+        lookup_account_name(system.as_deref(), name.as_deref(), (sid, sid_size), (domain, domain_size), use_type)
+    }
+}
+
+pub unsafe extern "win64" fn LookupAccountNameA(
+    system: *const u8, name: *const u8, sid: *mut u8, sid_size: *mut u32,
+    domain: *mut u8, domain_size: *mut u32, use_type: *mut u32,
+) -> i32 {
+    let read = |value: *const u8| {
+        (!value.is_null()).then(|| unsafe { std::ffi::CStr::from_ptr(value.cast()) }.to_string_lossy())
+    };
+    let system = read(system);
+    let name = read(name);
+    unsafe {
+        lookup_account_name(system.as_deref(), name.as_deref(), (sid, sid_size), (domain, domain_size), use_type)
+    }
+}
+
+unsafe fn lookup_account_name<T: From<u8>>(
+    system: Option<&str>, name: Option<&str>, (sid, sid_size): (*mut u8, *mut u32),
+    (domain, domain_size): (*mut T, *mut u32), use_type: *mut u32,
+) -> i32 {
+    let Some(name) = name else { return fail(87) };
+    if sid_size.is_null() || domain_size.is_null() || use_type.is_null() {
+        return fail(87);
+    }
+    if !local_account_system(system) {
+        return fail(1722);
+    }
+    let (qualifier, name) = name.split_once('\\').map_or((None, name), |(prefix, name)| {
+        (Some(if prefix == "." { "MEAD" } else { prefix }), name)
+    });
+    let Some(account) = ACCOUNTS.iter().find(|account| {
+        account.name.eq_ignore_ascii_case(name)
+            && qualifier.is_none_or(|prefix| account.domain.eq_ignore_ascii_case(prefix))
+    }) else {
+        return fail(1332);
+    };
+    let sid_len = account.sid.len() as u32;
+    let domain_len = account.domain.len() as u32;
+    if sid.is_null() || domain.is_null()
+        || unsafe { sid_size.read_unaligned() } < sid_len
+        || unsafe { domain_size.read_unaligned() } <= domain_len
+    {
+        unsafe {
+            sid_size.write_unaligned(sid_len);
+            domain_size.write_unaligned(domain_len + 1);
+        }
+        return fail(122);
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(account.sid.as_ptr(), sid, sid_len as usize);
+        for (index, unit) in account.domain.bytes().chain([0]).enumerate() {
+            domain.add(index).write_unaligned(T::from(unit));
+        }
+        sid_size.write_unaligned(sid_len);
+        domain_size.write_unaligned(domain_len);
+        use_type.write_unaligned(account.kind);
+    }
+    1
 }
 
 pub unsafe extern "win64" fn CopySid(size: u32, destination: *mut u8, sid: *const u8) -> i32 {
@@ -424,6 +621,118 @@ fn fail(error: u32) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lookup_account_name_accepts_qualified_names_and_returns_sid() {
+        use super::*;
+        let name: Vec<u16> = r".\default".encode_utf16().chain([0]).collect();
+        let null = std::ptr::null_mut::<u8>();
+        let (mut sid_size, mut domain_size, mut kind) = (0, 0, 0);
+        let mut sid = [0; crate::kernel32::GUEST_USER_SID.len()];
+        let mut domain = [0; 5];
+        unsafe {
+            assert_eq!(LookupAccountNameW(
+                std::ptr::null(), name.as_ptr(), null, &mut sid_size,
+                std::ptr::null_mut(), &mut domain_size, &mut kind,
+            ), 0);
+            assert_eq!(mead_rt::guest_last_error(), 122);
+            assert_eq!((sid_size, domain_size), (28, 5));
+            assert_eq!(LookupAccountNameA(
+                null, b"mead\\DEFAULT\0".as_ptr(), sid.as_mut_ptr(), &mut sid_size,
+                domain.as_mut_ptr(), &mut domain_size, &mut kind,
+            ), 1);
+            assert_eq!(LookupAccountNameA(
+                null, b"BUILTIN\\Default\0".as_ptr(), sid.as_mut_ptr(), &mut sid_size,
+                domain.as_mut_ptr(), &mut domain_size, &mut kind,
+            ), 0);
+            assert_eq!(mead_rt::guest_last_error(), 1332);
+        }
+        assert_eq!(sid, crate::kernel32::GUEST_USER_SID);
+        assert_eq!(&domain, b"MEAD\0");
+        assert_eq!((sid_size, domain_size, kind), (28, 4, 1));
+    }
+
+    #[test]
+    fn lookup_account_sid_local_exports_report_both_required_sizes() {
+        // Both calls use null output buffers, but retain their exact output types.
+        macro_rules! check {
+            ($export:literal, $char:ty) => {{
+                type Lookup = unsafe extern "win64" fn(
+                    *const u8, *mut $char, *mut u32, *mut $char, *mut u32, *mut u32,
+                ) -> i32;
+                let lookup: Lookup = unsafe {
+                    std::mem::transmute(crate::resolve_function($export).unwrap())
+                };
+                let (mut name, mut domain, mut kind) = (0, 0, 0);
+                let sid = crate::kernel32::GUEST_USER_SID.as_ptr();
+                let null = std::ptr::null_mut();
+                assert_eq!(unsafe { lookup(sid, null, &mut name, null, &mut domain, &mut kind) }, 0);
+                assert_eq!(mead_rt::guest_last_error(), 122);
+                assert_eq!((name, domain), (8, 5));
+            }};
+        }
+        check!("LookupAccountSidLocalA", u8);
+        check!("LookupAccountSidLocalW", u16);
+    }
+
+    #[test]
+    fn lookup_account_sid_resolves_guest_user_and_reports_required_capacity() {
+        type Lookup = unsafe extern "win64" fn(
+            *const u16, *const u8, *mut u16, *mut u32, *mut u16, *mut u32, *mut u32,
+        ) -> i32;
+        let address = crate::resolve_function("LookupAccountSidW").unwrap();
+        assert_eq!(crate::resolve_function("LookupAccountSidWStub"), Some(address));
+        let lookup: Lookup = unsafe { std::mem::transmute(address) };
+        let mut name_size = 0;
+        let mut domain_size = 0;
+        let mut kind = 0;
+        let sid = crate::kernel32::GUEST_USER_SID.as_ptr();
+        let null = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(lookup(null, sid, null, &mut name_size, null, &mut domain_size, &mut kind), 0);
+            assert_eq!(mead_rt::guest_last_error(), 122);
+            assert_eq!((name_size, domain_size), (8, 5));
+            let mut name = [0u16; 8];
+            let mut domain = [0u16; 5];
+            assert_eq!(lookup(
+                null, sid, name.as_mut_ptr(), &mut name_size, domain.as_mut_ptr(),
+                &mut domain_size, &mut kind,
+            ), 1);
+            assert_eq!((name_size, domain_size, kind), (7, 4, 1));
+            assert_eq!(String::from_utf16_lossy(&name[..7]), "Default");
+            assert_eq!(String::from_utf16_lossy(&domain[..4]), "MEAD");
+            let unknown = [1, 1, 0, 0, 0, 0, 0, 5, 255, 0, 0, 0];
+            assert_eq!(lookup(null, unknown.as_ptr(), null, &mut name_size, null, &mut domain_size, &mut kind), 0);
+            assert_eq!(mead_rt::guest_last_error(), 1332);
+        }
+
+        type LookupAnsi = unsafe extern "win64" fn(
+            *const u8, *const u8, *mut u8, *mut u32, *mut u8, *mut u32, *mut u32,
+        ) -> i32;
+        let address = crate::resolve_function("LookupAccountSidA").unwrap();
+        let lookup_ansi: LookupAnsi = unsafe { std::mem::transmute(address) };
+        let expected_name = b"Administrators\0";
+        let expected_domain = b"BUILTIN\0";
+        let mut name = [0xff; b"Administrators\0".len()];
+        let mut domain = [0xff; b"BUILTIN\0".len()];
+        let administrators = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 32, 2, 0, 0];
+        let system = b"mead\0".as_ptr();
+        unsafe {
+            assert_eq!(lookup_ansi(
+                system, administrators.as_ptr(), name.as_mut_ptr(), &mut name_size,
+                domain.as_mut_ptr(), &mut domain_size, &mut kind,
+            ), 0);
+            assert_eq!(mead_rt::guest_last_error(), 122);
+            assert_eq!((name_size, domain_size), (name.len() as u32, domain.len() as u32));
+            assert_eq!(lookup_ansi(
+                system, administrators.as_ptr(), name.as_mut_ptr(), &mut name_size,
+                domain.as_mut_ptr(), &mut domain_size, &mut kind,
+            ), 1);
+        }
+        assert_eq!((name_size, domain_size, kind), (14, 7, 4));
+        assert_eq!(&name, expected_name);
+        assert_eq!(&domain, expected_domain);
+    }
+
     #[test]
     fn mandatory_ace_stores_integrity_sid_and_policy() {
         use super::*;
