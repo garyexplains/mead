@@ -1,5 +1,7 @@
 //! Attribute type declarations from the XML internal DTD subset.
 
+mod content_model;
+
 use std::collections::HashMap;
 
 pub(super) type AttributeTypes = HashMap<String, HashMap<String, bool>>;
@@ -56,8 +58,46 @@ fn declarations(doctype: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-pub(super) fn attribute_types(doctype: &str) -> AttributeTypes {
-    let mut types = AttributeTypes::new();
+pub(super) fn element_models(doctype: &str) -> HashMap<&str, &str> {
+    let mut elements = HashMap::new();
+    for markup in declarations(doctype) {
+        let Some(mut fields) = markup.strip_prefix("<!ELEMENT")
+            .filter(|fields| fields.starts_with(char::is_whitespace))
+        else {
+            continue;
+        };
+        if let Some(name) = token(&mut fields) {
+            elements.entry(name).or_insert(fields.trim_end_matches('>').trim());
+        }
+    }
+    elements
+}
+
+pub(super) fn supports_element_model(declaration: &str) -> bool {
+    matches!(declaration, "ANY" | "EMPTY" | "(#PCDATA)")
+        || content_model::ContentModel::parse(declaration).is_some()
+}
+
+pub(super) fn element_content_error(
+    declaration: &str, children: &[&super::Node],
+) -> Option<u32> {
+    if declaration.trim_start_matches('(').trim_start().starts_with("#PCDATA") {
+        let names = declaration.trim_end_matches('*').trim_end_matches(')').split('|').skip(1);
+        let allowed: Vec<_> = names.map(str::trim).collect();
+        return children.iter().any(|child| child.kind == 1 && !allowed.contains(&child.name.as_str()))
+            .then_some(0xc00c_e014);
+    }
+    let model = content_model::ContentModel::parse(declaration)?;
+    if children.iter().any(|child| child.kind == 4 || (child.kind == 3
+        && !child.value.chars().all(|ch| matches!(ch, ' ' | '\t' | '\r' | '\n'))))
+    {
+        return Some(0xc00c_e018);
+    }
+    let names = children.iter().filter(|child| child.kind == 1).map(|child| child.name.as_str());
+    (!model.matches(names)).then_some(if children.is_empty() { 0xc00c_e011 } else { 0xc00c_e014 })
+}
+
+fn visit_attributes<'a>(doctype: &'a str, mut visit: impl FnMut(&'a str, &'a str, &'a str, &'a str, Option<&'a str>, Option<&'a str>)) {
     for markup in declarations(doctype) {
         let declaration = &markup[..markup.len() - 1];
         let Some(mut fields) = declaration
@@ -69,26 +109,106 @@ pub(super) fn attribute_types(doctype: &str) -> AttributeTypes {
         let Some(element) = token(&mut fields) else {
             continue;
         };
-        let attributes = types.entry(element.to_owned()).or_default();
         while let Some(attribute) = token(&mut fields) {
             let Some(kind) = token(&mut fields) else {
                 break;
             };
-            if kind == "NOTATION" && token(&mut fields).is_none() {
-                break;
-            }
+            let enumeration = if kind == "NOTATION" {
+                let Some(values) = token(&mut fields) else { break };
+                values
+            } else {
+                kind
+            };
+            let enumeration = enumeration.strip_prefix('(').and_then(|values| values.strip_suffix(')'));
             let Some(default) = token(&mut fields) else {
                 break;
             };
-            if default == "#FIXED" && token(&mut fields).is_none() {
-                break;
-            }
-            attributes
-                .entry(attribute.to_owned())
-                .or_insert(kind == "ID");
+            let fixed = if default == "#FIXED" {
+                let Some(value) = token(&mut fields) else { break };
+                Some(value)
+            } else {
+                None
+            };
+            visit(element, attribute, kind, default, fixed, enumeration);
         }
     }
+}
+
+pub(super) fn attribute_types(doctype: &str) -> AttributeTypes {
+    let mut types = AttributeTypes::new();
+    visit_attributes(doctype, |element, attribute, kind, _, _, _| {
+        types.entry(element.to_owned()).or_default()
+            .entry(attribute.to_owned()).or_insert(kind == "ID");
+    });
     types
+}
+
+pub(super) struct AttributeConstraint<'a> {
+    pub kind: &'a str,
+    pub required: bool,
+    pub default: Option<&'a str>,
+    pub fixed: Option<&'a str>,
+    pub cdata: bool,
+    pub enumeration: Option<&'a str>,
+}
+
+pub(super) fn attribute_constraints(doctype: &str) -> HashMap<&str, Vec<(&str, AttributeConstraint<'_>)>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut constraints = HashMap::<_, Vec<_>>::new();
+    visit_attributes(doctype, |element, attribute, kind, default, fixed, enumeration| {
+        if !seen.insert((element, attribute)) {
+            return;
+        }
+        let required = default == "#REQUIRED";
+        let default = fixed.or_else(|| literal(default).map(|_| default));
+        let constraint = AttributeConstraint {
+            kind, required, default, fixed, cdata: kind == "CDATA", enumeration,
+        };
+        constraints.entry(element).or_default().push((attribute, constraint));
+    });
+    constraints
+}
+
+fn xml_name_start(ch: char) -> bool {
+        matches!(ch, ':' | 'A'..='Z' | '_' | 'a'..='z' | '\u{c0}'..='\u{d6}'
+            | '\u{d8}'..='\u{f6}' | '\u{f8}'..='\u{2ff}' | '\u{370}'..='\u{37d}'
+            | '\u{37f}'..='\u{1fff}' | '\u{200c}'..='\u{200d}' | '\u{2070}'..='\u{218f}'
+            | '\u{2c00}'..='\u{2fef}' | '\u{3001}'..='\u{d7ff}' | '\u{f900}'..='\u{fdcf}'
+            | '\u{fdf0}'..='\u{fffd}' | '\u{10000}'..='\u{effff}')
+}
+
+fn xml_name_char(ch: char) -> bool {
+    xml_name_start(ch)
+        || matches!(ch, '-' | '.' | '0'..='9' | '\u{b7}' | '\u{300}'..='\u{36f}' | '\u{203f}'..='\u{2040}')
+}
+
+pub(super) fn is_xml_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(xml_name_start) && chars.all(xml_name_char)
+}
+
+pub(super) fn is_xml_nmtoken(token: &str) -> bool {
+    !token.is_empty() && token.chars().all(xml_name_char)
+}
+
+pub(super) fn decode_attribute_default(doctype: &str, literal: &str) -> Option<String> {
+    // Reuse the XML parser for entity expansion and XML attribute normalization.
+    let xml = format!("{doctype}<meadDefaultAttribute value={literal}/>");
+    let options = roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
+    let xml = roxmltree::Document::parse_with_options(&xml, options).ok()?;
+    xml.root_element().attribute("value").map(str::to_owned)
+}
+
+pub(super) fn matches_fixed_attribute(
+    doctype: &str, literal: &str, cdata: bool, actual: &str,
+) -> Option<bool> {
+    let expected = decode_attribute_default(doctype, literal)?;
+    if cdata {
+        Some(actual == expected)
+    } else {
+        let tokens = |value| str::split(value, ' ').filter(|token| !token.is_empty());
+        Some(tokens(actual).eq(tokens(&expected)))
+    }
 }
 
 #[derive(Clone, Default)]

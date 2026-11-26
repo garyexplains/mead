@@ -16,6 +16,7 @@ use std::{
 
 const DOCUMENT: u128 = 0x603e984fc0000eb2_11d27b362933bf81;
 const DOCUMENT2: u128 = DOCUMENT + 0x14;
+const DOCUMENT3: u128 = DOCUMENT + 0x15;
 const IMPLEMENTATION: u128 = DOCUMENT + 14;
 const NODE: u128 = DOCUMENT - 1;
 const ELEMENT: u128 = DOCUMENT + 5;
@@ -38,6 +39,7 @@ const DISPATCH: u128 = UNKNOWN | 0x20400;
 const ENUM_VARIANT: u128 = UNKNOWN | 0x20404;
 const CLASS: u128 = 0xb40b994fc0002eb3_11d39c73f6d90f11;
 const CLASS30: u128 = 0x21e21ff80000b989_11d3c551f5078f32;
+const CLASS60: u128 = 0xe551329640005fa6_11d4f19288d96a05;
 const POINTER: u32 = 0x80004003;
 const NOT_IMPL: u32 = 0x80004001;
 const INVALID: u32 = 0x80070057;
@@ -62,6 +64,7 @@ const ENUM_ARGS: &[u32] = &[4, 2, 1, 2];
 const IMPLEMENTATION_ARGS: &[u32] = &[4];
 const DOCTYPE_ARGS: &[u32] = &[2, 2, 2];
 const DECLARATION_ARGS: &[u32] = &[2, 2, 2];
+const DOCUMENT3_ARGS: &[u32] = &[3, 4];
 const PI_ARGS: &[u32] = &[2, 2, 2];
 const CHARACTER_ARGS: &[u32] = &[2, 2, 2, 4, 2, 3, 3, 4, 3];
 
@@ -80,6 +83,7 @@ pub fn args() -> impl Iterator<Item = u32> {
         PI_ARGS,
         DOCTYPE_ARGS,
         DECLARATION_ARGS,
+        DOCUMENT3_ARGS,
     ]
     .into_iter()
     .flatten()
@@ -98,13 +102,23 @@ const PI_START: usize = CHARACTER_START + CHARACTER_ARGS.len();
 const DOCTYPE_START: usize = PI_START + PI_ARGS.len();
 const DECLARATION_START: usize = DOCTYPE_START + DOCTYPE_ARGS.len();
 
+const DOCUMENT3_START: usize = DECLARATION_START + DECLARATION_ARGS.len();
+const VALIDATE_DOCUMENT: usize = 79;
+const VALIDATE_NODE: usize = DOCUMENT3_START;
+const IMPORT_NODE: usize = DOCUMENT3_START + 1;
+const VALIDATE_NODE_MEMBER: dispatch_names::Member = ("validateNode", 207, &["node", "error"]);
+const IMPORT_NODE_MEMBER: dispatch_names::Member = ("importNode", 208, &["node", "deep", "clone"]);
+
 #[derive(Clone, Default)]
 struct Settings {
+    version6: bool,
     asynchronous: bool,
     validate: bool,
     external: bool,
     whitespace: bool,
     prohibit_dtd: bool,
+    max_element_depth: u32,
+    max_xml_size: u32,
     selection_language: Option<String>,
     selection_namespaces: String,
 }
@@ -135,6 +149,7 @@ struct Node {
     attributes: Vec<usize>,
     lexical_namespaces: Vec<(String, String)>,
     attribute_changed: bool,
+    attribute_defaulted: bool,
     attribute_removed: bool,
     inserted_character: bool,
     declaration: Option<dtd::Declaration>,
@@ -186,7 +201,8 @@ impl Kind {
         }
         matches!(iid, UNKNOWN | DISPATCH)
             || match self {
-                Self::Document { .. } => matches!(iid, NODE | DOCUMENT | DOCUMENT2),
+                Self::Document { settings, .. } => matches!(iid, NODE | DOCUMENT | DOCUMENT2)
+                    || (settings.version6 && iid == DOCUMENT3),
                 Self::Node(model, index) => {
                     iid == NODE || match model.nodes.read().unwrap()[*index].kind {
                         1 => iid == ELEMENT,
@@ -215,6 +231,14 @@ impl Kind {
 
     fn dispatch_member(&self, name: &str) -> Option<&'static dispatch_names::Member> {
         use dispatch_names as names;
+        if matches!(self, Self::Document { settings, .. } if settings.version6) {
+            if name.eq_ignore_ascii_case(IMPORT_NODE_MEMBER.0) {
+                return Some(&IMPORT_NODE_MEMBER);
+            }
+            if name.eq_ignore_ascii_case(VALIDATE_NODE_MEMBER.0) {
+                return Some(&VALIDATE_NODE_MEMBER);
+            }
+        }
         let (primary, inherited, node_base) = match self {
             Self::Document { .. } => (names::DOCUMENT2, names::DOCUMENT, names::NODE),
             Self::Node(model, id) => match model.nodes.read().unwrap()[*id].kind {
@@ -241,6 +265,8 @@ impl Kind {
 
     fn slots(&self) -> impl Iterator<Item = usize> {
         let (base, extra) = match self {
+            Self::Document { settings, .. } if settings.version6 =>
+                (DOC_END, DOCUMENT3_START..DOCUMENT3_START + DOCUMENT3_ARGS.len()),
             Self::Document { .. } => (DOC_END, 0..0),
             Self::Node(model, i) if model.nodes.read().unwrap()[*i].kind == 1 => (43, DOC_END..ELEMENT_END),
             Self::Node(model, i) if model.nodes.read().unwrap()[*i].kind == 2 => (43, ELEMENT_END..ATTRIBUTE_END),
@@ -322,7 +348,8 @@ fn release(objects: &mut HashMap<u32, Object>, address: u32) -> u32 {
 }
 
 pub fn create(runtime: &Runtime, a: &[u32]) -> Option<u32> {
-    if !matches!(guid(a[0]), CLASS | CLASS30) {
+    let class = guid(a[0]);
+    if !matches!(class, CLASS | CLASS30 | CLASS60) {
         return None;
     }
     Some(
@@ -336,7 +363,10 @@ pub fn create(runtime: &Runtime, a: &[u32]) -> Option<u32> {
                 settings: Settings {
                     asynchronous: true,
                     validate: true,
-                    external: true,
+                    version6: class == CLASS60,
+                    prohibit_dtd: class == CLASS60,
+                    external: class != CLASS60,
+                    max_element_depth: 5000,
                     ..Settings::default()
                 },
                 error: ParseError::default(),
@@ -475,10 +505,12 @@ fn doctype_span(source: &str) -> Option<(std::ops::Range<usize>, &str)> {
 
 #[cfg(test)]
 fn parse(source: String, whitespace: bool) -> Result<Model, ParseError> {
-    parse_document(source, whitespace, false)
+    parse_document(source, whitespace, false, 0)
 }
 
-fn parse_document(source: String, whitespace: bool, prohibit_dtd: bool) -> Result<Model, ParseError> {
+fn parse_document(
+    source: String, whitespace: bool, prohibit_dtd: bool, max_element_depth: u32,
+) -> Result<Model, ParseError> {
     let options = roxmltree::ParsingOptions { allow_dtd: !prohibit_dtd, ..Default::default() };
     let parsed = roxmltree::Document::parse_with_options(&source, options).map_err(|error| {
         use roxmltree::Error;
@@ -507,7 +539,11 @@ fn parse_document(source: String, whitespace: bool, prohibit_dtd: bool) -> Resul
         .map(|(span, _)| dtd::attribute_types(&source[span.clone()])).unwrap_or_default();
     let dtd_declarations = declaration.as_ref()
         .map(|(span, _)| dtd::named_declarations(&source[span.clone()])).unwrap_or_default();
+    let doctype = declaration.as_ref().map(|(span, _)| &source[span.clone()]);
+    let defaults = doctype.map(dtd::attribute_constraints).unwrap_or_default();
+    let mut default_values = HashMap::new();
     let mut nodes = Vec::<Node>::new();
+    let mut depths = Vec::new();
     let mut ids = HashMap::new();
     for item in parsed.root().descendants() {
         if item.parent().is_some_and(|parent| parent.is_root())
@@ -520,6 +556,24 @@ fn parse_document(source: String, whitespace: bool, prohibit_dtd: bool) -> Resul
             continue;
         }
         let parent = item.parent().and_then(|p| ids.get(&p.id()).copied());
+        if max_element_depth != 0 {
+            let depth = parent.map_or(0, |parent: usize| depths[parent]) + u32::from(item.is_element());
+            if depth > max_element_depth {
+                let position = parsed.text_pos_at(item.range().start);
+                let (source_line, column, file_position) = error_position(&source, position.row, position.col);
+                return Err(ParseError {
+                    code: 0x8000_4004, // E_ABORT
+                    reason: "Maximum element depth exceeded".into(),
+                    source_line,
+                    line: position.row,
+                    column,
+                    file_position,
+                    ..ParseError::default()
+                });
+            }
+            depths.resize(nodes.len(), 0);
+            depths.push(depth);
+        }
         let id = nodes.len();
         ids.insert(item.id(), id);
         let (kind, local) = match item.node_type() {
@@ -594,6 +648,39 @@ fn parse_document(source: String, whitespace: bool, prohibit_dtd: bool) -> Resul
                 ..Node::default()
             });
             nodes[id].attributes.push(attr_id);
+        }
+        if let Some(defaults) = defaults.get(nodes[id].name.as_str()) {
+            for &(name, ref constraint) in defaults {
+                let Some(literal) = constraint.default else { continue };
+                if constraint.kind == "ID" || name == "xmlns" || name.starts_with("xmlns:")
+                    || nodes[id].attributes.iter().any(|&attr| nodes[attr].name == name)
+                {
+                    continue;
+                }
+                let (prefix, local) = name.split_once(':').unwrap_or(("", name));
+                let namespace = if prefix.is_empty() {
+                    ""
+                } else if let Some(uri) = item.lookup_namespace_uri(Some(prefix)) {
+                    uri
+                } else {
+                    continue;
+                };
+                let Some(value) = default_values.entry(literal)
+                    .or_insert_with(|| dtd::decode_attribute_default(doctype.unwrap(), literal)) else { continue };
+                let value = if constraint.cdata {
+                    value.clone()
+                } else {
+                    value.split(' ').filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ")
+                };
+                let attr = nodes.len();
+                let offset = nodes[id].span.start + 1 + nodes[id].name.len();
+                nodes.push(Node {
+                    name: name.into(), local: local.into(), prefix: prefix.into(), namespace: namespace.into(),
+                    value, kind: 2, span: offset..offset, parent: Some(id),
+                    attribute_changed: true, attribute_defaulted: true, ..Node::default()
+                });
+                nodes[id].attributes.push(attr);
+            }
         }
     }
     if let Some((span, name)) = declaration {
@@ -882,17 +969,69 @@ impl Model {
         })
     }
 
+    fn xpath_document_axis(&self, index: usize, following: bool) -> Vec<usize> {
+        let (start, siblings) = {
+            let nodes = self.nodes.read().unwrap();
+            let attribute = nodes[index].kind == 2;
+            let start = if attribute { nodes[index].parent } else { Some(index) };
+            let mut siblings = Vec::new();
+            let mut current = start;
+            while let Some(child) = current {
+                let Some(parent) = nodes[child].parent else { break };
+                let children = &nodes[parent].children;
+                if let Some(position) = children.iter().position(|&node| node == child) {
+                    if following {
+                        siblings.extend(children[position + 1..].iter().copied());
+                    } else {
+                        siblings.extend(children[..position].iter().rev().copied());
+                    }
+                }
+                current = Some(parent);
+            }
+            (start.filter(|_| attribute && following), siblings)
+        };
+        let mut result = start.into_iter().flat_map(|node| self.descendants(node)).collect::<Vec<_>>();
+        for sibling in siblings {
+            let first = result.len();
+            result.extend(std::iter::once(sibling).chain(self.descendants(sibling)));
+            if !following {
+                result[first..].reverse();
+            }
+        }
+        result
+    }
+
+    fn xpath_string_value(&self, index: usize) -> String {
+        let nodes = self.nodes.read().unwrap();
+        let node = &nodes[index];
+        match node.kind {
+            1 | 9 | 11 => {
+                drop(nodes);
+                self.descendant_text(index)
+            }
+            5 => {
+                let name = node.name.clone();
+                drop(nodes);
+                self.entity_text(&name).unwrap_or_default()
+            }
+            _ => node.value.clone(),
+        }
+    }
+
     fn select(
         &self,
         index: usize,
         query: &str,
         namespaces: &HashMap<String, String>,
     ) -> Vec<usize> {
-        if query.contains('|') {
-            let mut selected: Vec<_> = query
-                .split('|')
-                .flat_map(|branch| self.select(index, branch, namespaces))
-                .collect();
+        if xpath_separator(query, '|').is_some() {
+            let mut branches = query;
+            let mut selected = Vec::new();
+            while let Some(separator) = xpath_separator(branches, '|') {
+                selected.extend(self.select(index, &branches[..separator], namespaces));
+                branches = &branches[separator + 1..];
+            }
+            selected.extend(self.select(index, branches, namespaces));
             selected.sort_unstable();
             selected.dedup();
             return selected;
@@ -908,56 +1047,360 @@ impl Model {
                 .strip_prefix("//")
                 .or_else(|| query.strip_prefix('/'))
                 .unwrap_or(query);
-            let end = query.find('/').unwrap_or(query.len());
+            let end = xpath_separator(query, '/').unwrap_or(query.len());
             let (part, rest) = query.split_at(end);
             query = rest;
-            if part == "." {
-                continue;
-            }
-            let (attribute, name) = part
-                .strip_prefix('@')
-                .map_or((false, part), |name| (true, name));
+            let Some((part, predicates)) = xpath_step_predicates(part) else {
+                return Vec::new();
+            };
+            let explicit_axis = match part {
+                "." => Some((XPathAxis::SelfNode, "node()")),
+                ".." => Some((XPathAxis::Parent, "node()")),
+                _ => part.split_once("::").and_then(|(axis, name)| {
+                    let axis = match axis.trim_end() {
+                        "descendant" => XPathAxis::Descendant,
+                        "descendant-or-self" => XPathAxis::DescendantOrSelf,
+                        "self" => XPathAxis::SelfNode,
+                        "parent" => XPathAxis::Parent,
+                        "ancestor" => XPathAxis::Ancestor,
+                        "ancestor-or-self" => XPathAxis::AncestorOrSelf,
+                        "following" => XPathAxis::Following,
+                        "preceding" => XPathAxis::Preceding,
+                        "following-sibling" => XPathAxis::FollowingSibling,
+                        "preceding-sibling" => XPathAxis::PrecedingSibling,
+                        _ => return None,
+                    };
+                    Some((axis, name.trim_start()))
+                }),
+            };
+            let (attribute, name) = if let Some((_, name)) = explicit_axis {
+                (false, name)
+            } else if let Some(step) = xpath_child_or_attribute(part) {
+                step
+            } else {
+                return Vec::new();
+            };
             let matches = |id: &usize| {
                 let nodes = self.nodes.read().unwrap();
                 let node = &nodes[*id];
                 match name {
                     "*" => node.kind == if attribute { 2 } else { 1 },
                     "node()" => true,
-                    "text()" => node.kind == 3,
+                    "text()" => matches!(node.kind, 3 | 4),
+                    "comment()" => node.kind == 8,
+                    "processing-instruction()" => node.kind == 7,
                     _ => {
-                        if let Some((prefix, local)) = name.split_once(':') {
-                            namespaces
-                                .get(prefix)
-                                .is_some_and(|uri| *uri == node.namespace)
-                                && (node.local == local || local == "*")
-                        } else {
-                            name == node.name
-                        }
+                        xpath_name_matches(node, name, namespaces)
                     }
                 }
             };
-            current = current
-                .into_iter()
-                .flat_map(|id| {
-                    if attribute {
-                        let ids: Vec<_> = if descend {
-                            std::iter::once(id).chain(self.descendants(id)).collect()
-                        } else {
-                            vec![id]
-                        };
-                        ids.into_iter()
-                            .flat_map(|i| self.attributes(i))
-                            .collect::<Vec<_>>()
-                    } else if descend {
-                        self.descendants(id).collect()
-                    } else {
-                        self.nodes.read().unwrap()[id].children.clone()
+            let mut seen = std::collections::HashSet::new();
+            let explicit = explicit_axis.is_some();
+            current = current.into_iter().flat_map(|id| {
+                if descend && explicit {
+                    std::iter::once(id).chain(self.descendants(id)).collect::<Vec<_>>()
+                } else {
+                    vec![id]
+                }
+            }).flat_map(|id| {
+                let candidates = if let Some((axis, _)) = explicit_axis {
+                    match axis {
+                        XPathAxis::SelfNode => vec![id],
+                        XPathAxis::Parent => self.nodes.read().unwrap()[id].parent.into_iter().collect(),
+                        XPathAxis::Ancestor | XPathAxis::AncestorOrSelf => {
+                            let nodes = self.nodes.read().unwrap();
+                            let start = if matches!(axis, XPathAxis::AncestorOrSelf) {
+                                Some(id)
+                            } else {
+                                nodes[id].parent
+                            };
+                            std::iter::successors(start, |&node| nodes[node].parent).collect()
+                        }
+                        XPathAxis::Following | XPathAxis::Preceding => {
+                            self.xpath_document_axis(id, matches!(axis, XPathAxis::Following))
+                        }
+                        XPathAxis::FollowingSibling | XPathAxis::PrecedingSibling => {
+                            let nodes = self.nodes.read().unwrap();
+                            nodes[id].parent.and_then(|parent| {
+                                let siblings = &nodes[parent].children;
+                                let index = siblings.iter().position(|&sibling| sibling == id)?;
+                                Some(if matches!(axis, XPathAxis::FollowingSibling) {
+                                    siblings[index + 1..].to_vec()
+                                } else {
+                                    siblings[..index].iter().rev().copied().collect()
+                                })
+                            }).unwrap_or_default()
+                        }
+                        XPathAxis::Descendant => self.descendants(id).collect(),
+                        XPathAxis::DescendantOrSelf => std::iter::once(id).chain(self.descendants(id)).collect(),
                     }
-                })
-                .filter(matches)
-                .collect();
+                } else if attribute {
+                    let contexts: Vec<_> = if descend {
+                        std::iter::once(id).chain(self.descendants(id)).collect()
+                    } else {
+                        vec![id]
+                    };
+                    contexts.into_iter().flat_map(|context| self.attributes(context))
+                        .collect::<Vec<_>>()
+                } else if descend {
+                    self.descendants(id).collect()
+                } else {
+                    self.nodes.read().unwrap()[id].children.clone()
+                };
+                let mut candidates: Vec<_> = candidates.into_iter().filter(matches).collect();
+                for &predicate in &predicates {
+                    let nodes = self.nodes.read().unwrap();
+                    let group = |candidate: usize| {
+                        if explicit { None } else { nodes[candidate].parent }
+                    };
+                    match predicate {
+                        XPathPredicate::Position(operator, position) => {
+                            let mut sibling_positions = HashMap::<Option<usize>, usize>::new();
+                            candidates.retain(|&candidate| {
+                                let matched = sibling_positions.entry(group(candidate)).or_default();
+                                *matched += 1;
+                                operator.matches(*matched, position)
+                            });
+                        }
+                        XPathPredicate::Last => {
+                            let mut parents = std::collections::HashSet::new();
+                            candidates.reverse();
+                            candidates.retain(|&candidate| parents.insert(group(candidate)));
+                            candidates.reverse();
+                        }
+                        XPathPredicate::StringValue(equal, value) => {
+                            drop(nodes);
+                            candidates.retain(|&candidate| {
+                                (self.xpath_string_value(candidate) == value) == equal
+                            });
+                        }
+                        XPathPredicate::Text(comparison) => {
+                            candidates.retain(|&candidate| nodes[candidate].children.iter().any(|&index| {
+                                let child = &nodes[index];
+                                matches!(child.kind, 3 | 4)
+                                    && comparison.is_none_or(|(equal, value)| (child.value == value) == equal)
+                            }));
+                        }
+                        XPathPredicate::Child(name, comparison) => {
+                            drop(nodes);
+                            candidates.retain(|&candidate| {
+                                let children: Vec<_> = {
+                                    let nodes = self.nodes.read().unwrap();
+                                    nodes[candidate].children.iter().copied().filter(|&index| {
+                                        nodes[index].kind == 1 && xpath_name_matches(&nodes[index], name, namespaces)
+                                    }).collect()
+                                };
+                                children.into_iter().any(|child| {
+                                    comparison.is_none_or(|(equal, value)| {
+                                        (self.xpath_string_value(child) == value) == equal
+                                    })
+                                })
+                            });
+                        }
+                        XPathPredicate::Attribute(name, comparison) => {
+                            candidates.retain(|&candidate| nodes[candidate].attributes.iter().any(|&index| {
+                                let attribute = &nodes[index];
+                                !attribute.attribute_removed
+                                    && xpath_name_matches(attribute, name, namespaces)
+                                    && comparison.is_none_or(|(equal, value)| (attribute.value == value) == equal)
+                            }));
+                        }
+                    }
+                }
+                candidates
+            }).filter(|id| seen.insert(*id)).collect();
+            if explicit_axis.is_some_and(|(axis, _)| matches!(axis, XPathAxis::Ancestor | XPathAxis::AncestorOrSelf
+                | XPathAxis::FollowingSibling | XPathAxis::PrecedingSibling
+                | XPathAxis::Following | XPathAxis::Preceding))
+                && current.len() > 1
+            {
+                let root = {
+                    let nodes = self.nodes.read().unwrap();
+                    std::iter::successors(Some(current[0]), |&node| nodes[node].parent).last().unwrap()
+                };
+                let order: HashMap<_, _> = std::iter::once(root).chain(self.descendants(root))
+                    .flat_map(|node| std::iter::once(node).chain(self.attributes(node)))
+                    .enumerate().map(|(position, node)| (node, position)).collect();
+                current.sort_by_key(|node| order.get(node).copied().unwrap_or(usize::MAX));
+            }
         }
         current
+    }
+}
+
+#[derive(Clone, Copy)]
+enum XPathAxis {
+    SelfNode,
+    Parent,
+    Ancestor,
+    AncestorOrSelf,
+    FollowingSibling,
+    PrecedingSibling,
+    Following,
+    Preceding,
+    Descendant,
+    DescendantOrSelf,
+}
+
+fn xpath_separator(query: &str, separator: char) -> Option<usize> {
+    let mut quote = None;
+    let mut brackets = 0usize;
+    for (index, character) in query.char_indices() {
+        if let Some(open) = quote {
+            if character == open {
+                quote = None;
+            }
+        } else {
+            match character {
+                '\'' | '"' => quote = Some(character),
+                character if character == separator && brackets == 0 => return Some(index),
+                '[' => brackets += 1,
+                ']' => brackets = brackets.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy)]
+enum XPathPredicate<'a> {
+    Position(PositionOperator, usize),
+    Last,
+    Text(Option<(bool, &'a str)>),
+    StringValue(bool, &'a str),
+    Attribute(&'a str, Option<(bool, &'a str)>),
+    Child(&'a str, Option<(bool, &'a str)>),
+}
+
+#[derive(Clone, Copy)]
+enum PositionOperator {
+    Equal,
+    NotEqual,
+    Less,
+    LessEqual,
+    Greater,
+    GreaterEqual,
+}
+
+impl PositionOperator {
+    fn matches(self, position: usize, operand: usize) -> bool {
+        match self {
+            Self::Equal => position == operand,
+            Self::NotEqual => position != operand,
+            Self::Less => position < operand,
+            Self::LessEqual => position <= operand,
+            Self::Greater => position > operand,
+            Self::GreaterEqual => position >= operand,
+        }
+    }
+}
+
+fn xpath_step_predicates(step: &str) -> Option<(&str, Vec<XPathPredicate<'_>>)> {
+    let Some(start) = step.find('[') else {
+        return Some((step.trim(), Vec::new()));
+    };
+    let (name, mut rest) = step.split_at(start);
+    let mut predicates = Vec::new();
+    while let Some(body) = rest.strip_prefix('[') {
+        let end = xpath_separator(body, ']')?;
+        predicates.push(xpath_predicate(&body[..end])?);
+        rest = body[end + 1..].trim_start();
+    }
+    rest.is_empty().then_some((name.trim(), predicates))
+}
+
+fn xpath_predicate(predicate: &str) -> Option<XPathPredicate<'_>> {
+    let predicate = predicate.trim();
+    if let Ok(position) = predicate.parse::<usize>() {
+        return Some(XPathPredicate::Position(PositionOperator::Equal, position));
+    }
+    if predicate == "last()" {
+        return Some(XPathPredicate::Last);
+    }
+    if let Some(comparison) = predicate.strip_prefix("position()") {
+        let comparison = comparison.trim_start();
+        let (operator, operand) = [
+            ("!=", PositionOperator::NotEqual),
+            ("<=", PositionOperator::LessEqual),
+            (">=", PositionOperator::GreaterEqual),
+            ("=", PositionOperator::Equal),
+            ("<", PositionOperator::Less),
+            (">", PositionOperator::Greater),
+        ].into_iter().find_map(|(token, operator)| {
+            comparison.strip_prefix(token).map(|operand| (operator, operand))
+        })?;
+        return Some(XPathPredicate::Position(operator, operand.trim().parse().ok()?));
+    }
+    if let Some(comparison) = predicate.strip_prefix("text()") {
+        let comparison = comparison.trim_start();
+        if comparison.is_empty() {
+            return Some(XPathPredicate::Text(None));
+        }
+        return Some(XPathPredicate::Text(Some(xpath_text_comparison(comparison)?)));
+    }
+    if let Some(comparison) = predicate.strip_prefix('.') {
+        let (equal, value) = xpath_text_comparison(comparison)?;
+        return Some(XPathPredicate::StringValue(equal, value));
+    }
+    let (test, comparison) = if let Some(operator) = predicate.find(['!', '=']) {
+        let (name, operand) = predicate.split_at(operator);
+        (name.trim(), Some(xpath_text_comparison(operand)?))
+    } else {
+        (predicate, None)
+    };
+    let (attribute, name) = xpath_child_or_attribute(test)?;
+    if name.is_empty() || name.contains(|character: char| {
+        character.is_whitespace() || matches!(character, '/' | '[' | ']' | '(' | ')' | '\'' | '"' | '|')
+    }) {
+        return None;
+    }
+    Some(if attribute {
+        XPathPredicate::Attribute(name, comparison)
+    } else {
+        XPathPredicate::Child(name, comparison)
+    })
+}
+
+fn xpath_child_or_attribute(step: &str) -> Option<(bool, &str)> {
+    if let Some(name) = step.strip_prefix('@') {
+        return Some((true, name.trim_start()));
+    }
+    match step.split_once("::") {
+        Some((axis, name)) => match axis.trim_end() {
+            "child" => Some((false, name.trim_start())),
+            "attribute" => Some((true, name.trim_start())),
+            _ => None,
+        },
+        None => Some((false, step)),
+    }
+}
+
+fn xpath_text_comparison(comparison: &str) -> Option<(bool, &str)> {
+    let comparison = comparison.trim_start();
+    let (equal, operand) = if let Some(operand) = comparison.strip_prefix("!=") {
+        (false, operand)
+    } else {
+        (true, comparison.strip_prefix('=')?)
+    };
+    Some((equal, xpath_string_literal(operand)?))
+}
+
+fn xpath_string_literal(value: &str) -> Option<&str> {
+    let value = value.trim();
+    let delimiter = value.chars().next().filter(|&c| matches!(c, '\'' | '"'))?;
+    let literal = value.strip_prefix(delimiter)?.strip_suffix(delimiter)?;
+    (!literal.contains(delimiter)).then_some(literal)
+}
+
+fn xpath_name_matches(node: &Node, name: &str, namespaces: &HashMap<String, String>) -> bool {
+    if name == "*" {
+        true
+    } else if let Some((prefix, local)) = name.split_once(':') {
+        namespaces.get(prefix).is_some_and(|uri| *uri == node.namespace)
+            && (node.local == local || local == "*")
+    } else {
+        name == node.name
     }
 }
 
@@ -1229,6 +1672,37 @@ fn detach_attribute(attribute: &mut Node) {
     attribute.parent = None;
 }
 
+fn remove_attribute(model: &Model, nodes: &mut Vec<Node>, id: usize) -> Result<(), u32> {
+    let attribute = &nodes[id];
+    let replacement = attribute.parent.and_then(|parent| {
+        let (span, _) = doctype_span(&model.source)?;
+        let doctype = &model.source[span];
+        let constraints = dtd::attribute_constraints(doctype);
+        let (_, constraint) = constraints.get(nodes[parent].name.as_str())?.iter()
+            .find(|(name, constraint)| *name == attribute.name && constraint.kind != "ID")?;
+        let mut value = dtd::decode_attribute_default(doctype, constraint.default?)?;
+        if !constraint.cdata {
+            value = value.split(' ').filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ");
+        }
+        let replacement = Node {
+            name: attribute.name.clone(),
+            local: attribute.local.clone(),
+            namespace: attribute.namespace.clone(),
+            prefix: attribute.prefix.clone(),
+            kind: 2,
+            value,
+            ..Node::default()
+        };
+        Some((parent, replacement))
+    });
+    if let Some((parent, replacement)) = replacement {
+        let replacement = insert_attribute(model, nodes, parent, replacement)?;
+        nodes[replacement].attribute_defaulted = true;
+    }
+    detach_attribute(&mut nodes[id]);
+    Ok(())
+}
+
 fn attribute_variant(words: [u32; 4]) -> Result<String, u32> {
     let value = automation_value::Value::read(words)?;
     if value.kind == 1 { Ok(String::new()) } else { value.string() }
@@ -1325,6 +1799,7 @@ fn set_element_type(model: &Model, id: usize, kind: String) -> Result<(), u32> {
     };
     nodes[attribute].value = kind;
     nodes[attribute].attribute_changed = true;
+    nodes[attribute].attribute_defaulted = false;
     Ok(())
 }
 
@@ -1408,6 +1883,7 @@ fn read_node(
         let mut nodes = model.nodes.write().unwrap();
         nodes[id].value = value;
         nodes[id].attribute_changed = true;
+        nodes[id].attribute_defaulted = false;
         return Ok(Output::Status(0));
     }
     if type_ == 1 && matches!(slot, 84 | 85) {
@@ -1416,7 +1892,7 @@ fn read_node(
         let attribute = attributes.iter().copied().find(|&id| nodes[id].name == name);
         if slot == 85 {
             if let Some(attribute) = attribute {
-                detach_attribute(&mut nodes[attribute]);
+                remove_attribute(model, &mut nodes, attribute)?;
             }
             return Ok(Output::Status(0));
         }
@@ -1433,6 +1909,7 @@ fn read_node(
         };
         nodes[attribute].value = value;
         nodes[attribute].attribute_changed = true;
+        nodes[attribute].attribute_defaulted = false;
         return Ok(Output::Status(0));
     }
     let item_value = node
@@ -1566,7 +2043,8 @@ fn read_node(
             };
             bstr(runtime, a[1], &value)?;
         }
-        28 | 38 => boolean(a[1], true)?,
+        28 => boolean(a[1], !node.is_some_and(|node| node.attribute_defaulted))?,
+        38 => boolean(a[1], true)?,
         34 => {
             bstr(runtime, a[1], &model.edited_xml(id))?;
         }
@@ -1867,7 +2345,7 @@ fn invoke(
             24 => {
                 let clone = Kind::Document {
                     model: Arc::new(model.clone_subtree(0, a[1] as u16 != 0)),
-                    settings: settings.clone(),
+                    settings: Settings { max_xml_size: 0, ..settings.clone() },
                     error: ParseError::default(),
                     url: String::new(),
                 };
@@ -1915,7 +2393,9 @@ fn invoke(
             }
             58 | 65 => {
                 let result_address = if slot == 65 { a[2] } else { a[5] };
-                boolean(result_address, false)?;
+                if result_address != 0 {
+                    boolean(result_address, false)?;
+                }
                 let (source, location) = if slot == 65 {
                     (Ok(text(a[1])), String::new())
                 } else if let Some(source) = stream_source {
@@ -1941,14 +2421,26 @@ fn invoke(
                         reason,
                         ..ParseError::default()
                     })
-                    .and_then(|source| parse_document(source, settings.whitespace, settings.prohibit_dtd))
+                    .and_then(|source| {
+                        let limit = settings.max_xml_size as usize * 1024;
+                        if limit != 0 && source.encode_utf16().take(limit + 1).count() > limit {
+                            return Err(ParseError {
+                                code: 0x8000_4004, // E_ABORT
+                                reason: "Maximum XML size exceeded".into(),
+                                ..ParseError::default()
+                            });
+                        }
+                        parse_document(source, settings.whitespace, settings.prohibit_dtd, settings.max_element_depth)
+                    })
                 {
                     Ok(mut parsed) => {
                         parsed.namespaces = model.namespaces.clone();
                         *model = Arc::new(parsed);
                         *error = ParseError::default();
                         *url = location;
-                        boolean(result_address, true)?;
+                        if result_address != 0 {
+                            boolean(result_address, true)?;
+                        }
                     }
                     Err(mut failure) => {
                         *model = Arc::new(Model {
@@ -1967,44 +2459,77 @@ fn invoke(
             61 => bstr(runtime, a[1], url)?,
             62 => boolean(a[1], settings.asynchronous)?,
             63 => settings.asynchronous = a[1] as u16 != 0,
+            64 => {
+                // Loads complete synchronously in this backend. With no load
+                // pending, abort leaves the current document and error intact.
+            }
             67 => boolean(a[1], settings.validate)?,
             68 => settings.validate = a[1] as u16 != 0,
             69 => boolean(a[1], settings.external)?,
             70 => settings.external = a[1] as u16 != 0,
             71 => boolean(a[1], settings.whitespace)?,
             72 => settings.whitespace = a[1] as u16 != 0,
+            80 if text(a[1]) == "MaxXMLSize" => {
+                let value = automation_value::Value::read(a[2..6].try_into().unwrap())?.long()?;
+                if value > (1 << 22) - 1 {
+                    return Err(INVALID);
+                }
+                settings.max_xml_size = value;
+            }
+            80 if text(a[1]) == "MaxElementDepth" => {
+                let value = automation_value::Value::read(a[2..6].try_into().unwrap())?;
+                let depth = value.long()? as i32;
+                if depth < 0 {
+                    return Err(INVALID);
+                }
+                settings.max_element_depth = depth as u32;
+            }
             80 if text(a[1]).eq_ignore_ascii_case("ProhibitDTD") => {
                 let value = automation_value::Value::read(a[2..6].try_into().unwrap())?;
                 settings.prohibit_dtd = value.boolean()? != 0;
             }
-            80 if a[2] & 0xffff == 8 => {
-                let value = text(a[4]);
-                match text(a[1]).as_str() {
-                    "SelectionLanguage" if matches!(value.as_str(), "XPath" | "XSLPattern") => {
-                        settings.selection_language = Some(value);
+            80 => {
+                let name = text(a[1]);
+                let argument = automation_value::Value::read(a[2..6].try_into().unwrap())?;
+                if name.eq_ignore_ascii_case("SelectionLanguage") {
+                    let value = argument.string()?;
+                    let language = ["XPath", "XSLPattern"].into_iter()
+                        .find(|language| value.eq_ignore_ascii_case(language))
+                        .ok_or(0x8000_4005u32)?;
+                    settings.selection_language = Some(language.into());
+                } else if name == "SelectionNamespaces" && argument.kind == 8 {
+                    let value = argument.string()?;
+                    let xml = format!("<context {value}/>");
+                    let doc = roxmltree::Document::parse(&xml).map_err(|_| INVALID)?;
+                    let root = doc.root_element();
+                    if root.range() != (0..xml.len()) || root.attributes().len() != 0 {
+                        return Err(INVALID);
                     }
-                    "SelectionNamespaces" => {
-                        let xml = format!("<context {value}/>");
-                        let doc = roxmltree::Document::parse(&xml).map_err(|_| INVALID)?;
-                        *model.namespaces.write().unwrap() = doc
-                            .root_element()
-                            .namespaces()
-                            .filter_map(|ns| ns.name().map(|name| (name.into(), ns.uri().into())))
-                            .collect();
-                        settings.selection_namespaces = value;
-                    }
-                    _ => return Err(INVALID),
+                    *model.namespaces.write().unwrap() = root.namespaces()
+                        .filter_map(|ns| ns.name().map(|name| (name.into(), ns.uri().into())))
+                        .collect();
+                    settings.selection_namespaces = value;
+                } else {
+                    return Err(INVALID);
                 }
             }
             81 => {
                 let name = text(a[1]);
+                if name == "MaxXMLSize" {
+                    put(a[2], [3u32, 0, settings.max_xml_size, 0])?;
+                    return Ok(Output::Status(0));
+                }
+                if name == "MaxElementDepth" {
+                    put(a[2], [3u32, 0, settings.max_element_depth, 0])?;
+                    return Ok(Output::Status(0));
+                }
                 if name.eq_ignore_ascii_case("ProhibitDTD") {
                     let value = if settings.prohibit_dtd { 0xffff } else { 0 };
                     put(a[2], [11u32, 0, value, 0])?;
                     return Ok(Output::Status(0));
                 }
                 let value = match name.as_str() {
-                    "SelectionLanguage" => settings
+                    name if name.eq_ignore_ascii_case("SelectionLanguage") => settings
                         .selection_language
                         .as_deref()
                         .unwrap_or("XSLPattern"),
@@ -2066,7 +2591,7 @@ fn invoke(
                     }
                     if let Some(id) = item.filter(|_| matches!(slot, 2 | 6)) {
                         let mut nodes = model.nodes.write().unwrap();
-                        detach_attribute(&mut nodes[id]);
+                        remove_attribute(model, &mut nodes, id)?;
                         // Preserve iteration over the same next item when an earlier item is removed.
                         if ids[..(*cursor).min(ids.len())].contains(&id) {
                             *cursor -= 1;
@@ -2162,6 +2687,7 @@ fn insert_attribute(
     attribute.span = offset..offset;
     attribute.parent = Some(element);
     attribute.attribute_changed = true;
+    attribute.attribute_defaulted = false;
     attribute.attribute_removed = false;
     let index = nodes.len();
     nodes.push(attribute);
@@ -2254,6 +2780,267 @@ fn set_attribute_node(
 fn document_root(model: &Model) -> Option<usize> {
     let nodes = model.nodes.read().unwrap();
     nodes.first()?.children.iter().copied().find(|&id| nodes[id].kind == 1)
+}
+
+fn collect_dtd_ids<'a>(
+    nodes: &'a [Node], root: usize, skip: Option<usize>, types: &dtd::AttributeTypes,
+) -> std::collections::HashSet<&'a str> {
+    let mut ids = std::collections::HashSet::new();
+    let mut pending = vec![root];
+    while let Some(id) = pending.pop() {
+        if Some(id) == skip {
+            continue;
+        }
+        let node = &nodes[id];
+        if let Some(attributes) = types.get(&node.name) {
+            for &id in &node.attributes {
+                let attribute = &nodes[id];
+                if Some(id) != skip && !attribute.attribute_removed
+                    && attributes.get(&attribute.name) == Some(&true)
+                {
+                    let value = attribute.value.trim_matches(' ');
+                    if dtd::is_xml_name(value) {
+                        ids.insert(value);
+                    }
+                }
+            }
+        }
+        pending.extend(node.children.iter().copied());
+    }
+    ids
+}
+
+fn validate_dom(
+    runtime: &Runtime, objects: &mut HashMap<u32, Object>, document: u32,
+    node: Option<u32>, output: u32,
+) -> Result<u32, u32> {
+    if output != 0 {
+        put(output, 0u32)?;
+    }
+    let Kind::Document { model, settings, .. } = &objects.get(&document).ok_or(POINTER)?.kind else {
+        return Err(INVALID);
+    };
+    let target = if let Some(node) = node {
+        if !settings.version6 || node == 0 || output == 0 {
+            return Err(INVALID);
+        }
+        let failure = 0x8000_4005;
+        let source = objects.get(&node).ok_or(failure)?;
+        let Kind::Node(source_model, id) = &source.kind else {
+            return Err(failure);
+        };
+        if source.owner != Some(document)
+            || !matches!(source_model.nodes.read().unwrap()[*id].kind, 1 | 2)
+            || document_root(model).is_none()
+        {
+            return Err(failure);
+        }
+        Some((source_model.as_ref(), *id))
+    } else {
+        None
+    };
+    let root = document_root(model);
+    let doctype = doctype_span(&model.source);
+    let (code, reason) = match (root, doctype) {
+        (None, _) => (0xc00c_e223, "The document does not contain a root element.".into()),
+        (Some(_), None) => (0xc00c_e224, "The document has no DTD or schema.".into()),
+        (Some(root), Some((_, name))) if node.is_none()
+            && model.nodes.read().unwrap()[root].name != name =>
+            (0xc00c_e013, "The root element does not match the document type.".into()),
+        (Some(root), Some((span, _))) => {
+            let (tree, focus) = target.unwrap_or((model, root));
+            let doctype = &model.source[span];
+            let constraints = dtd::attribute_constraints(doctype);
+            let models = dtd::element_models(doctype);
+            let header = doctype.split('[').next().unwrap_or(doctype);
+            let complete_declarations = !doctype.contains('%')
+                && !header.split_ascii_whitespace().any(|word| matches!(word, "SYSTEM" | "PUBLIC"));
+            let nodes = tree.nodes.read().unwrap();
+            let notation_exists = |name: &str| {
+                model.dtd_declarations.iter().any(|item| item.kind == 12 && item.name == name)
+            };
+            let unparsed_entity_exists = |name: &str| {
+                model.entity_declaration(name).is_some_and(|entity| notation_exists(&entity.notation))
+            };
+            let attribute = (nodes[focus].kind == 2).then_some(&nodes[focus]);
+            let mut pending = if let Some(attr) = attribute {
+                attr.parent.into_iter().collect::<Vec<_>>()
+            } else {
+                vec![focus]
+            };
+            let mut violation = None;
+            let mut undeclared = None;
+            let mut undeclared_attribute = None;
+            let same_tree = std::ptr::eq(tree, model.as_ref());
+            let document_nodes = (!same_tree).then(|| model.nodes.read().unwrap());
+            let mut fully_checked = complete_declarations;
+            let mut ids = if complete_declarations {
+                collect_dtd_ids(
+                    document_nodes.as_deref().unwrap_or(&nodes), root,
+                    same_tree.then_some(focus), &model.dtd_attributes,
+                ).into_iter().map(str::to_owned).collect()
+            } else {
+                std::collections::HashSet::new()
+            };
+            let mut references = Vec::new();
+            while let Some(id) = pending.pop() {
+                let element = &nodes[id];
+                if element.kind != 1 {
+                    continue;
+                }
+                if attribute.is_none() {
+                    if element.children.iter().any(|&id| nodes[id].kind == 5) {
+                        fully_checked = false;
+                    }
+                    match models.get(element.name.as_str()).copied() {
+                        Some("EMPTY") if !element.children.is_empty() => {
+                            let child = &nodes[element.children[0]];
+                            let code = if child.kind == 1 { 0xc00c_e014 } else { 0xc00c_e018 };
+                            violation = Some((code, format!("Element '{}' must be empty.", element.name)));
+                            break;
+                        }
+                        Some(declaration) if declaration.starts_with('(') => {
+                            let children: Vec<_> = element.children.iter().map(|&id| &nodes[id]).collect();
+                            if let Some(code) = dtd::element_content_error(declaration, &children) {
+                                violation = Some((code, format!("Invalid content in element '{}'.", element.name)));
+                                break;
+                            }
+                        }
+                        None if complete_declarations => {
+                            undeclared.get_or_insert(element.name.as_str());
+                        }
+                        _ => {}
+                    }
+                    fully_checked &= models.get(element.name.as_str())
+                        .is_some_and(|declaration| dtd::supports_element_model(declaration));
+                }
+                let attributes = constraints.get(element.name.as_str()).map_or(&[][..], Vec::as_slice);
+                if let Some(attr) = attribute {
+                    if complete_declarations && !attributes.iter().any(|(name, _)| *name == attr.name) {
+                        undeclared_attribute = Some(attr.name.clone());
+                    }
+                } else if complete_declarations && undeclared_attribute.is_none() {
+                    let names = element.attributes.iter().map(|&id| &nodes[id])
+                        .filter(|attr| !attr.attribute_removed).map(|attr| attr.name.clone())
+                        .chain(element.lexical_namespaces.iter().map(|(prefix, _)| {
+                            if prefix.is_empty() { "xmlns".into() } else { format!("xmlns:{prefix}") }
+                        }));
+                    undeclared_attribute = names.into_iter()
+                        .find(|name| !attributes.iter().any(|(declared, _)| *declared == name));
+                }
+                violation = {
+                    attributes.iter().find_map(|(name, constraint)| {
+                        if attribute.is_some_and(|attr| *name != attr.name) {
+                            return None;
+                        }
+                        let identity = matches!(constraint.kind, "ID" | "IDREF" | "IDREFS");
+                        fully_checked &= constraint.cdata || identity
+                            || matches!(constraint.kind, "NMTOKEN" | "NMTOKENS")
+                            || constraint.enumeration.is_some()
+                            || matches!(constraint.kind, "ENTITY" | "ENTITIES");
+                        let actual = element.attributes.iter().map(|&id| &nodes[id])
+                            .find(|attr| !attr.attribute_removed && attr.name == *name)
+                            .map(|attr| attr.value.as_str())
+                            .or_else(|| element.lexical_namespaces.iter().find_map(|(prefix, value)| {
+                                let matches = if prefix.is_empty() { *name == "xmlns" }
+                                    else { name.strip_prefix("xmlns:") == Some(prefix.as_str()) };
+                                matches.then_some(value.as_str())
+                            }));
+                        let mut default = None;
+                        if actual.is_none() {
+                            if constraint.required {
+                                return Some((0xc00c_e020, format!("Required attribute '{name}' is missing.")));
+                            }
+                            if let Some(literal) = constraint.default {
+                                default = dtd::decode_attribute_default(doctype, literal);
+                                fully_checked &= default.is_some();
+                            }
+                        } else if let (Some(literal), Some(actual)) = (constraint.fixed, actual) {
+                            match dtd::matches_fixed_attribute(doctype, literal, constraint.cdata, actual) {
+                                Some(false) => return Some((0xc00c_e016, format!("Attribute '{name}' differs from its fixed value."))),
+                                None => fully_checked = false,
+                                Some(true) => {}
+                            }
+                        }
+                        let actual = if constraint.kind == "ID" {
+                            if constraint.default.is_some() {
+                                return Some((0xc00c_e017, format!("ID attribute '{name}' has an invalid default.")));
+                            }
+                            actual?
+                        } else {
+                            actual.or(default.as_deref())?
+                        };
+                        if let Some(values) = constraint.enumeration {
+                            let token = actual.trim_matches(' ');
+                            if !values.split('|').any(|value| value.trim_matches(|c: char| c.is_ascii_whitespace()) == token) {
+                                return Some((0xc00c_e017, format!("Attribute '{name}' has an invalid value.")));
+                            }
+                        }
+                        let token = actual.trim_matches(' ');
+                        let tokens = || token.split(' ').filter(|part| !part.is_empty());
+                        let valid = match constraint.kind {
+                            "ID" | "IDREF" => dtd::is_xml_name(token),
+                            "IDREFS" => !token.is_empty() && tokens().all(dtd::is_xml_name),
+                            "ENTITY" => dtd::is_xml_name(token)
+                                && (!complete_declarations || unparsed_entity_exists(token)),
+                            "ENTITIES" => !token.is_empty() && tokens().all(|name| {
+                                dtd::is_xml_name(name)
+                                    && (!complete_declarations || unparsed_entity_exists(name))
+                            }),
+                            "NOTATION" => !complete_declarations
+                                || (models.get(element.name.as_str()) != Some(&"EMPTY")
+                                    && constraint.enumeration.is_some_and(|values| {
+                                        values.split('|').all(|value| notation_exists(value.trim()))
+                                    })),
+                            "NMTOKEN" => dtd::is_xml_nmtoken(token),
+                            "NMTOKENS" => !token.is_empty() && tokens().all(dtd::is_xml_nmtoken),
+                            _ => true,
+                        };
+                        if !valid {
+                            return Some((0xc00c_e017, format!("Attribute '{name}' has an invalid value.")));
+                        }
+                        match constraint.kind {
+                            "ID" if !ids.insert(token.to_owned()) => {
+                                return Some((0xc00c_e200, format!("Duplicate ID '{token}'.")));
+                            }
+                            "IDREF" | "IDREFS" => {
+                                references.extend(tokens().map(str::to_owned));
+                            }
+                            _ => {}
+                        }
+                        None
+                    })
+                };
+                if violation.is_some() {
+                    break;
+                }
+                if attribute.is_none() {
+                    pending.extend(element.children.iter().rev().copied());
+                }
+            }
+            if violation.is_none() && complete_declarations {
+                if let Some(reference) = references.into_iter().find(|reference| !ids.contains(reference)) {
+                    violation = Some((0xc00c_e00e, format!("ID reference '{reference}' has no matching element.")));
+                }
+            }
+            if let Some(name) = undeclared.filter(|_| violation.is_none()) {
+                violation = Some((0xc00c_e00d, format!("Element '{name}' is not declared in the DTD.")));
+            }
+            if let Some(name) = undeclared_attribute.filter(|_| violation.is_none()) {
+                violation = Some((0xc00c_e015, format!("Attribute '{name}' is not declared in the DTD.")));
+            }
+            match violation {
+                Some(error) => error,
+                None if fully_checked => (0, String::new()),
+                None => return Err(NOT_IMPL),
+            }
+        }
+    };
+    if output != 0 {
+        let error = Kind::Error(ParseError { code, reason, ..ParseError::default() });
+        put(output, object(runtime, objects, error, None)?)?;
+    }
+    Ok(u32::from(code != 0))
 }
 
 fn set_document_element(
@@ -2559,7 +3346,7 @@ fn remove_attribute_node(
         if node.kind != 2 || node.parent != Some(*element_id) {
             return Err(INVALID);
         }
-        detach_attribute(node);
+        remove_attribute(model, &mut nodes, *attribute_id)?;
     }
     if output != 0 {
         objects.get_mut(&attribute).unwrap().refs += 1;
@@ -2605,6 +3392,31 @@ pub fn call(runtime: &Arc<Runtime>, slot: usize, a: &[u32]) -> u32 {
             None
         };
         let mut objects = runtime.xml_objects.lock().unwrap();
+        if slot == VALIDATE_NODE {
+            return validate_dom(runtime, &mut objects, a[0], Some(a[1]), a[2]);
+        }
+        if slot == VALIDATE_DOCUMENT {
+            return validate_dom(runtime, &mut objects, a[0], None, a[1]);
+        }
+        if slot == IMPORT_NODE {
+            put(a[3], 0u32)?;
+            let destination = objects.get(&a[0]).ok_or(POINTER)?;
+            if !matches!(&destination.kind, Kind::Document { settings, .. } if settings.version6) {
+                return Err(INVALID);
+            }
+            const FAIL: u32 = 0x8000_4005;
+            let source = objects.get(&a[1]).ok_or(FAIL)?;
+            let Kind::Node(model, id) = &source.kind else {
+                return Err(FAIL);
+            };
+            if matches!(model.nodes.read().unwrap()[*id].kind, 6 | 9 | 10 | 12) {
+                return Err(FAIL);
+            }
+            let clone = Arc::new(model.clone_subtree(*id, a[2] as u16 != 0));
+            let address = object(runtime, &mut objects, Kind::Node(clone, 0), Some(a[0]))?;
+            put(a[3], address)?;
+            return Ok(0);
+        }
         if slot == 87 || slot == LIST_END + 1 {
             return set_attribute_node(runtime, &mut objects, a[0], a[1], a[2], slot != 87);
         }
@@ -2637,25 +3449,51 @@ pub fn call(runtime: &Arc<Runtime>, slot: usize, a: &[u32]) -> u32 {
             let source = objects.get(&a[0]).ok_or(POINTER)?;
             if let Kind::Node(model, id) = &source.kind {
                 let node = model.nodes.read().unwrap()[*id].clone();
-                if node.kind == 5 {
-                    let owner = source.owner;
-                    let declarations = owner.and_then(|owner| match &objects.get(&owner)?.kind {
-                        Kind::Document { model, .. } => Some(model.as_ref()),
-                        _ => None,
-                    }).filter(|_| model.entity_declaration(&node.name).is_none()).unwrap_or(model);
-                    if slot == 26 {
-                        let value = declarations.entity_text(&node.name).unwrap_or_default();
-                        bstr(runtime, a[1], &value)?;
-                        return Ok(0);
+                let owner = source.owner;
+                let owner_model = owner.and_then(|owner| match &objects.get(&owner)?.kind {
+                    Kind::Document { model, .. } => Some(model.as_ref()),
+                    _ => None,
+                });
+                if slot == 26 && node.kind == 5 {
+                    let declarations = if model.entity_declaration(&node.name).is_some() {
+                        model
+                    } else {
+                        owner_model.unwrap_or(model)
+                    };
+                    let value = declarations.entity_text(&node.name).unwrap_or_default();
+                    bstr(runtime, a[1], &value)?;
+                    return Ok(0);
+                }
+                if slot == 29 {
+                    if a[1] == 0 {
+                        return Err(INVALID);
                     }
                     put(a[1], 0u32)?;
-                    let Some(declaration) = declarations.entity_declaration(&node.name) else {
+                    let declaration = match node.kind {
+                        5 => model.entity_declaration(&node.name).or_else(|| {
+                            owner_model?.entity_declaration(&node.name)
+                        }),
+                        6 => node.declaration.as_ref().filter(|item| !item.notation.is_empty())
+                            .and_then(|entity| {
+                                [Some(model.as_ref()), owner_model].into_iter().flatten()
+                                    .flat_map(|model| model.dtd_declarations.iter())
+                                    .find(|item| item.kind == 12 && item.name == entity.notation)
+                            }),
+                        _ => None,
+                    };
+                    let Some(declaration) = declaration else {
                         return Ok(1);
                     };
                     let kind = detached(declaration_node(declaration));
                     put(a[1], object(runtime, &mut objects, kind, owner)?)?;
                     return Ok(0);
                 }
+            } else if slot == 29 && matches!(source.kind, Kind::Document { .. }) {
+                if a[1] == 0 {
+                    return Err(INVALID);
+                }
+                put(a[1], 0u32)?;
+                return Ok(1);
             }
         }
         let object = objects.get_mut(&a[0]).ok_or(POINTER)?;
@@ -2693,7 +3531,10 @@ pub fn call(runtime: &Arc<Runtime>, slot: usize, a: &[u32]) -> u32 {
                 return Ok(0);
             }
             5 => return get_dispatch_ids(&object.kind, a),
-            4 => return Err(NOT_IMPL),
+            4 => {
+                put(a[3], 0u32)?;
+                return Err(0x8002_000b); // DISP_E_BADINDEX, zero type-info entries
+            }
             _ => invoke(runtime, &mut object.kind, slot, a, stream_source)?,
         };
         match output {
@@ -2761,7 +3602,7 @@ pub fn call(runtime: &Arc<Runtime>, slot: usize, a: &[u32]) -> u32 {
 #[cfg(test)]
 pub(super) fn verify_document_nodes(runtime: &Arc<Runtime>) {
     use super::low_allocate;
-    let scratch = low_allocate(&runtime.allocations, 384);
+    let scratch = low_allocate(&runtime.allocations, 416);
     assert_ne!(scratch, 0);
     let output = scratch + 32;
     let xml = scratch + 64;
@@ -2778,6 +3619,21 @@ pub(super) fn verify_document_nodes(runtime: &Arc<Runtime>) {
     };
     assert_eq!(create(runtime, &[scratch, 0, 1, scratch + 16, output]), Some(0));
     let document = read(output);
+    assert_eq!(invoke(document, 3, &[output]), 0);
+    assert_eq!(read(output), 0);
+    put(output, u32::MAX).unwrap();
+    assert_eq!(invoke(document, 4, &[0, 0, output]), 0x8002_000b);
+    assert_eq!(read(output), 0);
+    let property = low_allocate(&runtime.allocations, 80);
+    assert_ne!(property, 0);
+    let name: Vec<u16> = "selectionlanguage".encode_utf16().chain([0]).collect();
+    unsafe { std::ptr::copy_nonoverlapping(name.as_ptr(), property as *mut u16, name.len()) };
+    put(property + 40, [120u16, 112, 97, 116, 104, 0]).unwrap();
+    put(property + 56, property + 40).unwrap();
+    assert_eq!(invoke(document, 80, &[property, 0x4008, 0, property + 56, 0]), 0);
+    assert_eq!(invoke(document, 81, &[property, output]), 0);
+    assert_eq!(read(output), 8);
+    assert_eq!(text(read(output + 8)), "XPath");
     let iid_null = scratch + 192;
     let names = scratch + 208;
     let member = scratch + 216;
@@ -2816,6 +3672,34 @@ pub(super) fn verify_document_nodes(runtime: &Arc<Runtime>) {
     let load = &[63, iid_null, 0, 1, parameters, output, 0, error_index];
     assert_eq!(invoke(document, 6, load), 0x8002_0005);
     assert_eq!(read(error_index), 0);
+    let depth_name = scratch + 376;
+    let depth_text: Vec<u16> = "MaxElementDepth".encode_utf16().chain([0]).collect();
+    unsafe { std::ptr::copy_nonoverlapping(depth_text.as_ptr(), depth_name as *mut u16, depth_text.len()) };
+    assert_eq!(invoke(document, 81, &[depth_name, output]), 0);
+    assert_eq!(read(output + 8), 5000);
+    assert_eq!(invoke(document, 80, &[depth_name, 3, 0, 1, 0]), 0);
+    assert_eq!(invoke(document, 65, &[xml, 0]), 1);
+    assert_eq!(invoke(document, 60, &[output]), 0);
+    let parse_error = read(output);
+    assert_eq!(invoke(parse_error, 7, &[output]), 0);
+    assert_eq!(read(output), 0x8000_4004);
+    invoke(parse_error, 2, &[]);
+    assert_eq!(invoke(document, 80, &[depth_name, 3, 0, 2, 0]), 0);
+    let size_name = low_allocate(&runtime.allocations, 24);
+    assert_ne!(size_name, 0);
+    put(size_name, [77u16, 97, 120, 88, 77, 76, 83, 105, 122, 101, 0]).unwrap();
+    let large = format!("<r>{}</r>", "a".repeat(1018));
+    let large: Vec<u16> = large.encode_utf16().chain([0]).collect();
+    let large_xml = low_allocate(&runtime.allocations, large.len() * 2);
+    assert_ne!(large_xml, 0);
+    unsafe { std::ptr::copy_nonoverlapping(large.as_ptr(), large_xml as *mut u16, large.len()) };
+    assert_eq!(invoke(document, 80, &[size_name, 3, 0, 1, 0]), 0);
+    assert_eq!(invoke(document, 81, &[size_name, output]), 0);
+    assert_eq!(read(output + 8), 1);
+    assert_eq!(invoke(document, 65, &[large_xml, 0]), 1);
+    assert_eq!(invoke(document, 80, &[size_name, 3, 0, 0, 0]), 0);
+    assert_eq!(invoke(document, 65, &[large_xml, 0]), 0);
+    assert_eq!(invoke(document, 65, &[xml, 0]), 0);
     put(arguments, [8u32, 0, xml, 0]).unwrap();
     assert_eq!(invoke(document, 6, load), 0);
     assert_eq!(read(output), 11);
@@ -2826,6 +3710,20 @@ pub(super) fn verify_document_nodes(runtime: &Arc<Runtime>) {
     invoke(read(output + 8), 2, &[]);
     assert_eq!(invoke(document, 45, &[output]), 0);
     let saved_root = read(output);
+    let parent_query = low_allocate(&runtime.allocations, 320);
+    assert_ne!(parent_query, 0);
+    let expression: Vec<u16> = "../child::root[attribute::flag!='new'][child::child='abcd'][1]/descendant::child[last()]/ancestor::root[1]/self::root/attribute::flag".encode_utf16().chain([0]).collect();
+    unsafe { std::ptr::copy_nonoverlapping(expression.as_ptr(), parent_query as *mut u16, expression.len()) };
+    assert_eq!(invoke(saved_root, 37, &[parent_query, output]), 0);
+    let selected = read(output);
+    assert_ne!(selected, 0);
+    assert_eq!(invoke(selected, 7, &[output]), 0);
+    assert_eq!(text(read(output)), "flag");
+    invoke(selected, 2, &[]);
+    assert_eq!(invoke(document, 6, &[62, iid_null, 0, 1, parameters, 0, 0, 0]), 0);
+    assert_eq!(invoke(document, 45, &[output]), 0);
+    assert_ne!(read(output), 0);
+    invoke(read(output), 2, &[]);
     let fragment_iid = scratch + 352;
     put(fragment_iid, DOCUMENT_FRAGMENT).unwrap();
     assert_eq!(invoke(document, 48, &[output]), 0);
@@ -3107,6 +4005,88 @@ pub(super) fn verify_document_nodes(runtime: &Arc<Runtime>) {
     put(name, [102u16, 108, 97, 103, 0]).unwrap();
     assert_eq!(invoke(typed_document, 57, &[name, output]), 0);
     let typed_node = read(output);
+    assert_eq!(invoke(typed_document, 79, &[output]), 1);
+    let validation_error = read(output);
+    assert_eq!(invoke(validation_error, 7, &[output]), 0);
+    assert_eq!(read(output), 0xc00c_e224);
+    invoke(validation_error, 2, &[]);
+    put(scratch, CLASS60).unwrap();
+    put(fragment_iid, DOCUMENT3).unwrap();
+    assert_eq!(create(runtime, &[scratch, 0, 1, fragment_iid, output]), Some(0));
+    let destination = read(output);
+    assert_eq!(invoke(destination, 82, &[typed_node, output]), 0x8000_4005);
+    assert_eq!(read(output), 0);
+    assert_eq!(invoke(destination, 79, &[output]), 1);
+    let validation_error = read(output);
+    assert_eq!(invoke(validation_error, 7, &[output]), 0);
+    assert_eq!(read(output), 0xc00c_e223);
+    invoke(validation_error, 2, &[]);
+    for (deep, expected) in [(0, 0), (0xffff, 0xffff)] {
+        assert_eq!(invoke(destination, 83, &[typed_node, deep, output]), 0);
+        let imported = read(output);
+        assert_eq!(invoke(imported, 11, &[output]), 1);
+        assert_eq!(read(output), 0);
+        assert_eq!(invoke(imported, 22, &[output]), 0);
+        assert_eq!(read(output) as u16, expected);
+        assert_eq!(invoke(imported, 23, &[output]), 0);
+        assert_eq!(read(output), destination);
+        invoke(destination, 2, &[]);
+        invoke(imported, 2, &[]);
+    }
+    assert_eq!(invoke(destination, 83, &[typed_document, 0xffff, output]), 0x8000_4005);
+    assert_eq!(read(output), 0);
+    let write_wide = |address, value: &str| {
+        let units: Vec<_> = value.encode_utf16().chain([0]).collect();
+        unsafe { std::ptr::copy_nonoverlapping(units.as_ptr(), address as *mut u16, units.len()) };
+    };
+    write_wide(name, "ProhibitDTD");
+    assert_eq!(invoke(destination, 80, &[name, 11, 0, 0, 0]), 0);
+    write_wide(typed_xml, "<!DOCTYPE root [<!ELEMENT root (item,item)><!ELEMENT item EMPTY><!ATTLIST item key CDATA #REQUIRED>]><root><item key='yes'/><item/></root>");
+    assert_eq!(invoke(destination, 65, &[typed_xml, output]), 0);
+    assert_eq!(invoke(destination, 45, &[output]), 0);
+    let root = read(output);
+    for (slot, expected) in [(13, 0), (14, 0xc00c_e020)] {
+        assert_eq!(invoke(root, slot, &[output]), 0);
+        let item = read(output);
+        assert_eq!(invoke(destination, 82, &[item, output]), u32::from(expected != 0));
+        let error = read(output);
+        assert_eq!(invoke(error, 7, &[output]), 0);
+        assert_eq!(read(output), expected);
+        invoke(error, 2, &[]);
+        invoke(item, 2, &[]);
+    }
+    assert_eq!(invoke(root, 13, &[output]), 0);
+    let first = read(output);
+    write_wide(name, "key");
+    assert_eq!(invoke(first, 47, &[name, output]), 0);
+    let attr = read(output);
+    assert_eq!(invoke(destination, 82, &[attr, output]), 0);
+    let error = read(output);
+    assert_eq!(invoke(error, 7, &[output]), 0);
+    assert_eq!(read(output), 0);
+    invoke(error, 2, &[]);
+    invoke(attr, 2, &[]);
+    invoke(first, 2, &[]);
+    invoke(root, 2, &[]);
+    for (target, expected) in [("outside", 0), ("missing", 0xc00c_e00e)] {
+        write_wide(typed_xml, &format!(
+            "<!DOCTYPE root [<!ELEMENT root (item,item)><!ELEMENT item EMPTY><!ATTLIST item key ID #IMPLIED link IDREF #IMPLIED>]><root><item link='{target}'/><item key='outside'/></root>"
+        ));
+        assert_eq!(invoke(destination, 65, &[typed_xml, output]), 0);
+        assert_eq!(invoke(destination, 45, &[output]), 0);
+        let root = read(output);
+        assert_eq!(invoke(root, 13, &[output]), 0);
+        let item = read(output);
+        assert_eq!(invoke(destination, 82, &[item, output]), u32::from(expected != 0));
+        let error = read(output);
+        assert_eq!(invoke(error, 7, &[output]), 0);
+        assert_eq!(read(output), expected);
+        invoke(error, 2, &[]);
+        invoke(item, 2, &[]);
+        invoke(root, 2, &[]);
+    }
+    invoke(destination, 2, &[]);
+    put(scratch, CLASS30).unwrap();
     assert_eq!(invoke(typed_node, 30, &[output]), 0);
     assert_eq!([read(output), read(output + 8)], [3, 42]);
     assert_eq!(invoke(typed_node, 32, &[output]), 0);
@@ -3150,10 +4130,6 @@ pub(super) fn verify_document_nodes(runtime: &Arc<Runtime>) {
     let bstr = read(output);
     assert_eq!(text(bstr), "AP8=");
     runtime.allocations.lock().unwrap().remove(&(bstr - 4));
-    let write_wide = |address, value: &str| {
-        let units: Vec<_> = value.encode_utf16().chain([0]).collect();
-        unsafe { std::ptr::copy_nonoverlapping(units.as_ptr(), address as *mut u16, units.len()) };
-    };
     write_wide(name, "dateTime");
     write_wide(xml, "1899-12-29T06:00:00");
     assert_eq!(invoke(untyped, 27, &[xml]), 0);
@@ -3199,7 +4175,7 @@ pub(super) fn verify_document_nodes(runtime: &Arc<Runtime>) {
     runtime.allocations.lock().unwrap().remove(&(bstr - 4));
     invoke(error, 2, &[]);
     write_wide(typed_xml,
-        "<!DOCTYPE root [<!ENTITY word 'hello'><!NOTATION media SYSTEM 'image/png'><!ATTLIST root key ID #REQUIRED>]><root key=' a '>&word;</root>",
+        "<!DOCTYPE root [<!ENTITY word 'hello'><!NOTATION media SYSTEM 'image/png'><!ENTITY picture SYSTEM 'picture.png' NDATA media><!ATTLIST root key ID #REQUIRED>]><root key=' a '>&word;</root>",
     );
     assert_eq!(invoke(typed_document, 65, &[typed_xml, output]), 0);
     assert_eq!(invoke(typed_document, 43, &[output]), 0);
@@ -3256,7 +4232,26 @@ pub(super) fn verify_document_nodes(runtime: &Arc<Runtime>) {
     runtime.allocations.lock().unwrap().remove(&(bstr - 4));
     assert_eq!(invoke(entities, 9, &[name, output]), 0x8000_4005);
     assert_eq!(read(output), 0);
+    assert_eq!(invoke(entity, 29, &[output]), 1);
+    assert_eq!(read(output), 0);
+    assert_eq!(invoke(entity, 29, &[0]), INVALID);
     invoke(entity, 2, &[]);
+    write_wide(name, "picture");
+    assert_eq!(invoke(entities, 7, &[name, output]), 0);
+    let unparsed = read(output);
+    assert_eq!(invoke(unparsed, 29, &[output]), 0);
+    let definition = read(output);
+    put(fragment_iid, NOTATION).unwrap();
+    assert_eq!(invoke(definition, 0, &[fragment_iid, output]), 0);
+    assert_eq!(invoke(definition, 7, &[output]), 0);
+    let bstr = read(output);
+    assert_eq!(text(bstr), "media");
+    runtime.allocations.lock().unwrap().remove(&(bstr - 4));
+    invoke(definition, 2, &[]);
+    invoke(definition, 2, &[]);
+    invoke(unparsed, 2, &[]);
+    assert_eq!(invoke(typed_document, 29, &[output]), 1);
+    assert_eq!(read(output), 0);
     invoke(entities, 2, &[]);
     assert_eq!(invoke(declaration, 45, &[output]), 0);
     let notations = read(output);
@@ -3270,6 +4265,159 @@ pub(super) fn verify_document_nodes(runtime: &Arc<Runtime>) {
     invoke(notation, 2, &[]);
     invoke(notations, 2, &[]);
     invoke(declaration, 2, &[]);
+    write_wide(typed_xml, "<!DOCTYPE root [<!ATTLIST child code CDATA #REQUIRED>]><root><child/></root>");
+    assert_eq!(invoke(typed_document, 65, &[typed_xml, output]), 0);
+    assert_eq!(invoke(typed_document, 79, &[output]), 1);
+    let validation_error = read(output);
+    assert_eq!(invoke(validation_error, 7, &[output]), 0);
+    assert_eq!(read(output), 0xc00c_e020);
+    assert_eq!(invoke(validation_error, 9, &[output]), 0);
+    let reason = read(output);
+    assert!(text(reason).contains("'code'"));
+    runtime.allocations.lock().unwrap().remove(&(reason - 4));
+    invoke(validation_error, 2, &[]);
+    write_wide(typed_xml, "<!DOCTYPE root [<!ENTITY expected 'yes'><!ATTLIST root code CDATA #FIXED '&expected;'>]><root code='no'/>");
+    assert_eq!(invoke(typed_document, 65, &[typed_xml, output]), 0);
+    assert_eq!(invoke(typed_document, 79, &[output]), 1);
+    let validation_error = read(output);
+    assert_eq!(invoke(validation_error, 7, &[output]), 0);
+    assert_eq!(read(output), 0xc00c_e016);
+    invoke(validation_error, 2, &[]);
+    write_wide(typed_xml, "<!DOCTYPE root [<!ATTLIST root mode (on | off) #REQUIRED>]><root mode='On'/>");
+    assert_eq!(invoke(typed_document, 65, &[typed_xml, output]), 0);
+    assert_eq!(invoke(typed_document, 79, &[output]), 1);
+    let validation_error = read(output);
+    assert_eq!(invoke(validation_error, 7, &[output]), 0);
+    assert_eq!(read(output), 0xc00c_e017);
+    invoke(validation_error, 2, &[]);
+    for (children, expected) in [
+        ("<item key='same'/><item key='same'/>", 0xc00c_e200),
+        ("<item links='later missing'/><item key='later'/>", 0xc00c_e00e),
+    ] {
+        write_wide(typed_xml, &format!(
+            "<!DOCTYPE root [<!ATTLIST item key ID #IMPLIED links IDREFS #IMPLIED>]><root>{children}</root>"
+        ));
+        assert_eq!(invoke(typed_document, 65, &[typed_xml, output]), 0);
+        assert_eq!(invoke(typed_document, 79, &[output]), 1);
+        let error = read(output);
+        assert_eq!(invoke(error, 7, &[output]), 0);
+        assert_eq!(read(output), expected);
+        invoke(error, 2, &[]);
+    }
+    for (markup, expected) in [
+        ("<!DOCTYPE root [<!ELEMENT root EMPTY>]><root><child/></root>", 0xc00c_e014),
+        ("<!DOCTYPE root [<!ELEMENT root EMPTY>]><root>text</root>", 0xc00c_e018),
+        ("<!DOCTYPE root [<!ELEMENT root ANY>]><root><child/></root>", 0xc00c_e00d),
+        ("<!DOCTYPE root [<!ELEMENT root EMPTY>]><root extra='1'/>", 0xc00c_e015),
+    ] {
+        write_wide(typed_xml, markup);
+        assert_eq!(invoke(typed_document, 65, &[typed_xml, output]), 0);
+        assert_eq!(invoke(typed_document, 79, &[output]), 1);
+        let error = read(output);
+        assert_eq!(invoke(error, 7, &[output]), 0);
+        assert_eq!(read(output), expected);
+        invoke(error, 2, &[]);
+    }
+    for (children, expected) in [
+        ("<a/><b/><c/><b/><d/>", 0),
+        ("<a/><d/>", 0xc00c_e014),
+        ("<a/><b/>text", 0xc00c_e018),
+        ("", 0xc00c_e011),
+    ] {
+        write_wide(typed_xml, &format!(
+            "<!DOCTYPE root [<!ELEMENT root (a,(b|c)+,d?)><!ELEMENT a EMPTY><!ELEMENT b EMPTY><!ELEMENT c EMPTY><!ELEMENT d EMPTY>]><root>{children}</root>"
+        ));
+        assert_eq!(invoke(typed_document, 65, &[typed_xml, output]), 0);
+        let status = invoke(typed_document, 79, &[output]);
+        assert_eq!(status, u32::from(expected != 0));
+        let error = read(output);
+        assert_eq!(invoke(error, 7, &[output]), 0);
+        assert_eq!(read(output), expected);
+        invoke(error, 2, &[]);
+    }
+    write_wide(typed_xml, "<!DOCTYPE root [<!ELEMENT root (item+)><!ELEMENT item EMPTY><!ATTLIST item key ID #IMPLIED to IDREF #IMPLIED mode (on|off) #IMPLIED note CDATA #IMPLIED>]><root><item to='later'/><item key='later' mode='on' note='ok'/></root>");
+    assert_eq!(invoke(typed_document, 65, &[typed_xml, output]), 0);
+    assert_eq!(invoke(typed_document, 79, &[output]), 0);
+    invoke(read(output), 2, &[]);
+    for (values, expected) in [("one='1:a' many='é  .two'", 0), ("one='a!' many='one'", 0xc00c_e017),
+        ("one='a' many='  '", 0xc00c_e017)]
+    {
+        write_wide(typed_xml, &format!(
+            "<!DOCTYPE root [<!ELEMENT root EMPTY><!ATTLIST root one NMTOKEN #REQUIRED many NMTOKENS #REQUIRED>]><root {values}/>"
+        ));
+        assert_eq!(invoke(typed_document, 65, &[typed_xml, output]), 0);
+        assert_eq!(invoke(typed_document, 79, &[output]), u32::from(expected != 0));
+        let error = read(output);
+        assert_eq!(invoke(error, 7, &[output]), 0);
+        assert_eq!(read(output), expected);
+        invoke(error, 2, &[]);
+    }
+    for (values, expected) in [
+        ("image='one' images='one two' format='png'", 0),
+        ("image='parsed' images='one' format='png'", 0xc00c_e017),
+        ("image='one' images='one missing' format='png'", 0xc00c_e017),
+        ("image='one' images='one' format='missing'", 0xc00c_e017),
+    ] {
+        let markup = format!(concat!(
+            "<!DOCTYPE root [<!ELEMENT root ANY><!NOTATION png SYSTEM 'image/png'>",
+            "<!ENTITY one SYSTEM 'one.png' NDATA png><!ENTITY two SYSTEM 'two.png' NDATA png>",
+            "<!ENTITY parsed 'text'><!ATTLIST root image ENTITY #REQUIRED ",
+            "images ENTITIES #REQUIRED format NOTATION (png) #REQUIRED>]><root {}/>"
+        ), values);
+        let input = low_allocate(&runtime.allocations, (markup.encode_utf16().count() + 1) * 2);
+        assert_ne!(input, 0);
+        write_wide(input, &markup);
+        assert_eq!(invoke(typed_document, 65, &[input, output]), 0);
+        assert_eq!(invoke(typed_document, 79, &[output]), u32::from(expected != 0));
+        let error = read(output);
+        assert_eq!(invoke(error, 7, &[output]), 0);
+        assert_eq!(read(output), expected);
+        invoke(error, 2, &[]);
+        runtime.allocations.lock().unwrap().remove(&input);
+    }
+    for (target, expected) in [("found", 0), ("missing", 0xc00c_e00e)] {
+        write_wide(typed_xml, &format!(concat!(
+            "<!DOCTYPE root [<!ELEMENT root EMPTY><!ENTITY ref '{}'>",
+            "<!ATTLIST root key ID #REQUIRED link IDREF '&ref;'>]><root key='found'/>"
+        ), target));
+        assert_eq!(invoke(typed_document, 65, &[typed_xml, output]), 0);
+        assert_eq!(invoke(typed_document, 79, &[output]), u32::from(expected != 0));
+        let error = read(output);
+        assert_eq!(invoke(error, 7, &[output]), 0);
+        assert_eq!(read(output), expected);
+        invoke(error, 2, &[]);
+    }
+    write_wide(typed_xml, "<!DOCTYPE root [<!ELEMENT root EMPTY><!ATTLIST root mode CDATA 'auto'>]><root/>");
+    assert_eq!(invoke(typed_document, 65, &[typed_xml, output]), 0);
+    assert_eq!(invoke(typed_document, 45, &[output]), 0);
+    let root = read(output);
+    write_wide(name, "mode");
+    assert_eq!(invoke(root, 47, &[name, output]), 0);
+    let attr = read(output);
+    assert_eq!(invoke(attr, 28, &[output]), 0);
+    assert_eq!(read(output) as u16, 0);
+    assert_eq!(invoke(attr, 26, &[output]), 0);
+    let value = read(output);
+    assert_eq!(text(value), "auto");
+    runtime.allocations.lock().unwrap().remove(&(value - 4));
+    assert_eq!(invoke(attr, 27, &[name]), 0);
+    assert_eq!(invoke(attr, 28, &[output]), 0);
+    assert_eq!(read(output) as u16, 0xffff);
+    assert_eq!(invoke(root, 49, &[attr, output]), 0);
+    assert_eq!(read(output), attr);
+    invoke(attr, 2, &[]);
+    assert_eq!(invoke(root, 47, &[name, output]), 0);
+    let restored = read(output);
+    assert_ne!(restored, attr);
+    assert_eq!(invoke(restored, 28, &[output]), 0);
+    assert_eq!(read(output) as u16, 0);
+    assert_eq!(invoke(restored, 26, &[output]), 0);
+    let value = read(output);
+    assert_eq!(text(value), "auto");
+    runtime.allocations.lock().unwrap().remove(&(value - 4));
+    invoke(restored, 2, &[]);
+    invoke(attr, 2, &[]);
+    invoke(root, 2, &[]);
     write_wide(name, "ProhibitDTD");
     assert_eq!(invoke(typed_document, 80, &[name, 11, 0, 0xffff, 0]), 0);
     assert_eq!(invoke(typed_document, 65, &[typed_xml, output]), 1);
@@ -3530,6 +4678,130 @@ mod tests {
         assert_eq!(decode_byte_array(0), Err(INVALID));
         assert_eq!(decode_xml(&[0xff, 0xfe, 0x3c, 0]).unwrap(), "<");
         assert!(decode_xml(&[0xfe, 0xff, 0]).is_err());
+    }
+
+    #[test]
+    fn xpath_document_axes_cross_subtrees_in_axis_order() {
+        let model = parse("<r><left><item id='a'><inner/></item></left><right><item id='b'/><item id='c'/></right></r>".into(), false)
+            .unwrap_or_else(|error| panic!("{}", error.reason));
+        let ns = HashMap::new();
+        let items = model.select(0, "//item", &ns);
+        assert_eq!(model.select(0, "//item[@id='a']/following::item[1]", &ns), [items[1]]);
+        assert_eq!(model.select(0, "//item[@id='c']/preceding::item", &ns), items[..2]);
+        assert_eq!(model.select(0, "//item[@id='c']/preceding::item[1]", &ns), [items[1]]);
+        assert!(model.select(0, "//item[@id='a']/following::inner", &ns).is_empty());
+        assert!(model.select(0, "//item[@id='c']/preceding::right", &ns).is_empty());
+        assert_eq!(model.select(0, "//item[@id='a']/@id/following::inner", &ns).len(), 1);
+    }
+
+    #[test]
+    fn xpath_sibling_axes_select_nearest_and_restore_document_order() {
+        let model = parse("<r id='root'><item id='a'/><!-- gap --><item id='b'/><item id='c'/></r>".into(), false)
+            .unwrap_or_else(|error| panic!("{}", error.reason));
+        let namespaces = HashMap::new();
+        let items = model.select(0, "/r/item", &namespaces);
+        assert_eq!(model.select(0, "/r/item[1]/following-sibling::item[1]", &namespaces), [items[1]]);
+        assert_eq!(model.select(0, "/r/item[3]/preceding-sibling::item[1]", &namespaces), [items[1]]);
+        assert_eq!(model.select(0, "/r/item[3]/preceding-sibling::item", &namespaces), items[..2]);
+        assert_eq!(model.select(0, "/r/item[1]/following-sibling::comment()[1]", &namespaces).len(), 1);
+        assert!(model.select(0, "/r/@id/following-sibling::node()", &namespaces).is_empty());
+    }
+
+    #[test]
+    fn xpath_ancestor_positions_count_nearest_first() {
+        let model = parse("<r><group><group><item/></group></group></r>".into(), false)
+            .unwrap_or_else(|error| panic!("{}", error.reason));
+        let ns = HashMap::new();
+        let outer = model.select(0, "/r/group", &ns)[0];
+        let inner = model.select(0, "/r/group/group", &ns)[0];
+        assert_eq!(model.select(0, "//item/ancestor::group", &ns), [outer, inner]);
+        assert_eq!(model.select(0, "//item/ancestor::group[1]", &ns), [inner]);
+        assert_eq!(model.select(0, "//item/ancestor::group[last()]", &ns), [outer]);
+        assert_eq!(model.select(0, "//item/ancestor-or-self::*[1]", &ns), model.select(0, "//item", &ns));
+    }
+
+    #[test]
+    fn xpath_child_predicates_compare_element_string_values() {
+        let source = "<r xmlns:p='urn:test'><item><p:name>a<b>b</b></p:name></item><item><p:name>c</p:name></item><item/></r>";
+        let model = parse(source.into(), false).unwrap_or_else(|error| panic!("{}", error.reason));
+        let namespaces = HashMap::from([("q".into(), "urn:test".into())]);
+        assert_eq!(model.select(0, "//item[q:name]", &namespaces).len(), 2);
+        assert_eq!(model.select(0, "//item[q:name='ab']", &namespaces).len(), 1);
+        assert_eq!(model.select(0, "//item[q:name!='ab']", &namespaces).len(), 1);
+        assert_eq!(model.select(0, "//item[*]", &namespaces).len(), 2);
+        assert_eq!(model.select(0, "/child::r/child::item[child::q:name='ab']", &namespaces).len(), 1);
+        assert_eq!(model.select(0, "//child::item[child::q:name]", &namespaces).len(), 2);
+        assert!(model.select(0, "//item[name]", &namespaces).is_empty());
+    }
+
+    #[test]
+    fn xpath_text_predicates_match_direct_text_nodes() {
+        let source = "<r><item>a<![CDATA[/b]]></item><item><b>a/b</b></item><item>a/b<!--x-->other</item><item/></r>";
+        let model = parse(source.into(), false).unwrap_or_else(|error| panic!("{}", error.reason));
+        let namespaces = HashMap::new();
+        assert_eq!(model.select(0, "//item[text()]", &namespaces).len(), 2);
+        let equal = model.select(0, "//item[text()='a/b']", &namespaces);
+        assert_eq!(equal.len(), 2);
+        assert_eq!(model.select(0, "//item[.='a/b']", &namespaces).len(), 2);
+        assert_eq!(model.select(0, "//item[.!='a/b']", &namespaces).len(), 2);
+        let unequal = model.select(0, "//item[text()!='a/b']", &namespaces);
+        assert_eq!(unequal, vec![equal[1]]);
+    }
+
+    #[test]
+    fn xpath_attribute_predicates_resolve_names_and_quoted_separators() {
+        let source = "<r xmlns:q='urn:test'><item q:key='a/b|c'/><item key='other'/><item/></r>";
+        let model = parse(source.into(), false).unwrap_or_else(|error| panic!("{}", error.reason));
+        let namespaces = HashMap::from([("p".into(), "urn:test".into())]);
+        assert_eq!(model.select(0, "//item[@p:key='a/b|c']", &namespaces).len(), 1);
+        assert_eq!(model.select(0, "//item[@key] | //item[@p:key]", &namespaces).len(), 2);
+        assert_eq!(model.select(0, "//item[@key][1]", &namespaces).len(), 1);
+        assert!(model.select(0, "//item[1][@key]", &namespaces).is_empty());
+        assert_eq!(model.select(0, "//item[@p:key='a/b|c'][1]", &namespaces).len(), 1);
+        assert!(model.select(0, "//item[@key][", &namespaces).is_empty());
+        assert_eq!(model.select(0, "//item[@key!='missing']", &namespaces).len(), 1);
+        assert_eq!(model.select(0, "//item[@p:key != 'different']", &namespaces).len(), 1);
+        assert_eq!(model.select(0, "//item[@*!='other']", &namespaces).len(), 1);
+        assert!(model.select(0, "//item[@missing!='value']", &namespaces).is_empty());
+        assert!(model.select(0, "//item[@key! 'other']", &namespaces).is_empty());
+        assert_eq!(model.select(0, "//item[attribute::p:key='a/b|c']/attribute::p:key", &namespaces).len(), 1);
+        assert!(model.select(0, "//item[@key='missing']", &namespaces).is_empty());
+    }
+
+    #[test]
+    fn xpath_numeric_predicates_are_relative_to_each_parent() {
+        let source = "<r><g><item id='a'/><item id='b'/></g><g><item id='c'/><item id='d'/></g></r>";
+        let model = parse(source.into(), false).unwrap_or_else(|error| panic!("{}", error.reason));
+        let namespaces = HashMap::new();
+        let selected = model.select(0, "//item[2]/@id", &namespaces);
+        let nodes = model.nodes.read().unwrap();
+        let values: Vec<_> = selected.iter().map(|&id| nodes[id].value.as_str()).collect();
+        assert_eq!(values, ["b", "d"]);
+        drop(nodes);
+        assert_eq!(model.select(0, "//item[last()]/@id", &namespaces), selected);
+        assert_eq!(model.select(0, "//item[position() > 1]/@id", &namespaces), selected);
+        assert_eq!(model.select(0, "//item[position() <= 1][last()]", &namespaces).len(), 2);
+        let explicit = model.select(0, "/r/descendant::item[2]/@id", &namespaces);
+        assert_eq!(explicit, selected[..1]);
+        assert_eq!(model.select(0, "/r/descendant-or-self::r", &namespaces), model.select(0, "/r", &namespaces));
+        assert!(model.select(0, "/r/descendant::r", &namespaces).is_empty());
+        assert!(model.select(0, "//item[0]", &namespaces).is_empty());
+    }
+
+    #[test]
+    fn xpath_selects_comments_and_processing_instructions() {
+        let model = parse("<root><!-- note --><?target data?><item/></root>".into(), false).unwrap_or_else(|error| panic!("{}", error.reason));
+        let namespaces = HashMap::new();
+        for (query, kind) in [("//comment()", 8), ("//processing-instruction()", 7)] {
+            let selected = model.select(0, query, &namespaces);
+            assert_eq!(selected.len(), 1);
+            assert_eq!(model.nodes.read().unwrap()[selected[0]].kind, kind);
+        }
+        assert_eq!(model.select(0, "/root/item/parent::root[1]/self::root", &namespaces),
+            model.select(0, "/root", &namespaces));
+        assert!(model.select(0, "/root/item/parent::root[2]", &namespaces).is_empty());
+        assert!(model.select(0, "/root/item/self::root", &namespaces).is_empty());
+        assert_eq!(model.select(0, "/root//../item", &namespaces).len(), 1);
     }
 
     #[test]

@@ -224,6 +224,11 @@ const DYNAMIC: &[(&str, &str)] = &[
     ("kernel32.dll", "ExpandEnvironmentStringsW"),
     ("kernel32.dll", "SystemTimeToTzSpecificLocalTimeEx"),
     ("kernel32.dll", "TzSpecificLocalTimeToSystemTimeEx"),
+    ("kernel32.dll", "EnumDynamicTimeZoneInformation"),
+    ("kernel32.dll", "GetDynamicTimeZoneInformation"),
+    ("kernel32.dll", "GetDynamicTimeZoneInformationEffectiveYears"),
+    ("kernel32.dll", "GetTimeZoneInformationForYear"),
+    ("kernel32.dll", "GetTimeZoneInformation"),
     ("kernel32.dll", "SystemTimeToTzSpecificLocalTime"),
     ("kernel32.dll", "TzSpecificLocalTimeToSystemTime"),
     ("kernel32.dll", "GetTickCount"),
@@ -434,7 +439,77 @@ const DYNAMIC: &[(&str, &str)] = &[
     ("gdiplus.dll", "NotificationHook"),
     ("gdiplus.dll", "NotificationUnhook"),
     ("ntdll.dll", "RtlGetVersion"),
+    ("ntdll.dll", "RtlValidateUnicodeString"),
+    ("ntdll.dll", "RtlFindCharInUnicodeString"),
+    ("ntdll.dll", "RtlHashUnicodeString"),
+    ("ntdll.dll", "RtlUpcaseUnicodeString"),
+    ("ntdll.dll", "RtlDowncaseUnicodeString"),
+    ("ntdll.dll", "RtlUpcaseUnicodeChar"),
+    ("ntdll.dll", "RtlDowncaseUnicodeChar"),
+    ("ntdll.dll", "RtlCompareUnicodeStrings"),
+    ("ntdll.dll", "RtlCompareUnicodeString"),
+    ("ntdll.dll", "RtlEqualComputerName"),
+    ("ntdll.dll", "RtlEqualDomainName"),
+    ("ntdll.dll", "RtlAnsiCharToUnicodeChar"),
+    ("ntdll.dll", "RtlIsTextUnicode"),
+    ("ntdll.dll", "RtlEqualUnicodeString"),
+    ("ntdll.dll", "RtlPrefixUnicodeString"),
+    ("ntdll.dll", "RtlGUIDFromString"),
+    ("ntdll.dll", "RtlStringFromGUID"),
+    ("ntdll.dll", "RtlCharToInteger"),
+    ("ntdll.dll", "RtlIntegerToChar"),
+    ("ntdll.dll", "RtlLargeIntegerToChar"),
+    ("ntdll.dll", "RtlInt64ToUnicodeString"),
+    ("ntdll.dll", "RtlIntegerToUnicodeString"),
+    ("ntdll.dll", "RtlUnicodeStringToInteger"),
+    ("ntdll.dll", "RtlCopyUnicodeString"),
+    ("ntdll.dll", "RtlAppendUnicodeToString"),
+    ("ntdll.dll", "RtlAppendUnicodeStringToString"),
+    ("ntdll.dll", "RtlAppendAsciizToString"),
+    ("ntdll.dll", "RtlAppendStringToString"),
+    ("ntdll.dll", "RtlCopyString"),
+    ("ntdll.dll", "RtlUpperString"),
+    ("ntdll.dll", "RtlUpperChar"),
+    ("ntdll.dll", "RtlCompareString"),
+    ("ntdll.dll", "RtlEqualString"),
+    ("ntdll.dll", "RtlPrefixString"),
+    ("ntdll.dll", "RtlInitAnsiString"),
+    ("ntdll.dll", "RtlInitAnsiStringEx"),
+    ("ntdll.dll", "RtlInitString"),
+    ("ntdll.dll", "RtlInitUnicodeString"),
+    ("ntdll.dll", "RtlInitUnicodeStringEx"),
     ("ntdll.dll", "RtlCreateUnicodeStringFromAsciiz"),
+    ("ntdll.dll", "RtlCreateUnicodeString"),
+    ("ntdll.dll", "RtlEraseUnicodeString"),
+    ("ntdll.dll", "RtlDuplicateUnicodeString"),
+    ("ntdll.dll", "RtlAnsiStringToUnicodeSize"),
+    ("ntdll.dll", "RtlOemStringToUnicodeSize"),
+    ("ntdll.dll", "RtlxAnsiStringToUnicodeSize"),
+    ("ntdll.dll", "RtlxOemStringToUnicodeSize"),
+    ("ntdll.dll", "RtlUnicodeStringToAnsiSize"),
+    ("ntdll.dll", "RtlUnicodeStringToOemSize"),
+    ("ntdll.dll", "RtlxUnicodeStringToAnsiSize"),
+    ("ntdll.dll", "RtlxUnicodeStringToOemSize"),
+    ("ntdll.dll", "RtlMultiByteToUnicodeN"),
+    ("ntdll.dll", "RtlOemToUnicodeN"),
+    ("ntdll.dll", "RtlUnicodeToMultiByteN"),
+    ("ntdll.dll", "RtlUnicodeToOemN"),
+    ("ntdll.dll", "RtlUTF8ToUnicodeN"),
+    ("ntdll.dll", "RtlUnicodeToUTF8N"),
+    ("ntdll.dll", "RtlAnsiStringToUnicodeString"),
+    ("ntdll.dll", "RtlOemStringToUnicodeString"),
+    ("ntdll.dll", "RtlUnicodeStringToAnsiString"),
+    ("ntdll.dll", "RtlUnicodeStringToOemString"),
+    ("ntdll.dll", "RtlMultiByteToUnicodeSize"),
+    ("ntdll.dll", "RtlUpcaseUnicodeStringToAnsiString"),
+    ("ntdll.dll", "RtlUpcaseUnicodeStringToOemString"),
+    ("ntdll.dll", "RtlUpcaseUnicodeToMultiByteN"),
+    ("ntdll.dll", "RtlUpcaseUnicodeToOemN"),
+    ("ntdll.dll", "RtlUnicodeStringToCountedOemString"),
+    ("ntdll.dll", "RtlUpcaseUnicodeStringToCountedOemString"),
+    ("ntdll.dll", "RtlUnicodeToMultiByteSize"),
+    ("ntdll.dll", "RtlFreeAnsiString"),
+    ("ntdll.dll", "RtlFreeOemString"),
     ("ntdll.dll", "RtlFreeUnicodeString"),
     ("ntdll.dll", "RtlDosPathNameToNtPathName_U"),
     ("ntdll.dll", "RtlDosPathNameToRelativeNtPathName_U_WithStatus"),
@@ -490,6 +565,42 @@ const DYNAMIC: &[(&str, &str)] = &[
     ("ntdll.dll", "ZwDelayExecution"),
     ("ntdll.dll", "NtQueryPerformanceCounter"),
     ("ntdll.dll", "NtQuerySystemTime"),
+    ("ntdll.dll", "RtlMoveMemory"),
+    ("ntdll.dll", "RtlFillMemory"),
+    ("ntdll.dll", "RtlZeroMemory"),
+    ("ntdll.dll", "RtlInitializeBitMap"),
+    ("ntdll.dll", "RtlSetBits"),
+    ("ntdll.dll", "RtlClearBits"),
+    ("ntdll.dll", "RtlAreBitsSet"),
+    ("ntdll.dll", "RtlAreBitsClear"),
+    ("ntdll.dll", "RtlSetAllBits"),
+    ("ntdll.dll", "RtlClearAllBits"),
+    ("ntdll.dll", "RtlNumberOfSetBits"),
+    ("ntdll.dll", "RtlFindLastBackwardRunClear"),
+    ("ntdll.dll", "RtlFindLastBackwardRunSet"),
+    ("ntdll.dll", "RtlFindClearRuns"),
+    ("ntdll.dll", "RtlFindSetRuns"),
+    ("ntdll.dll", "RtlFindNextForwardRunClear"),
+    ("ntdll.dll", "RtlFindNextForwardRunSet"),
+    ("ntdll.dll", "RtlFindLongestRunClear"),
+    ("ntdll.dll", "RtlFindLongestRunSet"),
+    ("ntdll.dll", "RtlFindClearBits"),
+    ("ntdll.dll", "RtlFindSetBits"),
+    ("ntdll.dll", "RtlFindClearBitsAndSet"),
+    ("ntdll.dll", "RtlFindSetBitsAndClear"),
+    ("ntdll.dll", "RtlNumberOfClearBits"),
+    ("ntdll.dll", "RtlFindLeastSignificantBit"),
+    ("ntdll.dll", "RtlFindMostSignificantBit"),
+    ("ntdll.dll", "RtlCompareMemory"),
+    ("ntdll.dll", "RtlCompareMemoryUlong"),
+    ("ntdll.dll", "RtlFillMemoryUlong"),
+    ("ntdll.dll", "RtlTimeToTimeFields"),
+    ("ntdll.dll", "RtlTimeFieldsToTime"),
+    ("ntdll.dll", "RtlTimeToElapsedTimeFields"),
+    ("ntdll.dll", "RtlTimeToSecondsSince1970"),
+    ("ntdll.dll", "RtlSecondsSince1970ToTime"),
+    ("ntdll.dll", "RtlTimeToSecondsSince1980"),
+    ("ntdll.dll", "RtlSecondsSince1980ToTime"),
     ("ntdll.dll", "RtlGetSystemTimePrecise"),
     ("ntdll.dll", "RtlQueryPerformanceCounter"),
     ("ntdll.dll", "RtlQueryPerformanceFrequency"),
@@ -2564,6 +2675,311 @@ fn x86_ntdll_unicode_strings_use_guest_heap_and_pe32_layout() {
     assert_eq!(unsafe { descriptor.read() }, [0; 2]);
     assert!(!allocations.lock().unwrap().contains_key(&buffer));
 
+    unsafe {
+        (scratch as *mut [u32; 2]).write([0x0004_0004, scratch + 64]);
+        ((scratch + 16) as *mut [u32; 2]).write([0x0006_0006, scratch + 72]);
+        ((scratch + 64) as *mut [u16; 2]).write([0xe9, 0]);
+        ((scratch + 72) as *mut [u16; 3]).write([0xc9, 0, 88]);
+    }
+    assert_eq!(call("RtlPrefixUnicodeString", &[scratch, scratch + 16, 1]), (3, 1));
+    assert_eq!(call("RtlPrefixUnicodeString", &[scratch, scratch + 16, 0]), (3, 0));
+    assert_eq!(call("RtlEqualUnicodeString", &[scratch, scratch + 16, 1]), (3, 0));
+    assert_eq!(call("RtlCompareUnicodeString", &[scratch, scratch + 16, 1]), (3, u32::MAX));
+    assert_eq!(call("RtlCompareUnicodeStrings", &[scratch + 64, 2, scratch + 72, 2, 1]), (5, 0));
+    assert_eq!(call("RtlValidateUnicodeString", &[0, scratch]), (2, 0));
+    assert_eq!(call("RtlValidateUnicodeString", &[0, 0]), (2, 0));
+    assert_eq!(call("RtlValidateUnicodeString", &[1, scratch]), (2, 0xc000_000d));
+    let bad = scratch + 96;
+    for descriptor in [[0x0004_0003, input], [0x0005_0004, input], [0x0002_0004, input], [0x0002_0000, 0]] {
+        unsafe { (bad as *mut [u32; 2]).write(descriptor) };
+        assert_eq!(call("RtlValidateUnicodeString", &[0, bad]), (2, 0xc000_000d));
+    }
+    let position = scratch + 24;
+    let find = |flags| call("RtlFindCharInUnicodeString", &[flags, scratch + 16, scratch, position]);
+    assert_eq!(find(4), (4, 0));
+    assert_eq!(unsafe { (position as *const u16).read() }, 2);
+    assert_eq!(find(5), (4, 0));
+    assert_eq!(unsafe { (position as *const u16).read() }, 2);
+    assert_eq!(find(7), (4, 0));
+    assert_eq!(unsafe { (position as *const u16).read() }, 4);
+    assert_eq!(find(8), (4, 0xc000_000d));
+    assert_eq!(unsafe { (position as *const u16).read() }, 0);
+    let hash = scratch + 8;
+    assert_eq!(call("RtlHashUnicodeString", &[scratch, 1, 0, hash]), (4, 0));
+    assert_eq!(unsafe { (hash as *const u32).read() }, 0xc9 * 65_599);
+    assert_eq!(call("RtlHashUnicodeString", &[scratch, 1, 2, hash]), (4, 0xc000_000d));
+    assert_eq!(unsafe { (hash as *const u32).read() }, 0xc9 * 65_599);
+    assert_eq!(call("RtlUpcaseUnicodeChar", &[0xe9]), (1, 0xc9));
+    assert_eq!(call("RtlDowncaseUnicodeChar", &[0xc9]), (1, 0xe9));
+
+    unsafe { (input as *mut [u16; 3]).write([65, 66, 0]) };
+    assert_eq!(call("RtlInitUnicodeString", &[scratch, input]), (2, 0));
+    assert_eq!(unsafe { descriptor.read() }, [0x0006_0004, input]);
+    let long = low_allocate(&allocations, 65_536);
+    assert_ne!(long, 0);
+    unsafe { (long as *mut u8).write_bytes(1, 65_534) };
+    assert_eq!(call("RtlInitAnsiStringEx", &[scratch, long]), (2, 0));
+    assert_eq!(unsafe { descriptor.read() }, [0xffff_fffe, long]);
+    unsafe { (long as *mut u8).add(65_534).write(1) };
+    assert_eq!(call("RtlInitAnsiStringEx", &[scratch, long]), (2, 0xc000_0106));
+    assert_eq!(unsafe { descriptor.read() }, [0xffff_fffe, long]);
+    unsafe { (long as *mut u8).add(65_534).write(0) };
+    assert_eq!(call("RtlInitAnsiString", &[scratch, 0]), (2, 0));
+    assert_eq!(unsafe { descriptor.read() }, [0, 0]);
+    assert_eq!(call("RtlInitString", &[scratch, input]), (2, 0));
+    assert_eq!(unsafe { descriptor.read() }, [0x0002_0001, input]);
+    let other = scratch + 16;
+    unsafe {
+        (input as *mut [u8; 3]).write([b'a', 0, b'B']);
+        descriptor.write([0x0003_0003, input]);
+        (long as *mut [u8; 3]).write([b'A', 0, b'C']);
+        (other as *mut [u32; 2]).write([0x0003_0003, long]);
+    }
+    assert_eq!(call("RtlCompareString", &[scratch, other, 1]), (3, u32::MAX));
+    assert_eq!(call("RtlEqualString", &[scratch, other, 1]), (3, 0));
+    unsafe { (other as *mut u16).write(2) };
+    assert_eq!(call("RtlPrefixString", &[other, scratch, 1]), (3, 1));
+    assert_eq!(call("RtlPrefixString", &[other, scratch, 0]), (3, 0));
+    assert_eq!(call("RtlUpperChar", &[b'a' as u32]), (1, b'A' as u32));
+    unsafe { (other as *mut [u32; 2]).write([0x0002_0000, long]) };
+    assert_eq!(call("RtlCopyString", &[other, scratch]), (2, 0));
+    assert_eq!(unsafe { (other as *const u32).read() }, 0x0002_0002);
+    assert_eq!(unsafe { (long as *const [u8; 3]).read() }, [b'a', 0, b'C']);
+    assert_eq!(call("RtlUpperString", &[other, scratch]), (2, 0));
+    assert_eq!(unsafe { (long as *const [u8; 3]).read() }, [b'A', 0, b'C']);
+    assert_eq!(call("RtlCopyString", &[other, 0]), (2, 0));
+    assert_eq!(unsafe { (other as *const u32).read() }, 0x0002_0000);
+    unsafe { (other as *mut [u32; 2]).write([0x0004_0000, long]) };
+    assert_eq!(call("RtlAppendStringToString", &[other, scratch]), (2, 0));
+    assert_eq!(call("RtlAppendStringToString", &[other, scratch]), (2, 0xc000_0023));
+    assert_eq!(unsafe { (other as *const u32).read() }, 0x0004_0003);
+    assert_eq!(call("RtlAppendAsciizToString", &[other, input]), (2, 0));
+    assert_eq!(unsafe { (other as *const u32).read() }, 0x0004_0004);
+    assert_eq!(unsafe { (long as *const [u8; 5]).read() }, [b'a', 0, b'B', b'a', 1]);
+    assert_eq!(call("RtlAppendAsciizToString", &[other, 0]), (2, 0));
+    unsafe {
+        (long as *mut [u8; 5]).write([0xf0, 0x9f, 0x98, 0x80, 0]);
+        (other as *mut [u32; 2]).write([0x0005_0005, long]);
+        (input as *mut [u16; 3]).write([0xd83d, 0xde00, 0]);
+        descriptor.write([0x0006_0006, input]);
+    }
+    assert_eq!(call("RtlxOemStringToUnicodeSize", &[other]), (1, 8));
+    assert_eq!(call("RtlUnicodeStringToAnsiSize", &[scratch]), (1, 6));
+    unsafe { descriptor.write([0x00060000, input]) };
+    assert_eq!(call("RtlOemStringToUnicodeString", &[scratch, other, 0]), (3, 0x8000_0005));
+    assert_eq!(unsafe { descriptor.read() }, [0x00060006, input]);
+    assert_eq!(call("RtlAnsiStringToUnicodeString", &[scratch, other, 1]), (3, 0));
+    let [lengths, owned] = unsafe { descriptor.read() };
+    assert_eq!(lengths, 0x00080006);
+    assert_eq!(unsafe { (owned as *const [u16; 4]).read() }, [0xd83d, 0xde00, 0, 0]);
+    assert_eq!(call("RtlFreeUnicodeString", &[scratch]), (1, 0));
+    assert!(!allocations.lock().unwrap().contains_key(&owned));
+    assert_eq!(call("RtlMultiByteToUnicodeSize", &[other, long, 5]), (3, 0));
+    assert_eq!(unsafe { (other as *const u32).read() }, 6);
+    assert_eq!(call("RtlUnicodeToMultiByteSize", &[other, input, 6]), (3, 0));
+    assert_eq!(unsafe { (other as *const u32).read() }, 5);
+    let converted = long + 16;
+    assert_eq!(call("RtlOemToUnicodeN", &[converted, 3, other, long, 5]), (5, 0));
+    assert_eq!(unsafe { (other as *const u32).read() }, 2);
+    assert_eq!(unsafe { (converted as *const u16).read() }, 0xd83d);
+    assert_eq!(call("RtlMultiByteToUnicodeN", &[converted, 6, other, long, 5]), (5, 0));
+    assert_eq!(unsafe { (other as *const u32).read() }, 6);
+    assert_eq!(unsafe { (converted as *const [u16; 3]).read() }, [0xd83d, 0xde00, 0]);
+    assert_eq!(call("RtlUnicodeToOemN", &[converted, 3, other, input, 6]), (5, 0));
+    assert_eq!(unsafe { (other as *const u32).read() }, 0);
+    assert_eq!(call("RtlUnicodeToMultiByteN", &[converted, 5, other, input, 6]), (5, 0));
+    assert_eq!(unsafe { (other as *const u32).read() }, 5);
+    assert_eq!(unsafe { (converted as *const [u8; 5]).read() }, [0xf0, 0x9f, 0x98, 0x80, 0]);
+    assert_eq!(call("RtlUTF8ToUnicodeN", &[0, 0, other, long, 5]), (5, 0));
+    assert_eq!(unsafe { (other as *const u32).read() }, 6);
+    assert_eq!(call("RtlUTF8ToUnicodeN", &[converted, 2, other, long, 5]), (5, 0xc000_0023));
+    assert_eq!(unsafe { (other as *const u32).read() }, 2);
+    assert_eq!(call("RtlUnicodeToUTF8N", &[converted, 5, other, input, 5]), (5, 0xc000_00f3));
+    assert_eq!(call("RtlUnicodeToUTF8N", &[0, 0, other, input, 5]), (5, 0));
+    assert_eq!(unsafe { (other as *const u32).read() }, 4);
+    unsafe { (long as *mut u8).write(0xff) };
+    assert_eq!(call("RtlUTF8ToUnicodeN", &[converted, 2, other, long, 1]), (5, 0x107));
+    assert_eq!(unsafe { (converted as *const u16).read() }, 0xfffd);
+    unsafe {
+        descriptor.write([0x0006_0006, input]);
+        (other as *mut [u32; 2]).write([0x0004_0000, converted]);
+    }
+    assert_eq!(call("RtlUnicodeStringToOemString", &[other, scratch, 0]), (3, 0x8000_0005));
+    assert_eq!(unsafe { (other as *const u32).read() }, 0x0004_0000);
+    assert_eq!(unsafe { (converted as *const u8).read() }, 0);
+    assert_eq!(call("RtlUnicodeStringToAnsiString", &[other, scratch, 1]), (3, 0));
+    let [lengths, owned] = unsafe { (other as *const [u32; 2]).read() };
+    assert_eq!(lengths, 0x0006_0005);
+    assert_eq!(unsafe { (owned as *const [u8; 6]).read() }, [0xf0, 0x9f, 0x98, 0x80, 0, 0]);
+    assert_eq!(call("RtlFreeAnsiString", &[other]), (1, 0));
+    assert!(!allocations.lock().unwrap().contains_key(&owned));
+    unsafe {
+        (input as *mut [u16; 3]).write([0x0131, 0x00e9, 0]);
+        (other as *mut [u32; 2]).write([0x0005_0000, converted]);
+    }
+    assert_eq!(call("RtlUpcaseUnicodeStringToOemString", &[other, scratch, 0]), (3, 0));
+    assert_eq!(unsafe { (other as *const u32).read() }, 0x0005_0004);
+    assert_eq!(unsafe { (converted as *const [u8; 5]).read() }, [b'I', 0xc3, 0x89, 0, 0]);
+    unsafe {
+        descriptor.write([0x0006_0004, input]);
+        (other as *mut [u32; 2]).write([0x0004_0000, converted]);
+        (converted as *mut [u8; 5]).write([0xcc; 5]);
+    }
+    assert_eq!(call("RtlUpcaseUnicodeStringToCountedOemString", &[other, scratch, 0]), (3, 0));
+    assert_eq!(unsafe { (other as *const u32).read() }, 0x0004_0003);
+    assert_eq!(unsafe { (converted as *const [u8; 5]).read() }, [b'I', 0xc3, 0x89, 0xcc, 0xcc]);
+    assert_eq!(call("RtlUnicodeStringToCountedOemString", &[other, scratch, 1]), (3, 0));
+    let [lengths, owned] = unsafe { (other as *const [u32; 2]).read() };
+    assert_eq!(lengths, 0x0004_0004);
+    assert_eq!(unsafe { (owned as *const [u8; 4]).read() }, [0xc4, 0xb1, 0xc3, 0xa9]);
+    assert_eq!(call("RtlFreeOemString", &[other]), (1, 0));
+    unsafe {
+        (converted as *mut [u16; 2]).write([b'I' as u16, 0x00c9]);
+        (other as *mut [u32; 2]).write([0x0004_0004, converted]);
+    }
+    let text_flags = other + 8;
+    unsafe {
+        (text_flags as *mut u32).write(8);
+        (long as *mut [u8; 4]).write([0xff, 0xfe, b'A', 0]);
+    }
+    assert_eq!(call("RtlIsTextUnicode", &[long, 4, text_flags]), (3, 1));
+    assert_eq!(unsafe { (text_flags as *const u32).read() }, 8);
+    unsafe {
+        (long as *mut [u8; 5]).write([0xc3, 0xa9, 0xe2, 0x82, b'!']);
+        (text_flags as *mut u32).write(long);
+    }
+    assert_eq!(call("RtlAnsiCharToUnicodeChar", &[text_flags]), (1, 0xe9));
+    assert_eq!(call("RtlAnsiCharToUnicodeChar", &[text_flags]), (1, 0xfffd));
+    assert_eq!(unsafe { (text_flags as *const u32).read() }, long + 4);
+    assert_eq!(call("RtlAnsiCharToUnicodeChar", &[text_flags]), (1, u32::from(b'!')));
+    assert_eq!(call("RtlEqualComputerName", &[scratch, other]), (2, 1));
+    unsafe { (converted as *mut u16).write(b'J' as u16) };
+    assert_eq!(call("RtlEqualDomainName", &[scratch, other]), (2, 0));
+    assert_eq!(call("RtlUpcaseUnicodeToOemN", &[converted, 2, other, input, 4]), (5, 0xc000_0023));
+    assert_eq!(unsafe { (other as *const u32).read() }, 1);
+    unsafe { (long as *mut u8).write_bytes(1, 65_534) };
+    for name in ["RtlFreeAnsiString", "RtlFreeOemString"] {
+        let buffer = low_allocate(&allocations, 4);
+        assert_ne!(buffer, 0);
+        unsafe { (other as *mut [u32; 2]).write([0x0004_0003, buffer]) };
+        assert_eq!(call(name, &[other]), (1, 0));
+        assert_eq!(unsafe { (other as *const [u32; 2]).read() }, [0, 0]);
+        assert!(!allocations.lock().unwrap().contains_key(&buffer));
+    }
+    unsafe { (input as *mut [u16; 3]).write([65, 66, 0]) };
+    assert_eq!(call("RtlInitUnicodeString", &[scratch, input]), (2, 0));
+    assert_eq!(call("RtlInitUnicodeStringEx", &[scratch, long]), (2, 0xc000_0106));
+    assert_eq!(unsafe { descriptor.read() }, [0x0006_0004, input]);
+    assert_eq!(call("RtlInitUnicodeString", &[scratch, long]), (2, 0));
+    assert_eq!(unsafe { descriptor.read() }, [0xfffe_fffc, long]);
+    assert_eq!(call("RtlInitUnicodeStringEx", &[scratch, 0]), (2, 0));
+    assert_eq!(unsafe { descriptor.read() }, [0, 0]);
+
+    assert_eq!(call("RtlInitUnicodeString", &[scratch + 16, input]), (2, 0));
+    assert_eq!(call("RtlDuplicateUnicodeString", &[1, scratch + 16, scratch]), (3, 0));
+    let [lengths, duplicate] = unsafe { descriptor.read() };
+    assert_eq!(lengths, 0x0006_0004);
+    assert_ne!(duplicate, input);
+    assert_eq!(unsafe { (duplicate as *const [u16; 3]).read() }, [65, 66, 0]);
+    assert_eq!(call("RtlFreeUnicodeString", &[scratch]), (1, 0));
+    assert!(!allocations.lock().unwrap().contains_key(&duplicate));
+    assert_eq!(call("RtlDuplicateUnicodeString", &[2, scratch + 16, scratch]), (3, 0xc000_000d));
+    assert_eq!(call("RtlDuplicateUnicodeString", &[3, scratch, scratch + 16]), (3, 0));
+    let [empty_lengths, empty] = unsafe { ((scratch + 16) as *const [u32; 2]).read() };
+    assert_eq!(empty_lengths, 0x0002_0000);
+    assert_eq!(unsafe { (empty as *const u16).read() }, 0);
+    assert_eq!(call("RtlFreeUnicodeString", &[scratch + 16]), (1, 0));
+
+    assert_eq!(call("RtlCreateUnicodeString", &[scratch, input]), (2, 1));
+    let [created_lengths, created] = unsafe { descriptor.read() };
+    assert_eq!(created_lengths, 0x0006_0004);
+    assert_ne!(created, input);
+    assert_eq!(call("RtlEraseUnicodeString", &[scratch]), (1, 0));
+    assert_eq!(unsafe { descriptor.read() }, [0x0006_0000, created]);
+    assert_eq!(unsafe { (created as *const [u16; 3]).read() }, [0; 3]);
+    assert_eq!(unsafe { (input as *const [u16; 3]).read() }, [65, 66, 0]);
+    assert_eq!(call("RtlFreeUnicodeString", &[scratch]), (1, 0));
+
+    assert_eq!(call("RtlInitUnicodeString", &[scratch + 16, input]), (2, 0));
+    assert_eq!(call("RtlDowncaseUnicodeString", &[scratch, scratch + 16, 1]), (3, 0));
+    let [case_lengths, converted] = unsafe { descriptor.read() };
+    assert_eq!(case_lengths, 0x0004_0004);
+    assert_eq!(unsafe { (converted as *const [u16; 2]).read() }, [97, 98]);
+    assert_eq!(call("RtlUpcaseUnicodeString", &[scratch, scratch, 0]), (3, 0));
+    assert_eq!(unsafe { (converted as *const [u16; 2]).read() }, [65, 66]);
+    assert_eq!(call("RtlFreeUnicodeString", &[scratch]), (1, 0));
+    assert_eq!(call("RtlUpcaseUnicodeString", &[scratch, scratch + 16, 0]), (3, 0x8000_0005));
+
+    let destination = scratch + 80;
+    unsafe {
+        descriptor.write([0x0008_0000, destination]);
+        ((scratch + 16) as *mut [u32; 2]).write([0x0004_0004, input]);
+    }
+    assert_eq!(call("RtlCopyUnicodeString", &[scratch, scratch + 16]), (2, 0));
+    assert_eq!(unsafe { (destination as *const [u16; 3]).read() }, [65, 66, 0]);
+    assert_eq!(call("RtlAppendUnicodeStringToString", &[scratch, scratch + 16]), (2, 0));
+    assert_eq!(unsafe { (destination as *const [u16; 4]).read() }, [65, 66, 65, 66]);
+    assert_eq!(call("RtlAppendUnicodeToString", &[scratch, input]), (2, 0xc000_0023));
+    assert_eq!(unsafe { descriptor.read() }, [0x0008_0008, destination]);
+    assert_eq!(call("RtlCopyUnicodeString", &[scratch, 0]), (2, 0));
+    assert_eq!(call("RtlAppendUnicodeToString", &[scratch, input]), (2, 0));
+    assert_eq!(unsafe { (destination as *const [u16; 3]).read() }, [65, 66, 0]);
+
+    let number = scratch + 24;
+    assert_eq!(call("RtlIntegerToUnicodeString", &[0xab, 16, scratch]), (3, 0));
+    assert_eq!(unsafe { (destination as *const [u16; 3]).read() }, [65, 66, 0]);
+    assert_eq!(call("RtlUnicodeStringToInteger", &[scratch, 16, number]), (3, 0));
+    assert_eq!(unsafe { (number as *const u32).read() }, 0xab);
+    assert_eq!(call("RtlIntegerToUnicodeString", &[0xaaaa, 16, scratch]), (3, 0x8000_0005));
+    assert_eq!(unsafe { descriptor.read() }, [0x0008_0008, destination]);
+    assert_eq!(unsafe { (destination as *const [u16; 3]).read() }, [65, 66, 0]);
+    unsafe { (input as *mut [u16; 7]).write([32, 45, 48, 120, 70, 33, 0]) };
+    assert_eq!(call("RtlInitUnicodeString", &[scratch, input]), (2, 0));
+    assert_eq!(call("RtlUnicodeStringToInteger", &[scratch, 0, number]), (3, 0));
+    assert_eq!(unsafe { (number as *const u32).read() }, (-15i32) as u32);
+
+    let digits = low_allocate(&allocations, 130);
+    assert_ne!(digits, 0);
+    unsafe { descriptor.write([130 << 16, digits]) };
+    assert_eq!(call("RtlInt64ToUnicodeString", &[u32::MAX, u32::MAX, 2, scratch]), (4, 0));
+    assert_eq!(unsafe { descriptor.read() }, [(130 << 16) | 128, digits]);
+    assert_eq!(unsafe { mead_rt::wide_to_string(digits as *const u16) }.unwrap(), "1".repeat(64));
+    assert_eq!(call("RtlInt64ToUnicodeString", &[0, 1, 16, scratch]), (4, 0));
+    assert_eq!(unsafe { mead_rt::wide_to_string(digits as *const u16) }.as_deref(), Some("100000000"));
+
+    unsafe { (number as *mut u64).write_unaligned(0x1_0000_0000) };
+    unsafe { (digits as *mut u8).write_bytes(0xcc, 16) };
+    assert_eq!(call("RtlIntegerToChar", &[0xab, 16, 1, digits]), (4, 0x8000_0005));
+    assert_eq!(unsafe { (digits as *const u8).read() }, 0xcc);
+    assert_eq!(call("RtlIntegerToChar", &[0xab, 16, 2, digits]), (4, 0));
+    assert_eq!(unsafe { (digits as *const [u8; 3]).read() }, [b'A', b'B', 0xcc]);
+    assert_eq!(call("RtlLargeIntegerToChar", &[number, 16, 10, digits]), (4, 0));
+    assert_eq!(unsafe { (digits as *const [u8; 10]).read() }, *b"100000000\0");
+
+    let signed = b" -0x10z\0";
+    unsafe { ptr::copy_nonoverlapping(signed.as_ptr(), digits as *mut u8, signed.len()) };
+    assert_eq!(call("RtlCharToInteger", &[digits, 0, number]), (3, 0));
+    assert_eq!(unsafe { (number as *const u32).read() }, (-16i32) as u32);
+    assert_eq!(call("RtlCharToInteger", &[digits, 3, number]), (3, 0xc000_000d));
+    assert_eq!(unsafe { (number as *const u32).read() }, (-16i32) as u32);
+    assert_eq!(call("RtlCharToInteger", &[digits, 0, 0]), (3, 0xc000_0005));
+
+    let guid = scratch + 96;
+    let parsed = scratch + 112;
+    let bytes = [0x78u8, 0x56, 0x34, 0x12, 0xbc, 0x9a, 0xf0, 0xde, 1, 2, 3, 4, 5, 6, 7, 8];
+    unsafe { (guid as *mut [u8; 16]).write(bytes) };
+    assert_eq!(call("RtlStringFromGUID", &[guid, scratch]), (2, 0));
+    let [guid_lengths, guid_string] = unsafe { descriptor.read() };
+    assert_eq!(guid_lengths, 0x004e_004c);
+    assert_eq!(unsafe { mead_rt::wide_to_string(guid_string as *const u16) }.as_deref(),
+        Some("{12345678-9ABC-DEF0-0102-030405060708}"));
+    assert_eq!(call("RtlGUIDFromString", &[scratch, parsed]), (2, 0));
+    assert_eq!(unsafe { (parsed as *const [u8; 16]).read() }, bytes);
+    unsafe { (scratch as *mut u16).write(74) };
+    assert_eq!(call("RtlGUIDFromString", &[scratch, parsed]), (2, 0xc000_000d));
+    assert_eq!(call("RtlFreeUnicodeString", &[scratch]), (1, 0));
+    assert!(!allocations.lock().unwrap().contains_key(&guid_string));
+
     for (index, unit) in r"C:\dir\file.txt".encode_utf16().chain([0]).enumerate() {
         unsafe { (input as *mut u16).add(index).write(unit) };
     }
@@ -3840,10 +4256,147 @@ fn x86_nt_clock_queries_share_kernel32_clock_units() {
 
 #[cfg(test)]
 #[test]
+fn x86_rtl_bitmaps_handle_word_boundaries_and_padding() {
+    let allocations = Mutex::new(Allocations::default());
+    let header = low_allocate(&allocations, 40);
+    assert_ne!(header, 0);
+    let call = |name: &str, args: &[u32]| {
+        let import = Import { dll: "ntdll.dll".into(), name: name.into() };
+        unsafe { dispatch(&import, args, 0, [0; 2], &allocations) }.unwrap()
+    };
+    assert_eq!(call("RtlInitializeBitMap", &[header, header + 8, 37]), (3, 0));
+    assert_eq!(call("RtlSetBits", &[header, 30, 5]), (3, 0));
+    assert_eq!(call("RtlAreBitsSet", &[header, 31, 4]), (3, 1));
+    assert_eq!(call("RtlClearBits", &[header, 31, 2]), (3, 0));
+    assert_eq!(call("RtlAreBitsClear", &[header, 31, 2]), (3, 1));
+    assert_eq!(call("RtlNumberOfSetBits", &[header]), (1, 3));
+    assert_eq!(call("RtlSetAllBits", &[header]), (1, 0));
+    assert_eq!(call("RtlNumberOfSetBits", &[header]), (1, 37));
+    assert_eq!(call("RtlClearAllBits", &[header]), (1, 0));
+    assert_eq!(call("RtlNumberOfClearBits", &[header]), (1, 37));
+    assert_eq!(call("RtlFindClearBitsAndSet", &[header, 6, 29]), (3, 29));
+    assert_eq!(call("RtlFindSetBits", &[header, 6, 30]), (3, 29));
+    assert_eq!(call("RtlFindSetBitsAndClear", &[header, 6, u32::MAX]), (3, 29));
+    assert_eq!(call("RtlFindSetBits", &[header, 1, 0]), (3, u32::MAX));
+    assert_eq!(call("RtlFindClearBits", &[header, 38, 0]), (3, u32::MAX));
+    let position = header + 16;
+    assert_eq!(call("RtlSetBits", &[header, 7, 4]), (3, 0));
+    assert_eq!(call("RtlSetBits", &[header, 30, 5]), (3, 0));
+    assert_eq!(call("RtlFindNextForwardRunSet", &[header, 8, position]), (3, 3));
+    assert_eq!(unsafe { (position as *const u32).read() }, 8);
+    assert_eq!(call("RtlFindNextForwardRunClear", &[header, 34, position]), (3, 2));
+    assert_eq!(unsafe { (position as *const u32).read() }, 35);
+    assert_eq!(call("RtlFindLongestRunSet", &[header, position]), (2, 5));
+    assert_eq!(unsafe { (position as *const u32).read() }, 30);
+    assert_eq!(call("RtlFindLongestRunClear", &[header, position]), (2, 19));
+    assert_eq!(unsafe { (position as *const u32).read() }, 11);
+    assert_eq!(call("RtlFindLastBackwardRunSet", &[header, 33, position]), (3, 4));
+    assert_eq!(unsafe { (position as *const u32).read() }, 30);
+    assert_eq!(call("RtlFindLastBackwardRunClear", &[header, 32, position]), (3, 19));
+    assert_eq!(unsafe { (position as *const u32).read() }, 11);
+    assert_eq!(call("RtlFindClearRuns", &[header, position, 2, 1]), (4, 2));
+    assert_eq!(unsafe { (position as *const [[u32; 2]; 2]).read() }, [[11, 19], [0, 7]]);
+    assert_eq!(call("RtlFindSetRuns", &[header, position, 2, 0]), (4, 2));
+    assert_eq!(unsafe { (position as *const [[u32; 2]; 2]).read() }, [[7, 4], [30, 5]]);
+}
+
+#[cfg(test)]
+#[test]
+fn x86_rtl_memory_helpers_count_prefix_and_preserve_partial_words() {
+    let allocations = Mutex::new(Allocations::default());
+    let buffer = low_allocate(&allocations, 32);
+    assert_ne!(buffer, 0);
+    let left = buffer + 1;
+    let right = buffer + 17;
+    let call = |name: &str, args: &[u32]| {
+        let import = Import { dll: "ntdll.dll".into(), name: name.into() };
+        unsafe { dispatch(&import, args, 0, [0; 2], &allocations) }.unwrap()
+    };
+    assert_eq!(call("RtlFindLeastSignificantBit", &[0, 8]), (2, 35));
+    assert_eq!(call("RtlFindMostSignificantBit", &[1, 0x8000_0000]), (2, 63));
+    for name in ["RtlFindLeastSignificantBit", "RtlFindMostSignificantBit"] {
+        assert_eq!(call(name, &[0, 0]), (2, u32::MAX));
+    }
+    let pattern = 0x0102_0304;
+    assert_eq!(call("RtlFillMemoryUlong", &[left, 11, pattern]), (3, 0));
+    assert_eq!(call("RtlFillMemoryUlong", &[right, 4, pattern]), (3, 0));
+    assert_eq!(call("RtlCompareMemory", &[left, right, 11]), (3, 4));
+    assert_eq!(call("RtlCompareMemoryUlong", &[left, 11, pattern]), (3, 8));
+    assert_eq!(call("RtlCompareMemoryUlong", &[left, 12, pattern]), (3, 8));
+    assert_eq!(unsafe { ((left + 8) as *const [u8; 3]).read() }, [0; 3]);
+    assert_eq!(call("RtlCompareMemory", &[0, 0, 0]), (3, 0));
+    assert_eq!(call("RtlMoveMemory", &[left + 1, left, 4]), (3, 0));
+    assert_eq!(unsafe { (left as *const [u8; 5]).read() }, [4, 4, 3, 2, 1]);
+    assert_eq!(call("RtlFillMemory", &[left + 2, 2, 0x1ab]), (3, 0));
+    assert_eq!(call("RtlZeroMemory", &[left + 4, 1]), (2, 0));
+    assert_eq!(unsafe { (left as *const [u8; 5]).read() }, [4, 4, 0xab, 0xab, 0]);
+}
+
+#[cfg(test)]
+#[test]
+fn x86_nt_epoch_conversions_check_unsigned_range() {
+    let allocations = Mutex::new(Allocations::default());
+    let buffer = low_allocate(&allocations, 16);
+    assert_ne!(buffer, 0);
+    let call = |name: &str, args: &[u32]| {
+        let import = Import { dll: "ntdll.dll".into(), name: name.into() };
+        unsafe { dispatch(&import, args, 0, [0; 2], &allocations) }.unwrap()
+    };
+    let seconds = buffer + 8;
+    assert_eq!(call("RtlSecondsSince1970ToTime", &[0, buffer]), (2, 0));
+    assert_eq!(unsafe { (buffer as *const i64).read() }, 116_444_736_000_000_000);
+    unsafe { (seconds as *mut u32).write(99) };
+    assert_eq!(call("RtlTimeToSecondsSince1980", &[buffer, seconds]), (2, 0));
+    assert_eq!(unsafe { (seconds as *const u32).read() }, 99);
+    assert_eq!(call("RtlSecondsSince1980ToTime", &[u32::MAX, buffer]), (2, 0));
+    assert_eq!(call("RtlTimeToSecondsSince1980", &[buffer, seconds]), (2, 1));
+    assert_eq!(unsafe { (seconds as *const u32).read() }, u32::MAX);
+    assert_eq!(call("RtlTimeToSecondsSince1970", &[buffer, seconds]), (2, 0));
+    let fields = low_allocate(&allocations, 16);
+    assert_ne!(fields, 0);
+    unsafe { (fields as *mut [i16; 8]).write([2024, 2, 29, 23, 12, 34, 567, 0]) };
+    assert_eq!(call("RtlTimeFieldsToTime", &[fields, buffer]), (2, 1));
+    assert_eq!(call("RtlTimeToTimeFields", &[buffer, fields]), (2, 0));
+    assert_eq!(unsafe { (fields as *const [i16; 8]).read() }, [2024, 2, 29, 23, 12, 34, 567, 4]);
+    unsafe { (buffer as *mut i64).write(900_610_020_000) };
+    assert_eq!(call("RtlTimeToElapsedTimeFields", &[buffer, fields]), (2, 0));
+    assert_eq!(unsafe { (fields as *const [i16; 8]).read() }, [0, 0, 1, 1, 1, 1, 2, 4]);
+}
+
+#[cfg(test)]
+#[test]
 fn x86_timezone_conversions_handle_fixed_bias_and_dst() {
     let allocations = Mutex::new(Allocations::default());
     let workspace = low_allocate(&allocations, 464);
     assert_ne!(workspace, 0);
+    let query = Import { dll: "kernel32.dll".into(), name: "GetTimeZoneInformation".into() };
+    assert_eq!(
+        unsafe { dispatch(&query, &[workspace], 0, [0; 2], &allocations) },
+        Some((1, 0)),
+    );
+    assert_eq!(unsafe { ((workspace + 70) as *const u16).read_unaligned() }, 0);
+    assert_eq!(
+        unsafe { dispatch(&query, &[0], 0, [0; 2], &allocations) },
+        Some((1, u32::MAX)),
+    );
+    assert_eq!(mead_rt::guest_last_error(), 87);
+    let dynamic = Import { dll: "kernel32.dll".into(), name: "GetDynamicTimeZoneInformation".into() };
+    let year = Import { dll: "kernel32.dll".into(), name: "GetTimeZoneInformationForYear".into() };
+    assert_eq!(unsafe { dispatch(&dynamic, &[workspace], 0, [0; 2], &allocations) }, Some((1, 0)));
+    assert_eq!(unsafe { ((workspace + 428) as *const u8).read() }, 1);
+    assert_eq!(
+        unsafe { dispatch(&year, &[2024, workspace, workspace], 0, [0; 2], &allocations) },
+        Some((3, 1)),
+    );
+    unsafe { ((workspace + 428) as *mut u8).write(0) };
+    let bounds = Import {
+        dll: "kernel32.dll".into(),
+        name: "GetDynamicTimeZoneInformationEffectiveYears".into(),
+    };
+    assert_eq!(
+        unsafe { dispatch(&bounds, &[workspace, workspace + 432, workspace + 436], 0, [0; 2], &allocations) },
+        Some((3, 2)),
+    );
     let utc = workspace + 432;
     let local = utc + 16;
     unsafe {
@@ -3878,6 +4431,61 @@ fn x86_timezone_conversions_handle_fixed_bias_and_dst() {
     assert_eq!(unsafe { (local as *const [u16; 8]).read() }, [2024, 3, 0, 10, 2, 0, 0, 0]);
     assert_eq!(call("TzSpecificLocalTimeToSystemTimeEx", local, local), (3, 1));
     assert_eq!(unsafe { (local as *const [u16; 8]).read() }, [2024, 3, 0, 10, 7, 0, 0, 0]);
+}
+
+#[cfg(test)]
+#[test]
+fn x86_dynamic_timezone_years_read_guest_registry() {
+    const CHILD: &str = "MEAD_TEST_DYNAMIC_TIMEZONE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let dir = std::env::temp_dir().join(format!("mead-test-timezone-{}", std::process::id()));
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "run_x86::x86_dynamic_timezone_years_read_guest_registry"])
+            .env(CHILD, "1")
+            .env("MEAD_CONFIG_DIR", &dir)
+            .status().unwrap();
+        assert!(status.success());
+        std::fs::remove_dir_all(dir).unwrap();
+        return;
+    }
+
+    use mead_winapi::advapi32::{InstallerRegistryValue, installer_registry_write};
+    let path = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Time Zones\Mead Test\Dynamic DST";
+    installer_registry_write(vec![
+        (path.into(), Some(("FirstEntry".into(), InstallerRegistryValue::Dword(2006)))),
+        (path.into(), Some(("LastEntry".into(), InstallerRegistryValue::Dword(2025)))),
+    ]).unwrap();
+    let base = path.strip_prefix("HKLM\\").unwrap().strip_suffix("\\Dynamic DST").unwrap();
+    let subkey: Vec<_> = base.encode_utf16().chain([0]).collect();
+    let mut handle = 0;
+    let mut rule = [0u8; 44];
+    rule[..4].copy_from_slice(&300i32.to_le_bytes());
+    unsafe {
+        use mead_winapi::advapi32::{RegCloseKey, RegCreateKeyExW, RegSetValueExW};
+        assert_eq!(RegCreateKeyExW(
+            0x8000_0002, subkey.as_ptr(), 0, ptr::null(), 0, 0, ptr::null(),
+            &mut handle, ptr::null_mut(),
+        ), 0);
+        let tzi = [84u16, 90, 73, 0];
+        assert_eq!(RegSetValueExW(handle, tzi.as_ptr(), 0, 3, rule.as_ptr(), 44), 0);
+        assert_eq!(RegCloseKey(handle), 0);
+    }
+    let allocations = Mutex::new(Allocations::default());
+    let buffer = low_allocate(&allocations, 440);
+    assert_ne!(buffer, 0);
+    let enumerate = Import { dll: "kernel32.dll".into(), name: "EnumDynamicTimeZoneInformation".into() };
+    assert_eq!(unsafe { dispatch(&enumerate, &[0, buffer], 0, [0; 2], &allocations) }, Some((2, 0)));
+    assert_eq!(unsafe { (buffer as *const i32).read() }, 300);
+    assert_eq!(unsafe { dispatch(&enumerate, &[1, buffer], 0, [0; 2], &allocations) }, Some((2, 259)));
+    let import = Import {
+        dll: "kernel32.dll".into(),
+        name: "GetDynamicTimeZoneInformationEffectiveYears".into(),
+    };
+    assert_eq!(
+        unsafe { dispatch(&import, &[buffer, buffer + 432, buffer + 436], 0, [0; 2], &allocations) },
+        Some((3, 0)),
+    );
+    assert_eq!(unsafe { ((buffer + 432) as *const [u32; 2]).read() }, [2006, 2025]);
 }
 
 #[cfg(test)]
@@ -4783,11 +5391,11 @@ unsafe fn dispatch(
             "GetCurrentDirectoryW" => call!(2, f::GetCurrentDirectoryW, 0, 1),
             "FlushFileBuffers" => call!(1, f::FlushFileBuffers, 0),
             "ReleaseMutex" => call!(1, mead_winapi::sync::ReleaseMutex, 0),
-            "GetTimeZoneInformation" if a[0] != 0 => {
-                let info = a[0] as *mut u8;
-                unsafe { info.write_bytes(0, 172) };
-                (1, 0) // TIME_ZONE_ID_UNKNOWN, fixed UTC with no transitions.
-            }
+            "EnumDynamicTimeZoneInformation" => call!(2, k::EnumDynamicTimeZoneInformation, 0, 1),
+            "GetDynamicTimeZoneInformationEffectiveYears" => call!(3, k::GetDynamicTimeZoneInformationEffectiveYears, 0, 1, 2),
+            "GetDynamicTimeZoneInformation" => call!(1, k::GetDynamicTimeZoneInformation, 0),
+            "GetTimeZoneInformationForYear" => call!(3, k::GetTimeZoneInformationForYear, 0, 1, 2),
+            "GetTimeZoneInformation" => call!(1, k::GetTimeZoneInformation, 0),
             "GetSystemTimeAsFileTime" => {
                 unsafe { k::GetSystemTimeAsFileTime(a[0] as *mut u64) };
                 (1, 0)
@@ -5490,6 +6098,114 @@ unsafe fn dispatch(
                 ntdll::NtResetEvent(x86_handle(a[0]), a[1] as *mut i32) as u32
             }),
             "NtClearEvent" | "ZwClearEvent" => (1, ntdll::NtClearEvent(x86_handle(a[0])) as u32),
+            "RtlMoveMemory" => {
+                unsafe { ntdll::RtlMoveMemory(a[0] as *mut u8, a[1] as *const u8, a[2] as usize) };
+                (3, 0)
+            }
+            "RtlFillMemory" => {
+                unsafe { ntdll::RtlFillMemory(a[0] as *mut u8, a[1] as usize, a[2] as u8) };
+                (3, 0)
+            }
+            "RtlZeroMemory" => {
+                unsafe { ntdll::RtlZeroMemory(a[0] as *mut u8, a[1] as usize) };
+                (2, 0)
+            }
+            "RtlInitializeBitMap" => {
+                unsafe { (a[0] as *mut [u32; 2]).write_unaligned([a[2], a[1]]) };
+                (3, 0)
+            }
+            "RtlFindClearBits" | "RtlFindSetBits" | "RtlFindClearBitsAndSet" | "RtlFindSetBitsAndClear" => {
+                use ntdll::bitmap::*;
+                if a[0] == 0 {
+                    return Some((3, u32::MAX));
+                }
+                let [size, buffer] = unsafe { (a[0] as *const [u32; 2]).read_unaligned() };
+                let header = Bitmap { size, buffer: buffer as *mut u32 };
+                let search = match import.name.as_str() {
+                    "RtlFindClearBits" => RtlFindClearBits,
+                    "RtlFindSetBits" => RtlFindSetBits,
+                    "RtlFindClearBitsAndSet" => RtlFindClearBitsAndSet,
+                    _ => RtlFindSetBitsAndClear,
+                };
+                (3, unsafe { search(&header, a[1], a[2]) })
+            }
+            "RtlFindNextForwardRunClear" | "RtlFindNextForwardRunSet"
+            | "RtlFindLongestRunClear" | "RtlFindLongestRunSet"
+            | "RtlFindLastBackwardRunClear" | "RtlFindLastBackwardRunSet"
+            | "RtlFindClearRuns" | "RtlFindSetRuns" => {
+                use ntdll::bitmap::*;
+                let [size, buffer] = if a[0] == 0 {
+                    [0, 0]
+                } else {
+                    unsafe { (a[0] as *const [u32; 2]).read_unaligned() }
+                };
+                let header = Bitmap { size, buffer: buffer as *mut u32 };
+                unsafe {
+                    match import.name.as_str() {
+                        "RtlFindNextForwardRunClear" => (3, RtlFindNextForwardRunClear(&header, a[1], a[2] as *mut u32)),
+                        "RtlFindNextForwardRunSet" => (3, RtlFindNextForwardRunSet(&header, a[1], a[2] as *mut u32)),
+                        "RtlFindLongestRunClear" => (2, RtlFindLongestRunClear(&header, a[1] as *mut u32)),
+                        "RtlFindLastBackwardRunClear" => (3, RtlFindLastBackwardRunClear(&header, a[1], a[2] as *mut u32)),
+                        "RtlFindLastBackwardRunSet" => (3, RtlFindLastBackwardRunSet(&header, a[1], a[2] as *mut u32)),
+                        "RtlFindClearRuns" => (4, RtlFindClearRuns(&header, a[1] as *mut [u32; 2], a[2], a[3] as u8)),
+                        "RtlFindSetRuns" => (4, RtlFindSetRuns(&header, a[1] as *mut [u32; 2], a[2], a[3] as u8)),
+                        _ => (2, RtlFindLongestRunSet(&header, a[1] as *mut u32)),
+                    }
+                }
+            }
+            "RtlSetBits" | "RtlClearBits" | "RtlAreBitsSet" | "RtlAreBitsClear"
+            | "RtlSetAllBits" | "RtlClearAllBits" | "RtlNumberOfSetBits" | "RtlNumberOfClearBits" => {
+                use ntdll::bitmap::*;
+                let [size, buffer] = unsafe { (a[0] as *const [u32; 2]).read_unaligned() };
+                let header = Bitmap { size, buffer: buffer as *mut u32 };
+                unsafe {
+                    match import.name.as_str() {
+                        "RtlSetBits" => { RtlSetBits(&header, a[1], a[2]); (3, 0) }
+                        "RtlClearBits" => { RtlClearBits(&header, a[1], a[2]); (3, 0) }
+                        "RtlAreBitsSet" => (3, u32::from(RtlAreBitsSet(&header, a[1], a[2]))),
+                        "RtlAreBitsClear" => (3, u32::from(RtlAreBitsClear(&header, a[1], a[2]))),
+                        "RtlSetAllBits" => { RtlSetAllBits(&header); (1, 0) }
+                        "RtlClearAllBits" => { RtlClearAllBits(&header); (1, 0) }
+                        "RtlNumberOfSetBits" => (1, RtlNumberOfSetBits(&header)),
+                        _ => (1, RtlNumberOfClearBits(&header)),
+                    }
+                }
+            }
+            "RtlFindLeastSignificantBit" | "RtlFindMostSignificantBit" => {
+                let input = u64::from(a[0]) | (u64::from(a[1]) << 32);
+                let result = if import.name == "RtlFindLeastSignificantBit" {
+                    ntdll::RtlFindLeastSignificantBit(input)
+                } else {
+                    ntdll::RtlFindMostSignificantBit(input)
+                };
+                (2, result as u32)
+            }
+            "RtlCompareMemory" => call!(3, ntdll::RtlCompareMemory, 0, 1, 2),
+            "RtlCompareMemoryUlong" => call!(3, ntdll::RtlCompareMemoryUlong, 0, 1, 2),
+            "RtlFillMemoryUlong" => {
+                unsafe { ntdll::RtlFillMemoryUlong(a[0] as *mut u32, a[1] as usize, a[2]) };
+                (3, 0)
+            }
+            "RtlTimeFieldsToTime" => call!(2, ntdll::RtlTimeFieldsToTime, 0, 1),
+            "RtlTimeToTimeFields" | "RtlTimeToElapsedTimeFields" => {
+                let convert = if import.name == "RtlTimeToTimeFields" {
+                    ntdll::RtlTimeToTimeFields
+                } else {
+                    ntdll::RtlTimeToElapsedTimeFields
+                };
+                unsafe { convert(a[0] as *const i64, a[1] as *mut i16) };
+                (2, 0)
+            }
+            "RtlTimeToSecondsSince1970" => call!(2, ntdll::RtlTimeToSecondsSince1970, 0, 1),
+            "RtlSecondsSince1970ToTime" => {
+                unsafe { ntdll::RtlSecondsSince1970ToTime(a[0], a[1] as *mut i64) };
+                (2, 0)
+            }
+            "RtlTimeToSecondsSince1980" => call!(2, ntdll::RtlTimeToSecondsSince1980, 0, 1),
+            "RtlSecondsSince1980ToTime" => {
+                unsafe { ntdll::RtlSecondsSince1980ToTime(a[0], a[1] as *mut i64) };
+                (2, 0)
+            }
             "NtYieldExecution" | "ZwYieldExecution" => (0, ntdll::NtYieldExecution() as u32),
             "NtDelayExecution" | "ZwDelayExecution" => (2, unsafe {
                 ntdll::NtDelayExecution(0, a[1] as *const i64) as u32
@@ -5544,6 +6260,152 @@ unsafe fn dispatch(
             "RtlSetCriticalSectionSpinCount" => (2, unsafe {
                 k::set_critical_section_spin_count(a[0] as *mut u8, a[1], true)
             }),
+            "RtlValidateUnicodeString" => (2, unsafe {
+                ntdll::validate_unicode_string(a[0], a[1] as *const u8, true) as u32
+            }),
+            "RtlFindCharInUnicodeString" => (4, unsafe {
+                ntdll::find_unicode_char(a[0], a[1] as *const u8, a[2] as *const u8, a[3] as *mut u16, true) as u32
+            }),
+            "RtlHashUnicodeString" => (4, unsafe {
+                ntdll::hash_unicode_string(a[0] as *const u8, a[1] as u8, a[2], a[3] as *mut u32, true) as u32
+            }),
+            "RtlUpcaseUnicodeString" | "RtlDowncaseUnicodeString" => {
+                let source = a[1] as *const u8;
+                let destination = a[0] as *mut u8;
+                let upper = import.name == "RtlUpcaseUnicodeString";
+                if a[2] as u8 == 0 {
+                    return Some((3, unsafe { ntdll::convert_unicode_case(destination, source, upper, true) as u32 }));
+                }
+                if destination.is_null() || source.is_null() {
+                    return Some((3, 0xc000_000d));
+                }
+                let (_, length, capacity) = match unsafe { ntdll::duplicate_unicode_layout(0, source, true) } {
+                    Ok(layout) => layout,
+                    Err(status) => return Some((3, status as u32)),
+                };
+                let buffer = if capacity == 0 { 0 } else { low_allocate(allocations, usize::from(capacity)) };
+                if buffer == 0 && capacity != 0 {
+                    return Some((3, 0xc000_0017));
+                }
+                let mut header = [u32::from(length) | (u32::from(capacity) << 16), buffer];
+                let status = unsafe {
+                    ntdll::convert_unicode_case(header.as_mut_ptr().cast(), source, upper, true)
+                };
+                unsafe { destination.cast::<[u32; 2]>().write_unaligned(header) };
+                (3, status as u32)
+            }
+            "RtlUpcaseUnicodeChar" => call!(1, ntdll::RtlUpcaseUnicodeChar, 0),
+            "RtlDowncaseUnicodeChar" => call!(1, ntdll::RtlDowncaseUnicodeChar, 0),
+            "RtlCompareUnicodeStrings" => call!(5, ntdll::RtlCompareUnicodeStrings, 0, 1, 2, 3, 4),
+            "RtlIsTextUnicode" => call!(3, ntdll::RtlIsTextUnicode, 0, 1, 2),
+            "RtlAnsiCharToUnicodeChar" => {
+                let cursor = a[0] as *mut u32;
+                let source = unsafe { cursor.read_unaligned() };
+                let (character, consumed) = unsafe { ntdll::ansi_char_to_unicode(source as *const u8) };
+                unsafe { cursor.write_unaligned(source + consumed as u32) };
+                (1, u32::from(character))
+            }
+            "RtlEqualComputerName" | "RtlEqualDomainName" => (2, unsafe {
+                u32::from(ntdll::equal_oem_names(a[0] as *const u8, a[1] as *const u8, true))
+            }),
+            "RtlCompareUnicodeString" | "RtlEqualUnicodeString" | "RtlPrefixUnicodeString" => {
+                let (left, left_length) = unsafe { ntdll::counted_unicode_string(a[0] as *const u8, true) };
+                let (right, right_length) = unsafe { ntdll::counted_unicode_string(a[1] as *const u8, true) };
+                let prefix = import.name == "RtlPrefixUnicodeString";
+                let comparison = unsafe {
+                    ntdll::RtlCompareUnicodeStrings(
+                        left, left_length, right, if prefix { right_length.min(left_length) } else { right_length },
+                        a[2] as u8,
+                    )
+                };
+                (3, if import.name == "RtlCompareUnicodeString" { comparison as u32 } else { u32::from(comparison == 0) })
+            }
+            "RtlGUIDFromString" => (2, unsafe {
+                ntdll::guid_from_counted_unicode(a[0] as *const u8, a[1] as *mut [u8; 16], true) as u32
+            }),
+            "RtlStringFromGUID" => {
+                if a[0] == 0 || a[1] == 0 {
+                    return Some((2, 0xc000_000d));
+                }
+                let buffer = low_allocate(allocations, 78);
+                if buffer == 0 {
+                    return Some((2, 0xc000_0017));
+                }
+                unsafe {
+                    mead_winapi::ole::StringFromGUID2(a[0] as *const u8, buffer as *mut u16, 39);
+                    (a[1] as *mut [u32; 2]).write_unaligned([0x004e_004c, buffer]);
+                }
+                (2, 0)
+            }
+            "RtlIntegerToUnicodeString" => (3, unsafe {
+                ntdll::integer_to_unicode(u64::from(a[0]), a[1], a[2] as *mut u8, true) as u32
+            }),
+            "RtlCharToInteger" => call!(3, ntdll::RtlCharToInteger, 0, 1, 2),
+            "RtlIntegerToChar" => call!(4, ntdll::RtlIntegerToChar, 0, 1, 2, 3),
+            "RtlLargeIntegerToChar" => call!(4, ntdll::RtlLargeIntegerToChar, 0, 1, 2, 3),
+            "RtlInt64ToUnicodeString" => {
+                let value = u64::from(a[0]) | (u64::from(a[1]) << 32);
+                (4, unsafe { ntdll::integer_to_unicode(value, a[2], a[3] as *mut u8, true) as u32 })
+            }
+            "RtlUnicodeStringToInteger" => (3, unsafe {
+                ntdll::unicode_to_integer(a[0] as *const u8, a[1], a[2] as *mut u32, true) as u32
+            }),
+            "RtlCopyUnicodeString" => {
+                unsafe { ntdll::copy_counted_unicode(a[0] as *mut u8, a[1] as *const u8, true) };
+                (2, 0)
+            }
+            "RtlAppendUnicodeToString" => (2, unsafe {
+                ntdll::append_terminated_unicode(a[0] as *mut u8, a[1] as *const u16, true) as u32
+            }),
+            "RtlAppendUnicodeStringToString" => {
+                let (source, length) = unsafe { ntdll::counted_unicode_string(a[1] as *const u8, true) };
+                (2, unsafe { ntdll::append_counted_unicode(a[0] as *mut u8, source, length, true) as u32 })
+            }
+            "RtlAppendAsciizToString" | "RtlAppendStringToString" => (2, unsafe {
+                ntdll::append_ansi_string(
+                    a[0] as *mut u8, a[1] as *const u8, import.name == "RtlAppendAsciizToString", true,
+                ) as u32
+            }),
+            "RtlUpperChar" => (1, ntdll::RtlUpperChar(a[0] as u8) as u32),
+            "RtlCopyString" | "RtlUpperString" => {
+                unsafe {
+                    ntdll::copy_ansi_string(
+                        a[0] as *mut u8, a[1] as *const u8, import.name == "RtlUpperString", true,
+                    )
+                };
+                (2, 0)
+            }
+            "RtlCompareString" | "RtlEqualString" | "RtlPrefixString" => {
+                let result = unsafe {
+                    ntdll::compare_ansi_strings(
+                        a[0] as *const u8, a[1] as *const u8, a[2] as u8 != 0,
+                        import.name == "RtlPrefixString", true,
+                    )
+                };
+                (3, if import.name == "RtlCompareString" { result as u32 } else { u32::from(result == 0) })
+            }
+            "RtlInitAnsiString" | "RtlInitAnsiStringEx" | "RtlInitString" => {
+                let strict = import.name == "RtlInitAnsiStringEx";
+                let status = unsafe {
+                    ntdll::init_ansi_string(a[0] as *mut u8, a[1] as *const u8, strict, true)
+                };
+                (2, if strict { status as u32 } else { 0 })
+            }
+            "RtlInitUnicodeString" | "RtlInitUnicodeStringEx" => {
+                let strict = import.name == "RtlInitUnicodeStringEx";
+                let status = if a[0] == 0 {
+                    if strict { 0xc000_000d } else { 0 }
+                } else {
+                    match unsafe { ntdll::unicode_string_lengths(a[1] as *const u16, strict) } {
+                        Ok(lengths) => {
+                            unsafe { (a[0] as *mut [u32; 2]).write_unaligned([lengths, a[1]]) };
+                            0
+                        }
+                        Err(status) => status as u32,
+                    }
+                };
+                (2, status)
+            }
             "RtlCreateUnicodeStringFromAsciiz" => {
                 let created = a[1] != 0 && unsafe {
                     let text = CStr::from_ptr(a[1] as *const i8).to_string_lossy();
@@ -5551,12 +6413,109 @@ unsafe fn dispatch(
                 };
                 (2, u32::from(created))
             }
-            "RtlFreeUnicodeString" => {
+            "RtlEraseUnicodeString" => {
+                unsafe { ntdll::erase_unicode_string(a[0] as *mut u8, true) };
+                (1, 0)
+            }
+            "RtlCreateUnicodeString" | "RtlDuplicateUnicodeString" => {
+                let create = import.name == "RtlCreateUnicodeString";
+                let (argc, output, layout) = if create {
+                    if a[0] == 0 || a[1] == 0 {
+                        return Some((2, 0));
+                    }
+                    let source = a[1] as *const u16;
+                    let layout = unsafe { ntdll::unicode_string_lengths(source, true) }
+                        .map(|lengths| (source, lengths as u16, (lengths >> 16) as u16));
+                    (2, a[0], layout)
+                } else {
+                    if a[2] == 0 {
+                        return Some((3, 0xc000_000d));
+                    }
+                    (3, a[2], unsafe { ntdll::duplicate_unicode_layout(a[0], a[1] as *const u8, true) })
+                };
+                let (source, length, capacity) = match layout {
+                    Ok(layout) => layout,
+                    Err(status) => return Some((argc, if create { 0 } else { status as u32 })),
+                };
+                let buffer = if capacity == 0 {
+                    0
+                } else {
+                    let buffer = low_allocate(allocations, usize::from(capacity));
+                    if buffer == 0 {
+                        return Some((argc, if create { 0 } else { 0xc000_0017 }));
+                    }
+                    if length != 0 {
+                        unsafe {
+                            ptr::copy_nonoverlapping(source.cast::<u8>(), buffer as *mut u8, usize::from(length));
+                        }
+                    }
+                    if capacity > length {
+                        unsafe { ((buffer as *mut u8).add(usize::from(length)).cast::<u16>()).write_unaligned(0) };
+                    }
+                    buffer
+                };
+                let lengths = u32::from(length) | (u32::from(capacity) << 16);
+                unsafe { (output as *mut [u32; 2]).write_unaligned([lengths, buffer]) };
+                (argc, u32::from(create))
+            }
+            "RtlAnsiStringToUnicodeSize" | "RtlOemStringToUnicodeSize"
+            | "RtlxAnsiStringToUnicodeSize" | "RtlxOemStringToUnicodeSize" => (1, unsafe {
+                ntdll::ansi_string_to_unicode_size(a[0] as *const u8, true)
+            }),
+            "RtlUnicodeStringToAnsiSize" | "RtlUnicodeStringToOemSize"
+            | "RtlxUnicodeStringToAnsiSize" | "RtlxUnicodeStringToOemSize" => (1, unsafe {
+                ntdll::unicode_string_to_ansi_size(a[0] as *const u8, true)
+            }),
+            "RtlMultiByteToUnicodeN" | "RtlOemToUnicodeN" => (5, unsafe {
+                ntdll::RtlMultiByteToUnicodeN(
+                    a[0] as *mut u16, a[1], a[2] as *mut u32, a[3] as *const u8, a[4],
+                ) as u32
+            }),
+            "RtlUnicodeToMultiByteN" | "RtlUnicodeToOemN" => (5, unsafe {
+                ntdll::RtlUnicodeToMultiByteN(
+                    a[0] as *mut u8, a[1], a[2] as *mut u32, a[3] as *const u16, a[4],
+                ) as u32
+            }),
+            "RtlUTF8ToUnicodeN" => (5, unsafe {
+                ntdll::RtlUTF8ToUnicodeN(a[0] as *mut u16, a[1], a[2] as *mut u32, a[3] as *const u8, a[4]) as u32
+            }),
+            "RtlUnicodeToUTF8N" => (5, unsafe {
+                ntdll::RtlUnicodeToUTF8N(a[0] as *mut u8, a[1], a[2] as *mut u32, a[3] as *const u16, a[4]) as u32
+            }),
+            "RtlAnsiStringToUnicodeString" | "RtlOemStringToUnicodeString" => (3, unsafe {
+                ntdll::ansi_to_unicode_string(
+                    a[0] as *mut u8, a[1] as *const u8, true,
+                    (a[2] as u8 != 0).then_some(|size| low_allocate(allocations, size) as usize),
+                ) as u32
+            }),
+            "RtlUnicodeStringToAnsiString" | "RtlUnicodeStringToOemString"
+            | "RtlUpcaseUnicodeStringToAnsiString" | "RtlUpcaseUnicodeStringToOemString"
+            | "RtlUnicodeStringToCountedOemString" | "RtlUpcaseUnicodeStringToCountedOemString" => (3, unsafe {
+                ntdll::unicode_to_ansi_string(
+                    a[0] as *mut u8, a[1] as *const u8, import.name.starts_with("RtlUpcase"),
+                    !import.name.ends_with("ToCountedOemString"), true,
+                    (a[2] as u8 != 0).then_some(|size| low_allocate(allocations, size) as usize),
+                ) as u32
+            }),
+            "RtlUpcaseUnicodeToMultiByteN" | "RtlUpcaseUnicodeToOemN" => (5, unsafe {
+                ntdll::RtlUpcaseUnicodeToMultiByteN(
+                    a[0] as *mut u8, a[1], a[2] as *mut u32, a[3] as *const u16, a[4],
+                ) as u32
+            }),
+            "RtlMultiByteToUnicodeSize" => (3, unsafe {
+                ntdll::RtlMultiByteToUnicodeSize(a[0] as *mut u32, a[1] as *const u8, a[2]) as u32
+            }),
+            "RtlUnicodeToMultiByteSize" => (3, unsafe {
+                ntdll::RtlUnicodeToMultiByteSize(a[0] as *mut u32, a[1] as *const u16, a[2]) as u32
+            }),
+            "RtlFreeUnicodeString" | "RtlFreeAnsiString" | "RtlFreeOemString" => {
                 if a[0] != 0 {
                     let descriptor = a[0] as *mut [u32; 2];
                     let [_, buffer] = unsafe { descriptor.read_unaligned() };
-                    allocations.lock().unwrap().remove(&buffer);
-                    unsafe { descriptor.write_unaligned([0; 2]) };
+                    if buffer != 0 || import.name == "RtlFreeUnicodeString" {
+                        allocations.lock().unwrap().remove_heap(X86_PROCESS_HEAP, buffer);
+                        unsafe { descriptor.write_unaligned([0; 2]) };
+                    }
                 }
                 (1, 0)
             }

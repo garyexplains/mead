@@ -3,8 +3,8 @@
 use super::automation_value::Value;
 use super::{
     ATTRIBUTE_END, CHARACTER_START, CollectionItems, DECLARATION_START, DOC_END, DOCTYPE_START,
-    ELEMENT_END, ENUM_END, INVALID, Kind, LIST_END, MAP_END, PI_START, Runtime, call, guid, put,
-    release,
+    ELEMENT_END, ENUM_END, IMPORT_NODE, INVALID, Kind, LIST_END, MAP_END, PI_START, Runtime, call, guid, put,
+    release, VALIDATE_DOCUMENT, VALIDATE_NODE,
 };
 use crate::run_x86::low_allocate;
 use std::sync::Arc;
@@ -30,7 +30,10 @@ fn signature(kind: &Kind, id: i32, flags: u32) -> Option<Signature> {
     let put = flags & PUT != 0;
     let object_put = flags & PUT_REF != 0;
     let member: Signature = match kind {
-        Kind::Document { .. } => match id {
+        Kind::Document { settings, .. } => match id {
+            202 if method => (VALIDATE_DOCUMENT, &[], OBJECT),
+            207 if method && settings.version6 => (VALIDATE_NODE, &[OBJECT], OBJECT),
+            208 if method && settings.version6 => (IMPORT_NODE, &[OBJECT, BOOLEAN], OBJECT),
             38..=40 if get => ((id + 5) as usize, &[], OBJECT),
             40 if object_put => (46, &[OBJECT], VOID),
             41 if method => (47, &[STRING], OBJECT),
@@ -48,6 +51,7 @@ fn signature(kind: &Kind, id: i32, flags: u32) -> Option<Signature> {
             60 if get => (61, &[], STRING),
             61 if get => (62, &[], BOOLEAN),
             61 if put => (63, &[BOOLEAN], VOID),
+            62 if method => (64, &[], VOID),
             63 if method => (65, &[STRING], BOOLEAN),
             64 if method => (66, &[VARIANT], VOID),
             65..=67 if get => ((67 + (id - 65) * 2) as usize, &[], BOOLEAN),

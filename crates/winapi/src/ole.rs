@@ -798,6 +798,7 @@ pub unsafe extern "win64" fn CLSIDFromProgID(prog_id: *const u16, clsid: *mut [u
         }
     }
     let builtin = match prog_id.to_ascii_lowercase().as_str() {
+        "msxml2.domdocument.6.0" => Some(0xe551329640005fa6_11d4f19288d96a05u128),
         "msxml2.domdocument" | "msxml2.domdocument.3.0" => Some(0x21e21ff80000b989_11d3c551f5078f32u128),
         _ => None,
     };

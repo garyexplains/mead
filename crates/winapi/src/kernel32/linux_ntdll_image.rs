@@ -3,8 +3,8 @@ use mead_host::linux::ExecutableMapping;
 use std::sync::{Mutex, OnceLock};
 
 const TEXT: usize = 0x1000;
-const EXPORT: usize = 0x2000;
-const SIZE: usize = 0x4000;
+const EXPORT: usize = 0x3000;
+const SIZE: usize = 0x5000;
 const SLOT: usize = 32;
 const SHARED_DATA: u64 = 0x7ffe_0000;
 const PREFERRED_BASE: u64 = 0x0000_7ff8_1000_0000;
@@ -66,22 +66,121 @@ const EXPORT_NAMES: &[&str] = &[
     "NtYieldExecution",
     "RtlAcquireSRWLockExclusive",
     "RtlAcquireSRWLockShared",
+    "RtlCompareMemory",
+    "RtlCompareMemoryUlong",
+    "RtlCopyMemory",
+    "RtlCopyMemoryNonTemporal",
+    "RtlValidateUnicodeString",
+    "RtlFindCharInUnicodeString",
+    "RtlHashUnicodeString",
+    "RtlUpcaseUnicodeString",
+    "RtlDowncaseUnicodeString",
+    "RtlUpcaseUnicodeChar",
+    "RtlDowncaseUnicodeChar",
+    "RtlCompareUnicodeStrings",
+    "RtlCompareUnicodeString",
+    "RtlEqualComputerName",
+    "RtlEqualDomainName",
+    "RtlAnsiCharToUnicodeChar",
+    "RtlIsTextUnicode",
+    "RtlEqualUnicodeString",
+    "RtlPrefixUnicodeString",
     "RtlCreateUnicodeStringFromAsciiz",
     "RtlDeleteCriticalSection",
     "RtlDosPathNameToNtPathName_U",
     "RtlDosPathNameToRelativeNtPathName_U_WithStatus",
     "RtlEnterCriticalSection",
+    "RtlFillMemory",
+    "RtlFillMemoryUlong",
+    "RtlInitializeBitMap",
+    "RtlSetBits",
+    "RtlClearBits",
+    "RtlAreBitsSet",
+    "RtlAreBitsClear",
+    "RtlSetAllBits",
+    "RtlClearAllBits",
+    "RtlNumberOfSetBits",
+    "RtlFindLastBackwardRunClear",
+    "RtlFindLastBackwardRunSet",
+    "RtlFindClearRuns",
+    "RtlFindSetRuns",
+    "RtlFindNextForwardRunClear",
+    "RtlFindNextForwardRunSet",
+    "RtlFindLongestRunClear",
+    "RtlFindLongestRunSet",
+    "RtlFindClearBits",
+    "RtlFindSetBits",
+    "RtlFindClearBitsAndSet",
+    "RtlFindSetBitsAndClear",
+    "RtlNumberOfClearBits",
     "RtlFindLeastSignificantBit",
+    "RtlFindMostSignificantBit",
     "RtlFreeHeap",
+    "RtlCreateUnicodeString",
+    "RtlEraseUnicodeString",
+    "RtlDuplicateUnicodeString",
+    "RtlAnsiStringToUnicodeSize",
+    "RtlOemStringToUnicodeSize",
+    "RtlxAnsiStringToUnicodeSize",
+    "RtlxOemStringToUnicodeSize",
+    "RtlUnicodeStringToAnsiSize",
+    "RtlUnicodeStringToOemSize",
+    "RtlxUnicodeStringToAnsiSize",
+    "RtlxUnicodeStringToOemSize",
+    "RtlMultiByteToUnicodeN",
+    "RtlOemToUnicodeN",
+    "RtlUnicodeToMultiByteN",
+    "RtlUnicodeToOemN",
+    "RtlUTF8ToUnicodeN",
+    "RtlUnicodeToUTF8N",
+    "RtlAnsiStringToUnicodeString",
+    "RtlOemStringToUnicodeString",
+    "RtlUnicodeStringToAnsiString",
+    "RtlUnicodeStringToOemString",
+    "RtlMultiByteToUnicodeSize",
+    "RtlUpcaseUnicodeStringToAnsiString",
+    "RtlUpcaseUnicodeStringToOemString",
+    "RtlUpcaseUnicodeToMultiByteN",
+    "RtlUpcaseUnicodeToOemN",
+    "RtlUnicodeStringToCountedOemString",
+    "RtlUpcaseUnicodeStringToCountedOemString",
+    "RtlUnicodeToMultiByteSize",
+    "RtlFreeAnsiString",
+    "RtlFreeOemString",
     "RtlFreeUnicodeString",
     "RtlGetSystemTimePrecise",
     "RtlGetVersion",
+    "RtlGUIDFromString",
+    "RtlStringFromGUID",
+    "RtlCharToInteger",
+    "RtlIntegerToChar",
+    "RtlLargeIntegerToChar",
+    "RtlInt64ToUnicodeString",
+    "RtlIntegerToUnicodeString",
+    "RtlUnicodeStringToInteger",
+    "RtlCopyUnicodeString",
+    "RtlAppendUnicodeToString",
+    "RtlAppendUnicodeStringToString",
+    "RtlAppendAsciizToString",
+    "RtlAppendStringToString",
+    "RtlCopyString",
+    "RtlUpperString",
+    "RtlUpperChar",
+    "RtlCompareString",
+    "RtlEqualString",
+    "RtlPrefixString",
+    "RtlInitAnsiString",
+    "RtlInitAnsiStringEx",
+    "RtlInitString",
+    "RtlInitUnicodeString",
+    "RtlInitUnicodeStringEx",
     "RtlInitializeConditionVariable",
     "RtlInitializeCriticalSection",
     "RtlInitializeCriticalSectionAndSpinCount",
     "RtlInitializeCriticalSectionEx",
     "RtlInitializeSRWLock",
     "RtlLeaveCriticalSection",
+    "RtlMoveMemory",
     "RtlNtStatusToDosError",
     "RtlQueryPerformanceCounter",
     "RtlQueryPerformanceFrequency",
@@ -92,9 +191,16 @@ const EXPORT_NAMES: &[&str] = &[
     "RtlRunOnceComplete",
     "RtlRunOnceExecuteOnce",
     "RtlRunOnceInitialize",
+    "RtlSecondsSince1970ToTime",
+    "RtlSecondsSince1980ToTime",
     "RtlSetCriticalSectionSpinCount",
     "RtlSleepConditionVariableCS",
     "RtlSleepConditionVariableSRW",
+    "RtlTimeToTimeFields",
+    "RtlTimeFieldsToTime",
+    "RtlTimeToElapsedTimeFields",
+    "RtlTimeToSecondsSince1970",
+    "RtlTimeToSecondsSince1980",
     "RtlTryAcquireSRWLockExclusive",
     "RtlTryAcquireSRWLockShared",
     "RtlTryEnterCriticalSection",
@@ -103,6 +209,7 @@ const EXPORT_NAMES: &[&str] = &[
     "RtlWakeAddressSingle",
     "RtlWakeAllConditionVariable",
     "RtlWakeConditionVariable",
+    "RtlZeroMemory",
     "ZwClearEvent",
     "ZwCreateMutant",
     "ZwDelayExecution",
@@ -166,10 +273,11 @@ fn write_service(code: &mut [u8], service: u32) {
 }
 
 fn create() -> Option<Module> {
-    let exports: Vec<_> = EXPORT_NAMES
+    let mut exports: Vec<_> = EXPORT_NAMES
         .iter()
         .filter_map(|&name| crate::resolve_function(name).map(|handler| (name, handler)))
         .collect();
+    exports.sort_unstable_by_key(|&(name, _)| name);
     let count = exports.len();
     let names_size = exports
         .iter()
@@ -479,6 +587,9 @@ mod tests {
         };
         let address = module + rva as usize;
         assert_eq!(export(module, "RtlFindLeastSignificantBit"), Some(address));
+        for name in ["RtlInitializeBitMap", "RtlSetBits", "RtlNumberOfSetBits"] {
+            assert!(export(module, name).is_some(), "missing synthetic export {name}");
+        }
         assert_eq!(export_ordinal(module, entry.ordinal), Some(address));
         assert_eq!(containing(address), Some(module));
         let call: extern "win64" fn(u64) -> i8 = unsafe { std::mem::transmute(address) };

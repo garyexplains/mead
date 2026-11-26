@@ -140,6 +140,52 @@ pub unsafe extern "win64" fn LocalFileTimeToFileTime(input: *const u64, output: 
     unsafe { convert_zone(input, output, local_to_utc) }
 }
 
+pub unsafe extern "win64" fn GetTimeZoneInformation(output: *mut u8) -> u32 {
+    if output.is_null() {
+        invalid();
+        return u32::MAX;
+    }
+    let now = unix_seconds(super::guest_filetime_now());
+    let Some(bias) = local_offset(now).and_then(|offset| i32::try_from(-offset / 60).ok()) else {
+        mead_rt::set_guest_last_error(31);
+        return u32::MAX;
+    };
+    // Expose the current host offset as a fixed bias. Host-local conversions
+    // with a null zone continue to use the host's rules for the requested date.
+    unsafe {
+        output.write_bytes(0, 172);
+        output.cast::<i32>().write_unaligned(bias);
+    }
+    0 // TIME_ZONE_ID_UNKNOWN
+}
+
+pub unsafe extern "win64" fn GetDynamicTimeZoneInformation(output: *mut u8) -> u32 {
+    let status = unsafe { GetTimeZoneInformation(output) };
+    if status != u32::MAX {
+        unsafe {
+            output.add(172).write_bytes(0, 432 - 172);
+            output.add(428).write(1);
+        }
+    }
+    status
+}
+
+pub unsafe extern "win64" fn GetTimeZoneInformationForYear(
+    year: u16, zone: *const u8, output: *mut u8,
+) -> i32 {
+    if output.is_null() {
+        return invalid();
+    }
+    if zone.is_null() {
+        return i32::from(unsafe { GetTimeZoneInformation(output) } != u32::MAX);
+    }
+    let Some(rules) = (unsafe { dynamic_zone_rules(zone, year) }) else {
+        return 0;
+    };
+    unsafe { output.cast::<[u8; 172]>().write_unaligned(rules) };
+    1
+}
+
 pub unsafe extern "win64" fn SystemTimeToTzSpecificLocalTime(
     zone: *const u8, input: *const u16, output: *mut u16,
 ) -> i32 {
@@ -174,33 +220,124 @@ unsafe fn convert_dynamic_zone(
         return invalid();
     }
     let year = unsafe { input.read_unaligned() };
-    let key: Vec<u16> = (0..128)
-        .map(|index| unsafe { zone.add(172 + index * 2).cast::<u16>().read_unaligned() })
-        .take_while(|unit| *unit != 0)
-        .collect();
+    let Some(rules) = (unsafe { dynamic_zone_rules(zone, year) }) else {
+        return 0;
+    };
+    unsafe { convert_system_time_zone(rules.as_ptr(), input, output, to_utc) }
+}
+
+unsafe fn dynamic_zone_rules(zone: *const u8, year: u16) -> Option<[u8; 172]> {
+    let key = unsafe { dynamic_zone_key(zone) };
     let disabled = unsafe { zone.add(428).read() } != 0;
     let mut rules = unsafe { zone.cast::<[u8; 172]>().read_unaligned() };
     if !key.is_empty() {
-        let Some(data) = registry_zone_rules(&String::from_utf16_lossy(&key), year, disabled) else {
+        let Some(data) = registry_zone_rules(&key, year, disabled) else {
             mead_rt::set_guest_last_error(2);
-            return 0;
+            return None;
         };
-        rules[..4].copy_from_slice(&data[..4]);
-        rules[84..88].copy_from_slice(&data[4..8]);
-        rules[168..172].copy_from_slice(&data[8..12]);
-        rules[68..84].copy_from_slice(&data[12..28]);
-        rules[152..168].copy_from_slice(&data[28..44]);
+        copy_zone_rule_data(&mut rules, &data);
     }
     if disabled {
         rules[70..72].fill(0);
         rules[154..156].fill(0);
     }
-    unsafe { convert_system_time_zone(rules.as_ptr(), input, output, to_utc) }
+    Some(rules)
+}
+
+unsafe fn dynamic_zone_key(zone: *const u8) -> String {
+    let units: Vec<u16> = (0..128)
+        .map(|index| unsafe { zone.add(172 + index * 2).cast::<u16>().read_unaligned() })
+        .take_while(|unit| *unit != 0)
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
+const TIME_ZONE_REGISTRY: &str = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Time Zones";
+
+fn registry_zone_path(key: &str) -> String {
+    format!(r"{TIME_ZONE_REGISTRY}\{key}")
+}
+
+fn copy_zone_rule_data(rules: &mut [u8], data: &[u8; 44]) {
+    rules[..4].copy_from_slice(&data[..4]);
+    rules[84..88].copy_from_slice(&data[4..8]);
+    rules[168..172].copy_from_slice(&data[8..12]);
+    rules[68..84].copy_from_slice(&data[12..28]);
+    rules[152..168].copy_from_slice(&data[28..44]);
+}
+
+pub unsafe extern "win64" fn EnumDynamicTimeZoneInformation(index: u32, output: *mut u8) -> u32 {
+    use crate::advapi32::{installer_registry_children, registry_values};
+    if output.is_null() {
+        return 87;
+    }
+    let Ok(keys) = installer_registry_children(TIME_ZONE_REGISTRY) else {
+        return 31;
+    };
+    let Some(key) = keys.get(index as usize) else {
+        return 259; // ERROR_NO_MORE_ITEMS
+    };
+    let Some(data) = registry_zone_rules(key, 0, true) else {
+        return 2;
+    };
+    let mut result = [0; 432];
+    copy_zone_rule_data(&mut result, &data);
+    if let Ok(values) = registry_values(&registry_zone_path(key), &["Std", "Dlt"]) {
+        for (value, offset) in values.into_iter().zip([4, 88]) {
+            if let Some((1 | 2, bytes)) = value {
+                for (index, unit) in bytes.chunks_exact(2).take(31).enumerate() {
+                    result[offset + index * 2..offset + index * 2 + 2].copy_from_slice(unit);
+                }
+            }
+        }
+    }
+    for (index, unit) in key.encode_utf16().enumerate() {
+        if index >= 127 {
+            return 234; // ERROR_MORE_DATA
+        }
+        result[172 + index * 2..174 + index * 2].copy_from_slice(&unit.to_le_bytes());
+    }
+    unsafe { output.cast::<[u8; 432]>().write_unaligned(result) };
+    0
+}
+
+fn dynamic_year_bounds(path: &str) -> Option<(u32, u32)> {
+    let values = crate::advapi32::registry_values(path, &["FirstEntry", "LastEntry"]).ok()?;
+    let read = |index: usize| {
+        let (kind, bytes) = values.get(index)?.as_ref()?;
+        if *kind != 4 {
+            return None;
+        }
+        Some(u32::from_le_bytes(bytes.as_slice().try_into().ok()?))
+    };
+    let (first, last) = (read(0)?, read(1)?);
+    (first <= last).then_some((first, last))
+}
+
+pub unsafe extern "win64" fn GetDynamicTimeZoneInformationEffectiveYears(
+    zone: *const u8, first: *mut u32, last: *mut u32,
+) -> u32 {
+    if zone.is_null() || first.is_null() || last.is_null() {
+        return 87;
+    }
+    let key = unsafe { dynamic_zone_key(zone) };
+    if key.is_empty() {
+        return 2;
+    }
+    let path = format!(r"{}\Dynamic DST", registry_zone_path(&key));
+    let Some((first_year, last_year)) = dynamic_year_bounds(&path) else {
+        return 2;
+    };
+    unsafe {
+        first.write_unaligned(first_year);
+        last.write_unaligned(last_year);
+    }
+    0
 }
 
 fn registry_zone_rules(key: &str, year: u16, disabled: bool) -> Option<[u8; 44]> {
     use crate::advapi32::registry_values;
-    let path = format!(r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Time Zones\{key}");
+    let path = registry_zone_path(key);
     fn binary(values: Vec<Option<(u32, Vec<u8>)>>) -> Option<[u8; 44]> {
         let (kind, data) = values.into_iter().next()??;
         if kind != 3 {
@@ -210,17 +347,11 @@ fn registry_zone_rules(key: &str, year: u16, disabled: bool) -> Option<[u8; 44]>
     }
     if !disabled {
         let dynamic = format!(r"{path}\Dynamic DST");
-        if let Ok(bounds) = registry_values(&dynamic, &["FirstEntry", "LastEntry"]) {
-            let bound = |index: usize, default| {
-                bounds.get(index).and_then(Option::as_ref)
-                    .filter(|(kind, _)| *kind == 4)
-                    .and_then(|(_, bytes)| bytes.as_slice().try_into().ok())
-                    .map_or(default, u32::from_le_bytes)
-            };
-            let year = u32::from(year).max(bound(0, 0)).min(bound(1, u32::MAX)).to_string();
-            if let Some(data) = registry_values(&dynamic, &[&year]).ok().and_then(binary) {
-                return Some(data);
-            }
+        let year = dynamic_year_bounds(&dynamic)
+            .map_or(u32::from(year), |(first, last)| u32::from(year).clamp(first, last))
+            .to_string();
+        if let Some(data) = registry_values(&dynamic, &[&year]).ok().and_then(binary) {
+            return Some(data);
         }
     }
     binary(registry_values(&path, &["TZI"]).ok()?)

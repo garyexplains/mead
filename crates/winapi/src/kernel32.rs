@@ -4439,6 +4439,16 @@ unsafe extern "system" {
     fn host_local_time_to_system_time_ex(zone: *const u8, input: *const u16, output: *mut u16) -> i32;
     #[link_name = "TzSpecificLocalTimeToSystemTime"]
     fn host_local_time_to_system_time(zone: *const u8, input: *const u16, output: *mut u16) -> i32;
+    #[link_name = "EnumDynamicTimeZoneInformation"]
+    fn host_enum_dynamic_time_zone(index: u32, output: *mut u8) -> u32;
+    #[link_name = "GetDynamicTimeZoneInformationEffectiveYears"]
+    fn host_get_dynamic_time_zone_effective_years(zone: *const u8, first: *mut u32, last: *mut u32) -> u32;
+    #[link_name = "GetDynamicTimeZoneInformation"]
+    fn host_get_dynamic_time_zone_information(output: *mut u8) -> u32;
+    #[link_name = "GetTimeZoneInformationForYear"]
+    fn host_get_time_zone_information_for_year(year: u16, zone: *const u8, output: *mut u8) -> i32;
+    #[link_name = "GetTimeZoneInformation"]
+    fn host_get_time_zone_information(output: *mut u8) -> u32;
     #[link_name = "SystemTimeToTzSpecificLocalTime"]
     fn host_system_time_to_local_time(zone: *const u8, input: *const u16, output: *mut u16) -> i32;
     #[link_name = "DosDateTimeToFileTime"]
@@ -7260,7 +7270,7 @@ pub unsafe extern "win64" fn SystemTimeToFileTime(st: *const u16, ft: *mut u32) 
 #[cfg(target_os = "linux")]
 pub(crate) mod file_time;
 #[cfg(target_os = "linux")]
-pub use file_time::{DosDateTimeToFileTime, FileTimeToDosDateTime, LocalFileTimeToFileTime, SystemTimeToTzSpecificLocalTime, TzSpecificLocalTimeToSystemTime, SystemTimeToTzSpecificLocalTimeEx, TzSpecificLocalTimeToSystemTimeEx};
+pub use file_time::{EnumDynamicTimeZoneInformation, GetDynamicTimeZoneInformationEffectiveYears, GetDynamicTimeZoneInformation, GetTimeZoneInformationForYear, GetTimeZoneInformation, DosDateTimeToFileTime, FileTimeToDosDateTime, LocalFileTimeToFileTime, SystemTimeToTzSpecificLocalTime, TzSpecificLocalTimeToSystemTime, SystemTimeToTzSpecificLocalTimeEx, TzSpecificLocalTimeToSystemTimeEx};
 
 #[cfg(not(target_os = "linux"))]
 pub unsafe extern "win64" fn FileTimeToSystemTime(ft: *const u32, st: *mut u16) -> i32 {
@@ -7307,6 +7317,61 @@ pub unsafe extern "win64" fn LocalFileTimeToFileTime(input: *const u64, output: 
         return 0;
     }
     host_bool_result(unsafe { host_local_file_time_to_file_time(input, output) })
+}
+
+#[cfg(windows)]
+pub unsafe extern "win64" fn EnumDynamicTimeZoneInformation(index: u32, output: *mut u8) -> u32 {
+    if output.is_null() {
+        return 87;
+    }
+    unsafe { host_enum_dynamic_time_zone(index, output) }
+}
+
+#[cfg(windows)]
+pub unsafe extern "win64" fn GetDynamicTimeZoneInformationEffectiveYears(
+    zone: *const u8, first: *mut u32, last: *mut u32,
+) -> u32 {
+    if zone.is_null() || first.is_null() || last.is_null() {
+        return 87;
+    }
+    unsafe { host_get_dynamic_time_zone_effective_years(zone, first, last) }
+}
+
+#[cfg(windows)]
+pub unsafe extern "win64" fn GetDynamicTimeZoneInformation(output: *mut u8) -> u32 {
+    if output.is_null() {
+        rt::set_guest_last_error(87);
+        return u32::MAX;
+    }
+    let result = unsafe { host_get_dynamic_time_zone_information(output) };
+    if result == u32::MAX {
+        rt::set_guest_last_error(std::io::Error::last_os_error().raw_os_error().unwrap_or(31) as u32);
+    }
+    result
+}
+
+#[cfg(windows)]
+pub unsafe extern "win64" fn GetTimeZoneInformationForYear(
+    year: u16, zone: *const u8, output: *mut u8,
+) -> i32 {
+    if output.is_null() {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    host_bool_result(unsafe { host_get_time_zone_information_for_year(year, zone, output) })
+}
+
+#[cfg(windows)]
+pub unsafe extern "win64" fn GetTimeZoneInformation(output: *mut u8) -> u32 {
+    if output.is_null() {
+        rt::set_guest_last_error(87);
+        return u32::MAX;
+    }
+    let result = unsafe { host_get_time_zone_information(output) };
+    if result == u32::MAX {
+        rt::set_guest_last_error(std::io::Error::last_os_error().raw_os_error().unwrap_or(31) as u32);
+    }
+    result
 }
 
 #[cfg(windows)]

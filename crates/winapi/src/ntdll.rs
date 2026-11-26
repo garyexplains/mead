@@ -81,6 +81,550 @@ fn host_fd(handle: usize) -> Option<i32> {
     }
 }
 
+/// Initialize a borrowed ANSI_STRING descriptor in the caller's ABI layout.
+pub unsafe fn init_ansi_string(
+    output: *mut u8, source: *const u8, strict: bool, x86: bool,
+) -> NtStatus {
+    if output.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let lengths = if source.is_null() {
+        [0, 0]
+    } else {
+        const LIMIT: usize = u16::MAX as usize - 1;
+        let length = match (0..=LIMIT).find(|&index| unsafe { source.add(index).read() } == 0) {
+            Some(length) => length,
+            None if !strict => LIMIT,
+            None => return 0xc000_0106u32 as i32, // STATUS_NAME_TOO_LONG
+        };
+        [length as u16, (length + 1) as u16]
+    };
+    unsafe {
+        output.cast::<[u16; 2]>().write_unaligned(lengths);
+        if x86 {
+            output.add(4).cast::<u32>().write_unaligned(source as u32);
+        } else {
+            output.add(8).cast::<*const u8>().write_unaligned(source);
+        }
+    }
+    STATUS_SUCCESS
+}
+
+pub unsafe extern "win64" fn RtlInitAnsiString(output: *mut u8, source: *const u8) {
+    unsafe { init_ansi_string(output, source, false, false) };
+}
+
+pub unsafe extern "win64" fn RtlInitAnsiStringEx(output: *mut u8, source: *const u8) -> NtStatus {
+    unsafe { init_ansi_string(output, source, true, false) }
+}
+
+unsafe fn ansi_buffer(header: *const u8, x86: bool) -> *mut u8 {
+    if x86 {
+        unsafe { header.add(4).cast::<u32>().read_unaligned() as *mut u8 }
+    } else {
+        unsafe { header.add(8).cast::<*mut u8>().read_unaligned() }
+    }
+}
+
+// Both guest code pages are UTF-8. These counts exclude any terminator.
+unsafe fn utf16_byte_size(source: *const u8, bytes: usize) -> u32 {
+    if bytes == 0 {
+        return 0;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(source, bytes) };
+    (String::from_utf8_lossy(bytes).encode_utf16().count() as u32).wrapping_mul(2)
+}
+
+unsafe fn utf16_characters(
+    source: *const u16, units: usize, upper: bool,
+) -> impl Iterator<Item = Result<char, std::char::DecodeUtf16Error>> {
+    char::decode_utf16((0..units).map(move |index| {
+        let unit = unsafe { source.add(index).read_unaligned() };
+        if upper { RtlUpcaseUnicodeChar(unit) } else { unit }
+    }))
+}
+
+unsafe fn utf8_byte_size(source: *const u16, units: usize, upper: bool) -> u32 {
+    unsafe { utf16_characters(source, units, upper) }
+        .map(|value| value.unwrap_or(char::REPLACEMENT_CHARACTER).len_utf8() as u32)
+        .fold(0, u32::wrapping_add)
+}
+
+pub unsafe fn equal_oem_names(left: *const u8, right: *const u8, x86: bool) -> bool {
+    if left.is_null() || right.is_null() {
+        return false;
+    }
+    let (left, left_len) = unsafe { counted_unicode_string(left, x86) };
+    let (right, right_len) = unsafe { counted_unicode_string(right, x86) };
+    if (left.is_null() && left_len != 0) || (right.is_null() && right_len != 0) {
+        return false;
+    }
+    let left = unsafe { utf16_characters(left, left_len, true) };
+    let right = unsafe { utf16_characters(right, right_len, true) };
+    // Equality of decoded characters is equivalent to equality after UTF-8 OEM encoding.
+    left.map(|value| value.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .eq(right.map(|value| value.unwrap_or(char::REPLACEMENT_CHARACTER)))
+}
+
+pub unsafe extern "win64" fn RtlEqualComputerName(left: *const u8, right: *const u8) -> u8 {
+    u8::from(unsafe { equal_oem_names(left, right, false) })
+}
+
+/// Decode one character from the guest ANSI code page and report bytes consumed.
+pub unsafe fn ansi_char_to_unicode(source: *const u8) -> (u16, usize) {
+    let first = unsafe { source.read() };
+    let width = match first {
+        0..=0x7f => return (u16::from(first), 1),
+        0xc2..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf4 => 4,
+        _ => return (0xfffd, 1),
+    };
+    let mut bytes = [0; 4];
+    bytes[0] = first;
+    for index in 1..width {
+        bytes[index] = unsafe { source.add(index).read() };
+        match std::str::from_utf8(&bytes[..=index]) {
+            Ok(text) => return (text.chars().next().unwrap() as u16, width),
+            Err(error) => {
+                if let Some(consumed) = error.error_len() {
+                    return (0xfffd, consumed);
+                }
+            }
+        }
+    }
+    (0xfffd, width)
+}
+
+pub unsafe extern "win64" fn RtlAnsiCharToUnicodeChar(cursor: *mut *const u8) -> u16 {
+    let source = unsafe { cursor.read_unaligned() };
+    let (character, consumed) = unsafe { ansi_char_to_unicode(source) };
+    unsafe { cursor.write_unaligned(source.add(consumed)) };
+    character
+}
+
+pub unsafe extern "win64" fn RtlIsTextUnicode(buffer: *const u8, size: i32, flags: *mut i32) -> u8 {
+    unsafe { crate::kernel32::IsTextUnicode(buffer, size, flags) as u8 }
+}
+
+pub unsafe fn ansi_string_to_unicode_size(header: *const u8, x86: bool) -> u32 {
+    let length = unsafe { header.cast::<u16>().read_unaligned() };
+    unsafe { utf16_byte_size(ansi_buffer(header, x86), usize::from(length)) + 2 }
+}
+
+pub unsafe fn unicode_string_to_ansi_size(header: *const u8, x86: bool) -> u32 {
+    let (source, length) = unsafe { counted_unicode_string(header, x86) };
+    unsafe { utf8_byte_size(source, length, false) + 1 }
+}
+
+pub unsafe extern "win64" fn RtlAnsiStringToUnicodeSize(header: *const u8) -> u32 {
+    unsafe { ansi_string_to_unicode_size(header, false) }
+}
+
+pub unsafe extern "win64" fn RtlUnicodeStringToAnsiSize(header: *const u8) -> u32 {
+    unsafe { unicode_string_to_ansi_size(header, false) }
+}
+
+pub unsafe extern "win64" fn RtlMultiByteToUnicodeSize(
+    size: *mut u32, source: *const u8, bytes: u32,
+) -> NtStatus {
+    if size.is_null() || (source.is_null() && bytes != 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    unsafe { size.write_unaligned(utf16_byte_size(source, bytes as usize)) };
+    STATUS_SUCCESS
+}
+
+pub unsafe extern "win64" fn RtlUnicodeToMultiByteSize(
+    size: *mut u32, source: *const u16, bytes: u32,
+) -> NtStatus {
+    if size.is_null() || (source.is_null() && bytes >= 2) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    unsafe { size.write_unaligned(utf8_byte_size(source, bytes as usize / 2, false)) };
+    STATUS_SUCCESS
+}
+
+const STATUS_SOME_NOT_MAPPED: NtStatus = 0x107;
+const STATUS_CONVERSION_BUFFER_TOO_SMALL: NtStatus = 0xc000_0023u32 as i32;
+
+unsafe fn convert_utf8(
+    dst: *mut u16, limit: usize, written: *mut u32, src: *const u8, bytes: u32,
+) -> NtStatus {
+    let source = if bytes == 0 { &[] } else { unsafe { std::slice::from_raw_parts(src, bytes as usize) } };
+    let characters = source.utf8_chunks().flat_map(|chunk| {
+        chunk.valid().chars().map(Some)
+            .chain((!chunk.invalid().is_empty()).then_some(None))
+    });
+    let mut used = 0;
+    let mut status = STATUS_SUCCESS;
+    for value in characters {
+        if used == limit {
+            status = STATUS_CONVERSION_BUFFER_TOO_SMALL;
+            break;
+        }
+        if value.is_none() {
+            status = STATUS_SOME_NOT_MAPPED;
+        }
+        let mut buffer = [0; 2];
+        let units = value.unwrap_or(char::REPLACEMENT_CHARACTER).encode_utf16(&mut buffer);
+        let available = limit - used;
+        for &unit in units.iter().take(available) {
+            if !dst.is_null() {
+                unsafe { dst.add(used).write_unaligned(unit) };
+            }
+            used += 1;
+        }
+        if units.len() > available {
+            status = STATUS_CONVERSION_BUFFER_TOO_SMALL;
+            break;
+        }
+    }
+    if !written.is_null() {
+        unsafe { written.write_unaligned((used as u32).wrapping_mul(2)) };
+    }
+    status
+}
+
+unsafe fn convert_utf16(
+    dst: *mut u8, limit: usize, written: *mut u32, src: *const u16, bytes: u32, upper: bool,
+) -> NtStatus {
+    let mut used = 0;
+    let mut status = STATUS_SUCCESS;
+    for value in unsafe { utf16_characters(src, bytes as usize / 2, upper) } {
+        if value.is_err() {
+            status = STATUS_SOME_NOT_MAPPED;
+        }
+        let mut buffer = [0; 4];
+        let encoded = value.unwrap_or(char::REPLACEMENT_CHARACTER).encode_utf8(&mut buffer);
+        if encoded.len() > limit - used {
+            status = STATUS_CONVERSION_BUFFER_TOO_SMALL;
+            break;
+        }
+        if !dst.is_null() {
+            unsafe { std::ptr::copy_nonoverlapping(encoded.as_ptr(), dst.add(used), encoded.len()) };
+        }
+        used += encoded.len();
+    }
+    if !written.is_null() {
+        unsafe { written.write_unaligned(used as u32) };
+    }
+    status
+}
+
+pub unsafe extern "win64" fn RtlMultiByteToUnicodeN(
+    dst: *mut u16, capacity: u32, written: *mut u32, src: *const u8, bytes: u32,
+) -> NtStatus {
+    let capacity = capacity as usize / 2;
+    if (dst.is_null() && capacity != 0) || (src.is_null() && bytes != 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    unsafe { convert_utf8(dst, capacity, written, src, bytes) };
+    STATUS_SUCCESS
+}
+
+pub unsafe extern "win64" fn RtlUnicodeToMultiByteN(
+    dst: *mut u8, capacity: u32, written: *mut u32, src: *const u16, bytes: u32,
+) -> NtStatus {
+    if (dst.is_null() && capacity != 0) || (src.is_null() && bytes >= 2) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    unsafe { convert_utf16(dst, capacity as usize, written, src, bytes, false) };
+    STATUS_SUCCESS
+}
+
+pub unsafe extern "win64" fn RtlUTF8ToUnicodeN(
+    dst: *mut u16, capacity: u32, written: *mut u32, src: *const u8, bytes: u32,
+) -> NtStatus {
+    if src.is_null() {
+        return 0xc000_00f2u32 as i32; // STATUS_INVALID_PARAMETER_4
+    }
+    if written.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let limit = if dst.is_null() { usize::MAX } else { capacity as usize / 2 };
+    unsafe { convert_utf8(dst, limit, written, src, bytes) }
+}
+
+pub unsafe extern "win64" fn RtlUnicodeToUTF8N(
+    dst: *mut u8, capacity: u32, written: *mut u32, src: *const u16, bytes: u32,
+) -> NtStatus {
+    if src.is_null() {
+        return 0xc000_00f2u32 as i32; // STATUS_INVALID_PARAMETER_4
+    }
+    if written.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if !dst.is_null() && bytes & 1 != 0 {
+        return 0xc000_00f3u32 as i32; // STATUS_INVALID_PARAMETER_5
+    }
+    let limit = if dst.is_null() { usize::MAX } else { capacity as usize };
+    unsafe { convert_utf16(dst, limit, written, src, bytes, false) }
+}
+
+pub unsafe fn ansi_to_unicode_string(
+    dst: *mut u8, src: *const u8, x86: bool, allocate: Option<impl FnOnce(usize) -> usize>,
+) -> NtStatus {
+    if dst.is_null() || src.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let source = unsafe { ansi_buffer(src, x86) };
+    let bytes = unsafe { src.cast::<u16>().read_unaligned() };
+    let payload = unsafe { utf16_byte_size(source, usize::from(bytes)) };
+    let Ok(total) = u16::try_from(payload + 2) else {
+        return 0xc000_00f0u32 as i32; // STATUS_INVALID_PARAMETER_2
+    };
+    unsafe { dst.cast::<u16>().write_unaligned(payload as u16) };
+    let buffer = if let Some(allocate) = allocate {
+        let address = allocate(usize::from(total));
+        unsafe {
+            dst.add(2).cast::<u16>().write_unaligned(total);
+            if x86 {
+                dst.add(4).cast::<u32>().write_unaligned(address as u32);
+            } else {
+                dst.add(8).cast::<usize>().write_unaligned(address);
+            }
+        }
+        if address == 0 {
+            return 0xc000_0017u32 as i32; // STATUS_NO_MEMORY
+        }
+        address as *mut u16
+    } else {
+        if total > unsafe { dst.add(2).cast::<u16>().read_unaligned() } {
+            return 0x8000_0005u32 as i32; // STATUS_BUFFER_OVERFLOW
+        }
+        unsafe { ansi_buffer(dst, x86).cast::<u16>() }
+    };
+    if buffer.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    unsafe {
+        convert_utf8(buffer, payload as usize / 2, std::ptr::null_mut(), source, u32::from(bytes));
+        buffer.add(payload as usize / 2).write_unaligned(0);
+    }
+    STATUS_SUCCESS
+}
+
+pub unsafe extern "win64" fn RtlAnsiStringToUnicodeString(
+    dst: *mut u8, src: *const u8, allocate: u8,
+) -> NtStatus {
+    unsafe {
+        ansi_to_unicode_string(dst, src, false, (allocate != 0).then_some(|size| {
+            crate::kernel32::HeapAlloc(crate::kernel32::GetProcessHeap(), 0, size)
+        }))
+    }
+}
+
+pub unsafe fn unicode_to_ansi_string(
+    dst: *mut u8, src: *const u8, upper: bool, terminated: bool, x86: bool,
+    allocate: Option<impl FnOnce(usize) -> usize>,
+) -> NtStatus {
+    if dst.is_null() || src.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let (source, units) = unsafe { counted_unicode_string(src, x86) };
+    if source.is_null() && units != 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let payload = unsafe { utf8_byte_size(source, units, upper) };
+    let terminator = u16::from(terminated);
+    let total = payload + u32::from(terminator);
+    let (buffer, capacity) = if let Some(allocate) = allocate {
+        let Ok(capacity) = u16::try_from(total) else {
+            return 0xc000_00f0u32 as i32; // STATUS_INVALID_PARAMETER_2
+        };
+        let address = allocate(usize::from(capacity.max(1)));
+        unsafe {
+            dst.add(2).cast::<u16>().write_unaligned(capacity);
+            if x86 {
+                dst.add(4).cast::<u32>().write_unaligned(address as u32);
+            } else {
+                dst.add(8).cast::<usize>().write_unaligned(address);
+            }
+        }
+        if address == 0 {
+            return 0xc000_0017u32 as i32; // STATUS_NO_MEMORY
+        }
+        (address as *mut u8, capacity)
+    } else {
+        (unsafe { ansi_buffer(dst, x86) }, unsafe { dst.add(2).cast::<u16>().read_unaligned() })
+    };
+    if capacity < terminator || (capacity == 0 && payload != 0) {
+        return 0x8000_0005u32 as i32; // STATUS_BUFFER_OVERFLOW
+    }
+    if capacity != 0 && buffer.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let mut written = 0;
+    unsafe {
+        convert_utf16(buffer, usize::from(capacity - terminator), &mut written, source, (units * 2) as u32, upper);
+        if terminated {
+            buffer.add(written as usize).write(0);
+        }
+        dst.cast::<u16>().write_unaligned(written as u16);
+    }
+    if u32::from(capacity) < total { 0x8000_0005u32 as i32 } else { STATUS_SUCCESS }
+}
+
+pub unsafe extern "win64" fn RtlUnicodeStringToAnsiString(
+    dst: *mut u8, src: *const u8, allocate: u8,
+) -> NtStatus {
+    unsafe {
+        unicode_to_ansi_string(dst, src, false, true, false, (allocate != 0).then_some(|size| {
+            crate::kernel32::HeapAlloc(crate::kernel32::GetProcessHeap(), 0, size)
+        }))
+    }
+}
+
+pub unsafe extern "win64" fn RtlUpcaseUnicodeStringToAnsiString(
+    dst: *mut u8, src: *const u8, allocate: u8,
+) -> NtStatus {
+    unsafe {
+        unicode_to_ansi_string(dst, src, true, true, false, (allocate != 0).then_some(|size| {
+            crate::kernel32::HeapAlloc(crate::kernel32::GetProcessHeap(), 0, size)
+        }))
+    }
+}
+
+pub unsafe extern "win64" fn RtlUnicodeStringToCountedOemString(
+    dst: *mut u8, src: *const u8, allocate: u8,
+) -> NtStatus {
+    unsafe {
+        unicode_to_ansi_string(dst, src, false, false, false, (allocate != 0).then_some(|size| {
+            crate::kernel32::HeapAlloc(crate::kernel32::GetProcessHeap(), 0, size)
+        }))
+    }
+}
+
+pub unsafe extern "win64" fn RtlUpcaseUnicodeStringToCountedOemString(
+    dst: *mut u8, src: *const u8, allocate: u8,
+) -> NtStatus {
+    unsafe {
+        unicode_to_ansi_string(dst, src, true, false, false, (allocate != 0).then_some(|size| {
+            crate::kernel32::HeapAlloc(crate::kernel32::GetProcessHeap(), 0, size)
+        }))
+    }
+}
+
+pub unsafe extern "win64" fn RtlUpcaseUnicodeToMultiByteN(
+    dst: *mut u8, capacity: u32, written: *mut u32, src: *const u16, bytes: u32,
+) -> NtStatus {
+    if (dst.is_null() && capacity != 0) || (src.is_null() && bytes >= 2) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    unsafe { convert_utf16(dst, capacity as usize, written, src, bytes, true) }
+}
+
+pub unsafe extern "win64" fn RtlFreeAnsiString(string: *mut u8) {
+    if string.is_null() {
+        return;
+    }
+    let buffer = unsafe { ansi_buffer(string, false) };
+    if !buffer.is_null() {
+        crate::kernel32::HeapFree(crate::kernel32::GetProcessHeap(), 0, buffer as usize);
+        unsafe { string.write_bytes(0, 16) };
+    }
+}
+
+pub unsafe fn append_ansi_string(
+    dst: *mut u8, src: *const u8, terminated: bool, x86: bool,
+) -> NtStatus {
+    let count = if terminated {
+        if src.is_null() {
+            return STATUS_SUCCESS;
+        }
+        unsafe { std::ffi::CStr::from_ptr(src.cast()) }.count_bytes()
+    } else {
+        usize::from(unsafe { src.cast::<u16>().read_unaligned() })
+    };
+    if count == 0 {
+        return STATUS_SUCCESS;
+    }
+    let [length, capacity] = unsafe { dst.cast::<[u16; 2]>().read_unaligned() };
+    if length > capacity || count > usize::from(capacity - length) {
+        return 0xc000_0023u32 as i32; // STATUS_BUFFER_TOO_SMALL
+    }
+    let source = if terminated { src } else { unsafe { ansi_buffer(src, x86) } };
+    unsafe {
+        std::ptr::copy(source, ansi_buffer(dst, x86).add(usize::from(length)), count);
+        dst.cast::<u16>().write_unaligned(length + count as u16);
+    }
+    STATUS_SUCCESS
+}
+
+pub unsafe extern "win64" fn RtlAppendAsciizToString(dst: *mut u8, src: *const u8) -> NtStatus {
+    unsafe { append_ansi_string(dst, src, true, false) }
+}
+
+pub unsafe extern "win64" fn RtlAppendStringToString(dst: *mut u8, src: *const u8) -> NtStatus {
+    unsafe { append_ansi_string(dst, src, false, false) }
+}
+
+pub unsafe fn copy_ansi_string(dst: *mut u8, src: *const u8, upper: bool, x86: bool) {
+    let mut length = 0;
+    if !src.is_null() {
+        let capacity = unsafe { dst.add(2).cast::<u16>().read_unaligned() };
+        length = capacity.min(unsafe { src.cast::<u16>().read_unaligned() });
+        if length != 0 {
+            let buffer = unsafe { ansi_buffer(dst, x86) };
+            unsafe { std::ptr::copy(ansi_buffer(src, x86), buffer, length as usize) };
+            if upper {
+                unsafe { std::slice::from_raw_parts_mut(buffer, length as usize) }.make_ascii_uppercase();
+            }
+        }
+    }
+    unsafe { dst.cast::<u16>().write_unaligned(length) };
+}
+
+pub unsafe fn compare_ansi_strings(
+    left: *const u8, right: *const u8, ignore_case: bool, prefix: bool, x86: bool,
+) -> i32 {
+    let left_len = unsafe { left.cast::<u16>().read_unaligned() };
+    let right_len = unsafe { right.cast::<u16>().read_unaligned() };
+    let length_difference = i32::from(left_len) - i32::from(right_len);
+    if prefix && length_difference > 0 {
+        return length_difference;
+    }
+    let left = unsafe { ansi_buffer(left, x86) };
+    let right = unsafe { ansi_buffer(right, x86) };
+    for index in 0..usize::from(left_len.min(right_len)) {
+        let mut a = unsafe { left.add(index).read() };
+        let mut b = unsafe { right.add(index).read() };
+        if ignore_case {
+            a = a.to_ascii_uppercase();
+            b = b.to_ascii_uppercase();
+        }
+        if a != b {
+            return i32::from(a as i8) - i32::from(b as i8);
+        }
+    }
+    if prefix { 0 } else { length_difference }
+}
+
+pub unsafe extern "win64" fn RtlCopyString(dst: *mut u8, src: *const u8) {
+    unsafe { copy_ansi_string(dst, src, false, false) };
+}
+
+pub unsafe extern "win64" fn RtlUpperString(dst: *mut u8, src: *const u8) {
+    unsafe { copy_ansi_string(dst, src, true, false) };
+}
+
+pub extern "win64" fn RtlUpperChar(value: u8) -> u8 {
+    value.to_ascii_uppercase()
+}
+
+pub unsafe extern "win64" fn RtlCompareString(left: *const u8, right: *const u8, ignore: u8) -> i32 {
+    unsafe { compare_ansi_strings(left, right, ignore != 0, false, false) }
+}
+
+pub unsafe extern "win64" fn RtlEqualString(left: *const u8, right: *const u8, ignore: u8) -> u8 {
+    u8::from(unsafe { RtlCompareString(left, right, ignore) } == 0)
+}
+
+pub unsafe extern "win64" fn RtlPrefixString(left: *const u8, right: *const u8, ignore: u8) -> u8 {
+    u8::from(unsafe { compare_ansi_strings(left, right, ignore != 0, true, false) } == 0)
+}
+
 /// `UNICODE_STRING` on x64: length, maximum length, buffer pointer.
 #[repr(C)]
 pub struct UnicodeString {
@@ -90,9 +634,627 @@ pub struct UnicodeString {
     buffer: *const u16,
 }
 
+/// Return the packed byte lengths for a descriptor that borrows its source.
+pub unsafe fn unicode_string_lengths(source: *const u16, strict: bool) -> Result<u32, NtStatus> {
+    if source.is_null() {
+        return Ok(0);
+    }
+    const LIMIT: usize = 0xfffc / 2;
+    let units = (0..=LIMIT).find(|&index| unsafe { source.add(index).read_unaligned() } == 0);
+    let length = match units {
+        Some(units) => units,
+        None if !strict => LIMIT,
+        None => return Err(0xc000_0106u32 as i32), // STATUS_NAME_TOO_LONG
+    } as u32 * 2;
+    Ok(length | ((length + 2) << 16))
+}
+
+unsafe fn init_unicode_string(
+    output: *mut UnicodeString, source: *const u16, strict: bool,
+) -> NtStatus {
+    if output.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let lengths = match unsafe { unicode_string_lengths(source, strict) } {
+        Ok(lengths) => lengths,
+        Err(status) => return status,
+    };
+    unsafe {
+        output.write_unaligned(UnicodeString {
+            length: lengths as u16,
+            maximum_length: (lengths >> 16) as u16,
+            _padding: 0,
+            buffer: source,
+        });
+    }
+    STATUS_SUCCESS
+}
+
+pub unsafe extern "win64" fn RtlInitUnicodeString(output: *mut UnicodeString, source: *const u16) {
+    unsafe { init_unicode_string(output, source, false) };
+}
+
+pub unsafe extern "win64" fn RtlInitUnicodeStringEx(
+    output: *mut UnicodeString, source: *const u16,
+) -> NtStatus {
+    unsafe { init_unicode_string(output, source, true) }
+}
+
+pub unsafe fn counted_unicode_string(header: *const u8, x86: bool) -> (*const u16, usize) {
+    let size = unsafe { header.cast::<u16>().read_unaligned() } as usize / 2;
+    let buffer = if x86 {
+        (unsafe { header.add(4).cast::<u32>().read_unaligned() }) as usize
+    } else {
+        unsafe { header.add(8).cast::<usize>().read_unaligned() }
+    };
+    (buffer as *const u16, size)
+}
+
+pub unsafe fn validate_unicode_string(flags: u32, header: *const u8, x86: bool) -> NtStatus {
+    if flags != 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if header.is_null() {
+        return STATUS_SUCCESS;
+    }
+    let [length, capacity] = unsafe { header.cast::<[u16; 2]>().read_unaligned() };
+    let (buffer, _) = unsafe { counted_unicode_string(header, x86) };
+    if (length | capacity) & 1 != 0 || length > capacity || (capacity != 0 && buffer.is_null()) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    STATUS_SUCCESS
+}
+
+pub unsafe extern "win64" fn RtlValidateUnicodeString(flags: u32, header: *const u8) -> NtStatus {
+    unsafe { validate_unicode_string(flags, header, false) }
+}
+
+pub unsafe fn guid_from_counted_unicode(
+    input: *const u8, output: *mut [u8; 16], x86: bool,
+) -> NtStatus {
+    if input.is_null() || output.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let (buffer, length) = unsafe { counted_unicode_string(input, x86) };
+    if buffer.is_null() || length != 38 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let mut terminated = [0u16; 39];
+    for (index, unit) in terminated[..38].iter_mut().enumerate() {
+        *unit = unsafe { buffer.add(index).read_unaligned() };
+    }
+    if unsafe { crate::ole::IIDFromString(terminated.as_ptr(), output) } == 0 {
+        STATUS_SUCCESS
+    } else {
+        STATUS_INVALID_PARAMETER
+    }
+}
+
+pub unsafe extern "win64" fn RtlGUIDFromString(input: *const u8, output: *mut [u8; 16]) -> NtStatus {
+    unsafe { guid_from_counted_unicode(input, output, false) }
+}
+
+pub unsafe extern "win64" fn RtlStringFromGUID(guid: *const u8, output: *mut UnicodeString) -> NtStatus {
+    if guid.is_null() || output.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let mut units = [0u16; 39];
+    unsafe {
+        crate::ole::StringFromGUID2(guid, units.as_mut_ptr(), 39);
+        publish_owned_unicode(output, units.as_ptr(), 76, 78)
+    }
+}
+
+fn format_integer_digits(mut value: u64, base: u32, digits: &mut [u8; 65]) -> Option<&[u8]> {
+    let base = match base {
+        0 => 10,
+        2 | 8 | 10 | 16 => u64::from(base),
+        _ => return None,
+    };
+    let mut start = 64;
+    loop {
+        start -= 1;
+        digits[start] = b"0123456789ABCDEF"[(value % base) as usize];
+        value /= base;
+        if value == 0 {
+            return Some(&digits[start..]);
+        }
+    }
+}
+
+pub unsafe fn integer_to_unicode(value: u64, base: u32, output: *mut u8, x86: bool) -> NtStatus {
+    let mut digits = [0; 65];
+    let Some(digits) = format_integer_digits(value, base, &mut digits) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    if output.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let length = ((digits.len() - 1) * 2) as u16;
+    let capacity = unsafe { output.add(2).cast::<u16>().read_unaligned() };
+    let (buffer, _) = unsafe { counted_unicode_string(output, x86) };
+    unsafe { output.cast::<u16>().write_unaligned(length) };
+    if usize::from(capacity) < usize::from(length) + 2 {
+        return 0x8000_0005u32 as i32; // STATUS_BUFFER_OVERFLOW
+    }
+    if buffer.is_null() {
+        return 0xc000_0005u32 as i32;
+    }
+    for (index, &digit) in digits.iter().enumerate() {
+        unsafe { buffer.cast_mut().add(index).write_unaligned(u16::from(digit)) };
+    }
+    STATUS_SUCCESS
+}
+
+unsafe fn integer_to_char(value: u64, base: u32, capacity: u32, output: *mut u8) -> NtStatus {
+    let mut digits = [0; 65];
+    let Some(digits) = format_integer_digits(value, base, &mut digits) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    if (capacity as usize) < digits.len() - 1 {
+        return 0x8000_0005u32 as i32; // STATUS_BUFFER_OVERFLOW
+    }
+    if output.is_null() {
+        return 0xc000_0005u32 as i32; // STATUS_ACCESS_VIOLATION
+    }
+    unsafe { std::ptr::copy_nonoverlapping(digits.as_ptr(), output, digits.len().min(capacity as usize)) };
+    STATUS_SUCCESS
+}
+
+pub unsafe extern "win64" fn RtlIntegerToChar(
+    value: u32, base: u32, capacity: u32, output: *mut u8,
+) -> NtStatus {
+    unsafe { integer_to_char(u64::from(value), base, capacity, output) }
+}
+
+pub unsafe extern "win64" fn RtlLargeIntegerToChar(
+    value: *const u64, base: u32, capacity: u32, output: *mut u8,
+) -> NtStatus {
+    if value.is_null() {
+        return 0xc000_0005u32 as i32;
+    }
+    unsafe { integer_to_char(value.read_unaligned(), base, capacity, output) }
+}
+
+fn parse_integer(units: impl Iterator<Item = u16>, mut base: u32) -> u32 {
+    let mut units = units.skip_while(|&unit| unit <= 32).peekable();
+    let negative = units.peek() == Some(&u16::from(b'-'));
+    if negative || units.peek() == Some(&u16::from(b'+')) {
+        units.next();
+    }
+    if base == 0 {
+        base = 10;
+        if units.next_if_eq(&u16::from(b'0')).is_some() {
+            base = match units.peek().copied() {
+                Some(98) => 2,  // b
+                Some(111) => 8, // o
+                Some(120) => 16, // x
+                _ => 10,
+            };
+            if base != 10 {
+                units.next();
+            }
+        }
+    }
+    let mut result = 0u32;
+    for unit in units {
+        let digit = match unit {
+            48..=57 => unit - 48,
+            65..=70 => unit - 55,
+            97..=102 => unit - 87,
+            _ => break,
+        };
+        if u32::from(digit) >= base {
+            break;
+        }
+        result = result.wrapping_mul(base).wrapping_add(u32::from(digit));
+    }
+    if negative { result.wrapping_neg() } else { result }
+}
+
+pub unsafe fn unicode_to_integer(
+    input: *const u8, base: u32, output: *mut u32, x86: bool,
+) -> NtStatus {
+    if !matches!(base, 0 | 2 | 8 | 10 | 16) || input.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if output.is_null() {
+        return 0xc000_0005u32 as i32;
+    }
+    let (buffer, length) = unsafe { counted_unicode_string(input, x86) };
+    if buffer.is_null() && length != 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let units = (0..length).map(|index| unsafe { buffer.add(index).read_unaligned() });
+    unsafe { output.write_unaligned(parse_integer(units, base)) };
+    STATUS_SUCCESS
+}
+
+pub unsafe extern "win64" fn RtlCharToInteger(
+    input: *const u8, base: u32, output: *mut u32,
+) -> NtStatus {
+    if !matches!(base, 0 | 2 | 8 | 10 | 16) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if input.is_null() || output.is_null() {
+        return 0xc000_0005u32 as i32;
+    }
+    let bytes = unsafe { std::ffi::CStr::from_ptr(input.cast()) }.to_bytes();
+    let units = bytes.iter().copied().map(u16::from);
+    unsafe { output.write_unaligned(parse_integer(units, base)) };
+    STATUS_SUCCESS
+}
+
+pub unsafe extern "win64" fn RtlIntegerToUnicodeString(
+    value: u32, base: u32, output: *mut u8,
+) -> NtStatus {
+    unsafe { integer_to_unicode(u64::from(value), base, output, false) }
+}
+
+pub unsafe extern "win64" fn RtlInt64ToUnicodeString(
+    value: u64, base: u32, output: *mut u8,
+) -> NtStatus {
+    unsafe { integer_to_unicode(value, base, output, false) }
+}
+
+pub unsafe extern "win64" fn RtlUnicodeStringToInteger(
+    input: *const u8, base: u32, output: *mut u32,
+) -> NtStatus {
+    unsafe { unicode_to_integer(input, base, output, false) }
+}
+
+pub unsafe fn copy_counted_unicode(output: *mut u8, source: *const u8, x86: bool) {
+    if source.is_null() {
+        unsafe { output.cast::<u16>().write_unaligned(0) };
+        return;
+    }
+    let (source, length) = unsafe { counted_unicode_string(source, x86) };
+    let (buffer, _) = unsafe { counted_unicode_string(output, x86) };
+    let capacity = usize::from(unsafe { output.add(2).cast::<u16>().read_unaligned() }) / 2;
+    let copied = capacity.min(length);
+    if copied != 0 {
+        unsafe { std::ptr::copy(source.cast::<u8>(), buffer.cast_mut().cast::<u8>(), copied * 2) };
+    }
+    if copied < capacity {
+        unsafe { buffer.cast_mut().add(copied).write_unaligned(0) };
+    }
+    unsafe { output.cast::<u16>().write_unaligned((copied * 2) as u16) };
+}
+
+pub unsafe fn append_counted_unicode(
+    output: *mut u8, source: *const u16, length: usize, x86: bool,
+) -> NtStatus {
+    if length == 0 {
+        return STATUS_SUCCESS;
+    }
+    let (buffer, existing) = unsafe { counted_unicode_string(output, x86) };
+    let capacity = usize::from(unsafe { output.add(2).cast::<u16>().read_unaligned() }) / 2;
+    let Some(end) = existing.checked_add(length).filter(|&end| end <= capacity) else {
+        return 0xc000_0023u32 as i32; // STATUS_BUFFER_TOO_SMALL
+    };
+    unsafe {
+        std::ptr::copy(source.cast::<u8>(), buffer.cast_mut().cast::<u8>().add(existing * 2), length * 2);
+        output.cast::<u16>().write_unaligned((end * 2) as u16);
+        if end < capacity {
+            buffer.cast_mut().add(end).write_unaligned(0);
+        }
+    }
+    STATUS_SUCCESS
+}
+
+pub unsafe fn append_terminated_unicode(output: *mut u8, source: *const u16, x86: bool) -> NtStatus {
+    if source.is_null() {
+        return STATUS_SUCCESS;
+    }
+    let capacity = usize::from(unsafe { output.add(2).cast::<u16>().read_unaligned() }) / 2;
+    let existing = usize::from(unsafe { output.cast::<u16>().read_unaligned() }) / 2;
+    let Some(remaining) = capacity.checked_sub(existing) else {
+        return 0xc000_0023u32 as i32;
+    };
+    let Some(length) = (0..=remaining).find(|&index| unsafe { source.add(index).read_unaligned() } == 0) else {
+        return 0xc000_0023u32 as i32;
+    };
+    if length == 0 && existing < capacity {
+        let (buffer, _) = unsafe { counted_unicode_string(output, x86) };
+        unsafe { buffer.cast_mut().add(existing).write_unaligned(0) };
+    }
+    unsafe { append_counted_unicode(output, source, length, x86) }
+}
+
+pub unsafe extern "win64" fn RtlCopyUnicodeString(output: *mut u8, source: *const u8) {
+    unsafe { copy_counted_unicode(output, source, false) };
+}
+
+pub unsafe extern "win64" fn RtlAppendUnicodeToString(output: *mut u8, source: *const u16) -> NtStatus {
+    unsafe { append_terminated_unicode(output, source, false) }
+}
+
+pub unsafe extern "win64" fn RtlAppendUnicodeStringToString(
+    output: *mut u8, source: *const u8,
+) -> NtStatus {
+    let (source, length) = unsafe { counted_unicode_string(source, false) };
+    unsafe { append_counted_unicode(output, source, length, false) }
+}
+
+fn case_unicode_unit(unit: u16, upper: bool) -> u16 {
+    let Some(character) = char::from_u32(u32::from(unit)) else { return unit };
+    let (first, expands) = if upper {
+        let mut mapped = character.to_uppercase();
+        (mapped.next().unwrap_or(character), mapped.next().is_some())
+    } else {
+        let mut mapped = character.to_lowercase();
+        (mapped.next().unwrap_or(character), mapped.next().is_some())
+    };
+    if !expands && first.len_utf16() == 1 { first as u16 } else { unit }
+}
+
+pub extern "win64" fn RtlUpcaseUnicodeChar(value: u16) -> u16 {
+    case_unicode_unit(value, true)
+}
+
+pub extern "win64" fn RtlDowncaseUnicodeChar(value: u16) -> u16 {
+    case_unicode_unit(value, false)
+}
+
+pub unsafe fn convert_unicode_case(
+    destination: *mut u8, source: *const u8, upper: bool, x86: bool,
+) -> NtStatus {
+    if destination.is_null() || source.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let (source, units) = unsafe { counted_unicode_string(source, x86) };
+    let (buffer, _) = unsafe { counted_unicode_string(destination, x86) };
+    let bytes = units * 2;
+    let capacity = usize::from(unsafe { destination.add(2).cast::<u16>().read_unaligned() });
+    if bytes > capacity {
+        return 0x8000_0005u32 as i32; // STATUS_BUFFER_OVERFLOW
+    }
+    if units != 0 {
+        if buffer.is_null() || source.is_null() {
+            return STATUS_INVALID_PARAMETER;
+        }
+        unsafe { std::ptr::copy(source.cast::<u8>(), buffer.cast_mut().cast::<u8>(), bytes) };
+        for index in 0..units {
+            let unit = unsafe { buffer.cast_mut().add(index) };
+            unsafe { unit.write_unaligned(case_unicode_unit(unit.read_unaligned(), upper)) };
+        }
+    }
+    unsafe { destination.cast::<u16>().write_unaligned(bytes as u16) };
+    STATUS_SUCCESS
+}
+
+unsafe fn convert_owned_unicode_case(
+    destination: *mut UnicodeString, source: *const u8, allocate: u8, upper: bool,
+) -> NtStatus {
+    if destination.is_null() || source.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if allocate == 0 {
+        return unsafe { convert_unicode_case(destination.cast(), source, upper, false) };
+    }
+    let mut owned = std::mem::MaybeUninit::<UnicodeString>::uninit();
+    let status = unsafe { RtlDuplicateUnicodeString(0, source, owned.as_mut_ptr()) };
+    if status != STATUS_SUCCESS {
+        return status;
+    }
+    let mut owned = unsafe { owned.assume_init() };
+    unsafe {
+        convert_unicode_case((&mut owned as *mut UnicodeString).cast(), source, upper, false);
+        destination.write_unaligned(owned);
+    }
+    STATUS_SUCCESS
+}
+
+pub unsafe extern "win64" fn RtlUpcaseUnicodeString(
+    destination: *mut UnicodeString, source: *const u8, allocate: u8,
+) -> NtStatus {
+    unsafe { convert_owned_unicode_case(destination, source, allocate, true) }
+}
+
+pub unsafe extern "win64" fn RtlDowncaseUnicodeString(
+    destination: *mut UnicodeString, source: *const u8, allocate: u8,
+) -> NtStatus {
+    unsafe { convert_owned_unicode_case(destination, source, allocate, false) }
+}
+
+pub unsafe fn find_unicode_char(
+    flags: u32, input: *const u8, characters: *const u8, output: *mut u16, x86: bool,
+) -> NtStatus {
+    if output.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    unsafe { output.write_unaligned(0) };
+    if flags & !7 != 0 || input.is_null() || characters.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if unsafe { validate_unicode_string(0, input, x86) } != STATUS_SUCCESS
+        || unsafe { validate_unicode_string(0, characters, x86) } != STATUS_SUCCESS
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let (input, length) = unsafe { counted_unicode_string(input, x86) };
+    let (characters, count) = unsafe { counted_unicode_string(characters, x86) };
+    let fold = |unit| if flags & 4 != 0 { RtlDowncaseUnicodeChar(unit) } else { unit };
+    let characters: std::collections::HashSet<_> = (0..count)
+        .map(|index| fold(unsafe { characters.add(index).read_unaligned() }))
+        .collect();
+    let backward = flags & 1 != 0;
+    let complement = flags & 2 != 0;
+    for offset in 0..length {
+        let index = if backward { length - 1 - offset } else { offset };
+        let unit = fold(unsafe { input.add(index).read_unaligned() });
+        if characters.contains(&unit) != complement {
+            let position = (index + usize::from(!backward)) * 2;
+            unsafe { output.write_unaligned(position as u16) };
+            return STATUS_SUCCESS;
+        }
+    }
+    0xc000_0225u32 as i32 // STATUS_NOT_FOUND
+}
+
+pub unsafe extern "win64" fn RtlFindCharInUnicodeString(
+    flags: u32, input: *const u8, characters: *const u8, output: *mut u16,
+) -> NtStatus {
+    unsafe { find_unicode_char(flags, input, characters, output, false) }
+}
+
+pub unsafe fn hash_unicode_string(
+    header: *const u8, insensitive: u8, algorithm: u32, output: *mut u32, x86: bool,
+) -> NtStatus {
+    if header.is_null() || output.is_null() || algorithm > 1 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let (buffer, length) = unsafe { counted_unicode_string(header, x86) };
+    let mut hash = 0u32;
+    for index in 0..length {
+        let mut unit = unsafe { buffer.add(index).read_unaligned() };
+        if insensitive != 0 {
+            unit = RtlUpcaseUnicodeChar(unit);
+        }
+        hash = hash.wrapping_mul(65_599).wrapping_add(u32::from(unit));
+    }
+    unsafe { output.write_unaligned(hash) };
+    STATUS_SUCCESS
+}
+
+pub unsafe extern "win64" fn RtlHashUnicodeString(
+    header: *const u8, insensitive: u8, algorithm: u32, output: *mut u32,
+) -> NtStatus {
+    unsafe { hash_unicode_string(header, insensitive, algorithm, output, false) }
+}
+
+pub unsafe extern "win64" fn RtlCompareUnicodeStrings(
+    left: *const u16, left_length: usize, right: *const u16, right_length: usize, insensitive: u8,
+) -> i32 {
+    for index in 0..left_length.min(right_length) {
+        let (mut left_unit, mut right_unit) = unsafe {
+            (left.add(index).read_unaligned(), right.add(index).read_unaligned())
+        };
+        if insensitive != 0 {
+            left_unit = RtlUpcaseUnicodeChar(left_unit);
+            right_unit = RtlUpcaseUnicodeChar(right_unit);
+        }
+        let difference = i32::from(left_unit) - i32::from(right_unit);
+        if difference != 0 {
+            return difference;
+        }
+    }
+    left_length.wrapping_sub(right_length) as i32
+}
+
+pub unsafe extern "win64" fn RtlCompareUnicodeString(
+    left: *const u8, right: *const u8, insensitive: u8,
+) -> i32 {
+    unsafe {
+        let (left, left_length) = counted_unicode_string(left, false);
+        let (right, right_length) = counted_unicode_string(right, false);
+        RtlCompareUnicodeStrings(left, left_length, right, right_length, insensitive)
+    }
+}
+
+pub unsafe extern "win64" fn RtlEqualUnicodeString(
+    left: *const u8, right: *const u8, insensitive: u8,
+) -> u8 {
+    u8::from(unsafe { RtlCompareUnicodeString(left, right, insensitive) } == 0)
+}
+
+pub unsafe extern "win64" fn RtlPrefixUnicodeString(
+    prefix: *const u8, value: *const u8, insensitive: u8,
+) -> u8 {
+    unsafe {
+        let (prefix, prefix_length) = counted_unicode_string(prefix, false);
+        let (value, value_length) = counted_unicode_string(value, false);
+        u8::from(prefix_length <= value_length
+            && RtlCompareUnicodeStrings(prefix, prefix_length, value, prefix_length, insensitive) == 0)
+    }
+}
+
 type UnicodeBuffers = std::collections::HashMap<usize, Box<[u16]>>;
 static UNICODE_BUFFERS: std::sync::LazyLock<std::sync::Mutex<UnicodeBuffers>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(UnicodeBuffers::new()));
+
+pub unsafe fn duplicate_unicode_layout(
+    flags: u32, source: *const u8, x86: bool,
+) -> Result<(*const u16, u16, u16), NtStatus> {
+    if !matches!(flags, 0 | 1 | 3) || source.is_null()
+        || unsafe { validate_unicode_string(0, source, x86) } != STATUS_SUCCESS
+    {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    let (buffer, units) = unsafe { counted_unicode_string(source, x86) };
+    let length = (units * 2) as u16;
+    if length == 0 && flags != 3 {
+        return Ok((std::ptr::null(), 0, 0));
+    }
+    let capacity = length.checked_add(if flags & 1 != 0 { 2 } else { 0 })
+        .ok_or(0xc000_0106u32 as i32)?;
+    Ok((buffer, length, capacity))
+}
+
+pub unsafe extern "win64" fn RtlDuplicateUnicodeString(
+    flags: u32, source: *const u8, output: *mut UnicodeString,
+) -> NtStatus {
+    if output.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let (source, length, capacity) = match unsafe { duplicate_unicode_layout(flags, source, false) } {
+        Ok(layout) => layout,
+        Err(status) => return status,
+    };
+    unsafe { publish_owned_unicode(output, source, length, capacity) }
+}
+
+pub unsafe extern "win64" fn RtlCreateUnicodeString(output: *mut UnicodeString, source: *const u16) -> u8 {
+    if output.is_null() || source.is_null() {
+        return 0;
+    }
+    let Ok(lengths) = (unsafe { unicode_string_lengths(source, true) }) else { return 0 };
+    u8::from(unsafe { publish_owned_unicode(output, source, lengths as u16, (lengths >> 16) as u16) }
+        == STATUS_SUCCESS)
+}
+
+pub unsafe fn erase_unicode_string(header: *mut u8, x86: bool) {
+    if header.is_null() {
+        return;
+    }
+    let (buffer, _) = unsafe { counted_unicode_string(header, x86) };
+    if !buffer.is_null() {
+        let capacity = unsafe { header.add(2).cast::<u16>().read_unaligned() };
+        unsafe {
+            buffer.cast_mut().cast::<u8>().write_bytes(0, usize::from(capacity));
+            header.cast::<u16>().write_unaligned(0);
+        }
+    }
+}
+
+pub unsafe extern "win64" fn RtlEraseUnicodeString(header: *mut u8) {
+    unsafe { erase_unicode_string(header, false) };
+}
+
+unsafe fn publish_owned_unicode(
+    output: *mut UnicodeString, source: *const u16, length: u16, capacity: u16,
+) -> NtStatus {
+    let buffer = if capacity == 0 {
+        std::ptr::null()
+    } else {
+        let mut units = Vec::new();
+        if units.try_reserve_exact(usize::from(capacity / 2)).is_err() {
+            return 0xc000_0017u32 as i32; // STATUS_NO_MEMORY
+        }
+        units.extend((0..usize::from(length / 2)).map(|i| unsafe { source.add(i).read_unaligned() }));
+        if capacity > length {
+            units.push(0);
+        }
+        let units = units.into_boxed_slice();
+        let pointer = units.as_ptr();
+        UNICODE_BUFFERS.lock().unwrap().insert(pointer as usize, units);
+        pointer
+    };
+    unsafe { output.write_unaligned(UnicodeString {
+        length, maximum_length: capacity, _padding: 0, buffer,
+    }) };
+    STATUS_SUCCESS
+}
 
 fn allocate_unicode_string(text: &str) -> Option<UnicodeString> {
     let units: Box<[u16]> = text.encode_utf16().chain([0]).collect();
@@ -1583,6 +2745,137 @@ pub unsafe extern "win64" fn NtQuerySystemTime(output: *mut u64) -> NtStatus {
     STATUS_SUCCESS
 }
 
+#[cfg(any(windows, target_os = "linux"))]
+pub unsafe extern "win64" fn RtlTimeToTimeFields(time: *const i64, fields: *mut i16) {
+    if time.is_null() || fields.is_null() || unsafe { time.read_unaligned() } < 0 {
+        return;
+    }
+    let previous_error = rt::guest_last_error();
+    let mut system = [0u16; 8];
+    let success = unsafe { crate::kernel32::FileTimeToSystemTime(time.cast(), system.as_mut_ptr()) };
+    rt::set_guest_last_error(previous_error);
+    if success != 0 && system[0] <= i16::MAX as u16 {
+        let [year, month, weekday, day, hour, minute, second, millis] = system;
+        unsafe {
+            fields.cast::<[u16; 8]>()
+                .write_unaligned([year, month, day, hour, minute, second, millis, weekday]);
+        }
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+pub unsafe extern "win64" fn RtlTimeFieldsToTime(fields: *const i16, time: *mut i64) -> u8 {
+    if fields.is_null() || time.is_null() {
+        return 0;
+    }
+    let [year, month, day, hour, minute, second, millis, _] =
+        unsafe { fields.cast::<[i16; 8]>().read_unaligned() };
+    if year < 1601 || [month, day, hour, minute, second, millis].iter().any(|&value| value < 0) {
+        return 0;
+    }
+    let system = [year, month, 0, day, hour, minute, second, millis].map(|value| value as u16);
+    let previous_error = rt::guest_last_error();
+    let success = unsafe { crate::kernel32::SystemTimeToFileTime(system.as_ptr(), time.cast()) };
+    rt::set_guest_last_error(previous_error);
+    u8::from(success != 0)
+}
+
+pub unsafe extern "win64" fn RtlTimeToElapsedTimeFields(time: *const i64, fields: *mut i16) {
+    if time.is_null() || fields.is_null() {
+        return;
+    }
+    let ticks = unsafe { time.read_unaligned() };
+    let seconds = ticks / 10_000_000;
+    let remainder = seconds % 86_400;
+    let elapsed = [
+        0, 0, (seconds / 86_400) as i16, (remainder / 3600) as i16,
+        (remainder / 60 % 60) as i16, (remainder % 60) as i16,
+        (ticks % 10_000_000 / 10_000) as i16,
+    ];
+    unsafe { fields.cast::<[i16; 7]>().write_unaligned(elapsed) };
+}
+
+pub unsafe extern "win64" fn RtlCopyMemory(
+    destination: *mut u8, source: *const u8, size: usize,
+) {
+    if size != 0 {
+        unsafe { std::ptr::copy_nonoverlapping(source, destination, size) };
+    }
+}
+
+pub unsafe extern "win64" fn RtlMoveMemory(
+    destination: *mut u8, source: *const u8, size: usize,
+) {
+    if size != 0 {
+        unsafe { std::ptr::copy(source, destination, size) };
+    }
+}
+
+pub unsafe extern "win64" fn RtlFillMemory(destination: *mut u8, size: usize, value: u8) {
+    if size != 0 {
+        unsafe { destination.write_bytes(value, size) };
+    }
+}
+
+pub unsafe extern "win64" fn RtlZeroMemory(destination: *mut u8, size: usize) {
+    unsafe { RtlFillMemory(destination, size, 0) };
+}
+
+pub unsafe extern "win64" fn RtlCompareMemory(left: *const u8, right: *const u8, size: usize) -> usize {
+    (0..size).find(|&index| unsafe { left.add(index).read() != right.add(index).read() })
+        .unwrap_or(size)
+}
+
+pub unsafe extern "win64" fn RtlCompareMemoryUlong(source: *const u32, size: usize, value: u32) -> usize {
+    let words = size / std::mem::size_of::<u32>();
+    let matching = (0..words).find(|&index| unsafe { source.add(index).read_unaligned() != value })
+        .unwrap_or(words);
+    matching * std::mem::size_of::<u32>()
+}
+
+pub unsafe extern "win64" fn RtlFillMemoryUlong(destination: *mut u32, size: usize, value: u32) {
+    for index in 0..size / std::mem::size_of::<u32>() {
+        unsafe { destination.add(index).write_unaligned(value) };
+    }
+}
+
+const SECONDS_FROM_1601_TO_1970: i64 = 11_644_473_600;
+const SECONDS_FROM_1601_TO_1980: i64 = 11_960_006_400;
+
+unsafe fn time_to_epoch_seconds(time: *const i64, seconds: *mut u32, epoch: i64) -> u8 {
+    if time.is_null() || seconds.is_null() {
+        return 0;
+    }
+    let ticks = unsafe { time.read_unaligned() };
+    let Ok(value) = u32::try_from(ticks / 10_000_000 - epoch) else {
+        return 0;
+    };
+    unsafe { seconds.write_unaligned(value) };
+    1
+}
+
+unsafe fn epoch_seconds_to_time(seconds: u32, time: *mut i64, epoch: i64) {
+    if !time.is_null() {
+        unsafe { time.write_unaligned((i64::from(seconds) + epoch) * 10_000_000) };
+    }
+}
+
+pub unsafe extern "win64" fn RtlTimeToSecondsSince1970(time: *const i64, seconds: *mut u32) -> u8 {
+    unsafe { time_to_epoch_seconds(time, seconds, SECONDS_FROM_1601_TO_1970) }
+}
+
+pub unsafe extern "win64" fn RtlSecondsSince1970ToTime(seconds: u32, time: *mut i64) {
+    unsafe { epoch_seconds_to_time(seconds, time, SECONDS_FROM_1601_TO_1970) };
+}
+
+pub unsafe extern "win64" fn RtlTimeToSecondsSince1980(time: *const i64, seconds: *mut u32) -> u8 {
+    unsafe { time_to_epoch_seconds(time, seconds, SECONDS_FROM_1601_TO_1980) }
+}
+
+pub unsafe extern "win64" fn RtlSecondsSince1980ToTime(seconds: u32, time: *mut i64) {
+    unsafe { epoch_seconds_to_time(seconds, time, SECONDS_FROM_1601_TO_1980) };
+}
+
 pub extern "win64" fn RtlGetSystemTimePrecise() -> u64 {
     crate::kernel32::guest_filetime_now()
 }
@@ -2205,6 +3498,12 @@ pub unsafe extern "win64" fn RtlDosPathNameToRelativeNtPathName_U_WithStatus(
 }
 
 pub extern "win64" fn RtlReleaseRelativeName(_relative_name: *mut u8) {}
+
+pub mod bitmap;
+
+pub extern "win64" fn RtlFindMostSignificantBit(value: u64) -> i8 {
+    63 - value.leading_zeros() as i8
+}
 
 pub extern "win64" fn RtlFindLeastSignificantBit(ul: u64) -> i8 {
     if ul == 0 {
