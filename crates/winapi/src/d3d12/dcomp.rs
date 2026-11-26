@@ -1,6 +1,6 @@
 //! DirectComposition window targets and opaque retained window surfaces.
 use super::{Guid, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER, UNKNOWN};
-use mead_host::linux_x11::{CompositionLayer, RoundedClip};
+use mead_host::linux_x11::{CompositionLayer, CompositionMode, RoundedClip, SoftBorder};
 use std::{
     ptr,
     sync::{
@@ -33,6 +33,9 @@ const TRANSLATE: Guid = Guid(
     0x417d,
     [0x83, 0x23, 0x26, 0x9e, 0x98, 0x7f, 0x59, 0x54],
 );
+const TRANSLATE_3D: Guid = Guid(
+    0x91636d4b, 0x9ba1, 0x4532, [0xaa, 0xf7, 0xe3, 0x34, 0x49, 0x94, 0xd7, 0x88],
+);
 const TRANSFORM: Guid = Guid(
     0xfd55faa7,
     0x37e0,
@@ -61,6 +64,9 @@ const RECTANGLE_CLIP: Guid = Guid(
 const CLIP_LIMIT: f32 = 2_097_152.0;
 const MATRIX_TRANSFORM: Guid = Guid(
     0x16cdff07, 0xc503, 0x419c, [0x83, 0xf2, 0x09, 0x65, 0xc7, 0xaf, 0x1f, 0xa6],
+);
+const MATRIX_TRANSFORM_3D: Guid = Guid(
+    0x4b3363f0, 0x643b, 0x41b7, [0xb6, 0xe0, 0xcc, 0xf2, 0x2d, 0x34, 0x46, 0x7c],
 );
 const IDENTITY_LINEAR: [f32; 4] = [1., 0., 0., 1.];
 const ANIMATION: Guid = Guid(
@@ -181,11 +187,14 @@ struct VisualState {
     offset: TranslationProperties,
     content: Option<usize>,
     translation: Translation,
+    effect_translation: Translation,
     clip: Option<Clip>,
     children: Vec<Arc<Visual>>,
     parent: Weak<Visual>,
     transform_parent: Weak<Visual>,
-    invert_colors: Option<bool>,
+    composite_mode: Option<CompositionMode>,
+    linear_interpolation: Option<bool>,
+    soft_border: Option<bool>,
 }
 
 enum Clip {
@@ -234,6 +243,20 @@ enum Translation {
     Group(TranslationGroup),
 }
 
+impl Translation {
+    fn sample(&self, now: u64) -> [f32; 2] {
+        match self {
+            Self::Identity => [0.; 2],
+            Self::Offset(offset) => *offset,
+            Self::Object(offset) => offset.lock().unwrap().sample(now),
+            Self::Group(offsets) => offsets.iter().fold([0.; 2], |[x, y], offset| {
+                let [dx, dy] = offset.lock().unwrap().sample(now);
+                [x + dx, y + dy]
+            }),
+        }
+    }
+}
+
 enum Kind {
     Device {
         rendering_device: ExternalDevice,
@@ -244,8 +267,11 @@ enum Kind {
     Visual(Arc<Visual>),
     Window(usize),
     Translate(TranslationOffset),
+    Translate3D(TranslationOffset),
     Matrix(TranslationOffset),
+    Matrix3D(TranslationOffset),
     TransformGroup(TranslationGroup),
+    TransformGroup3D(TranslationGroup),
     RectangleClip(Arc<Mutex<RectangleProperties>>),
     Animation(Arc<Mutex<Animation>>),
 }
@@ -281,8 +307,11 @@ fn new_object(scene: Arc<Scene>, kind: Kind) -> usize {
         Kind::Visual(_) => VISUAL_TABLE.as_ptr(),
         Kind::Window(_) => WINDOW_TABLE.as_ptr(),
         Kind::Translate(_) => TRANSLATE_TABLE.as_ptr(),
+        Kind::Translate3D(_) => TRANSLATE_3D_TABLE.as_ptr(),
         Kind::Matrix(_) => MATRIX_TABLE.as_ptr(),
+        Kind::Matrix3D(_) => MATRIX_3D_TABLE.as_ptr(),
         Kind::TransformGroup(_) => TRANSFORM_GROUP_TABLE.as_ptr(),
+        Kind::TransformGroup3D(_) => TRANSFORM_GROUP_3D_TABLE.as_ptr(),
         Kind::RectangleClip(_) => RECTANGLE_CLIP_TABLE.as_ptr(),
         Kind::Animation(_) => ANIMATION_TABLE.as_ptr(),
     };
@@ -318,8 +347,11 @@ unsafe extern "win64" fn query(this: &Object, iid: *const Guid, out: *mut usize)
         Kind::Visual(_) => *iid == VISUAL,
         Kind::Window(_) => false,
         Kind::Translate(_) => [TRANSLATE, TRANSFORM, TRANSFORM_3D, EFFECT].contains(iid),
+        Kind::Translate3D(_) => [TRANSLATE_3D, TRANSFORM_3D, EFFECT].contains(iid),
         Kind::Matrix(_) => [MATRIX_TRANSFORM, TRANSFORM, TRANSFORM_3D, EFFECT].contains(iid),
+        Kind::Matrix3D(_) => [MATRIX_TRANSFORM_3D, TRANSFORM_3D, EFFECT].contains(iid),
         Kind::TransformGroup(_) => [TRANSFORM, TRANSFORM_3D, EFFECT].contains(iid),
+        Kind::TransformGroup3D(_) => [TRANSFORM_3D, EFFECT].contains(iid),
         Kind::RectangleClip(_) => [CLIP, RECTANGLE_CLIP].contains(iid),
         Kind::Animation(_) => *iid == ANIMATION,
     };
@@ -485,15 +517,41 @@ unsafe extern "win64" fn set_content(this: &Object, content: usize) -> i32 {
 
 unsafe extern "win64" fn set_composite_mode(this: &Object, mode: u32) -> i32 {
     let Kind::Visual(node) = &this.kind else { return E_INVALIDARG };
-    let invert_colors = match mode {
-        0 => Some(false), // SOURCE_OVER
-        1 => Some(true),  // DESTINATION_INVERT
-        2 => return E_NOTIMPL, // MIN_BLEND
+    let composite_mode = match mode {
+        0 => Some(CompositionMode::SourceOver),
+        1 => Some(CompositionMode::Invert),
+        2 => Some(CompositionMode::Subtract),
         u32::MAX => None, // INHERIT
         _ => return E_INVALIDARG,
     };
     let _scene = this.scene.lock().unwrap();
-    node.lock().unwrap().invert_colors = invert_colors;
+    node.lock().unwrap().composite_mode = composite_mode;
+    0
+}
+
+unsafe extern "win64" fn set_interpolation_mode(this: &Object, mode: u32) -> i32 {
+    let Kind::Visual(node) = &this.kind else { return E_INVALIDARG };
+    let linear = match mode {
+        0 => Some(false),
+        1 => Some(true),
+        u32::MAX => None,
+        _ => return E_INVALIDARG,
+    };
+    let _scene = this.scene.lock().unwrap();
+    node.lock().unwrap().linear_interpolation = linear;
+    0
+}
+
+unsafe extern "win64" fn set_border_mode(this: &Object, mode: u32) -> i32 {
+    let Kind::Visual(node) = &this.kind else { return E_INVALIDARG };
+    let soft = match mode {
+        0 => Some(true),
+        1 => Some(false),
+        u32::MAX => None,
+        _ => return E_INVALIDARG,
+    };
+    let _scene = this.scene.lock().unwrap();
+    node.lock().unwrap().soft_border = soft;
     0
 }
 fn set_offset(this: &Object, axis: usize, value: f32) -> i32 {
@@ -547,8 +605,17 @@ unsafe extern "win64" fn create_translate(this: &Object, out: *mut usize) -> i32
     0
 }
 
+unsafe extern "win64" fn create_translate_3d(this: &Object, out: *mut usize) -> i32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    let transform = new_object(this.scene.clone(), Kind::Translate3D(Arc::default()));
+    unsafe { out.write_unaligned(transform) };
+    0
+}
+
 fn set_translate_offset(this: &Object, axis: usize, value: f32) -> i32 {
-    let Kind::Translate(offset) = &this.kind else {
+    let (Kind::Translate(offset) | Kind::Translate3D(offset)) = &this.kind else {
         return E_INVALIDARG;
     };
     if !value.is_finite() {
@@ -568,8 +635,26 @@ unsafe extern "win64" fn translate_y(this: &Object, value: f32) -> i32 {
 }
 
 unsafe extern "win64" fn translate_animation<const AXIS: usize>(this: &Object, animation: usize) -> i32 {
-    let Kind::Translate(offset) = &this.kind else { return E_INVALIDARG };
+    let (Kind::Translate(offset) | Kind::Translate3D(offset)) = &this.kind else { return E_INVALIDARG };
     unsafe { set_translation_animation(this, offset, AXIS, animation) }
+}
+
+unsafe extern "win64" fn translate_z(this: &Object, value: f32) -> i32 {
+    if !matches!(&this.kind, Kind::Translate3D(_)) || !value.is_finite() {
+        return E_INVALIDARG;
+    }
+    if value == 0.0 { 0 } else { E_NOTIMPL }
+}
+
+unsafe extern "win64" fn translate_z_animation(this: &Object, animation: usize) -> i32 {
+    if !matches!(&this.kind, Kind::Translate3D(_)) {
+        return E_INVALIDARG;
+    }
+    match unsafe { bind_animation(this, animation) } {
+        Ok(None) => 0,
+        Ok(Some(_)) => E_NOTIMPL,
+        Err(error) => error,
+    }
 }
 
 unsafe fn set_translation_animation(
@@ -595,29 +680,71 @@ fn set_translation(this: &Object, translation: Translation) -> i32 {
 }
 
 unsafe extern "win64" fn set_transform_object(this: &Object, transform: usize) -> i32 {
-    if transform == 0 {
-        return set_translation(this, Translation::Identity);
-    }
-    let Some(transform) = (unsafe { transform_member(this, transform) }) else {
-        return E_INVALIDARG;
-    };
-    match &transform.kind {
-        Kind::Translate(offset) | Kind::Matrix(offset) => set_translation(this, Translation::Object(offset.clone())),
-        Kind::TransformGroup(offsets) => set_translation(this, Translation::Group(offsets.clone())),
-        _ => E_INVALIDARG,
+    match unsafe { object_translation(this, transform, false) } {
+        Ok(translation) => set_translation(this, translation),
+        Err(error) => error,
     }
 }
 
-unsafe fn transform_member(this: &Object, transform: usize) -> Option<&Object> {
-    unsafe {
+unsafe extern "win64" fn set_effect(this: &Object, effect: usize) -> i32 {
+    let Kind::Visual(node) = &this.kind else { return E_INVALIDARG };
+    let translation = match unsafe { object_translation(this, effect, true) } {
+        Ok(translation) => translation,
+        Err(error) => return error,
+    };
+    let _scene = this.scene.lock().unwrap();
+    node.lock().unwrap().effect_translation = translation;
+    0
+}
+
+unsafe fn object_translation(this: &Object, transform: usize, allow_3d: bool) -> Result<Translation, i32> {
+    if transform == 0 {
+        return Ok(Translation::Identity);
+    }
+    let Some(transform) = (unsafe { transform_member(this, transform, allow_3d) }) else {
+        return Err(E_INVALIDARG);
+    };
+    match &transform.kind {
+        Kind::Translate(offset) | Kind::Matrix(offset) | Kind::Translate3D(offset) | Kind::Matrix3D(offset) => {
+            Ok(Translation::Object(offset.clone()))
+        }
+        Kind::TransformGroup(offsets) | Kind::TransformGroup3D(offsets) => {
+            Ok(Translation::Group(offsets.clone()))
+        }
+        _ => Err(E_INVALIDARG),
+    }
+}
+
+unsafe fn transform_member(this: &Object, transform: usize, allow_3d: bool) -> Option<&Object> {
+    let planar = unsafe {
         member(this, transform, &*TRANSLATE_TABLE)
             .or_else(|| member(this, transform, &*MATRIX_TABLE))
             .or_else(|| member(this, transform, &*TRANSFORM_GROUP_TABLE))
+    };
+    if planar.is_some() || !allow_3d {
+        return planar;
+    }
+    unsafe {
+        member(this, transform, &*TRANSLATE_3D_TABLE)
+            .or_else(|| member(this, transform, &*MATRIX_3D_TABLE))
+            .or_else(|| member(this, transform, &*TRANSFORM_GROUP_3D_TABLE))
     }
 }
 
 unsafe extern "win64" fn create_transform_group(
     this: &Object, transforms: *const usize, count: u32, out: *mut usize,
+) -> i32 {
+    unsafe { create_translation_group(this, transforms, count, out, false) }
+}
+
+unsafe extern "win64" fn create_transform_group_3d(
+    this: &Object, transforms: *const usize, count: u32, out: *mut usize,
+) -> i32 {
+    unsafe { create_translation_group(this, transforms, count, out, true) }
+}
+
+unsafe fn create_translation_group(
+    this: &Object, transforms: *const usize, count: u32, out: *mut usize, allow_3d: bool,
 ) -> i32 {
     if out.is_null() {
         return E_POINTER;
@@ -629,12 +756,14 @@ unsafe extern "win64" fn create_transform_group(
     let mut offsets = Vec::new();
     for index in 0..count as usize {
         let transform = unsafe { transforms.add(index).read_unaligned() };
-        let Some(transform) = (unsafe { transform_member(this, transform) }) else {
+        let Some(transform) = (unsafe { transform_member(this, transform, allow_3d) }) else {
             return E_INVALIDARG;
         };
         let members = match &transform.kind {
-            Kind::Translate(offset) | Kind::Matrix(offset) => std::slice::from_ref(offset),
-            Kind::TransformGroup(offsets) => offsets.as_ref(),
+            Kind::Translate(offset) | Kind::Matrix(offset) | Kind::Translate3D(offset) | Kind::Matrix3D(offset) => {
+                std::slice::from_ref(offset)
+            }
+            Kind::TransformGroup(offsets) | Kind::TransformGroup3D(offsets) => offsets.as_ref(),
             _ => return E_INVALIDARG,
         };
         if offsets.try_reserve(members.len()).is_err() {
@@ -642,7 +771,8 @@ unsafe extern "win64" fn create_transform_group(
         }
         offsets.extend(members.iter().cloned());
     }
-    unsafe { out.write_unaligned(new_object(this.scene.clone(), Kind::TransformGroup(offsets.into()))) };
+    let kind = if allow_3d { Kind::TransformGroup3D(offsets.into()) } else { Kind::TransformGroup(offsets.into()) };
+    unsafe { out.write_unaligned(new_object(this.scene.clone(), kind)) };
     0
 }
 
@@ -686,13 +816,57 @@ unsafe extern "win64" fn set_matrix(this: &Object, matrix: *const [f32; 6]) -> i
     0
 }
 
-unsafe extern "win64" fn set_matrix_element(this: &Object, row: i32, column: i32, value: f32) -> i32 {
-    let Kind::Matrix(offset) = &this.kind else { return E_INVALIDARG };
-    if !(0..=2).contains(&row) || !(0..=1).contains(&column) || !value.is_finite() {
+unsafe extern "win64" fn create_matrix_3d(this: &Object, out: *mut usize) -> i32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    unsafe { out.write_unaligned(new_object(this.scene.clone(), Kind::Matrix3D(Arc::default()))) };
+    0
+}
+
+unsafe extern "win64" fn set_matrix_3d(this: &Object, matrix: *const [f32; 16]) -> i32 {
+    let Kind::Matrix3D(offset) = &this.kind else { return E_INVALIDARG };
+    if matrix.is_null() {
         return E_INVALIDARG;
     }
-    if row < 2 {
-        return if value == IDENTITY_LINEAR[(row * 2 + column) as usize] { 0 } else { E_NOTIMPL };
+    let matrix = unsafe { matrix.read_unaligned() };
+    if !matrix.iter().all(|value| value.is_finite()) {
+        return E_INVALIDARG;
+    }
+    for (index, &value) in matrix.iter().enumerate() {
+        let identity = if index % 5 == 0 { 1.0 } else { 0.0 };
+        if !matches!(index, 12 | 13) && value != identity {
+            return E_NOTIMPL;
+        }
+    }
+    let _scene = this.scene.lock().unwrap();
+    *offset.lock().unwrap() = TranslationProperties {
+        values: [matrix[12], matrix[13]],
+        ..TranslationProperties::default()
+    };
+    0
+}
+
+fn matrix_element(this: &Object, row: i32, column: i32) -> Result<(&TranslationOffset, bool), i32> {
+    let (offset, last_row, last_column) = match &this.kind {
+        Kind::Matrix(offset) => (offset, 2, 1),
+        Kind::Matrix3D(offset) => (offset, 3, 3),
+        _ => return Err(E_INVALIDARG),
+    };
+    if !(0..=last_row).contains(&row) || !(0..=last_column).contains(&column) {
+        return Err(E_INVALIDARG);
+    }
+    Ok((offset, row == last_row && column < 2))
+}
+
+unsafe extern "win64" fn set_matrix_element(this: &Object, row: i32, column: i32, value: f32) -> i32 {
+    let Ok((offset, translation)) = matrix_element(this, row, column) else { return E_INVALIDARG };
+    if !value.is_finite() {
+        return E_INVALIDARG;
+    }
+    if !translation {
+        let identity = if row == column { 1.0 } else { 0.0 };
+        return if value == identity { 0 } else { E_NOTIMPL };
     }
     let _scene = this.scene.lock().unwrap();
     offset.lock().unwrap().set(column as usize, value);
@@ -702,11 +876,8 @@ unsafe extern "win64" fn set_matrix_element(this: &Object, row: i32, column: i32
 unsafe extern "win64" fn set_matrix_animation(
     this: &Object, row: i32, column: i32, animation: usize,
 ) -> i32 {
-    let Kind::Matrix(offset) = &this.kind else { return E_INVALIDARG };
-    if !(0..=2).contains(&row) || !(0..=1).contains(&column) {
-        return E_INVALIDARG;
-    }
-    if row < 2 {
+    let Ok((offset, translation)) = matrix_element(this, row, column) else { return E_INVALIDARG };
+    if !translation {
         return if animation == 0 { 0 } else { E_NOTIMPL };
     }
     unsafe { set_translation_animation(this, offset, column as usize, animation) }
@@ -968,9 +1139,9 @@ fn collect_at(
     root: &Arc<Visual>, layers: &mut Vec<CompositionLayer>, origin: [f32; 2],
     budget: &mut usize, now: u64,
 ) -> bool {
-    let mut pending = vec![(root.clone(), 0, None::<[f32; 4]>, false)];
+    let mut pending = vec![(root.clone(), 0, None::<[f32; 4]>, CompositionMode::SourceOver, false, false, [0.; 2])];
     let mut ancestors: Vec<(*const Visual, [f32; 2], Option<RoundedClip>)> = Vec::new();
-    while let Some((node, depth, inherited_clip, inherited_inversion)) = pending.pop() {
+    while let Some((node, depth, inherited_clip, inherited_mode, inherited_linear, inherited_soft, effect_offset)) = pending.pop() {
         if *budget == 0 {
             return false;
         }
@@ -978,22 +1149,19 @@ fn collect_at(
         ancestors.truncate(depth);
         let identity = Arc::as_ptr(&node);
         let mut node = node.lock().unwrap();
-        let invert_colors = node.invert_colors.unwrap_or(inherited_inversion);
+        let mode = node.composite_mode.unwrap_or(inherited_mode);
+        let linear = node.linear_interpolation.unwrap_or(inherited_linear);
+        let soft = node.soft_border.unwrap_or(inherited_soft);
         let [x, y] = ancestors.iter().rev()
             .find(|(ancestor, _, _)| *ancestor == node.transform_parent.as_ptr())
             .or_else(|| ancestors.last())
             .map_or(origin, |(_, offset, _)| *offset);
-        let [dx, dy] = match &node.translation {
-            Translation::Identity => [0.; 2],
-            Translation::Offset(offset) => *offset,
-            Translation::Object(offset) => offset.lock().unwrap().sample(now),
-            Translation::Group(offsets) => offsets.iter().fold([0.; 2], |[x, y], offset| {
-                let [dx, dy] = offset.lock().unwrap().sample(now);
-                [x + dx, y + dy]
-            }),
-        };
+        let [dx, dy] = node.translation.sample(now);
+        let [ex, ey] = node.effect_translation.sample(now);
         let offset = node.offset.sample(now);
-        let offsets = [x + offset[0] + dx, y + offset[1] + dy];
+        let transform_offset = [x + offset[0] + dx, y + offset[1] + dy];
+        let effect_offset = [effect_offset[0] + ex, effect_offset[1] + ey];
+        let offsets = [transform_offset[0] + effect_offset[0], transform_offset[1] + effect_offset[1]];
         let mut rounded = None;
         let clip = match (inherited_clip, node.clip.as_ref().map(|clip| clip.rectangle(now))) {
             (parent, None) => parent,
@@ -1027,15 +1195,21 @@ fn collect_at(
                 offset: offsets.map(|component| component.round() as i32),
                 clip: clip.map(|rect| rect.map(|edge| (edge - 0.5).ceil() as i32)),
                 rounded_clips: ancestors.iter().filter_map(|(_, _, clip)| *clip).chain(rounded).collect(),
-                invert_colors,
+                mode,
+                sample_offset: offsets.map(|offset| {
+                    if linear && offset.is_finite() { offset - offset.round() } else { 0.0 }
+                }),
+                soft_border: (soft && (linear || mode != CompositionMode::Invert)
+                    && offsets.iter().all(|offset| offset.is_finite()))
+                    .then_some(SoftBorder { origin: offsets, clip }),
             });
         }
-        ancestors.push((identity, offsets, rounded));
+        ancestors.push((identity, transform_offset, rounded));
         pending.extend(
             node.children
                 .iter()
                 .rev()
-                .map(|child| (child.clone(), depth + 1, clip, invert_colors)),
+                .map(|child| (child.clone(), depth + 1, clip, mode, linear, soft, effect_offset)),
         );
     }
     true
@@ -1174,6 +1348,9 @@ static DEVICE_TABLE: LazyLock<[usize; 27]> = LazyLock::new(|| {
         (12, create_translate as _),
         (16, create_matrix_transform as _),
         (17, create_transform_group as _),
+        (18, create_translate_3d as _),
+        (21, create_matrix_3d as _),
+        (22, create_transform_group_3d as _),
         (24, create_rectangle_clip as _),
         (25, create_animation as _),
         (26, check as _),
@@ -1189,6 +1366,9 @@ static VISUAL_TABLE: LazyLock<[usize; 20]> = LazyLock::new(|| {
         (7, set_transform_object as _),
         (8, set_transform_matrix as _),
         (9, set_transform_parent as _),
+        (10, set_effect as _),
+        (11, set_interpolation_mode as _),
+        (12, set_border_mode as _),
         (13, set_clip_object as _),
         (14, set_clip_rect as _),
         (15, set_content as _),
@@ -1203,9 +1383,17 @@ static TRANSLATE_TABLE: LazyLock<[usize; 7]> =
         (3, translate_animation::<0> as _), (4, translate_x as _),
         (5, translate_animation::<1> as _), (6, translate_y as _),
     ]));
+static TRANSLATE_3D_TABLE: LazyLock<[usize; 9]> = LazyLock::new(|| table(&[
+    (3, translate_animation::<0> as _), (4, translate_x as _),
+    (5, translate_animation::<1> as _), (6, translate_y as _),
+    (7, translate_z_animation as _), (8, translate_z as _),
+]));
 static TRANSFORM_GROUP_TABLE: LazyLock<[usize; 3]> = LazyLock::new(|| table(&[]));
+static TRANSFORM_GROUP_3D_TABLE: LazyLock<[usize; 3]> = LazyLock::new(|| table(&[]));
 static MATRIX_TABLE: LazyLock<[usize; 6]> =
     LazyLock::new(|| table(&[(3, set_matrix as _), (4, set_matrix_animation as _), (5, set_matrix_element as _)]));
+static MATRIX_3D_TABLE: LazyLock<[usize; 6]> =
+    LazyLock::new(|| table(&[(3, set_matrix_3d as _), (4, set_matrix_animation as _), (5, set_matrix_element as _)]));
 static RECTANGLE_CLIP_TABLE: LazyLock<[usize; 27]> = LazyLock::new(|| {
     table(&[
         (3, set_clip_animation::<0> as _),
@@ -1433,20 +1621,20 @@ mod tests {
                 [0.; 2],
                 &mut 10
             ));
-            assert_eq!(layers, [CompositionLayer { source: 123, offset: [12, -4], clip: None, rounded_clips: Vec::new(), invert_colors: false }]);
+            assert_eq!(layers, [CompositionLayer { source: 123, offset: [12, -4], clip: None, rounded_clips: Vec::new(), mode: CompositionMode::SourceOver, sample_offset: [0.0; 2], soft_border: None }]);
             let mode: unsafe extern "win64" fn(&Object, u32) -> i32 =
                 std::mem::transmute(com_slot(root, 19));
             assert_eq!(mode(root_object, 1), 0);
             layers.clear();
             assert!(collect(&visual(owner, root).unwrap(), &mut layers, [0.; 2], &mut 10));
-            assert!(layers[0].invert_colors);
+            assert_eq!(layers[0].mode, CompositionMode::Invert);
             assert_eq!(mode(child_object, 0), 0);
             layers.clear();
             assert!(collect(&visual(owner, root).unwrap(), &mut layers, [0.; 2], &mut 10));
-            assert!(!layers[0].invert_colors);
+            assert_eq!(layers[0].mode, CompositionMode::SourceOver);
             assert_eq!(mode(root_object, u32::MAX), 0);
             assert_eq!(mode(child_object, u32::MAX), 0);
-            assert_eq!(mode(child_object, 2), E_NOTIMPL);
+            assert_eq!(mode(child_object, 3), E_INVALIDARG);
             let mut transform = 0;
             type Create = unsafe extern "win64" fn(&Object, *mut usize) -> i32;
             let create: Create = std::mem::transmute(com_slot(device, 12));
@@ -1468,8 +1656,57 @@ mod tests {
                 [0.; 2],
                 &mut 10
             ));
-            assert_eq!(layers, [CompositionLayer { source: 123, offset: [15, -2], clip: None, rounded_clips: Vec::new(), invert_colors: false }]);
+            assert_eq!(layers, [CompositionLayer { source: 123, offset: [15, -2], clip: None, rounded_clips: Vec::new(), mode: CompositionMode::SourceOver, sample_offset: [0.0; 2], soft_border: None }]);
+            let bind_effect: unsafe extern "win64" fn(&Object, usize) -> i32 =
+                std::mem::transmute(com_slot(root, 10));
+            let mut effect = 0;
+            let create_3d: Create = std::mem::transmute(com_slot(device, 18));
+            assert_eq!(create_3d(owner, &mut effect), 0);
+            let effect_object = &*(effect as *const Object);
+            assert_eq!(query(effect_object, &TRANSLATE_3D, &mut base), 0);
+            assert_eq!(base, effect);
+            assert_eq!(release(base as *mut Object), 1);
+            assert_eq!(query(effect_object, &TRANSFORM, &mut base), E_NOINTERFACE);
+            assert_eq!(set_transform_object(root_object, effect), E_INVALIDARG);
+            let set_z: unsafe extern "win64" fn(&Object, f32) -> i32 =
+                std::mem::transmute(com_slot(effect, 8));
+            assert_eq!(set_z(effect_object, 0.0), 0);
+            assert_eq!(set_z(effect_object, 1.0), E_NOTIMPL);
+            assert_eq!(set_x(effect_object, 6.0), 0);
             type CreateGroup = unsafe extern "win64" fn(&Object, *const usize, u32, *mut usize) -> i32;
+            let create_3d_group: CreateGroup = std::mem::transmute(com_slot(device, 22));
+            let create_matrix_3d: Create = std::mem::transmute(com_slot(device, 21));
+            let mut matrix_3d = 0;
+            assert_eq!(create_matrix_3d(owner, &mut matrix_3d), 0);
+            let matrix_object = &*(matrix_3d as *const Object);
+            assert_eq!(query(matrix_object, &MATRIX_TRANSFORM_3D, &mut base), 0);
+            assert_eq!(release(base as *mut Object), 1);
+            let assign_matrix: unsafe extern "win64" fn(&Object, *const [f32; 16]) -> i32 =
+                std::mem::transmute(com_slot(matrix_3d, 3));
+            let mut matrix = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 3., 0., 0., 1.];
+            assert_eq!(assign_matrix(matrix_object, &matrix), 0);
+            matrix[14] = 1.;
+            assert_eq!(assign_matrix(matrix_object, &matrix), E_NOTIMPL);
+            assert_eq!(set_matrix_element(matrix_object, 3, 1, 2.), 0);
+            assert_eq!(set_matrix_element(matrix_object, 4, 1, 0.), E_INVALIDARG);
+            let mut effect_group = 0;
+            assert_eq!(create_3d_group(owner, [effect, matrix_3d].as_ptr(), 2, &mut effect_group), 0);
+            let mut nested_effect = 0;
+            assert_eq!(create_3d_group(owner, [effect_group, effect].as_ptr(), 2, &mut nested_effect), 0);
+            assert_eq!(set_transform_object(root_object, nested_effect), E_INVALIDARG);
+            assert_eq!(bind_effect(root_object, nested_effect), 0);
+            assert_eq!(bind_effect(root_object, child), E_INVALIDARG);
+            release(effect as *mut Object);
+            release(matrix_3d as *mut Object);
+            release(effect_group as *mut Object);
+            release(nested_effect as *mut Object);
+            layers.clear();
+            assert!(collect(&visual(owner, root).unwrap(), &mut layers, [0.; 2], &mut 10));
+            assert_eq!(layers[0].offset, [30, 0]);
+            assert_eq!(bind_effect(root_object, 0), 0);
+            layers.clear();
+            assert!(collect(&visual(owner, root).unwrap(), &mut layers, [0.; 2], &mut 10));
+            assert_eq!(layers[0].offset, [15, -2]);
             let create_group: CreateGroup = std::mem::transmute(com_slot(device, 17));
             let mut group = 0;
             assert_eq!(create_group(owner, [transform, transform].as_ptr(), 2, &mut group), 0);
@@ -1511,7 +1748,7 @@ mod tests {
                 [0.; 2],
                 &mut 10
             ));
-            assert_eq!(layers, [CompositionLayer { source: 123, offset: [10, 0], clip: None, rounded_clips: Vec::new(), invert_colors: false }]);
+            assert_eq!(layers, [CompositionLayer { source: 123, offset: [10, 0], clip: None, rounded_clips: Vec::new(), mode: CompositionMode::SourceOver, sample_offset: [0.0; 2], soft_border: None }]);
             let clip: unsafe extern "win64" fn(&Object, *const [f32; 4]) -> i32 =
                 std::mem::transmute(com_slot(root, 14));
             let clear: unsafe extern "win64" fn(&Object, usize) -> i32 =
@@ -1721,7 +1958,61 @@ mod tests {
             let inverted = get_pixel(image, 0, 0);
             destroy(image);
             assert_eq!(inverted & 0xffffff, (color as usize) ^ 0xffffff);
-            for object in [output, content, layer, device] {
+            let mut overlay = 0;
+            assert_eq!(create_visual(owner, &mut overlay), 0);
+            let overlay_object = &*(overlay as *const Object);
+            assert_eq!(set_content(overlay_object, content), 0);
+            assert_eq!(set_composite_mode(overlay_object, 2), 0);
+            assert_eq!(add_visual(layer_object, overlay, 1, 0), 0);
+            assert_eq!(commit(owner), 0);
+            assert_eq!(wait(owner), 0);
+            let image = get_image(
+                linux_x11::display_pointer().unwrap(),
+                linux_x11::window_xid(target.0).unwrap(),
+                15, 17, 1, 1, usize::MAX, 2,
+            );
+            assert_ne!(image, 0);
+            let blended = get_pixel(image, 0, 0);
+            destroy(image);
+            assert_eq!(blended & 0xffffff, 0x005397db);
+
+            assert_eq!(remove_visual(layer_object, overlay), 0);
+            let stripes: Vec<u32> = (0..256).map(|index| {
+                if index % 2 == 0 { 0x00ff0000 } else { 0x000000ff }
+            }).collect();
+            assert!(linux_x11::present_guest_rgb(source.0, 16, 16, &stripes));
+            assert_eq!(set_composite_mode(layer_object, 0), 0);
+            assert_eq!(set_x(layer_object, 6.25), 0);
+            let interpolation: unsafe extern "win64" fn(&Object, u32) -> i32 =
+                std::mem::transmute(com_slot(layer, 11));
+            assert_eq!(interpolation(layer_object, 1), 0);
+            assert_eq!(commit(owner), 0);
+            assert_eq!(wait(owner), 0);
+            let image = get_image(
+                linux_x11::display_pointer().unwrap(),
+                linux_x11::window_xid(target.0).unwrap(),
+                15, 17, 1, 1, usize::MAX, 2,
+            );
+            assert_ne!(image, 0);
+            let filtered = get_pixel(image, 0, 0);
+            destroy(image);
+            assert_eq!(filtered & 0xffffff, 0x004000bf);
+            let border: unsafe extern "win64" fn(&Object, u32) -> i32 =
+                std::mem::transmute(com_slot(layer, 12));
+            assert_eq!(border(layer_object, 0), 0);
+            assert_eq!(set_clip_rect(layer_object, &[0.25, 0.0, 16.0, 16.0]), 0);
+            assert_eq!(commit(owner), 0);
+            assert_eq!(wait(owner), 0);
+            let image = get_image(
+                linux_x11::display_pointer().unwrap(),
+                linux_x11::window_xid(target.0).unwrap(),
+                14, 17, 1, 1, usize::MAX, 2,
+            );
+            assert_ne!(image, 0);
+            let edge = get_pixel(image, 0, 0);
+            destroy(image);
+            assert_eq!(edge & 0xffffff, 0x00800000);
+            for object in [overlay, output, content, layer, device] {
                 release(object as *mut Object);
             }
         }

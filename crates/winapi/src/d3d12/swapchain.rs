@@ -12,6 +12,32 @@ use std::{
 };
 
 const INVALID_CALL: i32 = 0x887a0001u32 as i32;
+const CORE_WINDOW_INTEROP: Guid = Guid(
+    0x45d64a29, 0xa63e, 0x4cb6, [0xb4, 0x98, 0x57, 0x81, 0xd2, 0x98, 0xcb, 0x4f],
+);
+
+struct CoreWindow(usize);
+
+impl CoreWindow {
+    unsafe fn slot(&self, index: usize) -> usize {
+        unsafe { (*(self.0 as *const *const usize)).add(index).read() }
+    }
+
+    unsafe fn query(object: usize, iid: *const Guid, out: *mut usize) -> i32 {
+        let table = unsafe { *(object as *const *const usize) };
+        let query: unsafe extern "win64" fn(usize, *const Guid, *mut usize) -> i32 =
+            unsafe { std::mem::transmute(table.read()) };
+        unsafe { query(object, iid, out) }
+    }
+}
+
+impl Drop for CoreWindow {
+    fn drop(&mut self) {
+        let release: unsafe extern "win64" fn(usize) -> u32 =
+            unsafe { std::mem::transmute(self.slot(2)) };
+        unsafe { release(self.0) };
+    }
+}
 
 pub(super) extern "win64" fn set_matrix_transform(
     _: *const Object,
@@ -30,15 +56,18 @@ pub(super) extern "win64" fn get_matrix_transform(
 }
 
 pub(super) unsafe extern "win64" fn get_core_window(
-    _: *const Object,
-    _: *const Guid,
+    this: *const Object,
+    iid: *const Guid,
     out: *mut *const Object,
 ) -> i32 {
-    // Mead's DXGI swap chains are backed by HWNDs.
-    if !out.is_null() {
-        unsafe { out.write(ptr::null()) };
+    if let Err(error) = unsafe { output(out) } {
+        return error;
     }
-    INVALID_CALL
+    let Some(window) = &unsafe { chain(this) }.core_window else { return INVALID_CALL };
+    if iid.is_null() {
+        return E_INVALIDARG;
+    }
+    unsafe { CoreWindow::query(window.0, iid, out.cast()) }
 }
 const ALLOW_TEARING: u32 = 0x800;
 const FRAME_LATENCY_WAITABLE_OBJECT: u32 = 0x40;
@@ -150,6 +179,7 @@ pub(super) struct Chain {
     availability: Option<FrameAvailability>,
     restricted_output: Option<Arc<Object>>,
     window: WindowLease,
+    core_window: Option<CoreWindow>,
 }
 
 struct FrameAvailability(usize);
@@ -443,6 +473,43 @@ pub(super) unsafe extern "win64" fn create_for_hwnd(
     restrict: *const Object,
     out: *mut *const Object,
 ) -> i32 {
+    unsafe { create_window_chain(factory, queue, hwnd, desc, fullscreen, restrict, out, None) }
+}
+
+pub(super) unsafe extern "win64" fn create_for_core_window(
+    factory: *const Object, queue: *const Object, window: usize, desc: *const Desc,
+    restrict: *const Object, out: *mut *const Object,
+) -> i32 {
+    if let Err(error) = unsafe { output(out) } {
+        return error;
+    }
+    if window == 0 || queue.is_null() || desc.is_null() {
+        return INVALID_CALL;
+    }
+    let mut interop = 0;
+    let result = unsafe { CoreWindow::query(window, &CORE_WINDOW_INTEROP, &mut interop) };
+    if result < 0 {
+        return result;
+    }
+    if interop == 0 {
+        return INVALID_CALL;
+    }
+    let window = CoreWindow(interop);
+    let get_handle: unsafe extern "win64" fn(usize, *mut usize) -> i32 =
+        unsafe { std::mem::transmute(window.slot(3)) };
+    let mut hwnd = 0;
+    let result = unsafe { get_handle(interop, &mut hwnd) };
+    if result < 0 {
+        return result;
+    }
+    unsafe { create_window_chain(factory, queue, hwnd, desc, ptr::null(), restrict, out, Some(window)) }
+}
+
+unsafe fn create_window_chain(
+    factory: *const Object, queue: *const Object, hwnd: usize, desc: *const Desc,
+    fullscreen: *const Fullscreen, restrict: *const Object, out: *mut *const Object,
+    core_window: Option<CoreWindow>,
+) -> i32 {
     super::trace(format_args!("DXGI CreateSwapChainForHwnd({hwnd:#x})"));
     if let Err(error) = unsafe { output(out) } {
         return error;
@@ -506,6 +573,7 @@ pub(super) unsafe extern "win64" fn create_for_hwnd(
         availability,
         restricted_output,
         window,
+        core_window,
     };
     unsafe { out.write(Object::new_ptr(State::SwapChain(chain))) };
     0
@@ -585,7 +653,12 @@ pub(super) unsafe extern "win64" fn get_hwnd(this: *const Object, out: *mut usiz
     if out.is_null() {
         return E_POINTER;
     }
-    unsafe { out.write(chain(this).window.0) };
+    let chain = unsafe { chain(this) };
+    if chain.core_window.is_some() {
+        unsafe { out.write_unaligned(0) };
+        return INVALID_CALL;
+    }
+    unsafe { out.write_unaligned(chain.window.0) };
     0
 }
 
@@ -1346,6 +1419,7 @@ mod tests {
                 availability: None,
                 restricted_output,
                 window: WindowLease::acquire(usize::MAX - 58).unwrap(),
+                core_window: None,
             }));
             let table = super::super::swapchain_vtable();
             let get_output: unsafe extern "win64" fn(*const Object, *mut *const Object) -> i32 =
@@ -1727,6 +1801,48 @@ mod tests {
             let back_buffer = back_buffer.assume_init();
             assert_eq!((back_buffer.width, back_buffer.height), (64, 64));
             assert_eq!(release(target), 0);
+            #[repr(C)]
+            struct TestCoreWindow {
+                table: *const usize,
+                refs: std::cell::Cell<u32>,
+                hwnd: usize,
+            }
+            unsafe extern "win64" fn query_window(
+                window: &TestCoreWindow, iid: &Guid, out: *mut usize,
+            ) -> i32 {
+                if *iid != CORE_WINDOW_INTEROP && *iid != UNKNOWN {
+                    return super::super::E_NOINTERFACE;
+                }
+                unsafe { out.write(window as *const TestCoreWindow as usize) };
+                window.refs.set(window.refs.get() + 1);
+                0
+            }
+            unsafe extern "win64" fn release_window(window: &TestCoreWindow) -> u32 {
+                window.refs.set(window.refs.get() - 1);
+                window.refs.get()
+            }
+            unsafe extern "win64" fn window_handle(window: &TestCoreWindow, out: *mut usize) -> i32 {
+                unsafe { out.write(window.hwnd) };
+                0
+            }
+            let table = [query_window as *const () as usize, 0, release_window as *const () as usize,
+                window_handle as *const () as usize];
+            let window = TestCoreWindow { table: table.as_ptr(), refs: 1.into(), hwnd };
+            let window_ptr = &window as *const TestCoreWindow as usize;
+            let create_core: unsafe extern "win64" fn(
+                *const Object, *const Object, usize, *const Desc, *const Object, *mut *const Object,
+            ) -> i32 = std::mem::transmute(slot(factory, 16));
+            assert_eq!(create_core(factory, queue, window_ptr, &desc, ptr::null(), &mut target), 0);
+            assert_eq!(window.refs.get(), 2);
+            let mut core = ptr::null();
+            assert_eq!(get_core_window(target, &UNKNOWN, &mut core), 0);
+            assert_eq!(core as usize, window_ptr);
+            assert_eq!(release_window(&window), 2);
+            let mut native_hwnd = usize::MAX;
+            assert_eq!(get_hwnd(target, &mut native_hwnd), INVALID_CALL);
+            assert_eq!(native_hwnd, 0);
+            assert_eq!(release(target), 0);
+            assert_eq!(window.refs.get(), 1);
             crate::user32::DestroyWindow(hwnd);
             for object in [heap, allocator, swap, queue, factory, device] {
                 assert_eq!(release(object), 0);

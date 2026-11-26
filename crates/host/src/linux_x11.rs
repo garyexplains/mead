@@ -60,6 +60,9 @@ struct Xlib {
     XSetFunction: unsafe extern "C" fn(usize, usize, i32) -> i32,
     XCreateImage: unsafe extern "C" fn(usize, usize, u32, i32, i32, *mut u8, u32, u32, i32, i32) -> *mut XImage,
     XDestroyImage: unsafe extern "C" fn(*mut XImage) -> i32,
+    XGetImage: unsafe extern "C" fn(usize, usize, i32, i32, u32, u32, usize, i32) -> *mut XImage,
+    XGetPixel: unsafe extern "C" fn(*mut XImage, i32, i32) -> usize,
+    XPutPixel: unsafe extern "C" fn(*mut XImage, i32, i32, usize) -> i32,
     XCreatePixmap: unsafe extern "C" fn(usize, usize, u32, u32, u32) -> usize,
     XFreePixmap: unsafe extern "C" fn(usize, usize) -> i32,
     XFillRectangle: unsafe extern "C" fn(usize, usize, usize, i32, i32, u32, u32) -> i32,
@@ -125,6 +128,9 @@ fn resolve() -> Option<Xlib> {
         XSetFunction: transmute_symbol(&library, "XSetFunction")?,
         XCreateImage: transmute_symbol(&library, "XCreateImage")?,
         XDestroyImage: transmute_symbol(&library, "XDestroyImage")?,
+        XGetImage: transmute_symbol(&library, "XGetImage")?,
+        XGetPixel: transmute_symbol(&library, "XGetPixel")?,
+        XPutPixel: transmute_symbol(&library, "XPutPixel")?,
         XCreatePixmap: transmute_symbol(&library, "XCreatePixmap")?,
         XFreePixmap: transmute_symbol(&library, "XFreePixmap")?,
         XFillRectangle: transmute_symbol(&library, "XFillRectangle")?,
@@ -771,7 +777,22 @@ pub struct CompositionLayer {
     pub offset: [i32; 2],
     pub clip: Option<[i32; 4]>,
     pub rounded_clips: Vec<RoundedClip>,
-    pub invert_colors: bool,
+    pub mode: CompositionMode,
+    pub sample_offset: [f32; 2],
+    pub soft_border: Option<SoftBorder>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct SoftBorder {
+    pub origin: [f32; 2],
+    pub clip: Option<[f32; 4]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompositionMode {
+    SourceOver,
+    Invert,
+    Subtract,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -782,8 +803,12 @@ pub struct RoundedClip {
 
 impl RoundedClip {
     pub fn horizontal_span(&self, row: i64) -> (i64, i64) {
+        let (left, right) = self.span_at(row as f32 + 0.5);
+        ((left - 0.5).ceil() as i64, (right - 0.5).ceil() as i64)
+    }
+
+    fn span_at(&self, y: f32) -> (f32, f32) {
         let [left, top, right, bottom] = self.bounds;
-        let y = row as f32 + 0.5;
         let inset = |[top_rx, top_ry]: [f32; 2], [bottom_rx, bottom_ry]: [f32; 2]| {
             let (rx, ry, distance) = if y < top + top_ry {
                 (top_rx, top_ry, top + top_ry - y)
@@ -797,8 +822,132 @@ impl RoundedClip {
         };
         let left = left + inset(self.radii[0], self.radii[2]);
         let right = right - inset(self.radii[1], self.radii[3]);
-        ((left - 0.5).ceil() as i64, (right - 0.5).ceil() as i64)
+        (left, right)
     }
+}
+
+fn soft_bounds(border: &SoftBorder, source: &RetainedFrame) -> [f32; 4] {
+    let [x, y] = border.origin;
+    let [mut left, mut top, mut right, mut bottom] =
+        [x, y, x + source.width as f32, y + source.height as f32];
+    if let Some([l, t, r, b]) = border.clip {
+        left = left.max(l);
+        top = top.max(t);
+        right = right.min(r);
+        bottom = bottom.min(b);
+    }
+    [left, top, right, bottom]
+}
+
+fn edge_coverage(column: i64, row: i64, bounds: [f32; 4], clips: &[RoundedClip]) -> f32 {
+    let [left, top, right, bottom] = bounds;
+    let x = column as f32;
+    let y = row as f32;
+    let low = y.max(top);
+    let high = (y + 1.0).min(bottom);
+    let height = (high - low).max(0.0);
+    let overlap = |lo: f32, hi: f32| ((x + 1.0).min(hi) - x.max(lo)).max(0.0);
+    if clips.is_empty() {
+        return height * overlap(left, right);
+    }
+    let sum: f32 = [0.125, 0.375, 0.625, 0.875].into_iter().map(|fraction| {
+        let sample = low + height * fraction;
+        let (lo, hi) = clips.iter().fold((left, right), |(lo, hi), clip| {
+            let (start, end) = clip.span_at(sample);
+            (lo.max(start), hi.min(end))
+        });
+        overlap(lo, hi)
+    }).sum();
+    height * sum * 0.25
+}
+
+fn clipped_span(layer: &CompositionLayer, row: i64, left: i64, right: i64) -> (i64, i64) {
+    layer.rounded_clips.iter().fold((left, right), |(start, end), clip| {
+        let (lo, hi) = clip.horizontal_span(row);
+        (start.max(lo), end.min(hi))
+    })
+}
+
+fn compose_sampled_layer(
+    state: &X11State, gc: usize, source: &RetainedFrame, target: usize,
+    layer: &CompositionLayer, [left, top, right, bottom]: [i64; 4],
+) -> bool {
+    let [x, y] = layer.offset.map(i64::from);
+    let (width, height) = ((right - left) as u32, (bottom - top) as u32);
+    let [sx, sy] = [left - x, top - y];
+    let [dx, dy] = layer.sample_offset;
+    let source_width = i64::from(source.width);
+    let source_height = i64::from(source.height);
+    let sample_x = (sx - i64::from(dx > 0.0)).clamp(0, source_width - 1);
+    let sample_y = (sy - i64::from(dy > 0.0)).clamp(0, source_height - 1);
+    let sample_width = (sx + i64::from(width) + i64::from(dx < 0.0)).clamp(sample_x + 1, source_width) - sample_x;
+    let sample_height = (sy + i64::from(height) + i64::from(dy < 0.0)).clamp(sample_y + 1, source_height) - sample_y;
+    let bounds = layer.soft_border.as_ref().map(|border| soft_bounds(border, source));
+    unsafe {
+        let src = (state.lib.XGetImage)(state.display, source.pixmap, sample_x as i32, sample_y as i32,
+            sample_width as u32, sample_height as u32, usize::MAX, 2);
+        if src.is_null() {
+            return false;
+        }
+        let dst = (state.lib.XGetImage)(state.display, target, left as i32, top as i32,
+            width, height, usize::MAX, 2);
+        if dst.is_null() {
+            (state.lib.XDestroyImage)(src);
+            return false;
+        }
+        for row in top..bottom {
+            let (start, end) = if bounds.is_some() { (left, right) } else { clipped_span(layer, row, left, right) };
+            for column in start..end {
+                let coverage = bounds.map_or(1.0, |bounds| edge_coverage(column, row, bounds, &layer.rounded_clips));
+                if coverage <= 0.0 {
+                    continue;
+                }
+                let (ix, iy) = ((column - left) as i32, (row - top) as i32);
+                let src = if layer.sample_offset == [0.0; 2] {
+                    let x = (column - x - sample_x).clamp(0, sample_width - 1) as i32;
+                    let y = (row - y - sample_y).clamp(0, sample_height - 1) as i32;
+                    (state.lib.XGetPixel)(src, x, y)
+                } else {
+                    let x = ((column - x - sample_x) as f32 - dx).clamp(0.0, (sample_width - 1) as f32);
+                    let y = ((row - y - sample_y) as f32 - dy).clamp(0.0, (sample_height - 1) as f32);
+                    let (x0, y0) = (x.floor() as i32, y.floor() as i32);
+                    let (x1, y1) = ((x0 + 1).min(sample_width as i32 - 1), (y0 + 1).min(sample_height as i32 - 1));
+                    let pixels = [
+                        (state.lib.XGetPixel)(src, x0, y0), (state.lib.XGetPixel)(src, x1, y0),
+                        (state.lib.XGetPixel)(src, x0, y1), (state.lib.XGetPixel)(src, x1, y1),
+                    ];
+                    interpolate_rgb(pixels, x.fract(), y.fract())
+                };
+                let dst_pixel = (state.lib.XGetPixel)(dst, ix, iy);
+                let mut blended = dst_pixel & !0xff_ffff;
+                for shift in [0, 8, 16] {
+                    let src = (src >> shift) as u8;
+                    let dst = (dst_pixel >> shift) as u8;
+                    let channel = match layer.mode {
+                        CompositionMode::Subtract => dst.saturating_sub(src),
+                        CompositionMode::Invert => !src,
+                        CompositionMode::SourceOver => src,
+                    };
+                    let channel = f32::from(dst) + (f32::from(channel) - f32::from(dst)) * coverage;
+                    blended |= (channel.round() as usize) << shift;
+                }
+                (state.lib.XPutPixel)(dst, ix, iy, blended);
+            }
+        }
+        (state.lib.XPutImage)(state.display, target, gc, dst, 0, 0, left as i32, top as i32, width, height);
+        (state.lib.XDestroyImage)(dst);
+        (state.lib.XDestroyImage)(src);
+    }
+    true
+}
+
+fn interpolate_rgb(pixels: [usize; 4], x: f32, y: f32) -> usize {
+    let lerp = |left: f32, right: f32, amount| left + (right - left) * amount;
+    [0, 8, 16].into_iter().fold(0, |color, shift| {
+        let [tl, tr, bl, br] = pixels.map(|pixel| f32::from((pixel >> shift) as u8));
+        let channel = lerp(lerp(tl, tr, x), lerp(bl, br, x), y).round() as usize;
+        color | (channel << shift)
+    })
 }
 
 pub fn compose_guest_frames(
@@ -837,14 +986,28 @@ pub fn compose_guest_frames(
             let [x, y] = layer.offset;
             let [clip_left, clip_top, clip_right, clip_bottom] =
                 layer.clip.unwrap_or([0, 0, width as i32, height as i32]);
-            let left = i64::from(x.max(clip_left)).max(0);
-            let top = i64::from(y.max(clip_top)).max(0);
-            let right = (i64::from(x) + i64::from(source.width)).min(i64::from(clip_right)).min(i64::from(width));
-            let bottom = (i64::from(y) + i64::from(source.height)).min(i64::from(clip_bottom)).min(i64::from(height));
+            let [left, top, right, bottom] = if let Some(border) = &layer.soft_border {
+                let [left, top, right, bottom] = soft_bounds(border, source);
+                [left.floor() as i64, top.floor() as i64, right.ceil() as i64, bottom.ceil() as i64]
+            } else {
+                [i64::from(x.max(clip_left)), i64::from(y.max(clip_top)),
+                    (i64::from(x) + i64::from(source.width)).min(i64::from(clip_right)),
+                    (i64::from(y) + i64::from(source.height)).min(i64::from(clip_bottom))]
+            };
+            let (left, top) = (left.max(0), top.max(0));
+            let (right, bottom) = (right.min(i64::from(width)), bottom.min(i64::from(height)));
             if right <= left || bottom <= top {
                 continue;
             }
-            let function = if layer.invert_colors { 12 } else { 3 }; // GXcopyInverted / GXcopy
+            if layer.mode == CompositionMode::Subtract || layer.sample_offset != [0.0; 2] || layer.soft_border.is_some() {
+                (state.lib.XSetFunction)(state.display, gc, 3); // GXcopy
+                if !compose_sampled_layer(state, gc, source, pixmap, layer, [left, top, right, bottom]) {
+                    (state.lib.XFreeGC)(state.display, gc);
+                    return false;
+                }
+                continue;
+            }
+            let function = if layer.mode == CompositionMode::Invert { 12 } else { 3 }; // GXcopyInverted / GXcopy
             (state.lib.XSetFunction)(state.display, gc, function);
             if layer.rounded_clips.is_empty() {
                 (state.lib.XCopyArea)(state.display, source.pixmap, pixmap, gc,
@@ -853,10 +1016,7 @@ pub fn compose_guest_frames(
                 continue;
             }
             for row in top..bottom {
-                let (start, end) = layer.rounded_clips.iter().fold((left, right), |(start, end), clip| {
-                    let (lo, hi) = clip.horizontal_span(row);
-                    (start.max(lo), end.min(hi))
-                });
+                let (start, end) = clipped_span(layer, row, left, right);
                 if start < end {
                     (state.lib.XCopyArea)(state.display, source.pixmap, pixmap, gc,
                         (start - i64::from(x)) as i32, (row - i64::from(y)) as i32,
