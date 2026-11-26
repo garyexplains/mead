@@ -1,5 +1,6 @@
 //! Process-shared recursive mutexes with Linux owner-death recovery.
 
+use crate::linux_named_objects::NamedFile;
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -7,10 +8,11 @@ use std::{
     fs::File,
     io,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    os::unix::fs::MetadataExt,
     ptr::NonNull,
     sync::{
+        Arc, LazyLock, Weak,
         atomic::{AtomicBool, Ordering},
-        Arc,
     },
 };
 
@@ -87,9 +89,14 @@ thread_local! {
     static OWNED: RefCell<HashMap<usize, OwnedMutex>> = RefCell::new(HashMap::new());
 }
 
+type FileIdentity = (u64, u64);
+static NAMED_MAPPINGS: LazyLock<std::sync::Mutex<HashMap<FileIdentity, Weak<Mapping>>>> =
+    LazyLock::new(Default::default);
+
 pub(super) struct Mutex {
     mapping: Arc<Mapping>,
     pub(super) access: u32,
+    _named: Option<NamedFile>,
 }
 
 impl Mutex {
@@ -106,6 +113,7 @@ impl Mutex {
                 retain_on_drop: AtomicBool::new(false),
             }),
             access,
+            _named: None,
         })
     }
 
@@ -116,20 +124,70 @@ impl Mutex {
         }
         let file = unsafe { File::from_raw_fd(fd) };
         file.set_len(SIZE as u64)?;
-        let mutex = Self::map(file, RIGHTS)?;
+        let mutex = Self::map_named(&file, RIGHTS)?;
+        mutex.initialize()?;
+        if initial_owner && mutex.acquire().is_none() {
+            return Err(io::Error::other("new mutex could not be acquired"));
+        }
+        Ok(mutex)
+    }
+
+    fn initialize(&self) -> io::Result<()> {
         unsafe {
             let mut attr = 0;
             check(pthread_mutexattr_init(&mut attr))?;
             let result = check(pthread_mutexattr_setpshared(&mut attr, 1))
                 .and_then(|()| check(pthread_mutexattr_setrobust(&mut attr, 1)))
                 .and_then(|()| check(pthread_mutexattr_settype(&mut attr, 1)))
-                .and_then(|()| check(pthread_mutex_init(mutex.mapping.pointer.as_ptr(), &attr)));
+                .and_then(|()| check(pthread_mutex_init(self.mapping.pointer.as_ptr(), &attr)));
             pthread_mutexattr_destroy(&mut attr);
             result?;
         }
-        if initial_owner && mutex.acquire().is_none() {
-            return Err(io::Error::other("new mutex could not be acquired"));
+        Ok(())
+    }
+
+    pub(super) fn open_named(
+        name: &str,
+        initial_owner: Option<bool>,
+        access: u32,
+    ) -> io::Result<(Self, bool)> {
+        let mut initialized = None;
+        let initialize = initial_owner.map(|owned| {
+            let initialized = &mut initialized;
+            move |file: &File| {
+                file.set_len(SIZE as u64)?;
+                let mutex = Self::map_named(file, access)?;
+                mutex.initialize()?;
+                if owned && mutex.acquire().is_none() {
+                    return Err(io::Error::other("new mutex could not be acquired"));
+                }
+                *initialized = Some(mutex);
+                Ok(())
+            }
+        });
+        let (file, created) = NamedFile::open("mutex-", name, initialize)?;
+        let mut mutex = match initialized {
+            Some(mutex) => mutex,
+            None => Self::map_named(&file.file, access)?,
+        };
+        mutex._named = Some(file);
+        Ok((mutex, created))
+    }
+
+    fn map_named(file: &File, access: u32) -> io::Result<Self> {
+        let metadata = file.metadata()?;
+        let identity = (metadata.dev(), metadata.ino());
+        let mut mappings = NAMED_MAPPINGS.lock().unwrap();
+        if let Some(mapping) = mappings.get(&identity).and_then(Weak::upgrade) {
+            return Ok(Self {
+                mapping,
+                access,
+                _named: None,
+            });
         }
+        mappings.retain(|_, mapping| mapping.strong_count() != 0);
+        let mutex = Self::map(file.try_clone()?, access)?;
+        mappings.insert(identity, Arc::downgrade(&mutex.mapping));
         Ok(mutex)
     }
 
@@ -138,7 +196,7 @@ impl Mutex {
         if access & !RIGHTS != 0 || file.metadata()?.len() != SIZE as u64 {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        Self::map(file, access)
+        Self::map_named(&file, access)
     }
 
     pub(super) fn export(&self) -> io::Result<OwnedFd> {
@@ -165,6 +223,16 @@ impl Mutex {
             entry.count += 1;
         });
         Some(result == OWNER_DEAD)
+    }
+
+    pub(super) fn owned_depth(&self) -> u32 {
+        let pointer = self.mapping.pointer.as_ptr() as usize;
+        OWNED.with(|owned| {
+            owned
+                .borrow()
+                .get(&pointer)
+                .map_or(0, |entry| entry.count as u32)
+        })
     }
 
     pub(super) fn release(&self) -> bool {

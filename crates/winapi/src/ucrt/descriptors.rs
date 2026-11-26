@@ -1,19 +1,36 @@
 //! CRT file descriptor ownership over Mead's Win32 handles.
 
 use crate::{msvcrt, storage};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 const EBADF: i32 = 9;
 const EMFILE: i32 = 24;
 const EINVAL: i32 = 22;
 const O_TEXT: i32 = 0x4000;
 const O_BINARY: i32 = 0x8000;
+const O_WTEXT: i32 = 0x10000;
+const O_U16TEXT: i32 = 0x20000;
+const O_U8TEXT: i32 = 0x40000;
 const LIMIT: usize = 8192;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Descriptor {
     handle: usize,
     mode: i32,
+    input: Arc<Mutex<TextInput>>,
+}
+
+#[derive(Default)]
+struct TextInput {
+    pending: std::collections::VecDeque<u8>,
+    low_surrogate: Option<u16>,
+    eof: bool,
+}
+
+impl Descriptor {
+    fn new(handle: usize, mode: i32) -> Self {
+        Self { handle, mode, input: Arc::default() }
+    }
 }
 
 static DESCRIPTORS: LazyLock<Mutex<Vec<Option<Descriptor>>>> = LazyLock::new(|| {
@@ -24,10 +41,7 @@ static DESCRIPTORS: LazyLock<Mutex<Vec<Option<Descriptor>>>> = LazyLock::new(|| 
             mead_console::HSTD_ERROR,
         ]
         .map(|handle| {
-            Some(Descriptor {
-                handle,
-                mode: O_TEXT,
-            })
+            Some(Descriptor::new(handle, O_TEXT))
         })
         .to_vec(),
     )
@@ -53,7 +67,7 @@ fn allocate(table: &mut Vec<Option<Descriptor>>, descriptor: Descriptor) -> Resu
 fn lookup(table: &[Option<Descriptor>], fd: i32) -> Result<Descriptor, i32> {
     table
         .get(fd as usize)
-        .copied()
+        .cloned()
         .flatten()
         .filter(|entry| storage::is_crt_file_handle(entry.handle))
         .ok_or(EBADF)
@@ -75,8 +89,31 @@ fn duplicate(entry: Descriptor) -> Result<Descriptor, i32> {
 fn mode(flags: i32) -> i32 {
     if flags & O_BINARY != 0 {
         O_BINARY
-    } else {
+    } else if flags & O_TEXT != 0 {
         O_TEXT
+    } else if flags & O_U8TEXT != 0 {
+        O_U8TEXT
+    } else if flags & O_U16TEXT != 0 {
+        O_U16TEXT
+    } else if flags & O_WTEXT != 0 {
+        O_WTEXT
+    } else {
+        let mut default = O_TEXT;
+        unsafe { super::get_fmode(&mut default) };
+        default
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn descriptor_uses_utf8(fd: i32) -> bool {
+    lookup(&DESCRIPTORS.lock().unwrap(), fd).is_ok_and(|entry| entry.mode == O_U8TEXT)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn clear_descriptor_eof(fd: i32) {
+    let entry = lookup(&DESCRIPTORS.lock().unwrap(), fd);
+    if let Ok(entry) = entry {
+        entry.input.lock().unwrap().eof = false;
     }
 }
 
@@ -96,16 +133,106 @@ pub extern "win64" fn open_osfhandle(handle: usize, flags: i32) -> i32 {
     }
     allocate(
         &mut DESCRIPTORS.lock().unwrap(),
-        Descriptor {
-            handle,
-            mode: mode(flags),
-        },
+        Descriptor::new(handle, mode(flags)),
     )
     .unwrap_or_else(errno)
 }
 
+pub unsafe extern "win64" fn open_fd(path: *const u8, flags: i32, permissions: i32) -> i32 {
+    if path.is_null() {
+        return errno(EINVAL);
+    }
+    let path = unsafe { std::ffi::CStr::from_ptr(path.cast()) };
+    let wide: Vec<_> = path.to_string_lossy().encode_utf16().chain([0]).collect();
+    unsafe { open_wide_fd(wide.as_ptr(), flags, permissions) }
+}
+
+pub unsafe extern "win64" fn open_wide_fd(path: *const u16, flags: i32, permissions: i32) -> i32 {
+    const APPEND: i32 = 0x8;
+    const CREATE: i32 = 0x100;
+    const TRUNCATE: i32 = 0x200;
+    const EXCLUSIVE: i32 = 0x400;
+    const TEMPORARY: i32 = 0x40;
+    const READ: u32 = 0x8000_0000;
+    const WRITE: u32 = 0x4000_0000;
+    let access = flags & 3;
+    let writable = matches!(access, 1 | 2);
+    let append = flags & APPEND != 0 && writable;
+    let create = flags & CREATE != 0;
+    let truncate = flags & TRUNCATE != 0;
+    let exclusive = create && flags & EXCLUSIVE != 0;
+    if path.is_null() || access == 3 || (truncate && !writable)
+        || (create && permissions & !0x180 != 0)
+    {
+        return errno(EINVAL);
+    }
+    let disposition = match (exclusive, create, truncate && !append) {
+        (true, _, _) => 1,
+        (_, true, true) => 2,
+        (_, true, false) => 4,
+        (_, false, true) => 5,
+        _ => 3,
+    };
+    let mut translation = mode(flags);
+    let unicode = matches!(translation, O_WTEXT | O_U16TEXT | O_U8TEXT);
+    let open = |access, disposition, attributes| unsafe {
+        storage::CreateFileW(path, access, 7, std::ptr::null(), disposition, attributes, 0)
+    };
+    let desired = if access != 1 { READ } else { 0 }
+        | if append { 4 } else if writable { WRITE } else { 0 };
+    let attributes = if flags & TEMPORARY != 0 { 0x0400_0000 } else { 0 };
+    let handle = open(desired, disposition, attributes);
+    if handle == usize::MAX {
+        return errno(io_error());
+    }
+    let finish = (|| {
+        if truncate && append && !exclusive {
+            storage::crt_set_file_length(handle, 0)?;
+        }
+        if let Some(length) = unicode.then(|| storage::disk_file_size(handle).ok()).flatten() {
+            if length == 0 && writable {
+                let bom: &[u8] = if translation == O_U8TEXT { b"\xef\xbb\xbf" } else { b"\xff\xfe" };
+                if write_handle(handle, bom)? != bom.len() {
+                    return Err(5);
+                }
+            } else if length != 0 && (access != 1 || append) {
+                let probe = if access == 1 { open(READ, 3, 0) } else { handle };
+                if probe != usize::MAX {
+                    let detected = read_bom(probe);
+                    if probe != handle {
+                        storage::CloseHandle(probe);
+                    }
+                    if let Some((mode, bytes)) = detected {
+                        translation = mode;
+                        if access != 1 {
+                            storage::crt_seek(handle, bytes, 0, i64::MAX as u64).map_err(|_| 5)?;
+                        }
+                    } else if access != 1 {
+                        storage::crt_seek(handle, 0, 0, i64::MAX as u64).map_err(|_| 5)?;
+                    }
+                }
+            }
+        }
+        allocate(&mut DESCRIPTORS.lock().unwrap(), Descriptor::new(handle, translation))
+    })();
+    finish.unwrap_or_else(|error| {
+        storage::CloseHandle(handle);
+        errno(error)
+    })
+}
+
+fn read_bom(handle: usize) -> Option<(i32, i64)> {
+    let mut bytes = [0; 3];
+    let count = read_handle(handle, &mut bytes).ok()?;
+    match &bytes[..count] {
+        [0xef, 0xbb, 0xbf] => Some((O_U8TEXT, 3)),
+        [0xff, 0xfe, ..] => Some((O_U16TEXT, 2)),
+        _ => None,
+    }
+}
+
 pub extern "win64" fn setmode(fd: i32, mode: i32) -> i32 {
-    if !matches!(mode, O_TEXT | O_BINARY | 0x10000 | 0x20000 | 0x40000) {
+    if !matches!(mode, O_TEXT | O_BINARY | O_WTEXT | O_U16TEXT | O_U8TEXT) {
         return errno(EINVAL);
     }
     let mut table = DESCRIPTORS.lock().unwrap();
@@ -118,8 +245,9 @@ pub extern "win64" fn setmode(fd: i32, mode: i32) -> i32 {
 pub extern "win64" fn dup(fd: i32) -> i32 {
     let mut table = DESCRIPTORS.lock().unwrap();
     let result = lookup(&table, fd).and_then(duplicate).and_then(|entry| {
+        let handle = entry.handle;
         allocate(&mut table, entry).inspect_err(|_| {
-            storage::CloseHandle(entry.handle);
+            storage::CloseHandle(handle);
         })
     });
     result.unwrap_or_else(errno)
@@ -163,14 +291,335 @@ pub extern "win64" fn close_fd(fd: i32) -> i32 {
     }
 }
 
-fn seek(fd: i32, offset: i64, origin: u32, max_position: u64) -> i64 {
-    let table = DESCRIPTORS.lock().unwrap();
-    let result = lookup(&table, fd).and_then(|entry| {
+fn io_error() -> i32 {
+    match mead_rt::guest_last_error() {
+        2 | 3 => 2, // ENOENT
+        5 | 32 => 13, // EACCES
+        80 | 183 => 17, // EEXIST
+        6 => EBADF,
+        87 => EINVAL,
+        109 | 232 => 32, // EPIPE
+        112 => 28, // ENOSPC
+        _ => 5, // EIO
+    }
+}
+
+fn read_handle(handle: usize, target: &mut [u8]) -> Result<usize, i32> {
+    let mut count = 0;
+    if unsafe { storage::ReadFile(handle, target.as_mut_ptr(), target.len() as u32, &mut count, std::ptr::null_mut()) } != 0 {
+        Ok(count as usize)
+    } else if mead_rt::guest_last_error() == 109 {
+        Ok(0)
+    } else {
+        Err(io_error())
+    }
+}
+
+fn read_descriptor(entry: Descriptor, output: &mut [u8]) -> Result<usize, i32> {
+    let mut state = entry.input.lock().unwrap();
+    if entry.mode != O_BINARY && state.eof {
+        return Ok(0);
+    }
+    if matches!(entry.mode, O_WTEXT | O_U16TEXT | O_U8TEXT) {
+        return read_unicode(entry.handle, entry.mode, &mut state, output);
+    }
+    let mut count = output.len().min(state.pending.len());
+    if count != 0 {
+        for (target, byte) in output.iter_mut().zip(state.pending.drain(..count)) {
+            *target = byte;
+        }
+    } else {
+        count = read_handle(entry.handle, output)?;
+    }
+    if entry.mode == O_BINARY {
+        return Ok(count);
+    }
+    let mut consumed = 0;
+    let mut written = 0;
+    while consumed < count {
+        let byte = output[consumed];
+        consumed += 1;
+        if byte == 0x1a {
+            state.eof = true;
+            break;
+        }
+        let mut translated = byte;
+        if byte == b'\r' {
+            if consumed < count {
+                if output[consumed] == b'\n' {
+                    translated = b'\n';
+                    consumed += 1;
+                }
+            } else {
+                let next = state.pending.pop_front().or_else(|| {
+                    let mut byte = [0];
+                    (read_handle(entry.handle, &mut byte) == Ok(1)).then_some(byte[0])
+                });
+                if let Some(next) = next {
+                    if next == b'\n' {
+                        translated = b'\n';
+                    } else {
+                        state.pending.push_front(next);
+                    }
+                }
+            }
+        }
+        output[written] = translated;
+        written += 1;
+    }
+    Ok(written)
+}
+
+fn ensure_unicode_bytes(handle: usize, state: &mut TextInput, needed: usize) -> Result<(), i32> {
+    while state.pending.len() < needed {
+        let mut extra = [0; 4];
+        let missing = needed - state.pending.len();
+        let count = read_handle(handle, &mut extra[..missing])?;
+        if count == 0 {
+            break;
+        }
+        state.pending.extend(&extra[..count]);
+    }
+    Ok(())
+}
+
+fn next_unicode(handle: usize, mode: i32, state: &mut TextInput) -> Result<(u32, usize), i32> {
+    const EILSEQ: i32 = 42;
+    let first = state.pending[0];
+    if mode != O_U8TEXT {
+        ensure_unicode_bytes(handle, state, 2)?;
+        if state.pending.len() < 2 {
+            state.pending.clear();
+            return Err(EILSEQ);
+        }
+        return Ok((u32::from(u16::from_le_bytes([first, state.pending[1]])), 2));
+    }
+    let width = match first {
+        0..=0x7f => 1,
+        0xc2..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf4 => 4,
+        _ => {
+            state.pending.pop_front();
+            return Err(EILSEQ);
+        }
+    };
+    ensure_unicode_bytes(handle, state, width)?;
+    let mut encoded = [0; 4];
+    for (out, &byte) in encoded[..width].iter_mut().zip(&state.pending) {
+        *out = byte;
+    }
+    let scalar = std::str::from_utf8(&encoded[..width]).ok().and_then(|text| text.chars().next());
+    if let Some(scalar) = scalar {
+        return Ok((scalar as u32, width));
+    }
+    state.pending.pop_front();
+    Err(EILSEQ)
+}
+
+fn read_unicode(handle: usize, mode: i32, state: &mut TextInput, output: &mut [u8]) -> Result<usize, i32> {
+    let mut written = 0;
+    if let Some(low) = state.low_surrogate.take() {
+        output[..2].copy_from_slice(&low.to_le_bytes());
+        written = 2;
+    } else if state.pending.is_empty() {
+        let mut bytes = [0; 4096];
+        let size = output.len().min(bytes.len());
+        let count = read_handle(handle, &mut bytes[..size])?;
+        state.pending.extend(&bytes[..count]);
+    }
+
+    while written < output.len() && !state.pending.is_empty() {
+        let (mut scalar, width) = match next_unicode(handle, mode, state) {
+            Ok(value) => value,
+            Err(error) => return if written == 0 { Err(error) } else { Ok(written) },
+        };
+        state.pending.drain(..width);
+        if scalar == 0x1a {
+            state.eof = true;
+            state.pending.clear();
+            break;
+        }
+        if scalar == 13 {
+            let newline = if mode == O_U8TEXT { &b"\n"[..] } else { &b"\n\0"[..] };
+            if ensure_unicode_bytes(handle, state, newline.len()).is_ok()
+                && state.pending.iter().take(newline.len()).copied().eq(newline.iter().copied())
+            {
+                state.pending.drain(..newline.len());
+                scalar = 10;
+            }
+        }
+        if scalar > 0xffff {
+            let supplementary = scalar - 0x10000;
+            let high = 0xd800 + (supplementary >> 10) as u16;
+            let low = 0xdc00 + (supplementary & 0x3ff) as u16;
+            output[written..written + 2].copy_from_slice(&high.to_le_bytes());
+            written += 2;
+            if written == output.len() {
+                state.low_surrogate = Some(low);
+                break;
+            }
+            scalar = u32::from(low);
+        }
+        output[written..written + 2].copy_from_slice(&(scalar as u16).to_le_bytes());
+        written += 2;
+    }
+    Ok(written)
+}
+
+pub unsafe extern "win64" fn read_fd(fd: i32, output: *mut u8, size: u32) -> i32 {
+    let entry = match lookup(&DESCRIPTORS.lock().unwrap(), fd) {
+        Ok(entry) => entry,
+        Err(error) => return errno(error),
+    };
+    if size == 0 {
+        return 0;
+    }
+    let unicode = matches!(entry.mode, O_WTEXT | O_U16TEXT | O_U8TEXT);
+    if output.is_null() || size > i32::MAX as u32 || (unicode && size % 2 != 0) {
+        return errno(EINVAL);
+    }
+    let output = unsafe { std::slice::from_raw_parts_mut(output, size as usize) };
+    read_descriptor(entry, output).map_or_else(errno, |count| count as i32)
+}
+
+fn write_handle(handle: usize, bytes: &[u8]) -> Result<usize, i32> {
+    let mut count = 0;
+    if unsafe { storage::WriteFile(handle, bytes.as_ptr(), bytes.len() as u32, &mut count, std::ptr::null_mut()) } != 0 {
+        Ok(count as usize)
+    } else {
+        Err(io_error())
+    }
+}
+
+fn write_unicode(handle: usize, mode: i32, input: &[u8]) -> i32 {
+    let mut output = [0u8; 4096];
+    let mut ends = [0usize; 2048];
+    let mut consumed = 0;
+    while consumed < input.len() {
+        let mut bytes = 0;
+        let mut units = 0;
+        let mut source = consumed;
+        while source < input.len() && bytes <= output.len() - 4 && units <= ends.len() - 2 {
+            let first = u16::from_le_bytes([input[source], input[source + 1]]);
+            source += 2;
+            let mut encoded = [0; 4];
+            let data: &[u8] = if first == 10 {
+                if mode == O_U8TEXT { b"\r\n" } else { b"\r\0\n\0" }
+            } else if mode == O_U8TEXT {
+                let scalar = if (0xd800..=0xdbff).contains(&first) && source < input.len() {
+                    let second = u16::from_le_bytes([input[source], input[source + 1]]);
+                    if (0xdc00..=0xdfff).contains(&second) {
+                        source += 2;
+                        0x10000 + ((u32::from(first) - 0xd800) << 10) + u32::from(second) - 0xdc00
+                    } else {
+                        u32::from(first)
+                    }
+                } else {
+                    u32::from(first)
+                };
+                char::from_u32(scalar).unwrap_or(char::REPLACEMENT_CHARACTER)
+                    .encode_utf8(&mut encoded).as_bytes()
+            } else {
+                encoded[..2].copy_from_slice(&first.to_le_bytes());
+                &encoded[..2]
+            };
+            output[bytes..bytes + data.len()].copy_from_slice(data);
+            bytes += data.len();
+            // A surrogate pair counts as two input units, but both become
+            // consumed only when the full encoded scalar has been written.
+            while consumed + units * 2 < source {
+                ends[units] = bytes;
+                units += 1;
+            }
+        }
+        let mut written = 0;
+        while written < bytes {
+            match write_handle(handle, &output[written..bytes]) {
+                Ok(0) => break,
+                Ok(count) => written += count,
+                Err(error) => {
+                    consumed += ends[..units].partition_point(|&end| end <= written) * 2;
+                    return if consumed == 0 { errno(error) } else { consumed as i32 };
+                }
+            }
+        }
+        consumed += ends[..units].partition_point(|&end| end <= written) * 2;
+        if written != bytes {
+            break;
+        }
+    }
+    consumed as i32
+}
+
+pub unsafe extern "win64" fn write_fd(fd: i32, input: *const u8, size: u32) -> i32 {
+    let entry = match lookup(&DESCRIPTORS.lock().unwrap(), fd) {
+        Ok(entry) => entry,
+        Err(error) => return errno(error),
+    };
+    if size == 0 {
+        return 0;
+    }
+    let unicode = matches!(entry.mode, O_WTEXT | O_U16TEXT | O_U8TEXT);
+    if input.is_null() || size > i32::MAX as u32 || (unicode && size % 2 != 0) {
+        return errno(EINVAL);
+    }
+    let input = unsafe { std::slice::from_raw_parts(input, size as usize) };
+    if unicode {
+        return write_unicode(entry.handle, entry.mode, input);
+    }
+    if entry.mode == O_BINARY {
+        return write_handle(entry.handle, input).map_or_else(errno, |count| count as i32);
+    }
+    let mut written = 0;
+    for part in input.split_inclusive(|&byte| byte == b'\n') {
+        let newline = part.ends_with(b"\n");
+        let plain = &part[..part.len() - usize::from(newline)];
+        if !plain.is_empty() {
+            match write_handle(entry.handle, plain) {
+                Ok(count) => {
+                    written += count;
+                    if count < plain.len() {
+                        break;
+                    }
+                }
+                Err(error) => return if written == 0 { errno(error) } else { written as i32 },
+            }
+        }
+        if newline {
+            match write_handle(entry.handle, b"\r\n") {
+                Ok(2) => written += 1,
+                Ok(1) => match write_handle(entry.handle, b"\n") {
+                    Ok(1) => written += 1,
+                    Ok(_) => break,
+                    Err(error) => return if written == 0 { errno(error) } else { written as i32 },
+                },
+                Ok(_) => break,
+                Err(error) => return if written == 0 { errno(error) } else { written as i32 },
+            }
+        }
+    }
+    written as i32
+}
+
+fn seek(fd: i32, offset: i64, origin: u32, max_position: u64, reset: bool) -> i64 {
+    let entry = lookup(&DESCRIPTORS.lock().unwrap(), fd);
+    let result = entry.and_then(|entry| {
         if origin > 2 {
             return Err(EINVAL);
         }
-        storage::crt_seek(entry.handle, offset, origin, max_position)
-            .map(|position| position as i64)
+        let mut input = entry.input.lock().unwrap();
+        let pending = input.pending.len() as i64;
+        let offset = if origin == 1 { offset.checked_sub(pending).ok_or(EINVAL)? } else { offset };
+        storage::crt_seek(entry.handle, if reset { offset } else { 0 }, origin, max_position)
+            .map(|position| {
+                if reset {
+                    *input = TextInput::default();
+                    position as i64
+                } else {
+                    (position as i64).saturating_sub(pending)
+                }
+            })
             .map_err(|error| match error.kind() {
                 std::io::ErrorKind::NotSeekable => 29, // ESPIPE
                 std::io::ErrorKind::InvalidInput => EINVAL,
@@ -181,19 +630,19 @@ fn seek(fd: i32, offset: i64, origin: u32, max_position: u64) -> i64 {
 }
 
 pub extern "win64" fn seek_fd(fd: i32, offset: i32, origin: u32) -> i32 {
-    seek(fd, i64::from(offset), origin, i32::MAX as u64) as i32
+    seek(fd, i64::from(offset), origin, i32::MAX as u64, true) as i32
 }
 
 pub extern "win64" fn seek_fd64(fd: i32, offset: i64, origin: u32) -> i64 {
-    seek(fd, offset, origin, i64::MAX as u64)
+    seek(fd, offset, origin, i64::MAX as u64, true)
 }
 
 pub extern "win64" fn tell_fd(fd: i32) -> i32 {
-    seek_fd(fd, 0, 1)
+    seek(fd, 0, 1, i32::MAX as u64, false) as i32
 }
 
 pub extern "win64" fn tell_fd64(fd: i32) -> i64 {
-    seek_fd64(fd, 0, 1)
+    seek(fd, 0, 1, i64::MAX as u64, false)
 }
 
 pub extern "win64" fn commit_fd(fd: i32) -> i32 {
@@ -222,8 +671,15 @@ pub extern "win64" fn commit_fd(fd: i32) -> i32 {
 }
 
 pub extern "win64" fn eof_fd(fd: i32) -> i32 {
-    let table = DESCRIPTORS.lock().unwrap();
-    let result = lookup(&table, fd).and_then(|entry| {
+    let entry = lookup(&DESCRIPTORS.lock().unwrap(), fd);
+    let result = entry.and_then(|entry| {
+        let input = entry.input.lock().unwrap();
+        if entry.mode != O_BINARY && input.eof {
+            return Ok(1);
+        }
+        if !input.pending.is_empty() || (entry.mode != O_BINARY && input.low_surrogate.is_some()) {
+            return Ok(0);
+        }
         storage::crt_end_of_file(entry.handle)
             .map(i32::from)
             .map_err(|error| match error.kind() {
@@ -296,20 +752,14 @@ pub unsafe extern "win64" fn pipe_fds(output: *mut i32, _size: u32, flags: i32) 
         output.write_unaligned(
             allocate(
                 &mut table,
-                Descriptor {
-                    handle: reader,
-                    mode: mode(flags),
-                },
+                Descriptor::new(reader, mode(flags)),
             )
             .unwrap(),
         );
         output.add(1).write_unaligned(
             allocate(
                 &mut table,
-                Descriptor {
-                    handle: writer,
-                    mode: mode(flags),
-                },
+                Descriptor::new(writer, mode(flags)),
             )
             .unwrap(),
         );
@@ -323,6 +773,123 @@ mod tests {
     use std::ptr;
 
     static TEST_DESCRIPTORS: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn unicode_open_writes_and_detects_bom_and_preserves_encoding_on_append() {
+        let _guard = TEST_DESCRIPTORS.lock().unwrap();
+        let path = std::env::temp_dir().join(format!("mead-crt-bom-{}", std::process::id()));
+        let narrow = std::ffi::CString::new(path.to_string_lossy().as_bytes()).unwrap();
+        let wide: Vec<_> = path.to_string_lossy().encode_utf16().chain([0]).collect();
+        let read = |fd, output: &mut [u8]| unsafe { read_fd(fd, output.as_mut_ptr(), output.len() as u32) };
+        let write = |fd, input: &[u8]| unsafe { write_fd(fd, input.as_ptr(), input.len() as u32) };
+        let fd = unsafe { open_wide_fd(wide.as_ptr(), O_U8TEXT | 1 | 0x100 | 0x200, 0x180) };
+        assert!(fd >= 3);
+        assert_eq!(write(fd, &[b'A', 0, b'\n', 0]), 4);
+        assert_eq!(close_fd(fd), 0);
+        assert_eq!(std::fs::read(&path).unwrap(), b"\xef\xbb\xbfA\r\n");
+
+        let fd = unsafe { open_fd(narrow.as_ptr().cast(), O_U16TEXT | 1 | 8, 0) };
+        assert!(fd >= 3);
+        assert_eq!(write(fd, &[b'B', 0]), 2);
+        assert_eq!(close_fd(fd), 0);
+        assert_eq!(std::fs::read(&path).unwrap(), b"\xef\xbb\xbfA\r\nB");
+
+        let fd = unsafe { open_wide_fd(wide.as_ptr(), O_WTEXT, 0) };
+        assert!(fd >= 3);
+        assert_eq!(tell_fd(fd), 3);
+        let mut output = [0; 16];
+        assert_eq!(read(fd, &mut output), 6);
+        assert_eq!(&output[..6], &[b'A', 0, b'\n', 0, b'B', 0]);
+        assert_eq!(close_fd(fd), 0);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn unicode_descriptor_reads_translate_split_characters_and_text_eof() {
+        let _guard = TEST_DESCRIPTORS.lock().unwrap();
+        for mode in [O_WTEXT, O_U16TEXT, O_U8TEXT] {
+            let mut pipe = [-1; 2];
+            assert_eq!(unsafe { pipe_fds(pipe.as_mut_ptr(), 0, O_BINARY) }, 0);
+            let text = "é😀\r\n\u{1a}ignored";
+            let source = if mode == O_U8TEXT {
+                text.as_bytes().to_vec()
+            } else {
+                text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+            };
+            assert_eq!(unsafe { write_fd(pipe[1], source.as_ptr(), source.len() as u32) }, source.len() as i32);
+            assert_eq!(close_fd(pipe[1]), 0);
+            assert_eq!(setmode(pipe[0], mode), O_BINARY);
+            let mut unit = [0; 2];
+            assert_eq!(unsafe { read_fd(pipe[0], unit.as_mut_ptr(), 1) }, -1);
+            let mut decoded = Vec::new();
+            loop {
+                let count = unsafe { read_fd(pipe[0], unit.as_mut_ptr(), 2) };
+                if count == 0 {
+                    break;
+                }
+                assert_eq!(count, 2);
+                decoded.push(u16::from_le_bytes(unit));
+            }
+            assert_eq!(String::from_utf16_lossy(&decoded), "é😀\n");
+            assert_eq!(eof_fd(pipe[0]), 1);
+            assert_eq!(close_fd(pipe[0]), 0);
+        }
+    }
+
+    #[test]
+    fn unicode_descriptor_writes_expand_newlines_and_count_input_bytes() {
+        let _guard = TEST_DESCRIPTORS.lock().unwrap();
+        for mode in [O_WTEXT, O_U16TEXT, O_U8TEXT] {
+            let mut pipe = [-1; 2];
+            assert_eq!(unsafe { pipe_fds(pipe.as_mut_ptr(), 0, O_BINARY) }, 0);
+            assert_eq!(setmode(pipe[1], mode), O_BINARY);
+            let input: Vec<u8> = "é😀\n".encode_utf16().flat_map(u16::to_le_bytes).collect();
+            assert_eq!(unsafe { write_fd(pipe[1], input.as_ptr(), 3) }, -1);
+            assert_eq!(unsafe { write_fd(pipe[1], input.as_ptr(), input.len() as u32) }, input.len() as i32);
+            assert_eq!(close_fd(pipe[1]), 0);
+            let mut output = [0; 32];
+            let count = unsafe { read_fd(pipe[0], output.as_mut_ptr(), output.len() as u32) };
+            let expected = if mode == O_U8TEXT {
+                "é😀\r\n".as_bytes().to_vec()
+            } else {
+                "é😀\r\n".encode_utf16().flat_map(u16::to_le_bytes).collect()
+            };
+            assert_eq!(count, expected.len() as i32);
+            assert_eq!(&output[..count as usize], expected);
+            assert_eq!(close_fd(pipe[0]), 0);
+        }
+    }
+
+    #[test]
+    fn descriptor_io_translates_text_and_preserves_binary() {
+        let _guard = TEST_DESCRIPTORS.lock().unwrap();
+        let path = std::env::temp_dir().join(format!("mead-crt-translated-{}", std::process::id()));
+        std::fs::write(&path, b"").unwrap();
+        let wide: Vec<_> = path.to_string_lossy().encode_utf16().chain([0]).collect();
+        let handle = unsafe { storage::CreateFileW(wide.as_ptr(), 0xc000_0000, 7, ptr::null(), 3, 0, 0) };
+        let fd = open_osfhandle(handle, O_TEXT);
+        assert!(fd >= 3);
+        let data = b"a\nb\rX\x1az";
+        assert_eq!(unsafe { write_fd(fd, data.as_ptr(), data.len() as u32) }, data.len() as i32);
+        assert_eq!(std::fs::read(&path).unwrap(), b"a\r\nb\rX\x1az");
+        assert_eq!(seek_fd(fd, 0, 0), 0);
+        let mut output = [0u8; 16];
+        assert_eq!(unsafe { read_fd(fd, output.as_mut_ptr(), 2) }, 2);
+        assert_eq!(&output[..2], b"a\n");
+        assert_eq!(unsafe { read_fd(fd, output.as_mut_ptr(), 2) }, 2);
+        assert_eq!(&output[..2], b"b\r");
+        assert_eq!(tell_fd(fd), 5);
+        assert_eq!(unsafe { read_fd(fd, output.as_mut_ptr(), 2) }, 1);
+        assert_eq!(output[0], b'X');
+        assert_eq!(unsafe { read_fd(fd, output.as_mut_ptr(), 16) }, 0);
+        assert_eq!(eof_fd(fd), 1);
+        assert_eq!(seek_fd(fd, 0, 0), 0);
+        assert_eq!(setmode(fd, O_BINARY), O_TEXT);
+        assert_eq!(unsafe { read_fd(fd, output.as_mut_ptr(), 16) }, 8);
+        assert_eq!(&output[..8], b"a\r\nb\rX\x1az");
+        assert_eq!(close_fd(fd), 0);
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn crt_resize_preserves_offsets_and_zero_fills_extended_files() {

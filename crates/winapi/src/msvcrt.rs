@@ -27,7 +27,7 @@ pub fn _commode() -> usize {
 
 /// `_fmode` pointer export: guests read (and write) this *int*.
 pub fn _fmode() -> usize {
-    *FMODE.get_or_init(|| rt::arena().alloc_i32(0) as usize)
+    *FMODE.get_or_init(|| rt::arena().alloc_i32(0x4000) as usize)
 }
 
 /// `_wcmdln` pointer export: address of a `wchar_t*` holding the command line.
@@ -75,6 +75,7 @@ pub extern "win64" fn __C_specific_handler(_a: usize, _b: usize) -> usize {
 }
 
 pub extern "win64" fn __set_app_type(app_type: i32) {
+    crate::ucrt::set_app_type(app_type);
     let kind = match app_type {
         1 => "console",
         2 => "GUI",
@@ -286,6 +287,19 @@ pub unsafe extern "win64" fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32
 // ======================================================================
 
 pub unsafe extern "win64" fn malloc(size: usize) -> *mut u8 {
+    loop {
+        let pointer = allocate_malloc(size);
+        if !pointer.is_null() {
+            return pointer;
+        }
+        if crate::ucrt::query_new_mode() == 0 || _callnewh(size) == 0 {
+            unsafe { (_errno() as *mut i32).write(12) }; // ENOMEM
+            return std::ptr::null_mut();
+        }
+    }
+}
+
+fn allocate_malloc(size: usize) -> *mut u8 {
     #[cfg(target_os = "linux")]
     if crate::kernel32::has_commit_limit() {
         return crate::kernel32::HeapAlloc(crate::kernel32::PROCESS_HEAP, 0, size.max(1)) as *mut u8;
@@ -1046,6 +1060,17 @@ static INPUT_QUEUE: Mutex<std::collections::VecDeque<i32>> =
     Mutex::new(std::collections::VecDeque::new());
 
 pub unsafe extern "win64" fn fgetwc(_file: usize) -> i32 {
+    #[cfg(target_os = "linux")]
+    if let Some(unit) = linux_stdio::get_unicode_char(_file)
+        .or_else(|| linux_stdio::get_disk_wide_char(_file))
+    {
+        return unit;
+    }
+    #[cfg(target_os = "linux")]
+    if _file != std_files()[0] {
+        linux_stdio::set_errno(22);
+        return WEOF;
+    }
     let mut queue = INPUT_QUEUE.lock().unwrap();
     if queue.is_empty() {
         rt::log(format_args!("msvcrt!fgetwc waiting for host input"));
@@ -1294,8 +1319,23 @@ pub extern "win64" fn _purecall() -> i32 {
     std::process::exit(3);
 }
 
-pub extern "win64" fn _callnewh(_size: usize) -> i32 {
-    0
+static NEW_HANDLER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub extern "win64" fn _set_new_handler(handler: usize) -> usize {
+    NEW_HANDLER.swap(handler, std::sync::atomic::Ordering::AcqRel)
+}
+
+pub extern "win64" fn _query_new_handler() -> usize {
+    NEW_HANDLER.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub extern "win64" fn _callnewh(size: usize) -> i32 {
+    let handler = _query_new_handler();
+    if handler == 0 {
+        return 0;
+    }
+    let handler: unsafe extern "win64" fn(usize) -> i32 = unsafe { std::mem::transmute(handler) };
+    unsafe { handler(size) }
 }
 
 #[cfg(target_os = "linux")]

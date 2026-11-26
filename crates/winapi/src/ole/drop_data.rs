@@ -8,7 +8,7 @@ use std::{
     },
 };
 
-const DATA_OBJECT: u128 = 0x46000000000000c0000000000000010e;
+pub(crate) const DATA_OBJECT: u128 = 0x46000000000000c0000000000000010e;
 const ENUM_FORMAT: u128 = 0x46000000000000c00000000000000103;
 const UNKNOWN: u128 = 0x46000000000000c00000000000000000;
 const POINTER: i32 = 0x8000_4003u32 as i32;
@@ -42,6 +42,31 @@ const DROP_FORMAT: Format = Format {
     index: -1,
     medium: 1,
 };
+
+fn shell_id_list_format() -> u16 {
+    let name: Vec<_> = "Shell IDList Array".encode_utf16().chain([0]).collect();
+    (unsafe { crate::user32::RegisterClipboardFormatW(name.as_ptr()) }) as u16
+}
+
+fn make_shell_id_list_array(paths: &[String]) -> Option<Vec<u8>> {
+    if paths.is_empty() {
+        return None;
+    }
+    let header = paths.len().checked_add(2)?.checked_mul(4)?;
+    let mut block = vec![0; header];
+    block[..4].copy_from_slice(&u32::try_from(paths.len()).ok()?.to_le_bytes());
+    block[4..8].copy_from_slice(&u32::try_from(header).ok()?.to_le_bytes());
+    block.extend_from_slice(&[0, 0]); // Desktop parent. The children are absolute PIDLs.
+    for (index, path) in paths.iter().enumerate() {
+        let units: Vec<_> = path.encode_utf16().collect();
+        let item = crate::shell32::filesystem_item_units(&units)?;
+        let offset = u32::try_from(block.len()).ok()?.to_le_bytes();
+        let start = 8 + index * 4;
+        block[start..start + 4].copy_from_slice(&offset);
+        block.extend(item.into_iter().flat_map(u16::to_le_bytes));
+    }
+    Some(block)
+}
 
 #[repr(C)]
 struct FormatEnumerator {
@@ -103,11 +128,25 @@ pub unsafe extern "win64" fn ReleaseStgMedium(medium: *mut u8) {
     }
 }
 
-pub(super) unsafe fn create(paths: &[String], iid: *const u8, out: *mut usize) -> i32 {
+pub(crate) unsafe fn create(paths: &[String], iid: *const u8, out: *mut usize) -> i32 {
     let iid = unsafe { iid.cast::<u128>().read_unaligned() };
     if !matches!(iid, UNKNOWN | DATA_OBJECT) {
         return NO_INTERFACE;
     }
+    let mut formats = shell_selection_formats(paths);
+    let drop_files = formats.remove(&DROP_FORMAT.format).unwrap();
+    let additional = formats;
+    let object = Box::new(DataObject {
+        table: TABLE.0.as_ptr(),
+        refs: AtomicU32::new(1),
+        drop_files,
+        additional: Mutex::new(additional),
+    });
+    unsafe { out.write_unaligned(Box::into_raw(object) as usize) };
+    0
+}
+
+pub fn shell_selection_formats(paths: &[String]) -> BTreeMap<u16, Vec<u8>> {
     let mut drop_files = vec![0; 20];
     drop_files[0] = 20;
     drop_files[16] = 1;
@@ -117,14 +156,102 @@ pub(super) unsafe fn create(paths: &[String], iid: *const u8, out: *mut usize) -
         }
     }
     drop_files.extend_from_slice(&[0, 0]);
-    let object = Box::new(DataObject {
-        table: TABLE.0.as_ptr(),
-        refs: AtomicU32::new(1),
-        drop_files,
-        additional: Mutex::default(),
-    });
-    unsafe { out.write_unaligned(Box::into_raw(object) as usize) };
-    0
+    let mut formats = BTreeMap::new();
+    if let Some(items) = make_shell_id_list_array(paths) {
+        let format = shell_id_list_format();
+        if format != 0 {
+            formats.insert(format, items);
+        }
+    }
+    formats.insert(DROP_FORMAT.format, drop_files);
+    formats
+}
+
+unsafe fn with_global_data<T>(
+    object: usize, format: &Format, read: impl FnOnce(usize) -> Option<T>,
+) -> Option<T> {
+    let table = unsafe { (object as *const *const usize).read() };
+    let mut medium = Medium { kind: 0, handle: 0, release: 0 };
+    let status = unsafe {
+        crate::user32::call_guest_win64(
+            table.add(3).read(), object, format as *const Format as usize,
+            &mut medium as *mut Medium as usize, 0,
+        )
+    } as i32;
+    if status < 0 {
+        return None;
+    }
+    let value = (medium.kind == 1 && medium.handle != 0).then(|| read(medium.handle)).flatten();
+    unsafe { ReleaseStgMedium((&mut medium as *mut Medium).cast()) };
+    value
+}
+
+fn shell_id_list_paths(block: &[u8], only_one: bool, limit: usize) -> Option<Vec<String>> {
+    let word = |offset: usize| {
+        Some(u32::from_le_bytes(block.get(offset..offset + 4)?.try_into().ok()?) as usize)
+    };
+    let count = word(0)?;
+    let header = count.checked_add(2)?.checked_mul(4)?;
+    if count == 0 || header > block.len() || (only_one && count != 1) {
+        return None;
+    }
+    let read_item = |offset: usize| {
+        if offset < header {
+            return None;
+        }
+        let item = block.get(offset..)?;
+        let mut rest = item;
+        loop {
+            let size = u16::from_le_bytes(rest.get(..2)?.try_into().ok()?) as usize;
+            match size {
+                0 => return Some(item),
+                1 => return None,
+                _ => rest = rest.get(size..)?,
+            }
+        }
+    };
+    let parent = read_item(word(4)?)?;
+    (0..count.min(limit)).map(|index| {
+        let child = read_item(word(8 + index * 4)?)?;
+        let path = unsafe { crate::shell32::item_id::item_path(child.as_ptr().cast()) }?;
+        if path.starts_with(['\\', '/']) || path.as_bytes().get(1) == Some(&b':') || parent.starts_with(&[0, 0]) {
+            return Some(path);
+        }
+        let parent = unsafe { crate::shell32::item_id::item_path(parent.as_ptr().cast()) }?;
+        let separator = if parent.starts_with('/') { '/' } else { '\\' };
+        Some(format!("{}{separator}{path}", parent.trim_end_matches(['/', '\\'])))
+    }).collect()
+}
+
+pub(super) unsafe fn first_file_path(object: usize, only_one: bool, allow_hdrop: bool) -> Option<String> {
+    unsafe { file_paths(object, only_one, allow_hdrop, 1) }?.into_iter().next()
+}
+
+pub(super) unsafe fn file_paths(
+    object: usize, only_one: bool, allow_hdrop: bool, limit: usize,
+) -> Option<Vec<String>> {
+    let format = shell_id_list_format();
+    if format != 0 {
+        let format = Format { format, ..DROP_FORMAT };
+        let path = unsafe { with_global_data(object, &format, |handle| {
+            let size = crate::kernel32::GlobalSize(handle);
+            if size == 0 { return None; }
+            let block = std::slice::from_raw_parts(handle as *const u8, size);
+            shell_id_list_paths(block, only_one, limit)
+        }) };
+        if path.is_some() {
+            return path;
+        }
+    }
+    if !allow_hdrop {
+        return None;
+    }
+    unsafe { with_global_data(object, &DROP_FORMAT, |handle| {
+        let size = crate::kernel32::GlobalSize(handle);
+        if size == 0 { return None; }
+        let block = std::slice::from_raw_parts(handle as *const u8, size);
+        crate::shell32::drop_file_paths(block, only_one, limit)
+    }) }
 }
 
 unsafe extern "win64" fn query(this: &DataObject, iid: *const u128, out: *mut usize) -> i32 {
@@ -521,6 +648,36 @@ fn shell_array_drop_data_round_trips_unicode_paths() {
             0
         );
         let object = object as *mut DataObject;
+        let mut item = usize::MAX;
+        let array_iid = 0x8b85fa9e15489ca1456f1f85b63ea76du128.to_le_bytes();
+        let mut array = 0;
+        assert_eq!(super::file_dialog::SHCreateShellItemArrayFromDataObject(
+            object as usize, array_iid.as_ptr(), &mut array,
+        ), 0);
+        let table = (array as *const *const usize).read();
+        let count: unsafe extern "win64" fn(usize, *mut u32) -> i32 =
+            std::mem::transmute(table.add(7).read());
+        let mut length = 0;
+        assert_eq!(count(array, &mut length), 0);
+        assert_eq!(length, 2);
+        drop(super::bind_context::GuestObject(array));
+        assert_eq!(file_paths(object as usize, false, false, usize::MAX).as_deref(), Some(paths.as_slice()));
+        assert_eq!(with_global_data(object as usize, &DROP_FORMAT, |handle| {
+            let block = std::slice::from_raw_parts(handle as *const u8, crate::kernel32::GlobalSize(handle));
+            crate::shell32::drop_file_paths(block, false, usize::MAX)
+        }).as_deref(), Some(paths.as_slice()));
+        assert_eq!(super::file_dialog::SHGetIDListFromObject(object as usize, &mut item), NO_INTERFACE);
+        assert_eq!(item, 0);
+        let shell_item = 0xfe7bc361e2a155bc42eee71843826d1e_u128.to_le_bytes();
+        let get_item = super::file_dialog::SHGetItemFromDataObject;
+        assert_eq!(get_item(object as usize, 8, shell_item.as_ptr(), &mut item) as u32, 0x8000_4005);
+        assert_eq!(item, 0);
+        assert_eq!(get_item(object as usize, 0, shell_item.as_ptr(), &mut item), 0);
+        let mut pidl = 0;
+        assert_eq!(super::file_dialog::SHGetIDListFromObject(item, &mut pidl), 0);
+        assert_eq!(crate::shell32::item_id::item_path(pidl as *const u16).as_deref(), Some(paths[0].as_str()));
+        super::CoTaskMemFree(pidl as *mut u8);
+        drop(super::bind_context::GuestObject(item));
         let mut enumerator = 0;
         let enumerate: unsafe extern "win64" fn(&DataObject, u32, *mut usize) -> i32 =
             std::mem::transmute(TABLE.0[8]);
@@ -530,10 +687,12 @@ fn shell_array_drop_data_round_trips_unicode_paths() {
         let mut fetched = 0;
         assert_eq!(
             enum_next(&*enumerator, 2, formats.as_mut_ptr().cast(), &mut fetched),
-            1
+            0
         );
-        assert_eq!(fetched, 1);
+        assert_eq!(fetched, 2);
         let format = formats[0].assume_init();
+        assert_eq!(formats[1].assume_init().format, shell_id_list_format());
+        assert_eq!(first_file_path(object as usize, false, false).as_deref(), Some(paths[0].as_str()));
         assert_eq!(
             (format.format, format.aspect, format.index, format.medium),
             (15, 1, -1, 1)
@@ -593,5 +752,32 @@ fn shell_array_drop_data_round_trips_unicode_paths() {
         assert_eq!(String::from_utf16_lossy(&name[..count as usize]), paths[0]);
         ReleaseStgMedium(ptr::from_mut(&mut medium).cast());
         assert_eq!(crate::kernel32::GlobalSize(handle), 0);
+    }
+}
+
+#[test]
+fn shell_id_list_array_resolves_relative_child_and_rejects_truncation() {
+    let encode = |path: &str| {
+        let units: Vec<_> = path.encode_utf16().collect();
+        crate::shell32::filesystem_item_units(&units).unwrap()
+            .into_iter().flat_map(u16::to_le_bytes).collect::<Vec<_>>()
+    };
+    let parent = encode(r"C:\parent");
+    let child = encode("λ.txt");
+    let mut payload: Vec<u8> = [1u32, 12, 12 + parent.len() as u32]
+        .into_iter().flat_map(u32::to_le_bytes).collect();
+    payload.extend(parent);
+    payload.extend(child);
+    assert_eq!(shell_id_list_paths(&payload, true, 1), Some(vec![r"C:\parent\λ.txt".into()]));
+    assert_eq!(shell_id_list_paths(&payload[..payload.len() - 1], true, 1), None);
+
+    let name: Vec<_> = "Shell IDList Array".encode_utf16().chain([0]).collect();
+    let mut object = 0;
+    unsafe {
+        assert_eq!(create(&[], DATA_OBJECT.to_le_bytes().as_ptr(), &mut object), 0);
+        let format = crate::user32::RegisterClipboardFormatW(name.as_ptr()) as u16;
+        (&*(object as *const DataObject)).additional.lock().unwrap().insert(format, payload);
+        assert_eq!(first_file_path(object, true, false).as_deref(), Some(r"C:\parent\λ.txt"));
+        drop(super::bind_context::GuestObject(object));
     }
 }

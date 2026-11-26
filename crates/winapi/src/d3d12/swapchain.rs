@@ -1259,7 +1259,7 @@ unsafe fn retain_restricted_output(output: *const Object, device_index: usize) -
     let State::Output(adapter) = (unsafe { &(*output).state }) else {
         return Err(E_INVALIDARG);
     };
-    if !matches!(adapter.state, State::Adapter(index, _) if index == device_index)
+    if !matches!(adapter.state, State::Adapter(index, ..) if index == device_index)
         || super::display::primary_adapter() != Some(device_index)
     {
         return Err(INVALID_CALL);
@@ -1396,7 +1396,7 @@ mod tests {
             ), 0);
             let factory = Arc::from_raw(factory);
             let restricted_output = super::super::display::primary_adapter().map(|index| {
-                let adapter = Arc::from_raw(Object::new_ptr(State::Adapter(index, factory.clone())));
+                let adapter = Arc::from_raw(Object::new_ptr(State::Adapter(index, factory.clone(), Default::default())));
                 let output = Object::new_ptr(State::Output(adapter));
                 assert_eq!(retain_restricted_output(output, usize::MAX).err(), Some(INVALID_CALL));
                 let retained = retain_restricted_output(output, index).unwrap();

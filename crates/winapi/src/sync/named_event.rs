@@ -7,10 +7,11 @@ use std::os::unix::fs::FileExt;
 
 pub(super) struct Event {
     file: NamedFile,
+    pub(super) access: u32,
 }
 
 impl Event {
-    pub(super) fn open(name: &str, initial: Option<(bool, bool)>) -> io::Result<(Self, bool)> {
+    pub(super) fn open(name: &str, initial: Option<(bool, bool)>, access: u32) -> io::Result<(Self, bool)> {
         let (file, created) = NamedFile::open(
             "event-",
             name,
@@ -18,11 +19,11 @@ impl Event {
                 move |file: &File| file.write_all_at(&[u8::from(manual), u8::from(signaled)], 0)
             }),
         )?;
-        Ok((Self { file }, created))
+        Ok((Self { file, access }, created))
     }
 
-    pub(super) fn set(&self, signaled: bool) -> bool {
-        self.update(|_| (Some(signaled), true)).unwrap_or(false)
+    pub(super) fn set(&self, signaled: bool) -> io::Result<bool> {
+        self.update(|[_, previous]| (Some(signaled), previous != 0))
     }
 
     pub(super) fn signaled(&self, consume: bool) -> bool {
@@ -33,10 +34,14 @@ impl Event {
         .unwrap_or(false)
     }
 
-    fn update(&self, action: impl FnOnce([u8; 2]) -> (Option<bool>, bool)) -> io::Result<bool> {
+    pub(super) fn snapshot(&self) -> io::Result<(bool, bool)> {
+        self.update(|[manual, signaled]| (None, (manual != 0, signaled != 0)))
+    }
+
+    fn update<T>(&self, action: impl FnOnce([u8; 2]) -> (Option<bool>, T)) -> io::Result<T> {
         let file = &self.file.file;
         file.lock()?;
-        let result: io::Result<bool> = (|| {
+        let result: io::Result<T> = (|| {
             let mut state = [0; 2];
             file.read_exact_at(&mut state, 0)?;
             let (update, result) = action(state);

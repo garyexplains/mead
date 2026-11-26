@@ -132,7 +132,7 @@ pub(crate) struct Object {
 
 enum State {
     Factory(FactoryState),
-    Adapter(usize, Arc<Object>),
+    Adapter(usize, Arc<Object>, std::sync::Mutex<NotificationSubscriptions>),
     Output(Arc<Object>),
     Device(Device),
     Queue(Arc<Object>, QueueDesc, Arc<fence::QueueWork>),
@@ -443,6 +443,7 @@ fn adapter_vtable() -> &'static [usize] {
             3 => object::set, 4 => object::set_interface, 5 => object::get,
             6 => adapter_get_parent, 7 => display::enumerate, 8 => get_desc,
             9 => check_adapter_interface_support, 10 => get_desc1, 11 => get_desc_extended,
+            12 => register_protection_teardown, 13 => unregister_protection_teardown,
             14 => query_video_memory, 15 => set_video_memory_reservation,
             16 => budget::register, 17 => budget::unregister, 18 => get_desc_extended,
         ))
@@ -769,6 +770,33 @@ fn register_notification(registry: &std::sync::Mutex<NotificationSubscriptions>,
     cookie
 }
 
+unsafe extern "win64" fn register_protection_teardown(
+    this: *const Object, event: usize, out: *mut u32,
+) -> i32 {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    unsafe { out.write_unaligned(0) };
+    let State::Adapter(_, _, subscriptions) = (unsafe { &(*this).state }) else {
+        return E_INVALIDARG;
+    };
+    let event = match crate::sync::duplicate_event_for_signal(event) {
+        Ok(event) => event,
+        Err(error) => return (0x8007_0000 | error) as i32,
+    };
+    // The backend currently exposes no protected sessions, so there is no
+    // protection teardown producer. Keep the registration until removal.
+    let cookie = register_notification(subscriptions, NotificationListener::Event(event));
+    unsafe { out.write_unaligned(cookie) };
+    0
+}
+
+unsafe extern "win64" fn unregister_protection_teardown(this: *const Object, cookie: u32) {
+    if let State::Adapter(_, _, subscriptions) = unsafe { &(*this).state } {
+        subscriptions.lock().unwrap().listeners.remove(&cookie);
+    }
+}
+
 unsafe extern "win64" fn register_stereo_window(
     this: *const Object, hwnd: usize, message: u32, out: *mut u32,
 ) -> i32 {
@@ -891,7 +919,7 @@ unsafe extern "win64" fn adapter_get_parent(
     iid: *const Guid,
     out: *mut *const Object,
 ) -> i32 {
-    let State::Adapter(_, factory) = (unsafe { &(*this).state }) else {
+    let State::Adapter(_, factory, _) = (unsafe { &(*this).state }) else {
         unreachable!();
     };
     unsafe { query(Arc::as_ptr(factory), iid, out) }
@@ -930,7 +958,7 @@ unsafe extern "win64" fn enum_adapters(
     }
     unsafe {
         let factory = retain_object(this);
-        out.write(Object::new_ptr(State::Adapter(index as usize, factory)));
+        out.write(Object::new_ptr(State::Adapter(index as usize, factory, Default::default())));
     }
     0
 }
@@ -1001,7 +1029,7 @@ unsafe extern "win64" fn enum_by_preference(
 }
 
 fn adapter_desc(this: &Object) -> AdapterDesc1 {
-    let State::Adapter(index, _) = this.state else {
+    let State::Adapter(index, ..) = this.state else {
         unreachable!()
     };
     let adapter = &host::adapters()[index];
@@ -1101,7 +1129,7 @@ unsafe extern "win64" fn query_video_memory(
     if node != 0 || segment > 1 || out.is_null() {
         return E_INVALIDARG;
     }
-    let State::Adapter(index, _) = (unsafe { &(*this).state }) else {
+    let State::Adapter(index, ..) = (unsafe { &(*this).state }) else {
         unreachable!();
     };
     let adapter = &host::adapters()[*index];
@@ -1122,7 +1150,7 @@ unsafe extern "win64" fn set_video_memory_reservation(
     if node != 0 || segment > 1 {
         return E_INVALIDARG;
     }
-    let State::Adapter(index, _) = (unsafe { &(*this).state }) else {
+    let State::Adapter(index, ..) = (unsafe { &(*this).state }) else {
         unreachable!();
     };
     let adapter = &host::adapters()[*index];
@@ -1161,7 +1189,7 @@ pub(crate) unsafe extern "win64" fn D3D12CreateDevice(
         if unsafe { adapter.cast::<usize>().read() } != adapter_vtable().as_ptr() as usize {
             return E_INVALIDARG;
         }
-        let State::Adapter(index, _) = (unsafe { &(*adapter).state }) else {
+        let State::Adapter(index, ..) = (unsafe { &(*adapter).state }) else {
             return E_INVALIDARG;
         };
         *index
@@ -1497,6 +1525,44 @@ mod tests {
     }
 
     #[test]
+    fn adapter_protection_teardown_registrations_own_their_event_handles() {
+        unsafe {
+            let factory = Arc::from_raw(Object::new_ptr(State::Factory(Default::default())));
+            let adapter = Object::new_ptr(State::Adapter(0, factory.clone(), Default::default()));
+            let other = Object::new_ptr(State::Adapter(0, factory, Default::default()));
+            let register: unsafe extern "win64" fn(*const Object, usize, *mut u32) -> i32 =
+                std::mem::transmute(slot(adapter, 12));
+            let unregister: unsafe extern "win64" fn(*const Object, u32) =
+                std::mem::transmute(slot(adapter, 13));
+            let mut first = u32::MAX;
+            assert!(register(adapter, 0, &mut first) < 0);
+            assert_eq!(first, 0);
+            let event = crate::sync::CreateEventW(ptr::null(), 0, 0, ptr::null());
+            assert_ne!(event, 0);
+            let mut second = 0;
+            assert_eq!(register(adapter, event, &mut first), 0);
+            assert_eq!(register(adapter, event, &mut second), 0);
+            assert_ne!(first, 0);
+            assert_ne!(first, second);
+            let State::Adapter(_, _, subscriptions) = &(*adapter).state else { unreachable!() };
+            let handles = [first, second].map(|cookie| {
+                match subscriptions.lock().unwrap().listeners[&cookie] {
+                    NotificationListener::Event(handle) => handle,
+                    _ => unreachable!(),
+                }
+            });
+            crate::sync::close_sync_handle(event);
+            unregister(other, first);
+            assert_eq!(crate::sync::WaitForSingleObject(handles[0], 0), 258);
+            unregister(adapter, first);
+            assert_eq!(crate::sync::WaitForSingleObject(handles[0], 0), u32::MAX);
+            assert_eq!(release(adapter), 0);
+            assert_eq!(crate::sync::WaitForSingleObject(handles[1], 0), u32::MAX);
+            assert_eq!(release(other), 0);
+        }
+    }
+
+    #[test]
     fn factory_validates_iids_and_enumeration_bounds() {
         unsafe {
             let mut factory = ptr::null();
@@ -1589,7 +1655,7 @@ mod tests {
             assert_eq!(stable_power(device, 1), E_NOTIMPL);
             {
                 let State::Device(state) = &(*device).state else { unreachable!() };
-                let State::Adapter(index, _) = &(*adapter).state else { unreachable!() };
+                let State::Adapter(index, ..) = &(*adapter).state else { unreachable!() };
                 let physical = host::adapters()[*index].physical;
                 let buffer = host::buffer::Buffer::new(&state.native, physical, 4096, 1).unwrap();
                 assert_eq!(buffer.device_local_memory(), Some(true));

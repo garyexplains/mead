@@ -75,6 +75,12 @@ struct Xlib {
     XDisplayWidth: unsafe extern "C" fn(usize, i32) -> i32,
     XDisplayHeight: unsafe extern "C" fn(usize, i32) -> i32,
     XRootWindow: unsafe extern "C" fn(display: usize, screen: i32) -> usize,
+    XGetInputFocus: unsafe extern "C" fn(usize, *mut usize, *mut i32) -> i32,
+    XGetWindowProperty: unsafe extern "C" fn(
+        usize, usize, usize, i64, i64, i32, usize, *mut usize, *mut i32,
+        *mut usize, *mut usize, *mut *mut u8,
+    ) -> i32,
+    XSendEvent: unsafe extern "C" fn(usize, usize, i32, i64, *mut u8) -> i32,
     XCreateSimpleWindow: unsafe extern "C" fn(
         display: usize,
         parent: usize,
@@ -90,6 +96,7 @@ struct Xlib {
     XMoveResizeWindow: unsafe extern "C" fn(usize, usize, i32, i32, u32, u32) -> i32,
     XMapWindow: unsafe extern "C" fn(display: usize, window: usize) -> i32,
     XUnmapWindow: unsafe extern "C" fn(display: usize, window: usize) -> i32,
+    XIconifyWindow: unsafe extern "C" fn(usize, usize, i32) -> i32,
     XBell: unsafe extern "C" fn(display: usize, percent: i32) -> i32,
     XFlush: unsafe extern "C" fn(display: usize) -> i32,
     XSync: unsafe extern "C" fn(display: usize, discard: i32) -> i32,
@@ -142,11 +149,15 @@ fn resolve() -> Option<Xlib> {
         XDisplayWidth: transmute_symbol(&library, "XDisplayWidth")?,
         XDisplayHeight: transmute_symbol(&library, "XDisplayHeight")?,
         XRootWindow: transmute_symbol(&library, "XRootWindow")?,
+        XGetInputFocus: transmute_symbol(&library, "XGetInputFocus")?,
+        XGetWindowProperty: transmute_symbol(&library, "XGetWindowProperty")?,
+        XSendEvent: transmute_symbol(&library, "XSendEvent")?,
         XCreateSimpleWindow: transmute_symbol(&library, "XCreateSimpleWindow")?,
         XStoreName: transmute_symbol(&library, "XStoreName")?,
         XMoveResizeWindow: transmute_symbol(&library, "XMoveResizeWindow")?,
         XMapWindow: transmute_symbol(&library, "XMapWindow")?,
         XUnmapWindow: transmute_symbol(&library, "XUnmapWindow")?,
+        XIconifyWindow: transmute_symbol(&library, "XIconifyWindow")?,
         XBell: transmute_symbol(&library, "XBell")?,
         XFlush: transmute_symbol(&library, "XFlush")?,
         XSync: transmute_symbol(&library, "XSync")?,
@@ -170,6 +181,9 @@ struct X11State {
     /// Atoms used by the X11 `WM_PROTOCOLS` / `WM_DELETE_WINDOW` handshake.
     wm_protocols: usize,
     wm_delete_window: usize,
+    wm_state: usize,
+    net_wm_state: usize,
+    maximize_atoms: [usize; 2],
 }
 
 static STATE: OnceLock<Option<X11State>> = OnceLock::new();
@@ -191,6 +205,13 @@ fn state() -> Option<&'static X11State> {
             let wm_protocols = unsafe { (lib.XInternAtom)(display, protocols.as_ptr(), 0) };
             let delete_window = b"WM_DELETE_WINDOW\0";
             let wm_delete_window = unsafe { (lib.XInternAtom)(display, delete_window.as_ptr(), 0) };
+            let wm_state = unsafe { (lib.XInternAtom)(display, c"WM_STATE".as_ptr().cast(), 0) };
+            let atom = |name: &std::ffi::CStr| unsafe { (lib.XInternAtom)(display, name.as_ptr().cast(), 0) };
+            let net_wm_state = atom(c"_NET_WM_STATE");
+            let maximize_atoms = [
+                atom(c"_NET_WM_STATE_MAXIMIZED_VERT"),
+                atom(c"_NET_WM_STATE_MAXIMIZED_HORZ"),
+            ];
             Some(X11State {
                 lib,
                 display,
@@ -198,6 +219,9 @@ fn state() -> Option<&'static X11State> {
                 screen,
                 wm_protocols,
                 wm_delete_window,
+                wm_state,
+                net_wm_state,
+                maximize_atoms,
             })
         })
         .as_ref()
@@ -254,6 +278,7 @@ pub fn create_window(title: &str, width: u32, height: u32, visible: bool) -> Opt
     const VISIBILITY_CHANGE_MASK: i64 = 0x0001_0000;
     const STRUCTURE_NOTIFY_MASK: i64 = 0x0002_0000;
     const FOCUS_CHANGE_MASK: i64 = 0x0020_0000;
+    const PROPERTY_CHANGE_MASK: i64 = 0x0040_0000;
     unsafe {
         (state.lib.XSelectInput)(
             state.display,
@@ -266,7 +291,8 @@ pub fn create_window(title: &str, width: u32, height: u32, visible: bool) -> Opt
                 | EXPOSURE_MASK
                 | VISIBILITY_CHANGE_MASK
                 | STRUCTURE_NOTIFY_MASK
-                | FOCUS_CHANGE_MASK,
+                | FOCUS_CHANGE_MASK
+                | PROPERTY_CHANGE_MASK,
         );
     }
     if state.wm_delete_window != 0 {
@@ -469,6 +495,85 @@ pub fn window_xid(hwnd: usize) -> Option<usize> {
     GUEST_WINDOWS.lock().unwrap().get(&hwnd).map(|window| window.host.xid)
 }
 
+pub fn minimize_window(window: HostWindow) {
+    if let Some(state) = state() {
+        unsafe {
+            (state.lib.XIconifyWindow)(state.display, window.xid, state.screen);
+            (state.lib.XFlush)(state.display);
+        }
+    }
+}
+
+/// Return the focused X11 window if it belongs to this guest.
+pub fn focused_guest_window() -> Option<usize> {
+    let state = state()?;
+    let mut xid = 0;
+    let mut revert_to = 0;
+    let result = unsafe { (state.lib.XGetInputFocus)(state.display, &mut xid, &mut revert_to) };
+    if result == 0 || xid <= 1 {
+        return None;
+    }
+    hwnd_for_xid(xid)
+}
+
+pub fn request_guest_activation(hwnd: usize) -> bool {
+    let Some(xid) = window_xid(hwnd) else { return false };
+    let Some(state) = state() else { return false };
+    if focused_guest_window() == Some(hwnd) {
+        return true;
+    }
+    let atom = unsafe {
+        (state.lib.XInternAtom)(state.display, c"_NET_ACTIVE_WINDOW".as_ptr().cast(), 1)
+    };
+    send_wm_message(state, xid, atom, [1, 0, 0, 0, 0])
+}
+
+pub fn set_guest_maximized(window: HostWindow, maximized: bool) -> bool {
+    let Some(state) = state() else { return false };
+    let [vertical, horizontal] = state.maximize_atoms;
+    send_wm_message(state, window.xid, state.net_wm_state,
+        [i64::from(maximized), vertical as i64, horizontal as i64, 1, 0])
+}
+
+fn send_wm_message(state: &X11State, xid: usize, message_type: usize, data: [i64; 5]) -> bool {
+    #[repr(C)]
+    struct ClientMessage {
+        kind: i32,
+        serial: usize,
+        send_event: i32,
+        display: usize,
+        window: usize,
+        message_type: usize,
+        format: i32,
+        data: [i64; 5],
+        padding: [usize; 12],
+    }
+    const _: () = assert!(std::mem::size_of::<ClientMessage>() == 192);
+    if message_type == 0 {
+        return false;
+    }
+    let mut message = ClientMessage {
+        kind: 33, // ClientMessage
+        serial: 0,
+        send_event: 0,
+        display: state.display,
+        window: xid,
+        message_type,
+        format: 32,
+        data,
+        padding: [0; 12],
+    };
+    let root = unsafe { (state.lib.XRootWindow)(state.display, state.screen) };
+    let sent = unsafe {
+        // SubstructureNotifyMask | SubstructureRedirectMask
+        let sent = (state.lib.XSendEvent)(state.display, root, 0, (1 << 19) | (1 << 20),
+            std::ptr::from_mut(&mut message).cast());
+        (state.lib.XFlush)(state.display);
+        sent
+    };
+    sent != 0
+}
+
 /// Present a frame and retain it for host exposures.
 pub fn present_guest_rgb(hwnd: usize, width: u32, height: u32, pixels: &[u32]) -> bool {
     let mut windows = GUEST_WINDOWS.lock().unwrap();
@@ -514,7 +619,7 @@ pub fn unregister_guest_window(hwnd: usize) {
 pub enum HostEventKind {
     /// The user clicked the close button (WM_DELETE_WINDOW).
     CloseRequested,
-    MouseDown,
+    MouseDown { timestamp: u32 },
     MouseUp,
     MouseMove,
     KeyDown { text: Option<char>, shift: bool, control: bool, alt: bool },
@@ -522,6 +627,8 @@ pub enum HostEventKind {
     Focus(bool),
     Expose,
     VisibilityChanged,
+    Minimized(bool),
+    Maximized(bool),
     Resize { width: u32, height: u32 },
 }
 
@@ -553,6 +660,7 @@ const X_EXPOSE: i32 = 12;
 const X_VISIBILITY_NOTIFY: i32 = 15;
 const X_UNMAP_NOTIFY: i32 = 18;
 const X_MAP_NOTIFY: i32 = 19;
+const X_PROPERTY_NOTIFY: i32 = 28;
 const X_CONFIGURE_NOTIFY: i32 = 22;
 const X_CLIENT_MESSAGE: i32 = 33;
 
@@ -612,6 +720,42 @@ fn keysym_to_virtual_key(keysym: u64) -> u32 {
         0x0020..=0x007E => keysym as u32,
         _ => 0,
     }
+}
+
+fn read_guest_property<T>(
+    state: &X11State, xid: usize, property: usize, kind: usize, limit: i64,
+    read: impl FnOnce(&[usize]) -> T,
+) -> Option<T> {
+    // Keep the window registered for the property query.
+    let windows = GUEST_WINDOWS.lock().unwrap();
+    if !windows.values().any(|window| window.host.xid == xid) {
+        return None;
+    }
+    let (mut actual, mut format, mut count, mut remaining) = (0, 0, 0, 0);
+    let mut value = std::ptr::null_mut();
+    let status = unsafe {
+        (state.lib.XGetWindowProperty)(
+            state.display, xid, property, 0, limit, 0, kind,
+            &mut actual, &mut format, &mut count, &mut remaining, &mut value,
+        )
+    };
+    if value.is_null() {
+        return None;
+    }
+    let result = (status == 0 && actual == kind && format == 32 && count <= limit as usize)
+        .then(|| read(unsafe { std::slice::from_raw_parts(value.cast::<usize>(), count) }));
+    unsafe { (state.lib.XFree)(value.cast()) };
+    result
+}
+
+fn guest_minimized(state: &X11State, xid: usize) -> Option<bool> {
+    read_guest_property(state, xid, state.wm_state, state.wm_state, 1, |values| {
+        match values {
+            [1] => Some(false), // NormalState
+            [3] => Some(true),  // IconicState
+            _ => None,
+        }
+    }).flatten()
 }
 
 /// Drain every pending X11 event, translating them into [`HostEvent`]s.
@@ -682,7 +826,7 @@ pub fn poll_events() -> Vec<HostEvent> {
                 }
                 X_BUTTON_PRESS | X_BUTTON_RELEASE => {
                     let kind = if event_type == X_BUTTON_PRESS {
-                        HostEventKind::MouseDown
+                        HostEventKind::MouseDown { timestamp: little_u32(&event, 56) }
                     } else {
                         HostEventKind::MouseUp
                     };
@@ -708,6 +852,29 @@ pub fn poll_events() -> Vec<HostEvent> {
                     events.push(HostEvent {
                         kind: HostEventKind::VisibilityChanged, xid, param: 0, x: 0, y: 0, modifiers: 0,
                     });
+                }
+                X_PROPERTY_NOTIFY if little_usize(&event, 40) == state.wm_state => {
+                    if let Some(minimized) = guest_minimized(state, xid) {
+                        events.push(HostEvent {
+                            kind: HostEventKind::Minimized(minimized),
+                            xid, param: 0, x: 0, y: 0, modifiers: 0,
+                        });
+                    }
+                }
+                X_PROPERTY_NOTIFY if little_usize(&event, 40) == state.net_wm_state => {
+                    const XA_ATOM: usize = 4;
+                    let removed = little_i32(&event, 56) == 1; // PropertyDelete
+                    let maximized = if removed { Some(false) } else {
+                        read_guest_property(state, xid, state.net_wm_state, XA_ATOM, 64, |values| {
+                            state.maximize_atoms.iter().all(|atom| values.contains(atom))
+                        })
+                    };
+                    if let Some(maximized) = maximized {
+                        events.push(HostEvent {
+                            kind: HostEventKind::Maximized(maximized),
+                            xid, param: 0, x: 0, y: 0, modifiers: 0,
+                        });
+                    }
                 }
                 X_EXPOSE | X_CONFIGURE_NOTIFY => {
                     let (xid, kind) = if event_type == X_EXPOSE {

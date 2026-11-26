@@ -1,0 +1,612 @@
+//! PE32 filesystem IShellFolder objects.
+
+use super::{
+    Allocations, ExecutableMapping, Runtime, copy_pidl32, filesystem_pidl32, low_allocate,
+};
+use mead_winapi::shell32 as shell;
+use std::{
+    collections::HashMap,
+    ptr,
+    sync::{Arc, Mutex},
+};
+
+const UNKNOWN: u128 = 0x46000000000000c00000000000000000;
+const ENUM_ID_LIST: u128 = 0x46000000000000c000000000000214f2;
+const FOLDER: u128 = 0x46000000000000c000000000000214e6;
+const INVALID: u32 = 0x8007_0057;
+const NO_INTERFACE: u32 = 0x8000_4002;
+const OUT_OF_MEMORY: u32 = 0x8007_000e;
+const PATH_NOT_FOUND: u32 = 0x8007_0003;
+const NOT_IMPLEMENTED: u32 = 0x8000_4001;
+
+pub(super) const ARGS: [u32; 13] = [3, 1, 1, 7, 4, 5, 5, 4, 4, 4, 7, 4, 6];
+pub(super) const ENUM_ARGS: [u32; 7] = [3, 1, 1, 4, 2, 1, 2];
+pub(super) type Enumerators = HashMap<u32, Enumerator>;
+
+pub(super) struct Enumerator {
+    _mapping: ExecutableMapping,
+    references: u32,
+    paths: Arc<[String]>,
+    cursor: usize,
+}
+
+pub(super) type Objects = HashMap<u32, Folder>;
+
+pub(super) struct Folder {
+    _mapping: ExecutableMapping,
+    references: u32,
+    path: Option<String>,
+}
+
+fn allocate_folder(
+    path: Option<String>,
+    gate: impl Fn(usize) -> u32,
+) -> Result<(u32, Folder), u32> {
+    let mut memory =
+        ExecutableMapping::allocate_x86((ARGS.len() + 1) * 4, 0).map_err(|_| OUT_OF_MEMORY)?;
+    let address = memory.base() as u32;
+    let table = memory.as_mut_ptr().cast::<u32>();
+    unsafe {
+        table.write(address + 4);
+        for slot in 0..ARGS.len() {
+            table.add(slot + 1).write(gate(slot));
+        }
+    }
+    Ok((
+        address,
+        Folder {
+            _mapping: memory,
+            references: 1,
+            path,
+        },
+    ))
+}
+
+unsafe fn write_output(output: u32, value: u32) {
+    if output != 0 {
+        unsafe { (output as *mut u32).write_unaligned(value) };
+    }
+}
+
+unsafe fn supported(iid: u32) -> Result<(), u32> {
+    if iid == 0 {
+        return Err(INVALID);
+    }
+    if matches!(
+        unsafe { (iid as *const u128).read_unaligned() },
+        FOLDER | UNKNOWN
+    ) {
+        Ok(())
+    } else {
+        Err(NO_INTERFACE)
+    }
+}
+
+unsafe fn make(runtime: &Runtime, path: Option<String>, output: u32) -> u32 {
+    if output == 0 {
+        return INVALID;
+    }
+    unsafe { write_output(output, 0) };
+    if path
+        .as_ref()
+        .is_some_and(|path| !mead_winapi::storage::host_path(path).is_ok_and(|path| path.is_dir()))
+    {
+        return PATH_NOT_FOUND;
+    }
+    match allocate_folder(path, |slot| {
+        runtime.gates.import(runtime.shell_folder_offset + slot)
+    }) {
+        Ok((address, folder)) => {
+            runtime
+                .shell_folders
+                .lock()
+                .unwrap()
+                .insert(address, folder);
+            unsafe { write_output(output, address) };
+            0
+        }
+        Err(status) => status,
+    }
+}
+
+pub(super) unsafe fn desktop(runtime: &Runtime, output: u32) -> u32 {
+    unsafe { make(runtime, None, output) }
+}
+
+pub(super) unsafe fn bind_parent(runtime: &Arc<Runtime>, folder: u32, args: &[u32]) -> u32 {
+    let [item, iid, output, last] = args[..4].try_into().unwrap();
+    unsafe {
+        write_output(last, 0);
+        write_output(output, 0)
+    };
+    let pidl = item as *const u16;
+    if output == 0 || iid == 0 || unsafe { shell::ILGetSize(pidl) } == 0 {
+        return INVALID;
+    }
+    let child = unsafe { shell::ILFindLastID(pidl) } as u32;
+    let status = if folder != 0 {
+        let table = unsafe { (folder as *const u32).read_unaligned() };
+        if table == 0 {
+            return INVALID;
+        }
+        if child == item {
+            let query = unsafe { (table as *const u32).read_unaligned() };
+            if query == 0 {
+                return INVALID;
+            }
+            runtime
+                .call_guest(query, &[folder, iid, output])
+                .unwrap_or(INVALID)
+        } else {
+            let bind = unsafe { ((table + 20) as *const u32).read_unaligned() };
+            if bind == 0 {
+                return INVALID;
+            }
+            let parent = unsafe { copy_pidl32(&runtime.allocations, item, 0, false) };
+            if parent == 0 {
+                return OUT_OF_MEMORY;
+            }
+            unsafe { shell::ILRemoveLastID(parent as *mut u16) };
+            let status = runtime
+                .call_guest(bind, &[folder, parent, 0, iid, output])
+                .unwrap_or(INVALID);
+            runtime.allocations.lock().unwrap().remove(&parent);
+            status
+        }
+    } else {
+        if let Err(status) = unsafe { supported(iid) } {
+            return status;
+        }
+        let parent = if child == item {
+            if unsafe { pidl.read_unaligned() } == 0 {
+                None
+            } else {
+                let Some(path) = (unsafe { shell::item_path(pidl) }) else {
+                    return INVALID;
+                };
+                shell::filesystem_parent_path(&path)
+            }
+        } else {
+            let parent = unsafe { copy_pidl32(&runtime.allocations, item, 0, false) };
+            if parent == 0 {
+                return OUT_OF_MEMORY;
+            }
+            unsafe { shell::ILRemoveLastID(parent as *mut u16) };
+            let path = unsafe { shell::item_path(parent as *const u16) };
+            runtime.allocations.lock().unwrap().remove(&parent);
+            let Some(path) = path else { return INVALID };
+            Some(path)
+        };
+        unsafe { make(runtime, parent, output) }
+    };
+    if status as i32 >= 0 {
+        unsafe { write_output(last, child) };
+    }
+    status
+}
+
+pub(super) unsafe fn call(runtime: &Arc<Runtime>, slot: usize, args: &[u32]) -> u32 {
+    let address = args[0];
+    let mut objects = runtime.shell_folders.lock().unwrap();
+    let Some(folder) = objects.get_mut(&address) else {
+        return INVALID;
+    };
+    match slot {
+        0 => {
+            if args[2] == 0 {
+                return INVALID;
+            }
+            unsafe { write_output(args[2], 0) };
+            if let Err(status) = unsafe { supported(args[1]) } {
+                return status;
+            }
+            folder.references += 1;
+            unsafe { write_output(args[2], address) };
+            0
+        }
+        1 => {
+            folder.references += 1;
+            folder.references
+        }
+        2 => {
+            folder.references -= 1;
+            let remaining = folder.references;
+            if remaining == 0 {
+                objects.remove(&address);
+            }
+            remaining
+        }
+        3 => {
+            let Some(input) = (unsafe { mead_rt::wide_to_string(args[3] as *const u16) }) else {
+                return INVALID;
+            };
+            let path = match &folder.path {
+                Some(base)
+                    if !input.starts_with(['/', '\\'])
+                        && input.as_bytes().get(1) != Some(&b':') =>
+                {
+                    let separator = if base.starts_with('/') { '/' } else { '\\' };
+                    format!("{}{separator}{input}", base.trim_end_matches(['/', '\\']))
+                }
+                _ => input.clone(),
+            };
+            drop(objects);
+            let requested = if args[6] != 0 {
+                unsafe { (args[6] as *const u32).read_unaligned() }
+            } else {
+                0
+            };
+            let units: Vec<_> = path.encode_utf16().chain([0]).collect();
+            let buffer = low_allocate(&runtime.allocations, units.len() * 2);
+            if buffer == 0 {
+                return OUT_OF_MEMORY;
+            }
+            unsafe { ptr::copy_nonoverlapping(units.as_ptr(), buffer as *mut u16, units.len()) };
+            let status = unsafe {
+                filesystem_pidl32(
+                    "SHParseDisplayName",
+                    &[buffer, 0, args[5], requested, args[6]],
+                    &runtime.allocations,
+                )
+            }
+            .1;
+            runtime.allocations.lock().unwrap().remove(&buffer);
+            if status == 0 {
+                unsafe { write_output(args[4], input.encode_utf16().count() as u32) };
+            }
+            status
+        }
+        4 => {
+            let output = args[3];
+            if output == 0 {
+                return INVALID;
+            }
+            unsafe { write_output(output, 0) };
+            let path = folder.path.clone();
+            drop(objects);
+            let paths = match shell::enumeration_paths(path.as_deref(), args[2]) {
+                Ok(paths) => paths,
+                Err(status) => return status as u32,
+            };
+            unsafe { make_enumerator(runtime, paths.into(), 0, output) }
+        }
+        5 => {
+            let output = args[4];
+            if output == 0 {
+                return INVALID;
+            }
+            unsafe { write_output(output, 0) };
+            if let Err(status) = unsafe { supported(args[3]) } {
+                return status;
+            }
+            let path = unsafe { shell::item_path(args[1] as *const u16) };
+            if path.is_none() && unsafe { shell::ILGetSize(args[1] as *const u16) } != 2 {
+                return PATH_NOT_FOUND;
+            }
+            drop(objects);
+            unsafe { make(runtime, path, output) }
+        }
+        7 => {
+            let left = unsafe { shell::item_path(args[2] as *const u16) };
+            let right = unsafe { shell::item_path(args[3] as *const u16) };
+            match left.zip(right) {
+                Some((left, right)) => match left.to_lowercase().cmp(&right.to_lowercase()) {
+                    std::cmp::Ordering::Less => 0xffff,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => 1,
+                },
+                None => INVALID,
+            }
+        }
+        9 => {
+            let count = args[1] as usize;
+            let items = args[2] as *const u32;
+            let output = args[3] as *mut u32;
+            if output.is_null() || (count != 0 && items.is_null()) {
+                return INVALID;
+            }
+            let mut flags = unsafe { output.read_unaligned() };
+            unsafe { output.write_unaligned(0) };
+            if count == 0 {
+                match &folder.path {
+                    Some(path) => match shell::filesystem_pidl_from_path(path, flags) {
+                        Ok((_, attributes)) => flags = attributes,
+                        Err(status) => return status as u32,
+                    },
+                    None => flags &= 0xa000_0000,
+                }
+            } else {
+                for index in 0..count {
+                    let item = unsafe { items.add(index).read_unaligned() };
+                    let Some(path) = (unsafe { shell::item_path(item as *const u16) }) else {
+                        return INVALID;
+                    };
+                    match shell::filesystem_pidl_from_path(&path, flags) {
+                        Ok((_, attributes)) => flags &= attributes,
+                        Err(status) => return status as u32,
+                    }
+                }
+            }
+            unsafe { output.write_unaligned(flags) };
+            0
+        }
+        11 => {
+            let Some(path) = (unsafe { shell::item_path(args[1] as *const u16) }) else {
+                return INVALID;
+            };
+            unsafe { display_name(&runtime.allocations, &path, args[2], args[3]) }
+        }
+        6 => {
+            let [item, context, iid, output] = args[1..5].try_into().unwrap();
+            drop(objects);
+            unsafe { bind_storage(runtime, item, context, iid, output) }
+        }
+        8 => {
+            unsafe { write_output(args[3], 0) };
+            NOT_IMPLEMENTED
+        }
+        10 => {
+            drop(objects);
+            unsafe { super::shell_data::selection(runtime, args[2], args[3], args[4], args[6]) }
+        }
+        12 => {
+            let folder = folder.path.clone();
+            drop(objects);
+            unsafe { set_name(runtime, folder.as_deref(), args[2], args[3], args[5]) }
+        }
+        _ => NOT_IMPLEMENTED,
+    }
+}
+
+unsafe fn display_name(
+    allocations: &Mutex<Allocations>,
+    path: &str,
+    flags: u32,
+    output: u32,
+) -> u32 {
+    if output == 0 {
+        return INVALID;
+    }
+    let name = if flags & 0x8000 != 0 && flags & 1 == 0 {
+        path
+    } else {
+        path.trim_end_matches(['/', '\\'])
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(path)
+    };
+    let units: Vec<_> = name.encode_utf16().chain([0]).collect();
+    let buffer = low_allocate(allocations, units.len() * 2);
+    if buffer == 0 {
+        return OUT_OF_MEMORY;
+    }
+    unsafe {
+        ptr::copy_nonoverlapping(units.as_ptr(), buffer as *mut u16, units.len());
+        (output as *mut u32).write_unaligned(0); // STRRET_WSTR
+        ((output + 4) as *mut u32).write_unaligned(buffer);
+    }
+    0
+}
+
+unsafe fn bind_storage(
+    runtime: &Arc<Runtime>,
+    item: u32,
+    context: u32,
+    iid: u32,
+    output: u32,
+) -> u32 {
+    if output == 0 {
+        return INVALID;
+    }
+    unsafe { write_output(output, 0) };
+    if iid == 0 || item == 0 {
+        return INVALID;
+    }
+    const STREAM: u128 = 0x46000000000000c0000000000000000c;
+    const SEQUENTIAL_STREAM: u128 = 0x3d774400aa00e5ad11ce2a1c0c733a30;
+    if !matches!(
+        unsafe { (iid as *const u128).read_unaligned() },
+        UNKNOWN | STREAM | SEQUENTIAL_STREAM
+    ) {
+        return NO_INTERFACE;
+    }
+    let Some(path) = (unsafe { shell::item_path(item as *const u16) }) else {
+        return INVALID;
+    };
+    let mode = if context == 0 {
+        0
+    } else {
+        let table = unsafe { (context as *const u32).read_unaligned() };
+        if table == 0 {
+            return INVALID;
+        }
+        let get_options = unsafe { (table as *const u32).add(7).read_unaligned() };
+        if get_options == 0 {
+            return INVALID;
+        }
+        let options = low_allocate(&runtime.allocations, 16);
+        if options == 0 {
+            return OUT_OF_MEMORY;
+        }
+        unsafe { write_output(options, 16) };
+        let status = runtime
+            .call_guest(get_options, &[context, options])
+            .unwrap_or(INVALID);
+        let mode = unsafe { ((options + 8) as *const u32).read_unaligned() };
+        runtime.allocations.lock().unwrap().remove(&options);
+        if (status as i32) < 0 {
+            return status;
+        }
+        mode
+    };
+    if mode & !0x73 != 0 || mode & 3 == 3 || mode & 0x70 > 0x40 {
+        return 0x8003_00ff; // STG_E_INVALIDFLAG
+    }
+    unsafe { super::lock_bytes::open_file_stream(runtime, path, mode, 0, false, 0, output) }
+}
+
+unsafe fn make_enumerator(
+    runtime: &Runtime,
+    paths: Arc<[String]>,
+    cursor: usize,
+    output: u32,
+) -> u32 {
+    let Ok(mut mapping) = ExecutableMapping::allocate_x86((ENUM_ARGS.len() + 1) * 4, 0) else {
+        return OUT_OF_MEMORY;
+    };
+    let address = mapping.base() as u32;
+    let table = mapping.as_mut_ptr().cast::<u32>();
+    unsafe {
+        table.write(address + 4);
+        for slot in 0..ENUM_ARGS.len() {
+            table.add(slot + 1).write(
+                runtime
+                    .gates
+                    .import(runtime.shell_folder_offset + ARGS.len() + slot),
+            );
+        }
+    }
+    runtime.shell_enumerators.lock().unwrap().insert(
+        address,
+        Enumerator {
+            _mapping: mapping,
+            references: 1,
+            paths,
+            cursor,
+        },
+    );
+    unsafe { write_output(output, address) };
+    0
+}
+
+pub(super) unsafe fn enumerator_call(runtime: &Runtime, slot: usize, args: &[u32]) -> u32 {
+    let address = args[0];
+    let mut objects = runtime.shell_enumerators.lock().unwrap();
+    let Some(object) = objects.get_mut(&address) else {
+        return INVALID;
+    };
+    match slot {
+        0 => {
+            let [iid, output] = args[1..3].try_into().unwrap();
+            if output == 0 {
+                return INVALID;
+            }
+            unsafe { write_output(output, 0) };
+            if iid == 0 {
+                return INVALID;
+            }
+            if !matches!(
+                unsafe { (iid as *const u128).read_unaligned() },
+                UNKNOWN | ENUM_ID_LIST
+            ) {
+                return NO_INTERFACE;
+            }
+            object.references += 1;
+            unsafe { write_output(output, address) };
+            0
+        }
+        1 => {
+            object.references += 1;
+            object.references
+        }
+        2 => {
+            object.references -= 1;
+            let remaining = object.references;
+            if remaining == 0 {
+                objects.remove(&address);
+            }
+            remaining
+        }
+        3 => {
+            let [count, output, fetched] = args[1..4].try_into().unwrap();
+            if output == 0 || (fetched == 0 && count != 1) {
+                return INVALID;
+            }
+            unsafe { write_output(fetched, 0) };
+            let available = (object.paths.len() - object.cursor).min(count as usize);
+            let mut items = Vec::with_capacity(available);
+            for path in &object.paths[object.cursor..object.cursor + available] {
+                let item = match allocate_path_item(&runtime.allocations, path) {
+                    Ok(item) => item,
+                    Err(status) => {
+                        let mut allocations = runtime.allocations.lock().unwrap();
+                        for item in items {
+                            allocations.remove(&item);
+                        }
+                        return status;
+                    }
+                };
+                items.push(item);
+            }
+            for (index, item) in items.into_iter().enumerate() {
+                unsafe { (output as *mut u32).add(index).write_unaligned(item) };
+            }
+            object.cursor += available;
+            unsafe { write_output(fetched, available as u32) };
+            u32::from(available < count as usize)
+        }
+        4 => {
+            let count = args[1] as usize;
+            let available = (object.paths.len() - object.cursor).min(count);
+            object.cursor += available;
+            u32::from(available < count)
+        }
+        5 => {
+            object.cursor = 0;
+            0
+        }
+        6 => {
+            let output = args[1];
+            if output == 0 {
+                return INVALID;
+            }
+            unsafe { write_output(output, 0) };
+            let (paths, cursor) = (object.paths.clone(), object.cursor);
+            drop(objects);
+            unsafe { make_enumerator(runtime, paths, cursor, output) }
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn allocate_path_item(allocations: &Mutex<Allocations>, path: &str) -> Result<u32, u32> {
+    let units = path.encode_utf16().collect::<Vec<_>>();
+    let item = shell::filesystem_item_units(&units).ok_or(0x8007_006fu32)?;
+    let address = low_allocate(allocations, item.len() * 2);
+    if address == 0 {
+        return Err(OUT_OF_MEMORY);
+    }
+    unsafe { ptr::copy_nonoverlapping(item.as_ptr(), address as *mut u16, item.len()) };
+    Ok(address)
+}
+
+unsafe fn set_name(
+    runtime: &Runtime,
+    folder: Option<&str>,
+    item: u32,
+    name: u32,
+    output: u32,
+) -> u32 {
+    unsafe { write_output(output, 0) };
+    let (Some(path), Some(name)) = (unsafe { shell::item_path(item as *const u16) }, unsafe {
+        mead_rt::wide_to_string(name as *const u16)
+    }) else {
+        return INVALID;
+    };
+    let mut renamed = 0;
+    let result = shell::rename_folder_child(folder, &path, &name, |target| {
+        if output != 0 {
+            renamed =
+                allocate_path_item(&runtime.allocations, target).map_err(|status| status as i32)?;
+        }
+        Ok(())
+    });
+    if let Err(status) = result {
+        if renamed != 0 {
+            runtime.allocations.lock().unwrap().remove(&renamed);
+        }
+        return status as u32;
+    }
+    unsafe { write_output(output, renamed) };
+    0
+}

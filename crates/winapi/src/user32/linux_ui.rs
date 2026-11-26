@@ -35,6 +35,8 @@ pub(super) struct WindowUi {
     pub(super) font: usize,
     pub(super) size: (u32, u32),
     host_resize_pending: bool,
+    pub(super) size_state_pending: bool,
+    pub(super) restore_to_maximized: bool,
     pub(super) dirty: bool,
     pub(super) check: u32,
     pub(super) tree: super::linux_treeview::Tree,
@@ -52,6 +54,10 @@ pub(super) struct WindowUi {
 }
 
 impl WindowUi {
+    pub(super) fn menu_open(&self) -> bool {
+        self.open_header.is_some() || !self.open_popups.is_empty()
+    }
+
     pub(super) fn for_class(class: u32) -> Self {
         Self {
             tabs: (class == super::linux_tabs::CLASS).then(super::linux_tabs::Tabs::default),
@@ -824,12 +830,17 @@ pub(super) fn dispatch_host_resizes() {
         let mut windows = WINDOWS.lock().unwrap();
         windows.iter_mut().filter(|window| window.owner_thread == thread && !window.destroying)
             .filter_map(|window| {
-                if !std::mem::take(&mut window.ui.host_resize_pending) {
+                let resized = std::mem::take(&mut window.ui.host_resize_pending);
+                let state_changed = std::mem::take(&mut window.ui.size_state_pending);
+                if !resized && !state_changed {
                     return None;
+                }
+                if resized && window.parent.is_none() && window.style & 0x2100_0000 == 0 {
+                    window.normal_bounds = super::window_placement_bounds(window);
                 }
                 post_size(window);
                 // PE32 needs a WINDOWPOS in the x86 guest address space.
-                (!x86).then(|| WindowPos {
+                (resized && !x86).then(|| WindowPos {
                     hwnd: window.hwnd,
                     insert_after: 0,
                     x: window.bounds[0],
@@ -850,12 +861,30 @@ pub(super) fn dispatch_host_resizes() {
 
 pub(super) fn post_size(window: &Window) {
     let [_, _, width, height] = linux_gdi::client_rect(window);
+    let (kind, packed_size) = size_message(window.style, width, height);
     post_queued(
         window.hwnd,
         0x0005,
-        0,
-        super::pack_mouse_lparam(width, height),
+        kind,
+        packed_size,
     );
+}
+
+fn size_message(style: u32, width: i32, height: i32) -> (usize, isize) {
+    if style & 0x2000_0000 != 0 {
+        return (1, 0); // SIZE_MINIMIZED
+    }
+    let kind = if style & 0x0100_0000 != 0 { 2 } else { 0 };
+    (kind, super::pack_mouse_lparam(width, height))
+}
+
+#[cfg(test)]
+#[test]
+fn size_message_uses_show_state_and_client_dimensions() {
+    let dimensions = super::pack_mouse_lparam(640, 480);
+    assert_eq!(size_message(0, 640, 480), (0, dimensions));
+    assert_eq!(size_message(0x0100_0000, 640, 480), (2, dimensions));
+    assert_eq!(size_message(0x2100_0000, 640, 480), (1, 0));
 }
 
 #[derive(Clone, Copy)]
@@ -1367,7 +1396,7 @@ pub(super) fn present_dirty() {
             windows[index].ui.dirty = true;
             continue;
         }
-        let caret = super::linux_caret::bounds(&windows, root);
+        let caret = super::linux_caret::overlay(&windows, root);
         let nested = windows
             .iter()
             .filter_map(|child| {
@@ -1506,9 +1535,6 @@ pub(super) fn present_dirty() {
                 canvas.restore();
             }
         }
-        if let Some(bounds) = caret {
-            canvas.fill(bounds, 0x202020);
-        }
         let (headers, popups) = menu.map_or_else(Default::default, |items| {
             draw_menu(
                 &canvas,
@@ -1520,6 +1546,9 @@ pub(super) fn present_dirty() {
             )
         });
         drop(canvas);
+        if let Some(caret) = caret {
+            caret.draw(&mut pixels, width, height);
+        }
         linux_x11::present_rgb(host, width, height, &pixels);
         window.ui.painted = has_ui;
         window.ui.menu_headers = headers;

@@ -47,7 +47,7 @@ unsafe extern "win64" fn worker(parameter: usize) -> u32 {
     let registration = unsafe { Arc::from_raw(parameter as *const Registration) };
     let handles = [registration.stop, registration.object];
     loop {
-        let timed_out = match wait_objects(&handles, false, registration.timeout) {
+        let timed_out = match wait_objects(&handles, false, registration.timeout, false) {
             1 => 0,
             super::WAIT_TIMEOUT => 1,
             _ => break,
@@ -93,7 +93,7 @@ pub unsafe extern "win64" fn RegisterWaitForSingleObject(
         let objects = OBJECTS.lock().unwrap();
         match objects.get(&object) {
             None => return fail(6),
-            Some(KernelObject::Mutex { .. } | KernelObject::SharedMutex(_)) => return fail(87),
+            Some(KernelObject::SharedMutex(_)) => return fail(87),
             Some(KernelObject::SharedEvent(event))
                 if event.access & super::shared_event::WAIT == 0 =>
             {

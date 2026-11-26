@@ -18,6 +18,7 @@ pub(super) struct State {
     initial_env: [u32; 2],
     app_type: u32,
     new_mode: u32,
+    new_handler: u32,
     math_handler: u32,
     tls_exit: u32,
     terminate_handler: u32,
@@ -51,6 +52,7 @@ pub(super) const EXPORTS: &[&str] = &[
     "_initterm_e",
     "_initterm",
     "_set_app_type",
+    "_query_app_type",
     "_configure_narrow_argv",
     "_configure_wide_argv",
     "_initialize_narrow_environment",
@@ -90,12 +92,19 @@ pub(super) const EXPORTS: &[&str] = &[
     "__p__commode",
     "_set_new_mode",
     "_query_new_mode",
+    "_set_new_handler",
+    "_query_new_handler",
+    "_callnewh",
     "_configthreadlocale",
     "_get_osfhandle",
+    "_open",
+    "_wopen",
     "_open_osfhandle",
     "_setmode",
     "_dup",
     "_dup2",
+    "_read",
+    "_write",
     "_close",
     "_tell",
     "_eof",
@@ -460,6 +469,7 @@ pub(super) fn dispatch(runtime: &Arc<Runtime>, name: &str, a: &[u32]) -> io::Res
         "set_terminate" => {
             std::mem::replace(&mut runtime.crt.lock().unwrap().terminate_handler, a[0])
         }
+        "_query_app_type" => runtime.crt.lock().unwrap().app_type,
         "_set_app_type" => {
             runtime.crt.lock().unwrap().app_type = a[0];
             0
@@ -520,7 +530,7 @@ pub(super) fn dispatch(runtime: &Arc<Runtime>, name: &str, a: &[u32]) -> io::Res
             runtime.crt.lock().unwrap().globals(runtime)?
                 + if name == "__p__fmode" { FMODE } else { COMMODE }
         }
-        "_set_fmode" if matches!(a[0], 0 | 0x4000 | 0x8000 | 0x10000) => {
+        "_set_fmode" if matches!(a[0], 0x4000 | 0x8000 | 0x10000) => {
             set(runtime.crt.lock().unwrap().globals(runtime)? + FMODE, a[0]);
             0
         }
@@ -531,12 +541,25 @@ pub(super) fn dispatch(runtime: &Arc<Runtime>, name: &str, a: &[u32]) -> io::Res
             );
             0
         }
-        "_set_fmode" | "_get_fmode" => EINVAL,
+        "_set_fmode" | "_get_fmode" => {
+            let errno = runtime.crt.lock().unwrap().errno(runtime);
+            if errno != 0 {
+                set(errno, EINVAL);
+            }
+            EINVAL
+        }
         "_set_new_mode" if a[0] <= 1 => {
             std::mem::replace(&mut runtime.crt.lock().unwrap().new_mode, a[0])
         }
         "_set_new_mode" => u32::MAX,
         "_query_new_mode" => runtime.crt.lock().unwrap().new_mode,
+        "_set_new_handler" => std::mem::replace(&mut runtime.crt.lock().unwrap().new_handler, a[0]),
+        "_query_new_handler" => runtime.crt.lock().unwrap().new_handler,
+        "_callnewh" => {
+            let handler = runtime.crt.lock().unwrap().new_handler;
+            if handler == 0 { 0 } else { runtime.call_guest(handler, &[a[0]])? }
+        }
+
         "_configthreadlocale" => {
             let mut crt = runtime.crt.lock().unwrap();
             match a[0] {
@@ -576,6 +599,19 @@ pub(super) fn dispatch(runtime: &Arc<Runtime>, name: &str, a: &[u32]) -> io::Res
             }
             result
         }
+        "_open" | "_wopen" => {
+            let flags = a[1] as i32;
+            let permissions = if flags & 0x100 != 0 { a[2] as i32 } else { 0 };
+            unsafe {
+                if name == "_open" {
+                    mead_winapi::ucrt::open_fd(a[0] as *const u8, flags, permissions) as u32
+                } else {
+                    mead_winapi::ucrt::open_wide_fd(a[0] as *const u16, flags, permissions) as u32
+                }
+            }
+        }
+        "_read" => unsafe { mead_winapi::ucrt::read_fd(a[0] as i32, a[1] as *mut u8, a[2]) as u32 },
+        "_write" => unsafe { mead_winapi::ucrt::write_fd(a[0] as i32, a[1] as *const u8, a[2]) as u32 },
         "_get_osfhandle" | "_open_osfhandle" | "_setmode" | "_dup" | "_dup2"
         | "_close" | "_tell" | "_eof" | "_commit" | "_lseek" | "_filelength" | "_chsize" | "_pipe" => {
             use mead_winapi::ucrt;
@@ -615,7 +651,23 @@ pub(super) fn dispatch(runtime: &Arc<Runtime>, name: &str, a: &[u32]) -> io::Res
                 0
             }
         }
-        "malloc" => low_allocate(&runtime.allocations, (a[0] as usize).max(1)),
+        "malloc" => loop {
+            let block = low_allocate(&runtime.allocations, (a[0] as usize).max(1));
+            if block != 0 {
+                break block;
+            }
+            let handler = {
+                let crt = runtime.crt.lock().unwrap();
+                if crt.new_mode == 0 { 0 } else { crt.new_handler }
+            };
+            if handler == 0 || runtime.call_guest(handler, &[a[0]])? == 0 {
+                let errno = runtime.crt.lock().unwrap().errno(runtime);
+                if errno != 0 {
+                    set(errno, ENOMEM);
+                }
+                break 0;
+            }
+        },
         "calloc" => a[0].checked_mul(a[1]).map_or(0, |size| {
             low_allocate(&runtime.allocations, (size as usize).max(1))
         }),

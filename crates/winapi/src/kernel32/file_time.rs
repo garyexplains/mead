@@ -32,31 +32,6 @@ fn invalid() -> i32 {
     0
 }
 
-pub unsafe extern "win64" fn GetSystemTime(output: *mut u16) {
-    if output.is_null() {
-        return;
-    }
-    let mut ticks = 0u64;
-    unsafe {
-        crate::host::GetSystemTimeAsFileTime(&mut ticks);
-        FileTimeToSystemTime((&ticks as *const u64).cast(), output);
-    }
-}
-
-pub unsafe extern "win64" fn GetLocalTime(output: *mut u16) {
-    if output.is_null() {
-        return;
-    }
-    let mut ticks = 0u64;
-    let mut local = 0u64;
-    unsafe {
-        crate::host::GetSystemTimeAsFileTime(&mut ticks);
-        if FileTimeToLocalFileTime(&ticks, &mut local) != 0 {
-            FileTimeToSystemTime((&local as *const u64).cast(), output);
-        }
-    }
-}
-
 pub unsafe extern "win64" fn SystemTimeToFileTime(input: *const u16, output: *mut u32) -> i32 {
     if input.is_null() || output.is_null() {
         return invalid();
@@ -166,43 +141,180 @@ pub unsafe extern "win64" fn LocalFileTimeToFileTime(input: *const u64, output: 
 }
 
 pub unsafe extern "win64" fn SystemTimeToTzSpecificLocalTime(
-    zone: *const u8,
-    input: *const u16,
-    output: *mut u16,
+    zone: *const u8, input: *const u16, output: *mut u16,
+) -> i32 {
+    unsafe { convert_system_time_zone(zone, input, output, false) }
+}
+
+pub unsafe extern "win64" fn TzSpecificLocalTimeToSystemTime(
+    zone: *const u8, input: *const u16, output: *mut u16,
+) -> i32 {
+    unsafe { convert_system_time_zone(zone, input, output, true) }
+}
+
+pub unsafe extern "win64" fn SystemTimeToTzSpecificLocalTimeEx(
+    zone: *const u8, input: *const u16, output: *mut u16,
+) -> i32 {
+    unsafe { convert_dynamic_zone(zone, input, output, false) }
+}
+
+pub unsafe extern "win64" fn TzSpecificLocalTimeToSystemTimeEx(
+    zone: *const u8, input: *const u16, output: *mut u16,
+) -> i32 {
+    unsafe { convert_dynamic_zone(zone, input, output, true) }
+}
+
+unsafe fn convert_dynamic_zone(
+    zone: *const u8, input: *const u16, output: *mut u16, to_utc: bool,
+) -> i32 {
+    if zone.is_null() {
+        return unsafe { convert_system_time_zone(zone, input, output, to_utc) };
+    }
+    if input.is_null() || output.is_null() {
+        return invalid();
+    }
+    let year = unsafe { input.read_unaligned() };
+    let key: Vec<u16> = (0..128)
+        .map(|index| unsafe { zone.add(172 + index * 2).cast::<u16>().read_unaligned() })
+        .take_while(|unit| *unit != 0)
+        .collect();
+    let disabled = unsafe { zone.add(428).read() } != 0;
+    let mut rules = unsafe { zone.cast::<[u8; 172]>().read_unaligned() };
+    if !key.is_empty() {
+        let Some(data) = registry_zone_rules(&String::from_utf16_lossy(&key), year, disabled) else {
+            mead_rt::set_guest_last_error(2);
+            return 0;
+        };
+        rules[..4].copy_from_slice(&data[..4]);
+        rules[84..88].copy_from_slice(&data[4..8]);
+        rules[168..172].copy_from_slice(&data[8..12]);
+        rules[68..84].copy_from_slice(&data[12..28]);
+        rules[152..168].copy_from_slice(&data[28..44]);
+    }
+    if disabled {
+        rules[70..72].fill(0);
+        rules[154..156].fill(0);
+    }
+    unsafe { convert_system_time_zone(rules.as_ptr(), input, output, to_utc) }
+}
+
+fn registry_zone_rules(key: &str, year: u16, disabled: bool) -> Option<[u8; 44]> {
+    use crate::advapi32::registry_values;
+    let path = format!(r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Time Zones\{key}");
+    fn binary(values: Vec<Option<(u32, Vec<u8>)>>) -> Option<[u8; 44]> {
+        let (kind, data) = values.into_iter().next()??;
+        if kind != 3 {
+            return None;
+        }
+        data.try_into().ok()
+    }
+    if !disabled {
+        let dynamic = format!(r"{path}\Dynamic DST");
+        if let Ok(bounds) = registry_values(&dynamic, &["FirstEntry", "LastEntry"]) {
+            let bound = |index: usize, default| {
+                bounds.get(index).and_then(Option::as_ref)
+                    .filter(|(kind, _)| *kind == 4)
+                    .and_then(|(_, bytes)| bytes.as_slice().try_into().ok())
+                    .map_or(default, u32::from_le_bytes)
+            };
+            let year = u32::from(year).max(bound(0, 0)).min(bound(1, u32::MAX)).to_string();
+            if let Some(data) = registry_values(&dynamic, &[&year]).ok().and_then(binary) {
+                return Some(data);
+            }
+        }
+    }
+    binary(registry_values(&path, &["TZI"]).ok()?)
+}
+
+unsafe fn convert_system_time_zone(
+    zone: *const u8, input: *const u16, output: *mut u16, to_utc: bool,
 ) -> i32 {
     if input.is_null() || output.is_null() {
         return invalid();
     }
     let [year, month, _, day, hour, minute, second, millis] =
         unsafe { input.cast::<[u16; 8]>().read_unaligned() };
+    if millis > 999 {
+        return invalid();
+    }
     let Some(seconds) = utc_seconds(year, month, day, hour, minute, second) else {
         return invalid();
     };
-    let offset = if zone.is_null() {
-        local_offset(seconds)
-    } else {
-        // A fixed-bias TIME_ZONE_INFORMATION has zero transition months.
-        if unsafe { zone.add(70).cast::<u16>().read_unaligned() } != 0
-            || unsafe { zone.add(154).cast::<u16>().read_unaligned() } != 0
-        {
-            mead_rt::set_guest_last_error(50);
-            return 0;
+    let converted = if zone.is_null() {
+        if to_utc {
+            local_to_utc(seconds)
+        } else {
+            local_offset(seconds).and_then(|offset| seconds.checked_add(offset))
         }
-        Some(-60 * i64::from(unsafe { zone.cast::<i32>().read_unaligned() }))
+    } else {
+        unsafe { explicit_zone_offset(zone, seconds, millis, to_utc) }
+            .and_then(|offset| seconds.checked_add(offset))
     };
-    let Some(fields) = offset
-        .and_then(|offset| seconds.checked_add(offset))
-        .and_then(utc_components)
+    let Some([year, month, weekday, day, hour, minute, second]) = converted.and_then(utc_components)
     else {
         return invalid();
     };
-    let [year, month, weekday, day, hour, minute, second] = fields;
     unsafe {
-        output
-            .cast::<[u16; 8]>()
+        output.cast::<[u16; 8]>()
             .write_unaligned([year, month, weekday, day, hour, minute, second, millis])
     };
     1
+}
+
+// Transition dates are expressed in the local time in effect just before the change.
+unsafe fn explicit_zone_offset(
+    zone: *const u8, seconds: i64, millis: u16, to_utc: bool,
+) -> Option<i64> {
+    let read_bias = |offset| i64::from(unsafe { zone.add(offset).cast::<i32>().read_unaligned() }) * 60;
+    let read_date = |offset| unsafe { zone.add(offset).cast::<[u16; 8]>().read_unaligned() };
+    let bias = read_bias(0);
+    let standard = read_date(68);
+    let daylight = read_date(152);
+    if standard[1] == 0 && daylight[1] == 0 {
+        return Some(if to_utc { bias } else { -bias });
+    }
+    let standard_bias = bias + read_bias(84);
+    let daylight_bias = bias + read_bias(168);
+    let year = utc_components(if to_utc { seconds } else { seconds - bias })?[0];
+    let standard_start = transition_millis(standard, year)?;
+    let daylight_start = transition_millis(daylight, year)?;
+    let northern = daylight_start < standard_start;
+    let input = seconds * 1000 + i64::from(millis);
+    let (standard_start, daylight_start) = if to_utc {
+        (standard_start, daylight_start)
+    } else {
+        (standard_start + daylight_bias * 1000, daylight_start + standard_bias * 1000)
+    };
+    let in_daylight = if northern {
+        input >= daylight_start && input < standard_start
+    } else {
+        input >= daylight_start || input < standard_start
+    };
+    let bias = if in_daylight { daylight_bias } else { standard_bias };
+    Some(if to_utc { bias } else { -bias })
+}
+
+fn transition_millis(date: [u16; 8], current_year: u16) -> Option<i64> {
+    let [year, month, weekday, day, hour, minute, second, millis] = date;
+    if millis > 999 || !(1..=12).contains(&month) {
+        return None;
+    }
+    let (year, day) = if year == 0 {
+        if weekday > 6 || !(1..=5).contains(&day) {
+            return None;
+        }
+        let first = utc_components(utc_seconds(current_year, month, 1, 0, 0, 0)?)?[2];
+        let candidate = 1 + (7 + weekday - first) % 7 + 7 * (day - 1);
+        let day = if day == 5 && utc_seconds(current_year, month, candidate, 0, 0, 0).is_none() {
+            candidate - 7
+        } else {
+            candidate
+        };
+        (current_year, day)
+    } else {
+        (year, day)
+    };
+    Some(utc_seconds(year, month, day, hour, minute, second)? * 1000 + i64::from(millis))
 }
 
 #[cfg(test)]

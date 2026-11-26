@@ -4,7 +4,319 @@ use super::_errno;
 use std::ffi::{c_void, CStr, CString};
 use std::sync::Mutex;
 
-static STREAMS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+static STREAMS: Mutex<Vec<DiskStream>> = Mutex::new(Vec::new());
+
+struct UnicodeStream {
+    token: usize,
+    fd: i32,
+    eof: bool,
+    error: bool,
+    utf8: bool,
+    high_surrogate: Option<u16>,
+}
+
+static UNICODE_STREAMS: Mutex<Vec<UnicodeStream>> = Mutex::new(Vec::new());
+
+fn with_unicode<T>(stream: usize, op: impl FnOnce(&mut UnicodeStream) -> T) -> Option<T> {
+    UNICODE_STREAMS.lock().unwrap().iter_mut().find(|file| file.token == stream).map(op)
+}
+
+fn allocate_stream_token() -> usize {
+    // MSVC's streambuf needs stable addresses for these fields. A zero
+    // count makes it use the CRT calls for all actual I/O.
+    let token = mead_rt::arena().alloc_usize_array(3);
+    unsafe { token.write_bytes(0, 3) };
+    token as usize
+}
+
+fn open_unicode(path: &str, first: u8, mode: &str, encoding: &str) -> usize {
+    let translation = match encoding.trim().to_ascii_uppercase().as_str() {
+        "UTF-8" => 0x40000,
+        "UTF-16LE" | "UNICODE" => 0x20000,
+        _ => {
+            set_errno(22);
+            return 0;
+        }
+    };
+    let access = if mode.contains('+') { 2 } else { u32::from(first != b'r') };
+    let flags = translation | access | match first {
+        b'w' => 0x100 | if mode.contains('x') { 0x400 } else { 0x200 },
+        b'a' => 0x100 | 8,
+        _ => 0,
+    };
+    let path: Vec<_> = path.encode_utf16().chain([0]).collect();
+    let fd = unsafe { crate::ucrt::open_wide_fd(path.as_ptr(), flags as i32, 0x180) };
+    if fd < 0 {
+        return 0;
+    }
+    let token = allocate_stream_token();
+    UNICODE_STREAMS.lock().unwrap().push(UnicodeStream {
+        token,
+        fd,
+        eof: false,
+        error: false,
+        utf8: crate::ucrt::descriptor_uses_utf8(fd),
+        high_surrogate: None,
+    });
+    token
+}
+
+impl UnicodeStream {
+    fn read(&mut self, output: *mut u8, bytes: usize) -> usize {
+        let result = u32::try_from(bytes).ok().map_or(-1, |bytes| {
+            unsafe { crate::ucrt::read_fd(self.fd, output, bytes) }
+        });
+        if result < 0 {
+            self.error = true;
+            return 0;
+        }
+        self.eof |= result == 0 || ((result as usize) < bytes && crate::ucrt::eof_fd(self.fd) == 1);
+        result as usize
+    }
+
+    fn write(&mut self, input: &[u8]) -> usize {
+        if !self.utf8 || input.is_empty() || input.len() % 2 != 0 {
+            return self.write_units(input);
+        }
+        let mut consumed = 0;
+        if let Some(high) = self.high_surrogate {
+            let low = u16::from_le_bytes([input[0], input[1]]);
+            if !(0xdc00..=0xdfff).contains(&low) {
+                self.encoding_error();
+                return 0;
+            }
+            let [h0, h1] = high.to_le_bytes();
+            if self.write_units(&[h0, h1, input[0], input[1]]) != 4 {
+                return 0;
+            }
+            self.high_surrogate = None;
+            consumed = 2;
+        }
+        let remaining = &input[consumed..];
+        if remaining.is_empty() {
+            return consumed;
+        }
+        let last = u16::from_le_bytes(remaining[remaining.len() - 2..].try_into().unwrap());
+        if (0xd800..=0xdbff).contains(&last) {
+            let prefix = &remaining[..remaining.len() - 2];
+            let written = self.write_units(prefix);
+            consumed += written;
+            if written == prefix.len() {
+                self.high_surrogate = Some(last);
+                consumed += 2;
+            }
+            consumed
+        } else {
+            consumed + self.write_units(remaining)
+        }
+    }
+
+    fn encoding_error(&mut self) -> i32 {
+        self.error = true;
+        set_errno(42); // EILSEQ
+        -1
+    }
+
+    fn write_units(&mut self, input: &[u8]) -> usize {
+        let result = u32::try_from(input.len()).ok().map_or(-1, |bytes| {
+            unsafe { crate::ucrt::write_fd(self.fd, input.as_ptr(), bytes) }
+        });
+        if result < 0 {
+            self.error = true;
+            return 0;
+        }
+        result as usize
+    }
+}
+
+pub(super) fn get_unicode_char(stream: usize) -> Option<i32> {
+    with_unicode(stream, |file| {
+        let mut unit = [0; 2];
+        if file.read(unit.as_mut_ptr(), 2) == 2 {
+            i32::from(u16::from_le_bytes(unit))
+        } else {
+            0xffff
+        }
+    })
+}
+
+pub(super) fn get_disk_wide_char(stream: usize) -> Option<i32> {
+    with_disk_stream(stream, DiskStream::read_wide)
+}
+
+pub unsafe extern "win64" fn fgetws(output: *mut u16, capacity: i32, stream: usize) -> *mut u16 {
+    if output.is_null() || capacity <= 0 || stream == 0 {
+        set_errno(22);
+        return std::ptr::null_mut();
+    }
+    let mut count = 0;
+    while count < capacity as usize - 1 {
+        let unit = unsafe { super::fgetwc(stream) };
+        if unit == 0xffff {
+            if count == 0 {
+                return std::ptr::null_mut();
+            }
+            break;
+        }
+        unsafe { output.add(count).write_unaligned(unit as u16) };
+        count += 1;
+        if unit == i32::from(b'\n') {
+            break;
+        }
+    }
+    unsafe { output.add(count).write_unaligned(0) };
+    output
+}
+
+pub unsafe extern "win64" fn fputws(input: *const u16, stream: usize) -> i32 {
+    if input.is_null() || stream == 0 {
+        set_errno(22);
+        return -1;
+    }
+    let raw: Vec<u8> = (0..).map(|index| unsafe { input.add(index).read_unaligned() })
+        .take_while(|&unit| unit != 0).flat_map(u16::to_le_bytes).collect();
+    if let Some(written) = with_unicode(stream, |file| file.write(&raw)) {
+        return if written == raw.len() { 0 } else { -1 };
+    }
+    let text = || {
+        let units: Vec<u16> = raw.chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
+        String::from_utf16_lossy(&units)
+    };
+    if let Some(result) = with_disk_stream(stream, |file| {
+        let encoded;
+        let bytes = if file.text {
+            encoded = text();
+            encoded.as_bytes()
+        } else {
+            &raw
+        };
+        file.write_bytes(bytes) == bytes.len()
+    }) {
+        return if result { 0 } else { -1 };
+    }
+    if write_text(stream, text().as_bytes()).is_some_and(|written| written >= 0) { 0 } else { -1 }
+}
+
+pub extern "win64" fn fputwc(unit: u16, stream: usize) -> u16 {
+    if let Some(written) = with_unicode(stream, |file| file.write(&unit.to_le_bytes())) {
+        return if written == 2 { unit } else { 0xffff };
+    }
+    if let Some(written) = with_disk_stream(stream, |file| {
+        (!file.text).then(|| file.write_bytes(&unit.to_le_bytes()))
+    }).flatten() {
+        return if written == 2 { unit } else { 0xffff };
+    }
+    let Ok(text) = String::from_utf16(&[unit]) else {
+        set_errno(42);
+        return 0xffff;
+    };
+    if write_text(stream, text.as_bytes()).is_some_and(|count| count >= 0) { unit } else { 0xffff }
+}
+
+struct DiskStream {
+    token: usize,
+    host: usize,
+    text: bool,
+    text_eof: bool,
+    low_surrogate: Option<u16>,
+}
+
+impl DiskStream {
+    fn host(&self) -> *mut c_void {
+        self.host as *mut c_void
+    }
+
+    fn read_char(&mut self) -> i32 {
+        if self.text_eof {
+            return -1;
+        }
+        let host = self.host();
+        let ch = unsafe { host_getc(host) };
+        if !self.text {
+            return ch;
+        }
+        if ch == 0x1a {
+            self.text_eof = true;
+            return -1;
+        }
+        if ch == i32::from(b'\r') {
+            let next = unsafe { host_getc(host) };
+            if next == i32::from(b'\n') {
+                return next;
+            }
+            if next >= 0 {
+                unsafe { host_ungetc(next, host) };
+            }
+        }
+        ch
+    }
+
+    fn read_wide(&mut self) -> i32 {
+        const WEOF: i32 = 0xffff;
+        if let Some(low) = self.low_surrogate.take() {
+            return i32::from(low);
+        }
+        let first = self.read_char();
+        if first < 0 {
+            return WEOF;
+        }
+        if !self.text {
+            let second = self.read_char();
+            return if second < 0 { WEOF } else { first | (second << 8) };
+        }
+        let width = match first {
+            0..=0x7f => return first,
+            0xc2..=0xdf => 2,
+            0xe0..=0xef => 3,
+            0xf0..=0xf4 => 4,
+            _ => 0,
+        };
+        let mut bytes = [first as u8, 0, 0, 0];
+        for byte in bytes[1..width.max(1)].iter_mut() {
+            let next = self.read_char();
+            if next < 0 {
+                set_errno(42);
+                return WEOF;
+            }
+            *byte = next as u8;
+        }
+        let Some(ch) = std::str::from_utf8(&bytes[..width]).ok().and_then(|text| text.chars().next()) else {
+            set_errno(42);
+            return WEOF;
+        };
+        let mut units = [0; 2];
+        let encoded = ch.encode_utf16(&mut units);
+        if encoded.len() == 2 {
+            self.low_surrogate = Some(encoded[1]);
+        }
+        i32::from(encoded[0])
+    }
+
+    fn write_bytes(&self, bytes: &[u8]) -> usize {
+        let host = self.host();
+        if !self.text {
+            return unsafe { host_write(bytes.as_ptr().cast(), 1, bytes.len(), host) };
+        }
+        let mut written = 0;
+        for part in bytes.split_inclusive(|&byte| byte == b'\n') {
+            let newline = part.ends_with(b"\n");
+            let prefix = &part[..part.len() - usize::from(newline)];
+            let count = unsafe { host_write(prefix.as_ptr().cast(), 1, prefix.len(), host) };
+            written += count;
+            if count != prefix.len() {
+                break;
+            }
+            if newline {
+                if unsafe { host_write(b"\r\n".as_ptr().cast(), 2, 1, host) } != 1 {
+                    break;
+                }
+                written += 1;
+            }
+        }
+        written
+    }
+}
 
 unsafe extern "C" {
     static stdin: *mut c_void;
@@ -24,10 +336,6 @@ unsafe extern "C" {
         size: i32,
         stream: *mut c_void,
     ) -> *mut std::ffi::c_char;
-    #[link_name = "fputc"]
-    fn host_putc(ch: i32, stream: *mut c_void) -> i32;
-    #[link_name = "fputs"]
-    fn host_puts(text: *const std::ffi::c_char, stream: *mut c_void) -> i32;
     #[link_name = "ungetc"]
     fn host_ungetc(ch: i32, stream: *mut c_void) -> i32;
     #[link_name = "fgetc"]
@@ -40,6 +348,8 @@ unsafe extern "C" {
     fn host_eof(stream: *mut c_void) -> i32;
     #[link_name = "ferror"]
     fn host_error(stream: *mut c_void) -> i32;
+    #[link_name = "clearerr"]
+    fn host_clearerr(stream: *mut c_void);
     #[link_name = "fflush"]
     fn host_flush(stream: *mut c_void) -> i32;
 }
@@ -71,6 +381,17 @@ pub(crate) fn open(path: &str, mode: &str) -> usize {
         set_errno(22);
         return 0;
     };
+    if let Some((base, specification)) = mode.split_once(',') {
+        let Some((key, encoding)) = specification.split_once('=') else {
+            set_errno(22);
+            return 0;
+        };
+        if !key.trim().eq_ignore_ascii_case("ccs") {
+            set_errno(22);
+            return 0;
+        }
+        return open_unicode(path, first, base, encoding);
+    }
     let write = first != b'r' || mode.contains('+');
     let path = match if write {
         crate::storage::writable_host_path(path)
@@ -87,17 +408,23 @@ pub(crate) fn open(path: &str, mode: &str) -> usize {
         set_errno(22);
         return 0;
     };
+    let text = if mode.contains('b') {
+        false
+    } else if mode.contains('t') {
+        true
+    } else {
+        let mut default = 0;
+        unsafe { crate::ucrt::get_fmode(&mut default) };
+        default != 0x8000
+    };
     let mode = [first, if mode.contains('+') { b'+' } else { 0 }, 0];
     let stream = unsafe { host_open(native.as_ptr(), mode.as_ptr().cast()) } as usize;
     if stream == 0 {
         host_errno();
         return 0;
     }
-    // MSVC's streambuf needs stable addresses for these three fields.
-    // A zero count makes it use the CRT calls for all actual I/O.
-    let token = mead_rt::arena().alloc_usize_array(3) as usize;
-    unsafe { std::ptr::write_bytes(token as *mut usize, 0, 3) };
-    STREAMS.lock().unwrap().push((token, stream));
+    let token = allocate_stream_token();
+    STREAMS.lock().unwrap().push(DiskStream { token, host: stream, text, text_eof: false, low_surrogate: None });
     mead_rt::log(format_args!("CRT open({path:?}) -> {token:#x}"));
     token
 }
@@ -138,29 +465,85 @@ fn with_stream<T>(stream: usize, op: impl FnOnce(*mut c_void) -> T) -> Option<T>
     if let Some(index) = super::std_files().iter().position(|&file| file == stream) {
         return Some(op(unsafe { [stdin, stdout, stderr][index] }));
     }
-    let streams = STREAMS.lock().unwrap();
-    streams
-        .iter()
-        .find(|&&(token, _)| token == stream)
-        .map(|&(_, host)| op(host as *mut c_void))
+    with_disk_stream(stream, |disk| op(disk.host()))
+}
+
+fn with_disk_stream<T>(stream: usize, op: impl FnOnce(&mut DiskStream) -> T) -> Option<T> {
+    STREAMS.lock().unwrap().iter_mut().find(|disk| disk.token == stream).map(op)
 }
 
 pub(super) fn close(stream: usize) -> Option<i32> {
+    let unicode = {
+        let mut streams = UNICODE_STREAMS.lock().unwrap();
+        streams.iter().position(|file| file.token == stream).map(|index| streams.swap_remove(index))
+    };
+    if let Some(mut file) = unicode {
+        let status = crate::ucrt::close_fd(file.fd);
+        return Some(if status == 0 && file.high_surrogate.is_some() {
+            file.encoding_error()
+        } else {
+            status
+        });
+    }
     let mut streams = STREAMS.lock().unwrap();
-    let index = streams.iter().position(|&(token, _)| token == stream)?;
-    let (_, host) = streams.swap_remove(index);
-    Some(unsafe { host_close(host as *mut c_void) })
+    let index = streams.iter().position(|disk| disk.token == stream)?;
+    let disk = streams.swap_remove(index);
+    Some(unsafe { host_close(disk.host()) })
 }
 
 pub(super) fn eof(stream: usize) -> Option<i32> {
-    with_stream(stream, |s| unsafe { host_eof(s) })
+    if let Some(result) = with_unicode(stream, |file| i32::from(file.eof)) {
+        return Some(result);
+    }
+    with_disk_stream(stream, |disk| {
+        if disk.text_eof { 1 } else { unsafe { host_eof(disk.host()) } }
+    }).or_else(|| with_stream(stream, |s| unsafe { host_eof(s) }))
 }
 
 pub(super) fn error(stream: usize) -> Option<i32> {
+    if let Some(result) = with_unicode(stream, |file| i32::from(file.error)) {
+        return Some(result);
+    }
     with_stream(stream, |s| unsafe { host_error(s) })
 }
 
+pub extern "win64" fn clearerr_s(stream: usize) -> i32 {
+    if with_unicode(stream, |file| {
+        file.eof = false;
+        file.error = false;
+        crate::ucrt::clear_descriptor_eof(file.fd);
+    }).is_some() {
+        return 0;
+    }
+    if with_disk_stream(stream, |file| {
+        file.text_eof = false;
+        unsafe { host_clearerr(file.host()) };
+    }).is_some() || with_stream(stream, |host| unsafe { host_clearerr(host) }).is_some() {
+        return 0;
+    }
+    set_errno(22);
+    22
+}
+
+pub extern "win64" fn clearerr(stream: usize) {
+    clearerr_s(stream);
+}
+
+pub extern "win64" fn rewind(stream: usize) {
+    fseeki64(stream, 0, 0);
+    clearerr(stream);
+}
+
 pub(super) fn flush(stream: usize) -> Option<i32> {
+    if let Some(result) = with_unicode(stream, |file| {
+        if file.high_surrogate.is_some() {
+            file.encoding_error()
+        } else {
+            crate::ucrt::commit_fd(file.fd)
+        }
+    }) {
+        return Some(result);
+    }
     if stream == 0 {
         let _streams = STREAMS.lock().unwrap();
         return Some(unsafe { host_flush(std::ptr::null_mut()) });
@@ -172,12 +555,37 @@ pub(super) fn gets(buf: *mut u8, size: i32, stream: usize) -> *mut u8 {
     if buf.is_null() || size <= 0 {
         return std::ptr::null_mut();
     }
+    if let Some(result) = with_disk_stream(stream, |disk| {
+        if !disk.text {
+            return unsafe { host_gets(buf.cast(), size, disk.host()).cast() };
+        }
+        let mut count = 0;
+        while count < size as usize - 1 {
+            let ch = disk.read_char();
+            if ch < 0 {
+                if count == 0 {
+                    return std::ptr::null_mut();
+                }
+                break;
+            }
+            unsafe { buf.add(count).write(ch as u8) };
+            count += 1;
+            if ch == i32::from(b'\n') {
+                break;
+            }
+        }
+        unsafe { buf.add(count).write(0) };
+        buf
+    }) {
+        return result;
+    }
     with_stream(stream, |s| unsafe { host_gets(buf.cast(), size, s).cast() })
         .unwrap_or(std::ptr::null_mut())
 }
 
 pub extern "win64" fn fgetc(stream: usize) -> i32 {
-    with_stream(stream, |s| unsafe { host_getc(s) }).unwrap_or(-1)
+    with_disk_stream(stream, DiskStream::read_char)
+        .or_else(|| with_stream(stream, |s| unsafe { host_getc(s) })).unwrap_or(-1)
 }
 
 pub unsafe extern "win64" fn fread(
@@ -186,6 +594,33 @@ pub unsafe extern "win64" fn fread(
     count: usize,
     stream: usize,
 ) -> usize {
+    let Some(length) = size.checked_mul(count).filter(|&length| length != 0 && length <= isize::MAX as usize) else {
+        return 0;
+    };
+    if buf.is_null() {
+        set_errno(22);
+        return 0;
+    }
+    if let Some(bytes) = with_unicode(stream, |file| file.read(buf, length)) {
+        return bytes / size;
+    }
+    if let Some(result) = with_disk_stream(stream, |disk| {
+        if !disk.text {
+            return unsafe { host_read(buf.cast(), size, count, disk.host()) };
+        }
+        let mut read = 0;
+        while read < length {
+            let ch = disk.read_char();
+            if ch < 0 {
+                break;
+            }
+            unsafe { buf.add(read).write(ch as u8) };
+            read += 1;
+        }
+        read / size
+    }) {
+        return result;
+    }
     with_stream(stream, |s| unsafe { host_read(buf.cast(), size, count, s) }).unwrap_or(0)
 }
 
@@ -195,28 +630,58 @@ pub unsafe extern "win64" fn fwrite(
     count: usize,
     stream: usize,
 ) -> usize {
-    with_stream(stream, |s| unsafe {
-        host_write(buf.cast(), size, count, s)
+    let Some(length) = size.checked_mul(count).filter(|&length| length != 0 && length <= isize::MAX as usize) else {
+        return 0;
+    };
+    if buf.is_null() {
+        set_errno(22);
+        return 0;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(buf, length) };
+    with_unicode(stream, |file| file.write(bytes))
+        .or_else(|| write_stream(stream, bytes)).unwrap_or(0) / size
+}
+
+fn write_stream(stream: usize, bytes: &[u8]) -> Option<usize> {
+    with_disk_stream(stream, |disk| disk.write_bytes(bytes)).or_else(|| {
+        with_stream(stream, |s| unsafe { host_write(bytes.as_ptr().cast(), 1, bytes.len(), s) })
     })
-    .unwrap_or(0)
 }
 
 pub(crate) fn write_text(stream: usize, text: &[u8]) -> Option<i32> {
-    with_stream(stream, |s| {
-        let written = unsafe { host_write(text.as_ptr().cast(), 1, text.len(), s) };
-        if written == text.len() {
-            written as i32
-        } else {
-            -1
-        }
+    write_stream(stream, text).map(|written| {
+        if written == text.len() { written as i32 } else { -1 }
     })
 }
 
 pub extern "win64" fn fseeki64(stream: usize, offset: i64, origin: i32) -> i32 {
-    with_stream(stream, |s| unsafe { host_seek(s, offset, origin) }).unwrap_or(-1)
+    if let Some(result) = with_unicode(stream, |file| {
+        if file.high_surrogate.is_some() {
+            return file.encoding_error();
+        }
+        let position = crate::ucrt::seek_fd64(file.fd, offset, origin as u32);
+        if position < 0 {
+            return -1;
+        }
+        file.eof = false;
+        0
+    }) {
+        return result;
+    }
+    with_disk_stream(stream, |disk| {
+        let status = unsafe { host_seek(disk.host(), offset, origin) };
+        if status == 0 {
+            disk.text_eof = false;
+            disk.low_surrogate = None;
+        }
+        status
+    }).or_else(|| with_stream(stream, |s| unsafe { host_seek(s, offset, origin) })).unwrap_or(-1)
 }
 
 pub extern "win64" fn ftelli64(stream: usize) -> i64 {
+    if let Some(position) = with_unicode(stream, |file| crate::ucrt::tell_fd64(file.fd)) {
+        return position;
+    }
     with_stream(stream, |s| unsafe { host_tell(s) }).unwrap_or(-1)
 }
 
@@ -297,7 +762,7 @@ pub unsafe extern "win64" fn stream_buffer_pointers(
             address as usize
         });
         address + index * 3 * size_of::<usize>()
-    } else if with_stream(stream, |_| ()).is_some() {
+    } else if with_unicode(stream, |_| ()).is_some() || with_stream(stream, |_| ()).is_some() {
         stream
     } else {
         return 22;
@@ -317,18 +782,25 @@ pub unsafe extern "win64" fn stream_buffer_pointers(
 }
 
 pub extern "win64" fn fputc(ch: i32, stream: usize) -> i32 {
-    with_stream(stream, |s| unsafe { host_putc(ch, s) }).unwrap_or(-1)
+    let byte = ch as u8;
+    if write_stream(stream, &[byte]) == Some(1) { i32::from(byte) } else { -1 }
 }
 
 pub unsafe extern "win64" fn fputs(text: *const u8, stream: usize) -> i32 {
     if text.is_null() {
         return -1;
     }
-    with_stream(stream, |s| unsafe { host_puts(text.cast(), s) }).unwrap_or(-1)
+    write_text(stream, unsafe { CStr::from_ptr(text.cast()).to_bytes() }).unwrap_or(-1)
 }
 
 pub extern "win64" fn ungetc(ch: i32, stream: usize) -> i32 {
-    with_stream(stream, |s| unsafe { host_ungetc(ch, s) }).unwrap_or(-1)
+    with_disk_stream(stream, |disk| {
+        let result = unsafe { host_ungetc(ch, disk.host()) };
+        if result >= 0 {
+            disk.text_eof = false;
+        }
+        result
+    }).or_else(|| with_stream(stream, |s| unsafe { host_ungetc(ch, s) })).unwrap_or(-1)
 }
 
 #[repr(C)]
@@ -386,6 +858,70 @@ pub unsafe extern "win64" fn stat64i32(path: *const u8, output: *mut u8) -> i32 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wide_line_io_uses_the_streams_encoding() {
+        let path = std::env::temp_dir().join(format!("mead-crt-wide-line-{}", std::process::id()));
+        let line: Vec<_> = "é😀\n".encode_utf16().chain([0]).collect();
+        for (write_mode, read_mode) in [("wt", "rt"), ("wb", "rb"), ("w, ccs=UTF-8", "r, ccs=UTF-8")] {
+            let stream = open(path.to_str().unwrap(), write_mode);
+            assert_ne!(stream, 0);
+            assert_eq!(unsafe { fputws(line.as_ptr(), stream) }, 0);
+            assert_eq!(close(stream), Some(0));
+            let stream = open(path.to_str().unwrap(), read_mode);
+            assert_ne!(stream, 0);
+            let mut buffer = [0xffff; 8];
+            assert_eq!(unsafe { fgetws(buffer.as_mut_ptr(), buffer.len() as i32, stream) }, buffer.as_mut_ptr());
+            assert_eq!(&buffer[..line.len()], line);
+            assert!(unsafe { fgetws(buffer.as_mut_ptr(), buffer.len() as i32, stream) }.is_null());
+            assert_eq!(close(stream), Some(0));
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn utf8_stream_buffers_split_surrogate_pairs() {
+        let path = std::env::temp_dir().join(format!("mead-crt-surrogate-stream-{}", std::process::id()));
+        let stream = open(path.to_str().unwrap(), "w, ccs=UTF-8");
+        assert_ne!(stream, 0);
+        assert_eq!(fputwc(0xd83d, stream), 0xd83d);
+        assert_eq!(flush(stream), Some(-1));
+        assert_eq!(error(stream), Some(1));
+        assert_eq!(clearerr_s(stream), 0);
+        assert_eq!(error(stream), Some(0));
+        assert_eq!(fputwc(0xde00, stream), 0xde00);
+        assert_eq!(flush(stream), Some(0));
+        assert_eq!(close(stream), Some(0));
+        assert_eq!(std::fs::read(&path).unwrap(), "\u{feff}😀".as_bytes());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn unicode_fopen_reuses_descriptor_bom_and_translation() {
+        let path = std::env::temp_dir().join(format!("mead-crt-unicode-stream-{}", std::process::id()));
+        let path_text = path.to_str().unwrap();
+        let stream = open(path_text, "w, ccs=UTF-8");
+        assert_ne!(stream, 0);
+        let text: Vec<u8> = "é😀\n".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(unsafe { fwrite(text.as_ptr(), 2, text.len() / 2, stream) }, text.len() / 2);
+        assert_eq!(flush(stream), Some(0));
+        assert_eq!(close(stream), Some(0));
+        assert_eq!(std::fs::read(&path).unwrap(), "\u{feff}é😀\r\n".as_bytes());
+
+        let stream = open(path_text, "r, ccs=UTF-16LE");
+        assert_ne!(stream, 0);
+        assert_eq!(ftelli64(stream), 3);
+        assert_eq!(get_unicode_char(stream), Some(i32::from('é' as u16)));
+        let mut out = [0u8; 12];
+        assert_eq!(unsafe { fread(out.as_mut_ptr(), 2, out.len() / 2, stream) }, 3);
+        assert_eq!(&out[..6], &text[2..]);
+        assert_eq!(eof(stream), Some(1));
+        assert_eq!(fseeki64(stream, 3, 0), 0);
+        assert_eq!(eof(stream), Some(0));
+        assert_eq!(close(stream), Some(0));
+        assert_eq!(open(path_text, "r, ccs=UNKNOWN"), 0);
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn host_stream_reads_and_seeks_via_guest_fields() {
@@ -494,4 +1030,41 @@ pub extern "win64" fn wchmod(path: *const u16, mode: i32) -> i32 {
         };
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(permissions))
     })
+}
+
+#[test]
+fn disk_stream_text_translation_preserves_binary_and_resets_eof_on_seek() {
+    unsafe extern "C" {
+        fn tmpfile() -> *mut c_void;
+    }
+    let host = unsafe { tmpfile() };
+    assert!(!host.is_null());
+    let token = mead_rt::arena().alloc_usize_array(3) as usize;
+    STREAMS.lock().unwrap().push(DiskStream {
+        token,
+        host: host as usize,
+        text: true,
+        text_eof: false,
+        low_surrogate: None,
+    });
+    let input = b"a\nb\x1ac";
+    assert_eq!(unsafe { fwrite(input.as_ptr(), 1, input.len(), token) }, input.len());
+    assert_eq!(fseeki64(token, 0, 0), 0);
+    let mut buffer = [0; 8];
+    assert_eq!(gets(buffer.as_mut_ptr(), buffer.len() as i32, token), buffer.as_mut_ptr());
+    assert_eq!(&buffer[..3], b"a\n\0");
+    assert_eq!(fgetc(token), i32::from(b'b'));
+    assert_eq!(fgetc(token), -1);
+    assert_eq!(eof(token), Some(1));
+    clearerr(token);
+    assert_eq!(eof(token), Some(0));
+    assert_eq!(fgetc(token), i32::from(b'c'));
+    assert_eq!(fgetc(token), -1);
+    rewind(token);
+    assert_eq!(eof(token), Some(0));
+    assert_eq!(ftelli64(token), 0);
+    with_disk_stream(token, |stream| stream.text = false);
+    assert_eq!(unsafe { fread(buffer.as_mut_ptr(), 1, buffer.len(), token) }, 6);
+    assert_eq!(&buffer[..6], b"a\r\nb\x1ac");
+    assert_eq!(close(token), Some(0));
 }

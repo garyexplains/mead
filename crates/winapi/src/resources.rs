@@ -115,18 +115,19 @@ fn merge_raw_resources(table: &mut ResourceTable, root: Option<&ResourceDirector
 
 fn select_language(variants: &[(u32, usize)], language: u16) -> Option<usize> {
     let implicit = language & 0x03ff == 0;
-    let requested = if implicit {
-        if language == 0 {
-            crate::kernel32::GetThreadLocale()
-        } else {
-            crate::kernel32::ConvertDefaultLocale(u32::from(language))
-        }
-    } else {
-        u32::from(language)
-    };
-    let primary = requested & 0x03ff;
     let find = |id| variants.iter().find(|(lang, _)| *lang == id).map(|&(_, ptr)| ptr);
-    let selected = find(requested).or_else(|| find(primary)).or_else(|| find(0));
+    let match_language = |id| find(id).or_else(|| find(id & 0x03ff));
+    let selected = if language == 0 {
+        crate::kernel32::with_thread_ui_languages(|languages| {
+            if languages.is_empty() {
+                match_language(crate::kernel32::GetThreadLocale())
+            } else {
+                languages.iter().find_map(|&id| match_language(u32::from(id)))
+            }
+        })
+    } else {
+        match_language(crate::kernel32::ConvertDefaultLocale(u32::from(language)))
+    }.or_else(|| find(0));
     if implicit {
         selected
             .or_else(|| find(crate::kernel32::GetUserDefaultLCID()))
@@ -134,6 +135,17 @@ fn select_language(variants: &[(u32, usize)], language: u16) -> Option<usize> {
     } else {
         selected
     }
+}
+
+pub(crate) fn has_ui_language(language: u16) -> bool {
+    let contains = |table: &ResourceTable| {
+        table.values().flat_map(|items| items.values()).flatten()
+            .any(|&(id, _)| id == u32::from(language))
+    };
+    if contains(&raw_resources().lock().unwrap()) {
+        return true;
+    }
+    module_resources().lock().unwrap().values().any(contains)
 }
 
 unsafe fn name_or_id(value: *const u16) -> Option<ResourceName> {
@@ -632,7 +644,42 @@ mod tests {
             assert_eq!(read(unsafe { FindResourceW(0, 42usize as *const u16, kind.as_ptr()) }), Some(*b"iv"));
             assert_eq!(unsafe { load_string(0, 0xfc00, text.as_mut_ptr(), 2) }, 1);
             assert_eq!(text, [b'I' as u16, 0]);
+            assert_eq!(crate::kernel32::SetThreadUILanguage(0x040c), 0x040c);
+            assert_eq!(crate::kernel32::SetThreadUILanguage(0), 0x040c);
+            assert_eq!(read(unsafe { FindResourceW(0, 42usize as *const u16, kind.as_ptr()) }), Some(*b"fr"));
+            assert_eq!(crate::kernel32::SetThreadUILanguage(0xffff), 0);
+            assert_eq!(crate::kernel32::GetThreadUILanguage(), 0x040c);
+            #[cfg(target_os = "linux")]
+            {
+                let mut list = [0u16; 6];
+                let mut size = list.len() as u32;
+                let mut count = 0;
+                assert_eq!(unsafe {
+                    crate::kernel32::GetThreadPreferredUILanguages(0x44, &mut count, list.as_mut_ptr(), &mut size)
+                }, 1);
+                assert_eq!((count, size), (1, 6));
+                assert_eq!(String::from_utf16_lossy(&list), "040c\0\0");
+                let input: Vec<_> = "0409\0040c\00409\0\0".encode_utf16().collect();
+                assert_eq!(unsafe {
+                    crate::kernel32::SetThreadPreferredUILanguages(4, input.as_ptr(), &mut count)
+                }, 1);
+                assert_eq!(count, 2);
+                assert_eq!(crate::kernel32::GetThreadUILanguage(), 0x0409);
+                assert_eq!(super::select_language(&[(0x040c, 42), (0, 23)], 0), Some(42));
+                let mut list = [0u16; 11];
+                let mut size = list.len() as u32;
+                assert_eq!(unsafe {
+                    crate::kernel32::GetThreadPreferredUILanguages(0x44, &mut count, list.as_mut_ptr(), &mut size)
+                }, 1);
+                assert_eq!(String::from_utf16_lossy(&list), "0409\0040c\0\0");
+                assert_eq!(unsafe {
+                    crate::kernel32::SetThreadPreferredUILanguages(4, std::ptr::null(), &mut count)
+                }, 1);
+                assert_eq!(count, 0);
+                assert_eq!(super::select_language(&[(0x040c, 42), (0, 23)], 0), Some(23));
+            }
         }).join().unwrap();
+        assert_eq!(crate::kernel32::GetThreadUILanguage(), crate::kernel32::GetUserDefaultUILanguage());
         let mut resources = super::raw_resources().lock().unwrap();
         resources.remove(&ResourceKey(ResourceName::Name("custom".into())));
         resources.remove(&ResourceKey(ResourceName::Id(mead_pe::RT_ACCELERATOR)));

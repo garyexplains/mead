@@ -66,7 +66,7 @@ pub(super) unsafe extern "win64" fn register(
         return E_INVALIDARG;
     }
     unsafe { out.write_unaligned(0) };
-    let State::Adapter(adapter, _) = (unsafe { &(*this).state }) else {
+    let State::Adapter(adapter, ..) = (unsafe { &(*this).state }) else {
         return E_INVALIDARG;
     };
     let event = match sync::duplicate_event_for_signal(event) {
@@ -93,7 +93,7 @@ pub(super) unsafe extern "win64" fn register(
 }
 
 pub(super) unsafe extern "win64" fn unregister(this: *const Object, cookie: u32) {
-    let State::Adapter(adapter, _) = (unsafe { &(*this).state }) else {
+    let State::Adapter(adapter, ..) = (unsafe { &(*this).state }) else {
         return;
     };
     let mut state = NOTIFICATIONS.lock().unwrap();

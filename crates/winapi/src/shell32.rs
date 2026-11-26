@@ -1,6 +1,4 @@
-//! shell32 stubs. `calc.exe` only asks the shell to open `ms-calculator:`;
-//! that Windows app is not part of the EXE. Mead deliberately does not
-//! delegate this to the host shell.
+//! Guest Shell32 and shell utility APIs.
 #![allow(non_snake_case)]
 
 use mead_rt as rt;
@@ -8,28 +6,83 @@ use mead_rt as rt;
 #[cfg(target_os = "linux")]
 pub(crate) mod item_id;
 #[cfg(target_os = "linux")]
-pub use item_id::{filesystem_item_units, item_path, SHGetPathFromIDListA, SHGetPathFromIDListEx};
+pub use item_id::{filesystem_pidl_from_path, ILFindLastID, ILGetNext, ILRemoveLastID, ILFindChild, ILGetSize, ILIsEqual, ILIsParent, serialized_pidl_size, valid_serialized_pidl, filesystem_item_units, item_path, SHGetPathFromIDListA, SHGetPathFromIDListEx};
 #[cfg(target_os = "linux")]
 pub(crate) mod folder;
+#[cfg(target_os = "linux")]
+pub use folder::{enumeration_paths, filesystem_parent_path, rename_folder_child};
 
-/// `ShellExecuteW` — report that no mead shell handler is registered.
+/// Launch a guest executable or an HTTP(S) URL.
+unsafe fn shell_execute(
+    mask: u32,
+    verb: *const u16,
+    file: *const u16,
+    parameters: *const u16,
+    directory: *const u16,
+) -> (usize, usize) {
+    let verb = unsafe { rt::wide_to_string(verb) }.unwrap_or_default();
+    let file_name = unsafe { rt::wide_to_string(file) }.unwrap_or_default();
+    let open = verb.is_empty() || verb.eq_ignore_ascii_case("open");
+    if (open || verb.eq_ignore_ascii_case("runas"))
+        && file_name.to_ascii_lowercase().ends_with(".exe")
+        && !file_name.contains('"')
+    {
+        let arguments = unsafe { rt::wide_to_string(parameters) }.unwrap_or_default();
+        let mut command: Vec<u16> = format!("\"{file_name}\" {arguments}")
+            .encode_utf16().chain([0]).collect();
+        let mut process = [0usize; 3];
+        // The child uses the guest runtime under Mead's existing host identity.
+        let result = unsafe {
+            crate::kernel32::CreateProcessW(
+                file, command.as_mut_ptr(), std::ptr::null(), std::ptr::null(),
+                0, 0, std::ptr::null(), directory, std::ptr::null(),
+                process.as_mut_ptr().cast(),
+            )
+        };
+        if result == 0 {
+            let code = match rt::guest_last_error() {
+                2 => 2, 3 => 3, 8 | 14 => 8, 26 => 26, 32 => 26, 1157 => 32,
+                _ => 5,
+            };
+            return (code, 0);
+        }
+        crate::storage::CloseHandle(process[1]);
+        if mask & 0x40 != 0 { // SEE_MASK_NOCLOSEPROCESS
+            return (33, process[0]);
+        }
+        crate::storage::CloseHandle(process[0]);
+        return (33, 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    if open && file_name.split_once("://").is_some_and(|(scheme, rest)| {
+        (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+            && !rest.is_empty() && !file_name.chars().any(char::is_control)
+    }) {
+        if std::env::var_os(crate::kernel32::CHILD_PROCESS_RESTRICTED_ENV).as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+        {
+            rt::set_guest_last_error(367); // ERROR_CHILD_PROCESS_BLOCKED
+            return (5, 0); // SE_ERR_ACCESSDENIED
+        }
+        if let Ok(mut launcher) = std::process::Command::new("xdg-open").arg(&file_name).spawn() {
+            std::thread::spawn(move || { let _ = launcher.wait(); });
+            return (33, 0);
+        }
+    }
+    rt::set_guest_last_error(1155); // ERROR_NO_ASSOCIATION
+    (31, 0)
+}
+
 pub unsafe extern "win64" fn ShellExecuteW(
     _hwnd: usize,
     verb: *const u16,
     file: *const u16,
     params: *const u16,
     dir: *const u16,
-    show: i32,
+    _show: i32,
 ) -> usize {
-    let verb = rt::wide_to_string(verb).unwrap_or_default();
-    let file = rt::wide_to_string(file).unwrap_or_default();
-    let params = rt::wide_to_string(params).unwrap_or_default();
-    let dir = rt::wide_to_string(dir).unwrap_or_default();
-    rt::log(format_args!(
-        "SHELL32!ShellExecuteW(verb={verb:?}, file={file:?}, params={params:?}, dir={dir:?}, show={show}) -> no mead shell handler"
-    ));
-    rt::set_guest_last_error(1155); // ERROR_NO_ASSOCIATION
-    31 // SE_ERR_NOASSOC
+    unsafe { shell_execute(0, verb, file, params, dir) }.0
 }
 
 /// Register or unregister the window as a recipient of WM_DROPFILES.
@@ -172,7 +225,6 @@ pub unsafe extern "win64" fn SHGetFolderPathW(
     0
 }
 
-#[cfg(target_os = "linux")]
 pub fn known_folder_path(id: [u8; 16], flags: u32, token: usize) -> Result<&'static str, u32> {
     if token != 0 && token != usize::MAX {
         return Err(0x8007_0057);
@@ -205,21 +257,93 @@ pub fn known_folder_path(id: [u8; 16], flags: u32, token: usize) -> Result<&'sta
 }
 
 pub unsafe extern "win64" fn SHGetKnownFolderPath(
-    _rfid: *const u8,
-    _flags: u32,
-    _token: usize,
+    rfid: *const u8,
+    flags: u32,
+    token: usize,
     ppsz_path: *mut *mut u16,
 ) -> i32 {
     if ppsz_path.is_null() {
         return 0x8007_0057u32 as i32; // E_INVALIDARG
     }
-    let dir = std::env::temp_dir().to_string_lossy().into_owned();
-    let mut units: Vec<u16> = dir.encode_utf16().collect();
-    units.push(0);
-    let ptr = rt::arena().alloc_tracked(units.len() * 2, 16) as *mut u16;
-    std::ptr::copy_nonoverlapping(units.as_ptr(), ptr, units.len());
-    ppsz_path.write(ptr);
+    unsafe { ppsz_path.write_unaligned(std::ptr::null_mut()) };
+    if rfid.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    let id = unsafe { rfid.cast::<[u8; 16]>().read_unaligned() };
+    let path = match known_folder_path(id, flags, token) {
+        Ok(path) => path,
+        Err(error) => return error as i32,
+    };
+    let units: Vec<u16> = path.encode_utf16().chain([0]).collect();
+    let ptr = crate::ole::CoTaskMemAlloc(units.len() * 2) as *mut u16;
+    if ptr.is_null() {
+        return 0x8007_000eu32 as i32;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(units.as_ptr(), ptr, units.len());
+        ppsz_path.write_unaligned(ptr);
+    }
     0 // S_OK
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn SHGetKnownFolderIDList(
+    rfid: *const u8, flags: u32, token: usize, out: *mut usize,
+) -> i32 {
+    if out.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    unsafe { out.write_unaligned(0) };
+    if rfid.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    let id = unsafe { rfid.cast::<[u8; 16]>().read_unaligned() };
+    let path = match known_folder_path(id, flags, token) {
+        Ok(path) => path,
+        Err(error) => return error as i32,
+    };
+    let item = item_id::path_item(path);
+    if item.is_null() {
+        return 0x8007_000eu32 as i32;
+    }
+    unsafe { out.write_unaligned(item as usize) };
+    0
+}
+
+#[cfg(test)]
+#[test]
+fn known_folder_export_returns_guest_path_and_rejects_unknown_ids() {
+    let local_app_data = 0x9170157f8e7b559d4fcf6fbaf1b32785_u128.to_le_bytes();
+    let mut output = std::ptr::null_mut();
+    unsafe {
+        assert_eq!(SHGetKnownFolderPath(local_app_data.as_ptr(), 0, 0, &mut output), 0);
+        assert_eq!(
+            rt::wide_to_string(output).as_deref(),
+            Some(r"C:\Users\Default\AppData\Local"),
+        );
+        crate::ole::CoTaskMemFree(output.cast());
+        assert_eq!(SHGetKnownFolderPath([0u8; 16].as_ptr(), 0, 0, &mut output) as u32, 0x8007_0057);
+        assert!(output.is_null());
+        #[cfg(target_os = "linux")]
+        {
+            let mut item = 0;
+            assert_eq!(SHGetKnownFolderIDList(local_app_data.as_ptr(), 0, 0, &mut item), 0);
+            assert_eq!(item_id::item_path(item as *const u16).as_deref(), Some(r"C:\Users\Default\AppData\Local"));
+            crate::ole::CoTaskMemFree(item as *mut u8);
+            let iid = 0xfe7bc361e2a155bc42eee71843826d1e_u128.to_le_bytes();
+            let mut shell_item = 0;
+            assert_eq!(crate::ole::file_dialog::SHCreateItemInKnownFolder(
+                local_app_data.as_ptr(), 0, std::ptr::null(), iid.as_ptr(), &mut shell_item,
+            ), 0);
+            let mut pidl = 0;
+            assert_eq!(crate::ole::file_dialog::SHGetIDListFromObject(shell_item, &mut pidl), 0);
+            assert_eq!(item_id::item_path(pidl as *const u16).as_deref(), Some(r"C:\Users\Default\AppData\Local"));
+            crate::ole::CoTaskMemFree(pidl as *mut u8);
+            let table = (shell_item as *const *const usize).read();
+            let release: unsafe extern "win64" fn(usize) -> u32 = std::mem::transmute(table.add(2).read());
+            assert_eq!(release(shell_item), 0);
+        }
+    }
 }
 
 pub unsafe extern "win64" fn SHCreateItemFromParsingName(
@@ -239,13 +363,39 @@ pub unsafe extern "win64" fn SHCreateItemFromParsingName(
     }
 }
 
-pub extern "win64" fn ShellAboutW(
-    _hwnd: usize,
-    _app: *const u16,
-    _other_stuff: *const u16,
-    _icon: usize,
+pub unsafe extern "win64" fn ShellAboutW(
+    hwnd: usize,
+    app: *const u16,
+    other_stuff: *const u16,
+    icon: usize,
 ) -> i32 {
-    1
+    if app.is_null() {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            #[link_name = "ShellAboutW"]
+            fn host_shell_about(hwnd: usize, app: *const u16, other: *const u16, icon: usize) -> i32;
+        }
+        let result = unsafe { host_shell_about(hwnd, app, other_stuff, icon) };
+        crate::kernel32::refresh_guest_static_tls_after_host_call();
+        result
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = icon;
+        let app = unsafe { rt::wide_to_string(app) }.unwrap_or_default();
+        let other = unsafe { rt::wide_to_string(other_stuff) }.unwrap_or_default();
+        let (caption, name) = app.split_once('#').unwrap_or((&app, &app));
+        let title = format!("About {caption}");
+        let body = if other.is_empty() { name.to_owned() } else { format!("{name}\n\n{other}") };
+        let title: Vec<_> = title.encode_utf16().chain([0]).collect();
+        let body: Vec<_> = body.encode_utf16().chain([0]).collect();
+        i32::from(unsafe { crate::user32::MessageBoxW(hwnd, body.as_ptr(), title.as_ptr(), 0x40) } != 0)
+    }
 }
 
 pub unsafe extern "win64" fn DragQueryFileW(
@@ -333,14 +483,14 @@ fn wide_drop_units(bytes: &[u8]) -> impl Iterator<Item = u16> + '_ {
     bytes.chunks_exact(2).map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
 }
 
-fn drop_file(block: &[u8], index: u32) -> DropFile<'_> {
+fn scan_drop_files<'a>(block: &'a [u8], mut visit: impl FnMut(DropFile<'a>) -> bool) -> Option<u32> {
     let Some(header) = block.first_chunk::<20>() else {
-        return DropFile::Missing;
+        return None;
     };
     let offset = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
     let wide = u32::from_le_bytes(header[16..].try_into().unwrap()) != 0;
     if offset < header.len() || offset >= block.len() {
-        return DropFile::Missing;
+        return None;
     }
     let width = if wide { 2 } else { 1 };
     let mut files = block[offset..].chunks_exact(width);
@@ -348,17 +498,49 @@ fn drop_file(block: &[u8], index: u32) -> DropFile<'_> {
     let mut count = 0;
     while let Some(length) = files.by_ref().position(|unit| unit.iter().all(|&byte| byte == 0)) {
         if length == 0 {
-            return if index == u32::MAX { DropFile::Count(count) } else { DropFile::Missing };
+            return Some(count);
         }
         let end = start + length * width;
-        if count == index {
-            let bytes = &block[start..end];
-            return if wide { DropFile::Wide(bytes) } else { DropFile::Ansi(bytes) };
+        let bytes = &block[start..end];
+        if !visit(if wide { DropFile::Wide(bytes) } else { DropFile::Ansi(bytes) }) {
+            return None;
         }
         count += 1;
         start = end + width;
     }
-    DropFile::Missing
+    None
+}
+
+
+fn drop_file(block: &[u8], index: u32) -> DropFile<'_> {
+    let mut result = DropFile::Missing;
+    let mut position = 0;
+    let count = scan_drop_files(block, |entry| {
+        if position == index {
+            result = entry;
+            return false;
+        }
+        position += 1;
+        true
+    });
+    if index == u32::MAX { count.map_or(DropFile::Missing, DropFile::Count) } else { result }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn drop_file_paths(block: &[u8], only_one: bool, limit: usize) -> Option<Vec<String>> {
+    let mut paths = Vec::new();
+    let count = scan_drop_files(block, |entry| {
+        if paths.len() < limit {
+            paths.push(match entry {
+                DropFile::Wide(bytes) => std::char::decode_utf16(wide_drop_units(bytes))
+                    .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER)).collect(),
+                DropFile::Ansi(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+                _ => unreachable!(),
+            });
+        }
+        true
+    })?;
+    (count != 0 && (!only_one || count == 1)).then_some(paths)
 }
 
 unsafe fn copy_drop_filename<T: Default>(
@@ -461,8 +643,38 @@ fn drop_file_query_handles_both_encodings_and_truncation() {
 
 pub extern "win64" fn SHAddToRecentDocs(_flags: u32, _pv: *const u8) {}
 
-pub extern "win64" fn ShellExecuteExW(_info: *mut u8) -> i32 {
-    0
+pub unsafe extern "win64" fn ShellExecuteExW(info: *mut u8) -> i32 {
+    if info.is_null() || unsafe { info.cast::<u32>().read_unaligned() } < 112 {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    let mask = unsafe { info.add(4).cast::<u32>().read_unaligned() };
+    let string = |offset| unsafe { info.add(offset).cast::<*const u16>().read_unaligned() };
+    let (instance, process) = unsafe {
+        shell_execute(mask, string(16), string(24), string(32), string(40))
+    };
+    unsafe {
+        info.add(56).cast::<usize>().write_unaligned(instance);
+        info.add(104).cast::<usize>().write_unaligned(process);
+    }
+    i32::from(instance > 32)
+}
+
+#[cfg(test)]
+#[test]
+fn shell_execute_ex_reports_no_association_and_validates_layout() {
+    let file: Vec<_> = "ms-calculator:".encode_utf16().chain([0]).collect();
+    let mut info = [0u64; 14];
+    info[0] = 111;
+    assert_eq!(unsafe { ShellExecuteExW(info.as_mut_ptr().cast()) }, 0);
+    assert_eq!(rt::guest_last_error(), 87);
+    info[0] = 112 | (0x40u64 << 32);
+    info[3] = file.as_ptr() as u64;
+    info[13] = u64::MAX;
+    assert_eq!(unsafe { ShellExecuteExW(info.as_mut_ptr().cast()) }, 0);
+    assert_eq!(rt::guest_last_error(), 1155);
+    assert_eq!(info[7], 31);
+    assert_eq!(info[13], 0);
 }
 
 pub unsafe extern "win64" fn BrandingFormatString(format: *const u16) -> *mut u16 {
@@ -503,23 +715,42 @@ pub extern "win64" fn MessageBeepStub(kind: u32) -> i32 {
     crate::user32::MessageBeep(kind)
 }
 
-#[cfg(not(target_os = "linux"))]
-pub extern "win64" fn WNetCancelConnection2WStub(
-    _name: *const u16,
-    _flags: u32,
-    _force: i32,
-) -> u32 {
-    0
+#[cfg(windows)]
+macro_rules! native_network_exports {
+    ($($name:ident($($argument:ident: $ty:ty),+);)+) => {
+        $(
+            pub unsafe extern "win64" fn $name($($argument: $ty),+) -> u32 {
+                #[link(name = "mpr")]
+                unsafe extern "system" {
+                    #[link_name = stringify!($name)]
+                    fn native($($argument: $ty),+) -> u32;
+                }
+                unsafe { native($($argument),+) }
+            }
+        )+
+    };
 }
 
-#[cfg(not(target_os = "linux"))]
-pub extern "win64" fn WNetAddConnection2WStub(
-    _nr: *const u8,
-    _pass: *const u16,
-    _user: *const u16,
-    _flags: u32,
-) -> u32 {
-    0
+#[cfg(windows)]
+native_network_exports! {
+    WNetCancelConnection2W(name: *const u16, flags: u32, force: i32);
+    WNetCancelConnection2A(name: *const u8, flags: u32, force: i32);
+    WNetAddConnection2W(resource: *const u8, password: *const u16, username: *const u16, flags: u32);
+    WNetAddConnection2A(resource: *const u8, password: *const u8, username: *const u8, flags: u32);
+    WNetAddConnectionW(remote: *const u16, password: *const u16, local: *const u16);
+    WNetAddConnectionA(remote: *const u8, password: *const u8, local: *const u8);
+    WNetCancelConnectionW(name: *const u16, force: i32);
+    WNetCancelConnectionA(name: *const u8, force: i32);
+    WNetGetConnectionW(local: *const u16, remote: *mut u16, length: *mut u32);
+    WNetGetConnectionA(local: *const u8, remote: *mut u8, length: *mut u32);
+    WNetGetUserA(name: *const u8, output: *mut u8, length: *mut u32);
+    WNetGetUserW(name: *const u16, output: *mut u16, length: *mut u32);
+    WNetGetProviderNameA(network: u32, output: *mut u8, length: *mut u32);
+    WNetGetProviderNameW(network: u32, output: *mut u16, length: *mut u32);
+    WNetGetNetworkInformationA(provider: *const u8, output: *mut u8);
+    WNetGetNetworkInformationW(provider: *const u16, output: *mut u8);
+    WNetGetUniversalNameW(path: *const u16, level: u32, output: *mut u8, size: *mut u32);
+    WNetGetUniversalNameA(path: *const u8, level: u32, output: *mut u8, size: *mut u32);
 }
 
 #[cfg(target_os = "linux")]
@@ -658,15 +889,6 @@ pub unsafe extern "win64" fn WNetCancelConnectionW(name: *const u16, force: i32)
 #[cfg(target_os = "linux")]
 pub unsafe extern "win64" fn WNetCancelConnectionA(name: *const u8, force: i32) -> u32 {
     unsafe { WNetCancelConnection2A(name, 0, force) }
-}
-
-#[cfg(not(target_os = "linux"))]
-pub extern "win64" fn WNetGetConnectionWStub(
-    _local: *const u16,
-    _remote: *mut u16,
-    _len: *mut u32,
-) -> u32 {
-    1200 // ERROR_BAD_DEVICE
 }
 
 #[cfg(target_os = "linux")]
@@ -997,7 +1219,7 @@ fn universal_name_packs_guest_pointers_and_counts_bytes() {
 }
 
 #[allow(clippy::too_many_arguments)]
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 pub extern "win64" fn LookupAccountSidWStub(
     _system: *const u16,
     _sid: *const u8,
@@ -1010,7 +1232,7 @@ pub extern "win64" fn LookupAccountSidWStub(
     0
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 pub extern "win64" fn FindFirstStreamWStub(
     _file: *const u16,
     _level: u32,
@@ -1020,7 +1242,7 @@ pub extern "win64" fn FindFirstStreamWStub(
     usize::MAX // INVALID_HANDLE_VALUE
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 pub extern "win64" fn FindNextStreamWStub(_handle: usize, _data: *mut u8) -> i32 {
     0
 }
@@ -1031,26 +1253,6 @@ pub extern "win64" fn SaferWorker(_a: usize, _b: usize, _c: usize, _d: usize) ->
 
 pub extern "win64" fn CmdBatNotificationStub(_starting: u32) -> i32 {
     0
-}
-
-pub unsafe extern "win64" fn QueryFullProcessImageNameWStub(
-    _process: usize,
-    _flags: u32,
-    exe_name: *mut u16,
-    size: *mut u32,
-) -> i32 {
-    #[cfg(target_os = "linux")]
-    return unsafe { crate::kernel32::QueryFullProcessImageNameW(_process, _flags, exe_name, size) };
-    #[cfg(not(target_os = "linux"))]
-    {
-        if size.is_null() {
-            return 0;
-        }
-        let cap = size.read();
-        let written = crate::kernel32::GetModuleFileNameW(0, exe_name, cap);
-        size.write(written);
-        1
-    }
 }
 
 pub extern "win64" fn WldpStub(_a: usize, _b: usize, _c: usize, _d: usize) -> i32 {

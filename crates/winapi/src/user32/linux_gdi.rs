@@ -1926,6 +1926,7 @@ mod bitmap_tests {
             control_id: 0,
             style: 0,
             bounds: [0, 0, 2, 2],
+            normal_bounds: [0, 0, 2, 2],
             text: Vec::new(),
             destroying: false,
             ui: Default::default(),

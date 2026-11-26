@@ -1,4 +1,4 @@
-//! advapi32 — ETW stubs plus mead's self-contained Win32 Registry store.
+//! advapi32 — ETW providers plus mead's self-contained Win32 Registry store.
 //!
 //! Linux guests share a host-backed registry. Open HKEY handles are process-local.
 
@@ -11,6 +11,47 @@ use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
 use mead_rt as rt;
+
+#[cfg(windows)]
+macro_rules! native_account_lookup {
+    ($name:ident($($argument:ident: $ty:ty),+)) => {
+        pub unsafe extern "win64" fn $name($($argument: $ty),+) -> i32 {
+            #[link(name = "advapi32")]
+            unsafe extern "system" {
+                #[link_name = stringify!($name)]
+                fn native_lookup($($argument: $ty),+) -> i32;
+            }
+            let result = unsafe { native_lookup($($argument),+) };
+            if result == 0 {
+                rt::set_guest_last_error(
+                    std::io::Error::last_os_error().raw_os_error().unwrap_or(31) as u32,
+                );
+            }
+            result
+        }
+    };
+}
+
+#[cfg(windows)]
+native_account_lookup!(LookupAccountSidW(
+    system: *const u16, sid: *const u8, name: *mut u16, name_size: *mut u32,
+    domain: *mut u16, domain_size: *mut u32, use_type: *mut u32
+));
+#[cfg(windows)]
+native_account_lookup!(LookupAccountSidA(
+    system: *const u8, sid: *const u8, name: *mut u8, name_size: *mut u32,
+    domain: *mut u8, domain_size: *mut u32, use_type: *mut u32
+));
+#[cfg(windows)]
+native_account_lookup!(LookupAccountNameW(
+    system: *const u16, name: *const u16, sid: *mut u8, sid_size: *mut u32,
+    domain: *mut u16, domain_size: *mut u32, use_type: *mut u32
+));
+#[cfg(windows)]
+native_account_lookup!(LookupAccountNameA(
+    system: *const u8, name: *const u8, sid: *mut u8, sid_size: *mut u32,
+    domain: *mut u8, domain_size: *mut u32, use_type: *mut u32
+));
 
 /// Base handle for open registry keys allocated by mead.
 const REG_KEY_BASE: usize = 0x8001_0000;
@@ -285,39 +326,12 @@ fn allocate_key_handle(path: String) -> usize {
     handle
 }
 
-pub unsafe extern "win64" fn EventRegister(
-    _guid: *const u8,
-    _callback: usize,
-    _context: usize,
-    reg_handle: *mut usize,
-) -> i32 {
-    if !reg_handle.is_null() {
-        unsafe { *reg_handle = 0 };
-    }
-    0 // ERROR_SUCCESS
-}
-
-/// ETW metadata tuning: accept and ignore.
-pub extern "win64" fn EventSetInformation(
-    _handle: usize,
-    _class: i32,
-    _ptr: *const u8,
-    _size: u32,
-) -> i32 {
-    0
-}
-
-/// ETW emit: events go nowhere (until the tracing milestone).
-pub extern "win64" fn EventWriteTransfer(
-    _handle: usize,
-    _descriptor: *const u8,
-    _activity: *const u8,
-    _filter: *const u8,
-    _data_count: u32,
-    _data: *const usize,
-) -> i32 {
-    0
-}
+mod etw;
+pub use etw::{
+    EventActivityIdControl, EventEnabled, EventProviderEnabled, EventRegister, EventSetInformation, EventUnregister,
+    EventWrite, EventWriteEx, EventWriteString, EventWriteTransfer,
+    local_etw_trace_enabled, register_etw_provider,
+};
 
 pub unsafe extern "win64" fn RegOpenKeyW(
     parent: usize,
@@ -617,10 +631,6 @@ pub extern "win64" fn RegNotifyChangeKeyValue(
     0
 }
 
-pub extern "win64" fn EventUnregister(_reg_handle: usize) -> i32 {
-    0
-}
-
 pub unsafe extern "win64" fn RegSetKeyValueW(
     key: usize,
     subkey: *const u16,
@@ -754,18 +764,149 @@ pub extern "win64" fn RegEnumValueW(
     }).unwrap_or_else(|status| status)
 }
 
-pub extern "win64" fn DecryptFileW(_file_name: *const u16, _reserved: u32) -> i32 {
-    1
+#[cfg(windows)]
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    #[link_name = "DecryptFileW"]
+    fn host_decrypt_file(file: *const u16, reserved: u32) -> i32;
+    #[link_name = "EncryptFileW"]
+    fn host_encrypt_file(file: *const u16) -> i32;
+    #[link_name = "FileEncryptionStatusW"]
+    fn host_file_encryption_status(file: *const u16, status: *mut u32) -> i32;
+    #[link_name = "DuplicateEncryptionInfoFile"]
+    fn host_duplicate_encryption_info(
+        source: *const u16, destination: *const u16, disposition: u32,
+        attributes: u32, security: *const u8,
+    ) -> u32;
 }
 
-pub extern "win64" fn DuplicateEncryptionInfoFile(
-    _src_file: *const u16,
-    _dst_file: *const u16,
-    _creation_distribution: u32,
-    _attributes: u32,
-    _security_attributes: *const u8,
+#[cfg(not(windows))]
+unsafe fn guest_efs_path_exists(file: *const u16) -> bool {
+    let path = unsafe { rt::wide_to_string(file) }.unwrap_or_default();
+    match crate::storage::host_path(&path).and_then(std::fs::metadata) {
+        Ok(_) => true,
+        Err(error) => {
+            rt::set_guest_last_error(crate::storage::file_error(&error));
+            false
+        }
+    }
+}
+
+pub unsafe extern "win64" fn EncryptFileW(file: *const u16) -> i32 {
+    if file.is_null() {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_encrypt_file(file) };
+        if result == 0 {
+            rt::set_guest_last_error(std::io::Error::last_os_error().raw_os_error().unwrap_or(31) as u32);
+        }
+        result
+    }
+    #[cfg(not(windows))]
+    {
+        if unsafe { guest_efs_path_exists(file) } {
+            rt::set_guest_last_error(50); // ERROR_NOT_SUPPORTED
+        }
+        0
+    }
+}
+
+pub unsafe extern "win64" fn EncryptFileA(file: *const u8) -> i32 {
+    let path = unsafe { crate::storage::ansi_path(file) };
+    unsafe { EncryptFileW(path.as_ref().map_or(std::ptr::null(), |path| path.as_ptr())) }
+}
+
+pub unsafe extern "win64" fn DecryptFileA(file: *const u8, reserved: u32) -> i32 {
+    let path = unsafe { crate::storage::ansi_path(file) };
+    unsafe { DecryptFileW(path.as_ref().map_or(std::ptr::null(), |path| path.as_ptr()), reserved) }
+}
+
+pub unsafe extern "win64" fn FileEncryptionStatusA(file: *const u8, status: *mut u32) -> i32 {
+    let path = unsafe { crate::storage::ansi_path(file) };
+    unsafe { FileEncryptionStatusW(path.as_ref().map_or(std::ptr::null(), |path| path.as_ptr()), status) }
+}
+
+pub unsafe extern "win64" fn FileEncryptionStatusW(file: *const u16, status: *mut u32) -> i32 {
+    if file.is_null() || status.is_null() {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_file_encryption_status(file, status) };
+        if result == 0 {
+            rt::set_guest_last_error(std::io::Error::last_os_error().raw_os_error().unwrap_or(31) as u32);
+        }
+        result
+    }
+    #[cfg(not(windows))]
+    {
+        if !unsafe { guest_efs_path_exists(file) } {
+            return 0;
+        }
+        unsafe { status.write_unaligned(6) }; // FILE_SYSTEM_NOT_SUPPORT
+        1
+    }
+}
+
+pub unsafe extern "win64" fn DecryptFileW(file: *const u16, reserved: u32) -> i32 {
+    if file.is_null() || reserved != 0 {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_decrypt_file(file, reserved) };
+        if result == 0 {
+            rt::set_guest_last_error(std::io::Error::last_os_error().raw_os_error().unwrap_or(31) as u32);
+        }
+        result
+    }
+    #[cfg(not(windows))]
+    {
+        // An existing file needs no change on a backend without EFS.
+        i32::from(unsafe { guest_efs_path_exists(file) })
+    }
+}
+
+pub unsafe extern "win64" fn DuplicateEncryptionInfoFile(
+    source: *const u16,
+    destination: *const u16,
+    disposition: u32,
+    attributes: u32,
+    security: *const u8,
 ) -> u32 {
-    0
+    if source.is_null() || destination.is_null() {
+        return 87;
+    }
+    #[cfg(windows)]
+    return unsafe { host_duplicate_encryption_info(source, destination, disposition, attributes, security) };
+    #[cfg(not(windows))]
+    {
+        let _ = (disposition, attributes, security);
+        50 // ERROR_NOT_SUPPORTED
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn efs_exports_report_unencrypted_files_and_unsupported_metadata() {
+    let path: Vec<_> = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")
+        .encode_utf16().chain([0]).collect();
+    unsafe {
+        let mut status = 0;
+        assert_eq!(FileEncryptionStatusW(path.as_ptr(), &mut status), 1);
+        assert_eq!(status, 6);
+        assert_eq!(EncryptFileW(path.as_ptr()), 0);
+        assert_eq!(rt::guest_last_error(), 50);
+        assert_eq!(DecryptFileW(path.as_ptr(), 0), 1);
+        assert_eq!(DecryptFileW(path.as_ptr(), 1), 0);
+        assert_eq!(rt::guest_last_error(), 87);
+        assert_eq!(DuplicateEncryptionInfoFile(path.as_ptr(), path.as_ptr(), 2, 0, std::ptr::null()), 50);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

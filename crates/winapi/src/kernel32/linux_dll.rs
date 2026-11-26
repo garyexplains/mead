@@ -266,6 +266,7 @@ fn map(name: &str, imported: bool) -> Option<usize> {
             entry_rva,
             exports: image.exports().cloned(),
             ref_count: usize::from(!imported),
+            has_static_tls: tls.is_some(),
             linux: LinuxDll {
                 _image: mapping,
                 trap_pool: None,

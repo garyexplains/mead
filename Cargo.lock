@@ -281,6 +281,7 @@ name = "mead-winapi"
 version = "0.1.0"
 dependencies = [
  "aes",
+ "encoding_rs",
  "hmac",
  "libc",
  "mead-console",

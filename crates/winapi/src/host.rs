@@ -6,6 +6,7 @@
 extern "system" {
     pub fn QueryPerformanceCounter(out: *mut i64) -> i32;
     pub fn GetTickCount() -> u32;
+    pub fn GetTickCount64() -> u64;
     pub fn GetSystemTimeAsFileTime(out: *mut u64);
     pub fn GetCurrentProcessId() -> u32;
     pub fn GetCurrentThreadId() -> u32;
@@ -36,7 +37,16 @@ mod linux {
         1_000_000_000
     }
     pub unsafe fn GetTickCount() -> u32 {
-        start().elapsed().as_millis() as u32
+        (unsafe { GetTickCount64() }) as u32
+    }
+
+    pub unsafe fn GetTickCount64() -> u64 {
+        let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
+        if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, time.as_mut_ptr()) } != 0 {
+            return start().elapsed().as_millis() as u64;
+        }
+        let time = unsafe { time.assume_init() };
+        time.tv_sec as u64 * 1000 + time.tv_nsec as u64 / 1_000_000
     }
 
     pub unsafe fn GetSystemTimeAsFileTime(out: *mut u64) {
@@ -77,7 +87,7 @@ mod linux {
 
 #[cfg(target_os = "linux")]
 pub use linux::{
-    GetCurrentProcessId, GetCurrentThreadId, GetStdHandle, GetSystemTimeAsFileTime, GetTickCount,
+    GetCurrentProcessId, GetCurrentThreadId, GetStdHandle, GetSystemTimeAsFileTime, GetTickCount, GetTickCount64,
     QueryPerformanceCounter, Sleep,
 };
 

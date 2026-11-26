@@ -12,6 +12,8 @@ use mead_rt as rt;
 #[cfg(target_os = "linux")]
 mod named_event;
 #[cfg(target_os = "linux")]
+mod named_semaphore;
+#[cfg(target_os = "linux")]
 mod shared_event;
 #[cfg(target_os = "linux")]
 mod shared_mutex;
@@ -61,6 +63,12 @@ unsafe extern "system" {
         initial_state: i32,
         name: *const u8,
     ) -> *mut std::ffi::c_void;
+    #[link_name = "CreateEventExW"]
+    fn host_create_event_ex_w(
+        security: *const u8, name: *const u16, flags: u32, desired_access: u32,
+    ) -> *mut std::ffi::c_void;
+    #[link_name = "OpenEventW"]
+    fn host_open_event_w(access: u32, inherit: i32, name: *const u16) -> *mut std::ffi::c_void;
     #[link_name = "CreateSemaphoreExW"]
     fn host_create_semaphore(
         security: *const u8,
@@ -78,6 +86,10 @@ unsafe extern "system" {
     fn host_release_semaphore(
         handle: *mut std::ffi::c_void, count: i32, previous: *mut i32,
     ) -> i32;
+    #[link_name = "CreateMutexExW"]
+    fn host_create_mutex_ex_w(
+        security: *const u8, name: *const u16, flags: u32, access: u32,
+    ) -> *mut std::ffi::c_void;
     #[link_name = "CreateMutexW"]
     fn host_create_mutex_w(
         security: *const u8,
@@ -124,6 +136,13 @@ unsafe extern "system" {
     fn host_reset_event(handle: *mut std::ffi::c_void) -> i32;
     #[link_name = "ReleaseMutex"]
     fn host_release_mutex(handle: *mut std::ffi::c_void) -> i32;
+    #[link_name = "SignalObjectAndWait"]
+    fn host_signal_object_and_wait(
+        signal: *mut std::ffi::c_void,
+        wait: *mut std::ffi::c_void,
+        timeout_ms: u32,
+        alertable: i32,
+    ) -> u32;
     #[link_name = "WaitForSingleObject"]
     fn host_wait_for_single_object(handle: *mut std::ffi::c_void, timeout_ms: u32) -> u32;
     #[link_name = "WaitForSingleObjectEx"]
@@ -343,7 +362,10 @@ enum KernelObject {
     #[cfg(target_os = "linux")]
     SharedMutex(shared_mutex::Mutex),
     Semaphore { count: i32, maximum: i32 },
+    #[cfg(target_os = "linux")]
+    NamedSemaphore(named_semaphore::Semaphore),
     /// A mutex; phase 1 treats the guest thread as the only owner.
+    #[cfg(not(target_os = "linux"))]
     Mutex {
         name: Option<String>,
         #[allow(dead_code)] // owned is bookkeeping for the thread milestone
@@ -417,7 +439,9 @@ pub(crate) fn duplicate_event_for_signal(handle: usize) -> Result<usize, u32> {
     let id = *table.handles.get(&handle).ok_or(6u32)?;
     let (object, references) = table.objects.get_mut(&id).ok_or(6u32)?;
     match object {
-        KernelObject::Event { .. } | KernelObject::NamedEvent(_) => {}
+        KernelObject::Event { .. } => {}
+        KernelObject::NamedEvent(event) if event.access & shared_event::MODIFY != 0 => {}
+        KernelObject::NamedEvent(_) => return Err(5),
         KernelObject::SharedEvent(event) if event.access & shared_event::MODIFY != 0 => {}
         KernelObject::SharedEvent(_) => return Err(5),
         _ => return Err(6),
@@ -525,7 +549,7 @@ pub unsafe extern "win64" fn CreateEventW(
     {
         #[cfg(target_os = "linux")]
         if let Some(name) = (unsafe { rt::wide_to_string(name) }).filter(|name| !name.is_empty()) {
-            return named_event_handle(&name, Some((manual_reset != 0, initial_state != 0)));
+            return named_event_handle(&name, Some((manual_reset != 0, initial_state != 0)), shared_event::EVENT_RIGHTS);
         }
         let handle = next_handle();
         OBJECTS.lock().unwrap().insert(
@@ -562,7 +586,7 @@ pub unsafe extern "win64" fn CreateEventA(
         if !name.is_null() {
             let name = unsafe { crate::kernel32::ms_string(name) };
             if !name.is_empty() {
-                return named_event_handle(&name, Some((manual_reset != 0, initial_state != 0)));
+                return named_event_handle(&name, Some((manual_reset != 0, initial_state != 0)), shared_event::EVENT_RIGHTS);
             }
         }
         let handle = next_handle();
@@ -582,8 +606,13 @@ pub unsafe extern "win64" fn CreateEventA(
 }
 
 #[cfg(target_os = "linux")]
-fn named_event_handle(name: &str, initial: Option<(bool, bool)>) -> usize {
-    match named_event::Event::open(name, initial) {
+fn event_access(access: u32) -> u32 {
+    if access & 0x1000_0000 != 0 { shared_event::EVENT_RIGHTS } else { access }
+}
+
+#[cfg(target_os = "linux")]
+fn named_event_handle(name: &str, initial: Option<(bool, bool)>, access: u32) -> usize {
+    match named_event::Event::open(name, initial, event_access(access)) {
         Ok((event, created)) => {
             let handle = next_handle();
             OBJECTS.lock().unwrap().insert(handle, KernelObject::NamedEvent(event));
@@ -597,69 +626,98 @@ fn named_event_handle(name: &str, initial: Option<(bool, bool)>) -> usize {
     }
 }
 
-#[cfg(target_os = "linux")]
 pub unsafe extern "win64" fn OpenEventW(_access: u32, _inherit: i32, name: *const u16) -> usize {
-    let Some(name) = (unsafe { rt::wide_to_string(name) }) else {
-        rt::set_guest_last_error(87);
-        return 0;
-    };
-    named_event_handle(&name, None)
+    #[cfg(windows)]
+    return track_native_handle(unsafe { host_open_event_w(_access, _inherit, name) });
+    #[cfg(target_os = "linux")]
+    {
+        let Some(name) = (unsafe { rt::wide_to_string(name) }) else {
+            rt::set_guest_last_error(87);
+            return 0;
+        };
+        named_event_handle(&name, None, _access)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        rt::set_guest_last_error(2);
+        0
+    }
 }
 
-/// `SetEvent` — signal an event.
+pub unsafe extern "win64" fn OpenEventA(access: u32, inherit: i32, name: *const u8) -> usize {
+    let Ok(wide) = (unsafe { wide_object_name(name) }) else { return 0 };
+    let name = if wide.is_empty() { std::ptr::null() } else { wide.as_ptr() };
+    unsafe { OpenEventW(access, inherit, name) }
+}
+
+#[cfg(not(windows))]
+fn set_event_state(object: &mut KernelObject, state: bool) -> Result<bool, u32> {
+    match object {
+        KernelObject::Event { signaled, .. } => Ok(std::mem::replace(signaled, state)),
+        #[cfg(target_os = "linux")]
+        KernelObject::NamedEvent(event) if event.access & shared_event::MODIFY != 0 => {
+            event.set(state).map_err(|_| 31)
+        }
+        #[cfg(target_os = "linux")]
+        KernelObject::NamedEvent(_) => Err(5),
+        #[cfg(target_os = "linux")]
+        KernelObject::SharedEvent(event) => event.set(state),
+        _ => Err(6), // ERROR_INVALID_HANDLE
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn query_event(handle: usize) -> Result<(bool, bool), i32> {
+    let objects = OBJECTS.lock().unwrap();
+    match objects.get(&handle) {
+        Some(KernelObject::Event { manual_reset, signaled }) => Ok((*manual_reset, *signaled)),
+        Some(KernelObject::NamedEvent(event)) if event.access & shared_event::QUERY != 0 => {
+            event.snapshot().map_err(|_| 0xc000_0001u32 as i32)
+        }
+        Some(KernelObject::NamedEvent(_)) => Err(0xc000_0022u32 as i32),
+        Some(KernelObject::SharedEvent(event)) if event.access & shared_event::QUERY != 0 => {
+            Ok(event.snapshot())
+        }
+        Some(KernelObject::SharedEvent(_)) => Err(0xc000_0022u32 as i32), // STATUS_ACCESS_DENIED
+        Some(_) => Err(0xc000_0024u32 as i32), // STATUS_OBJECT_TYPE_MISMATCH
+        None => Err(0xc000_0008u32 as i32), // STATUS_INVALID_HANDLE
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn update_event(handle: usize, state: bool) -> Result<bool, u32> {
+    let previous = with_object(handle, |object| set_event_state(object, state)).ok_or(6u32)??;
+    if state {
+        OBJECT_CHANGED.notify_all();
+    }
+    Ok(previous)
+}
+
+#[cfg(not(windows))]
+fn update_event_win32(handle: usize, state: bool) -> i32 {
+    match update_event(handle, state) {
+        Ok(_) => 1,
+        Err(error) => {
+            rt::set_guest_last_error(error);
+            0
+        }
+    }
+}
+
+/// Signal an event.
 pub extern "win64" fn SetEvent(handle: usize) -> i32 {
     #[cfg(windows)]
-    {
-        return unsafe { host_set_event(handle as *mut std::ffi::c_void) };
-    }
+    return unsafe { host_set_event(handle as *mut std::ffi::c_void) };
     #[cfg(not(windows))]
-    match with_object(handle, |object| match object {
-        KernelObject::Event { signaled, .. } => {
-            *signaled = true;
-            1
-        }
-        #[cfg(target_os = "linux")]
-        KernelObject::NamedEvent(event) => i32::from(event.set(true)),
-        #[cfg(target_os = "linux")]
-        KernelObject::SharedEvent(event) => event.set(true),
-        _ => 0,
-    }) {
-        Some(1) => {
-            OBJECT_CHANGED.notify_all();
-            1
-        }
-        Some(_) => 0,
-        None => {
-            rt::set_guest_last_error(6); // ERROR_INVALID_HANDLE
-            0
-        }
-    }
+    update_event_win32(handle, true)
 }
 
-/// `ResetEvent` — clear an event.
+/// Clear an event.
 pub extern "win64" fn ResetEvent(handle: usize) -> i32 {
     #[cfg(windows)]
-    {
-        return unsafe { host_reset_event(handle as *mut std::ffi::c_void) };
-    }
+    return unsafe { host_reset_event(handle as *mut std::ffi::c_void) };
     #[cfg(not(windows))]
-    match with_object(handle, |object| match object {
-        KernelObject::Event { signaled, .. } => {
-            *signaled = false;
-            1
-        }
-        #[cfg(target_os = "linux")]
-        KernelObject::NamedEvent(event) => i32::from(event.set(false)),
-        #[cfg(target_os = "linux")]
-        KernelObject::SharedEvent(event) => event.set(false),
-        _ => 0,
-    }) {
-        Some(result) => result,
-        None => {
-            rt::set_guest_last_error(6);
-            0
-        }
-    }
+    update_event_win32(handle, false)
 }
 
 /// `CreateMutexA` / `CreateMutexW` — phase 1: the guest owns every mutex.
@@ -673,7 +731,7 @@ pub unsafe extern "win64" fn CreateMutexW(
         return track_native_handle(unsafe { host_create_mutex_w(_security, initial_owner, name) });
     }
     #[cfg(not(windows))]
-    create_mutex(initial_owner, unsafe { rt::wide_to_string(name) })
+    create_mutex(initial_owner, unsafe { rt::wide_to_string(name) }, 0x001f_0003)
 }
 
 /// `CreateMutexA` — narrow form.
@@ -687,10 +745,10 @@ pub unsafe extern "win64" fn CreateMutexA(
         return track_native_handle(unsafe { host_create_mutex_a(_security, initial_owner, name) });
     }
     #[cfg(not(windows))]
-    create_mutex(initial_owner, Some(unsafe { crate::kernel32::ms_string(name) }))
+    create_mutex(initial_owner, Some(unsafe { crate::kernel32::ms_string(name) }), 0x001f_0003)
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn open_mutex(table: &mut ObjectTable, name: &str) -> Option<usize> {
     let (&id, (_, count)) = table.objects.iter_mut().find(|(_, (object, _))| {
         matches!(object, KernelObject::Mutex { name: Some(existing), .. } if existing == name)
@@ -702,43 +760,64 @@ fn open_mutex(table: &mut ObjectTable, name: &str) -> Option<usize> {
 }
 
 #[cfg(not(windows))]
-fn create_mutex(initial_owner: i32, name: Option<String>) -> usize {
+fn create_mutex(initial_owner: i32, name: Option<String>, _access: u32) -> usize {
     let name = name.filter(|name| !name.is_empty());
     #[cfg(target_os = "linux")]
-    if name.is_none() {
-        let mutex = match shared_mutex::Mutex::create(initial_owner != 0) {
-            Ok(mutex) => mutex,
-            Err(error) => {
-                rt::set_guest_last_error(crate::storage::file_error(&error));
-                return 0;
-            }
-        };
+    {
+        return linux_mutex_handle(name.as_deref(), Some(initial_owner != 0), _access);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut table = OBJECTS.lock().unwrap();
+        if let Some(handle) = name.as_deref().and_then(|name| open_mutex(&mut table, name)) {
+            rt::set_guest_last_error(183);
+            return handle;
+        }
         let handle = next_handle();
-        OBJECTS.lock().unwrap().insert(handle, KernelObject::SharedMutex(mutex));
+        table.insert(handle, KernelObject::Mutex { owned: initial_owner != 0, name });
         rt::set_guest_last_error(0);
-        return handle;
+        handle
     }
-    let mut table = OBJECTS.lock().unwrap();
-    if let Some(handle) = name.as_deref().and_then(|name| open_mutex(&mut table, name)) {
-        rt::set_guest_last_error(183);
-        return handle;
-    }
-    let handle = next_handle();
-    table.insert(handle, KernelObject::Mutex { owned: initial_owner != 0, name });
-    rt::set_guest_last_error(0);
-    handle
 }
 
 #[cfg(not(windows))]
-fn open_named_mutex(name: Option<String>) -> usize {
+fn open_named_mutex(name: Option<String>, _access: u32) -> usize {
     let Some(name) = name.filter(|name| !name.is_empty()) else {
         rt::set_guest_last_error(87);
         return 0;
     };
+    #[cfg(target_os = "linux")]
+    return linux_mutex_handle(Some(&name), None, _access);
+    #[cfg(not(target_os = "linux"))]
     open_mutex(&mut OBJECTS.lock().unwrap(), &name).unwrap_or_else(|| {
         rt::set_guest_last_error(2);
         0
     })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_mutex_handle(name: Option<&str>, initial_owner: Option<bool>, access: u32) -> usize {
+    let access = if access & 0x1000_0000 != 0 { shared_mutex::RIGHTS } else { access };
+    let result = if let Some(name) = name {
+        shared_mutex::Mutex::open_named(name, initial_owner, access)
+    } else {
+        shared_mutex::Mutex::create(initial_owner.unwrap_or(false)).map(|mut mutex| {
+            mutex.access = access;
+            (mutex, true)
+        })
+    };
+    match result {
+        Ok((mutex, created)) => {
+            let handle = next_handle();
+            OBJECTS.lock().unwrap().insert(handle, KernelObject::SharedMutex(mutex));
+            rt::set_guest_last_error(if initial_owner.is_some() && !created { 183 } else { 0 });
+            handle
+        }
+        Err(error) => {
+            rt::set_guest_last_error(crate::storage::file_error(&error));
+            0
+        }
+    }
 }
 
 pub unsafe extern "win64" fn OpenMutexW(_access: u32, _inherit: i32, name: *const u16) -> usize {
@@ -747,7 +826,7 @@ pub unsafe extern "win64" fn OpenMutexW(_access: u32, _inherit: i32, name: *cons
         return track_native_handle(unsafe { host_open_mutex_w(_access, _inherit, name) });
     }
     #[cfg(not(windows))]
-    open_named_mutex(unsafe { rt::wide_to_string(name) })
+    open_named_mutex(unsafe { rt::wide_to_string(name) }, _access)
 }
 
 pub unsafe extern "win64" fn OpenMutexA(_access: u32, _inherit: i32, name: *const u8) -> usize {
@@ -756,7 +835,28 @@ pub unsafe extern "win64" fn OpenMutexA(_access: u32, _inherit: i32, name: *cons
         return track_native_handle(unsafe { host_open_mutex_a(_access, _inherit, name) });
     }
     #[cfg(not(windows))]
-    open_named_mutex((!name.is_null()).then(|| unsafe { crate::kernel32::ms_string(name) }))
+    open_named_mutex((!name.is_null()).then(|| unsafe { crate::kernel32::ms_string(name) }), _access)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn release_mutant(handle: usize) -> Result<i32, i32> {
+    let result = with_object(handle, |object| match object {
+        KernelObject::SharedMutex(mutex) => {
+            if mutex.access & 1 == 0 {
+                return Err(0xc000_0022u32 as i32); // STATUS_ACCESS_DENIED
+            }
+            let depth = mutex.owned_depth();
+            if depth == 0 || !mutex.release() {
+                return Err(0xc000_0046u32 as i32); // STATUS_MUTANT_NOT_OWNED
+            }
+            Ok(1 - depth as i32)
+        }
+        _ => Err(0xc000_0024u32 as i32), // STATUS_OBJECT_TYPE_MISMATCH
+    }).ok_or(0xc000_0008u32 as i32)?;
+    if result.is_ok() {
+        OBJECT_CHANGED.notify_all();
+    }
+    result
 }
 
 /// `ReleaseMutex` — the guest always owns the mutex it releases.
@@ -767,6 +867,7 @@ pub extern "win64" fn ReleaseMutex(handle: usize) -> i32 {
     }
     #[cfg(not(windows))]
     match with_object(handle, |object| match object {
+        #[cfg(not(target_os = "linux"))]
         KernelObject::Mutex { owned, .. } => {
             *owned = false;
             1
@@ -960,7 +1061,10 @@ fn signaled(object: &KernelObject) -> bool {
         #[cfg(target_os = "linux")]
         KernelObject::SharedMutex(_) => false, // Acquired by wait_objects.
         KernelObject::Semaphore { count, .. } => *count > 0,
+        #[cfg(target_os = "linux")]
+        KernelObject::NamedSemaphore(semaphore) => semaphore.query().is_ok_and(|(count, _)| count > 0),
         // Phase 1: the guest thread always owns mutexes, so waiting succeeds.
+        #[cfg(not(target_os = "linux"))]
         KernelObject::Mutex { .. } => true,
         KernelObject::Timer { due, .. } => match due {
             Some(due) => *due <= Instant::now(),
@@ -999,6 +1103,8 @@ fn consume_signal(object: &mut KernelObject) -> bool {
         KernelObject::NamedEvent(event) => event.signaled(true),
         #[cfg(target_os = "linux")]
         KernelObject::SharedEvent(event) => event.signaled(true),
+        #[cfg(target_os = "linux")]
+        KernelObject::NamedSemaphore(semaphore) => semaphore.take(),
         KernelObject::Semaphore { count, .. } if *count > 0 => {
             *count -= 1;
             true
@@ -1007,8 +1113,20 @@ fn consume_signal(object: &mut KernelObject) -> bool {
     }
 }
 
+/// Wait for objects or an APC. The caller dispatches callbacks using the guest ABI.
 #[cfg(not(windows))]
-fn wait_objects(handles: &[usize], wait_all: bool, timeout_ms: u32) -> u32 {
+pub fn wait_objects(handles: &[usize], wait_all: bool, timeout_ms: u32, _alertable: bool) -> u32 {
+    wait_objects_with_signal(handles, wait_all, timeout_ms, _alertable, None)
+}
+
+#[cfg(not(windows))]
+fn wait_objects_with_signal(
+    handles: &[usize], wait_all: bool, timeout_ms: u32, _alertable: bool, mut signal: Option<usize>,
+) -> u32 {
+    if handles.is_empty() || handles.len() > 64 {
+        rt::set_guest_last_error(87);
+        return WAIT_FAILED;
+    }
     #[cfg(target_os = "linux")]
     if !handles.iter().copied().all(crate::kernel32::child_thread_can_wait) {
         rt::set_guest_last_error(5); // ERROR_ACCESS_DENIED
@@ -1027,7 +1145,9 @@ fn wait_objects(handles: &[usize], wait_all: bool, timeout_ms: u32) -> u32 {
         if handles.iter().any(|handle| {
             match objects.get(handle) {
                 Some(KernelObject::SharedEvent(event)) => event.access & shared_event::WAIT == 0,
+                Some(KernelObject::NamedEvent(event)) => event.access & shared_event::WAIT == 0,
                 Some(KernelObject::SharedMutex(mutex)) => mutex.access & shared_mutex::WAIT == 0,
+                Some(KernelObject::NamedSemaphore(semaphore)) => semaphore.access & 0x0010_0000 == 0,
                 _ => false,
             }
         }) {
@@ -1040,6 +1160,43 @@ fn wait_objects(handles: &[usize], wait_all: bool, timeout_ms: u32) -> u32 {
         }) {
             rt::set_guest_last_error(50);
             return WAIT_FAILED;
+        }
+        if let Some(handle) = signal.take() {
+            let result = match objects.get_mut(&handle) {
+                #[cfg(not(target_os = "linux"))]
+                Some(KernelObject::Mutex { owned, .. }) if *owned => {
+                    *owned = false;
+                    Ok(())
+                }
+                #[cfg(not(target_os = "linux"))]
+                Some(KernelObject::Mutex { .. }) => Err(288),
+                #[cfg(target_os = "linux")]
+                Some(KernelObject::SharedMutex(mutex)) => {
+                    if mutex.access & 1 == 0 {
+                        Err(5)
+                    } else {
+                        mutex.release().then_some(()).ok_or(288)
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                Some(KernelObject::NamedSemaphore(semaphore)) => semaphore.release(1).map(|_| ()),
+                Some(KernelObject::Semaphore { count, maximum }) if *count < *maximum => {
+                    *count += 1;
+                    Ok(())
+                }
+                Some(KernelObject::Semaphore { .. }) => Err(298),
+                Some(object) => set_event_state(object, true).map(|_| ()),
+                None => Err(6),
+            };
+            if let Err(error) = result {
+                rt::set_guest_last_error(error);
+                return WAIT_FAILED;
+            }
+            OBJECT_CHANGED.notify_all();
+        }
+        #[cfg(target_os = "linux")]
+        if _alertable && crate::kernel32::linux_apc::has_pending_apc() {
+            return 0xc0; // WAIT_IO_COMPLETION
         }
         if wait_all && handles.len() > 1 {
             if handles.iter().all(|handle| signaled(objects.get(handle).unwrap())) {
@@ -1077,7 +1234,7 @@ fn wait_objects(handles: &[usize], wait_all: bool, timeout_ms: u32) -> u32 {
             }
         }).min();
         #[cfg(target_os = "linux")]
-        let timer = if handles.iter().any(|handle| matches!(objects.get(handle), Some(KernelObject::NamedEvent(_) | KernelObject::SharedEvent(_) | KernelObject::SharedMutex(_)))) {
+        let timer = if handles.iter().any(|handle| matches!(objects.get(handle), Some(KernelObject::NamedEvent(_) | KernelObject::SharedEvent(_) | KernelObject::SharedMutex(_) | KernelObject::NamedSemaphore(_)))) {
             Some(timer.map_or(MAX_UNSIGNALED_SLEEP, |delay| delay.min(MAX_UNSIGNALED_SLEEP)))
         } else {
             timer
@@ -1092,7 +1249,7 @@ fn wait_objects(handles: &[usize], wait_all: bool, timeout_ms: u32) -> u32 {
 
 #[cfg(not(windows))]
 pub fn wait_single(handle: usize, timeout_ms: u32) -> u32 {
-    wait_objects(&[handle], false, timeout_ms)
+    wait_objects(&[handle], false, timeout_ms, false)
 }
 
 /// `WaitForSingleObject` — wait on one handle.
@@ -1111,7 +1268,46 @@ pub extern "win64" fn WaitForSingleObject(handle: usize, timeout_ms: u32) -> u32
     }
 }
 
-/// `WaitForSingleObjectEx` — alertable waits ignore APCs in phase 1.
+#[cfg(target_os = "linux")]
+pub(crate) fn notify_apc() {
+    // Pair the wakeup with the APC check under the object table lock.
+    let _objects = OBJECTS.lock().unwrap();
+    OBJECT_CHANGED.notify_all();
+}
+
+#[cfg(not(windows))]
+fn wait_objects_native(handles: &[usize], wait_all: bool, timeout_ms: u32, alertable: bool) -> u32 {
+    let result = wait_objects(handles, wait_all, timeout_ms, alertable);
+    #[cfg(target_os = "linux")]
+    if result == 0xc0 {
+        crate::kernel32::linux_apc::dispatch_apcs(0);
+    }
+    result
+}
+
+/// Signal one object and begin waiting under the same object-table lock.
+#[cfg(not(windows))]
+pub fn signal_and_wait(signal: usize, wait: usize, timeout_ms: u32, alertable: bool) -> u32 {
+    wait_objects_with_signal(&[wait], false, timeout_ms, alertable, Some(signal))
+}
+
+pub extern "win64" fn SignalObjectAndWait(
+    signal: usize, wait: usize, timeout_ms: u32, alertable: i32,
+) -> u32 {
+    #[cfg(windows)]
+    return unsafe { host_signal_object_and_wait(signal as *mut _, wait as *mut _, timeout_ms, alertable) };
+    #[cfg(not(windows))]
+    {
+        let result = signal_and_wait(signal, wait, timeout_ms, alertable != 0);
+        #[cfg(target_os = "linux")]
+        if result == 0xc0 {
+            crate::kernel32::linux_apc::dispatch_apcs(0);
+        }
+        result
+    }
+}
+
+/// Wait for one object, optionally dispatching queued user APCs.
 pub extern "win64" fn WaitForSingleObjectEx(
     handle: usize,
     timeout_ms: u32,
@@ -1125,7 +1321,7 @@ pub extern "win64" fn WaitForSingleObjectEx(
     }
     #[cfg(not(windows))]
     {
-        WaitForSingleObject(handle, timeout_ms)
+        wait_objects_native(&[handle], false, timeout_ms, _alertable != 0)
     }
 }
 
@@ -1154,7 +1350,7 @@ pub unsafe extern "win64" fn WaitForMultipleObjects(
             return WAIT_FAILED;
         }
         let list = unsafe { std::slice::from_raw_parts(handles, count as usize) };
-        wait_objects(list, wait_all != 0, timeout_ms)
+        wait_objects(list, wait_all != 0, timeout_ms, false)
     }
 }
 
@@ -1166,7 +1362,14 @@ pub unsafe extern "win64" fn WaitForMultipleObjectsEx(
         host_wait_for_multiple_objects_ex(count, handles.cast(), wait_all, timeout_ms, _alertable)
     };
     #[cfg(not(windows))]
-    unsafe { WaitForMultipleObjects(count, handles, wait_all, timeout_ms) }
+    {
+        if count == 0 || count > 64 || handles.is_null() {
+            rt::set_guest_last_error(87);
+            return WAIT_FAILED;
+        }
+        let list = unsafe { std::slice::from_raw_parts(handles, count as usize) };
+        wait_objects_native(list, wait_all != 0, timeout_ms, _alertable != 0)
+    }
 }
 
 /// `MsgWaitForMultipleObjectsEx` — winit's pacing primitive.
@@ -1412,25 +1615,73 @@ pub unsafe extern "win64" fn InitOnceExecuteOnce(
     result
 }
 
+pub unsafe extern "win64" fn CreateEventExA(
+    security: *const u8, name: *const u8, flags: u32, access: u32,
+) -> usize {
+    let Ok(wide) = (unsafe { wide_object_name(name) }) else { return 0 };
+    let name = if wide.is_empty() { std::ptr::null() } else { wide.as_ptr() };
+    unsafe { CreateEventExW(security, name, flags, access) }
+}
+
 pub unsafe extern "win64" fn CreateEventExW(
-    security: *const u8,
+    _security: *const u8,
     name: *const u16,
     flags: u32,
     _desired_access: u32,
 ) -> usize {
+    #[cfg(windows)]
+    return track_native_handle(unsafe { host_create_event_ex_w(_security, name, flags, _desired_access) });
+    #[cfg(not(windows))]
     let manual_reset = (flags & 0x0000_0001) as i32;
+    #[cfg(not(windows))]
     let initial_state = ((flags & 0x0000_0002) != 0) as i32;
-    CreateEventW(security, manual_reset, initial_state, name)
+    #[cfg(target_os = "linux")]
+    {
+        let initial = (manual_reset != 0, initial_state != 0);
+        if let Some(name) = (unsafe { rt::wide_to_string(name) }).filter(|name| !name.is_empty()) {
+            return named_event_handle(&name, Some(initial), _desired_access);
+        }
+        let mut event = match shared_event::Event::create(initial.0, initial.1) {
+            Ok(event) => event,
+            Err(error) => {
+                rt::set_guest_last_error(crate::storage::file_error(&error));
+                return 0;
+            }
+        };
+        event.access = event_access(_desired_access);
+        let handle = next_handle();
+        OBJECTS.lock().unwrap().insert(handle, KernelObject::SharedEvent(event));
+        rt::set_guest_last_error(0);
+        handle
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    CreateEventW(_security, manual_reset, initial_state, name)
+}
+
+pub unsafe extern "win64" fn CreateMutexExA(
+    security: *const u8, name: *const u8, flags: u32, access: u32,
+) -> usize {
+    let Ok(wide) = (unsafe { wide_object_name(name) }) else { return 0 };
+    let name = if wide.is_empty() { std::ptr::null() } else { wide.as_ptr() };
+    unsafe { CreateMutexExW(security, name, flags, access) }
 }
 
 pub unsafe extern "win64" fn CreateMutexExW(
-    security: *const u8,
+    _security: *const u8,
     name: *const u16,
     flags: u32,
-    _desired_access: u32,
+    access: u32,
 ) -> usize {
-    let initial_owner = (flags & 0x0000_0001) as i32;
-    CreateMutexW(security, initial_owner, name)
+    #[cfg(windows)]
+    return track_native_handle(unsafe { host_create_mutex_ex_w(_security, name, flags, access) });
+    #[cfg(not(windows))]
+    {
+        if flags & !1 != 0 {
+            rt::set_guest_last_error(87);
+            return 0;
+        }
+        create_mutex((flags & 1) as i32, unsafe { rt::wide_to_string(name) }, access)
+    }
 }
 
 pub unsafe extern "win64" fn CreateSemaphoreA(
@@ -1439,12 +1690,43 @@ pub unsafe extern "win64" fn CreateSemaphoreA(
     maximum: i32,
     name: *const u8,
 ) -> usize {
-    let wide = (!name.is_null()).then(|| {
-        unsafe { crate::kernel32::ms_string(name) }
-            .encode_utf16().chain([0]).collect::<Vec<_>>()
-    });
-    let name = wide.as_ref().map_or(std::ptr::null(), |name| name.as_ptr());
-    unsafe { CreateSemaphoreW(security, count, maximum, name) }
+    unsafe { CreateSemaphoreExA(security, count, maximum, name, 0, 0x001f_0003) }
+}
+
+unsafe fn wide_object_name(name: *const u8) -> Result<Vec<u16>, ()> {
+    use crate::kernel32::MultiByteToWideChar;
+
+    if name.is_null() {
+        return Ok(Vec::new());
+    }
+    let length = unsafe { MultiByteToWideChar(0, 0, name, -1, std::ptr::null_mut(), 0) };
+    if length == 0 {
+        return Err(());
+    }
+    let mut wide = vec![0; length as usize];
+    if unsafe { MultiByteToWideChar(0, 0, name, -1, wide.as_mut_ptr(), length) } == 0 {
+        return Err(());
+    }
+    Ok(wide)
+}
+
+pub unsafe extern "win64" fn CreateSemaphoreExA(
+    security: *const u8,
+    count: i32,
+    maximum: i32,
+    name: *const u8,
+    flags: u32,
+    access: u32,
+) -> usize {
+    let Ok(wide) = (unsafe { wide_object_name(name) }) else { return 0 };
+    let name = if wide.is_empty() { std::ptr::null() } else { wide.as_ptr() };
+    unsafe { CreateSemaphoreExW(security, count, maximum, name, flags, access) }
+}
+
+pub unsafe extern "win64" fn OpenSemaphoreA(access: u32, inherit: i32, name: *const u8) -> usize {
+    let Ok(wide) = (unsafe { wide_object_name(name) }) else { return 0 };
+    let name = if wide.is_empty() { std::ptr::null() } else { wide.as_ptr() };
+    unsafe { OpenSemaphoreW(access, inherit, name) }
 }
 
 pub unsafe extern "win64" fn CreateSemaphoreW(
@@ -1474,6 +1756,10 @@ pub unsafe extern "win64" fn CreateSemaphoreExW(
             rt::set_guest_last_error(87);
             return 0;
         }
+        #[cfg(target_os = "linux")]
+        if let Some(name) = unsafe { rt::wide_to_string(_name) } {
+            return named_semaphore_handle(&name, Some((initial_count, maximum_count)), _desired_access);
+        }
         let handle = next_handle();
         OBJECTS.lock().unwrap().insert(handle, KernelObject::Semaphore {
             count: initial_count,
@@ -1493,10 +1779,49 @@ pub unsafe extern "win64" fn OpenSemaphoreW(
     return track_native_handle(unsafe {
         host_open_semaphore(_desired_access, _inherit_handle, _name)
     });
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let Some(name) = (unsafe { rt::wide_to_string(_name) }) else {
+            rt::set_guest_last_error(87);
+            return 0;
+        };
+        named_semaphore_handle(&name, None, _desired_access)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         rt::set_guest_last_error(2);
         0
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn named_semaphore_handle(name: &str, initial: Option<(i32, i32)>, access: u32) -> usize {
+    let access = if access & 0x1000_0000 != 0 { 0x001f_0003 } else { access };
+    match named_semaphore::Semaphore::open(name, initial, access) {
+        Ok((semaphore, created)) => {
+            let handle = next_handle();
+            OBJECTS.lock().unwrap().insert(handle, KernelObject::NamedSemaphore(semaphore));
+            rt::set_guest_last_error(if initial.is_some() && !created { 183 } else { 0 });
+            handle
+        }
+        Err(error) => {
+            rt::set_guest_last_error(crate::storage::file_error(&error));
+            0
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn query_semaphore(handle: usize) -> Result<(i32, i32), i32> {
+    let objects = OBJECTS.lock().unwrap();
+    match objects.get(&handle) {
+        Some(KernelObject::Semaphore { count, maximum }) => Ok((*count, *maximum)),
+        Some(KernelObject::NamedSemaphore(semaphore)) if semaphore.access & 1 != 0 => {
+            semaphore.query().map_err(|_| 0xc000_0001u32 as i32)
+        }
+        Some(KernelObject::NamedSemaphore(_)) => Err(0xc000_0022u32 as i32),
+        Some(_) => Err(0xc000_0024u32 as i32), // STATUS_OBJECT_TYPE_MISMATCH
+        None => Err(0xc000_0008u32 as i32), // STATUS_INVALID_HANDLE
     }
 }
 
@@ -1514,6 +1839,10 @@ pub unsafe extern "win64" fn ReleaseSemaphore(
             return 0;
         }
         match with_object(handle, |object| {
+            #[cfg(target_os = "linux")]
+            if let KernelObject::NamedSemaphore(semaphore) = object {
+                return semaphore.release(release_count);
+            }
             let KernelObject::Semaphore { count, maximum } = object else {
                 return Err(6);
             };
@@ -1526,7 +1855,7 @@ pub unsafe extern "win64" fn ReleaseSemaphore(
         }).unwrap_or(Err(6)) {
             Ok(previous) => {
                 if !previous_count.is_null() {
-                    unsafe { previous_count.write(previous) };
+                    unsafe { previous_count.write_unaligned(previous) };
                 }
                 OBJECT_CHANGED.notify_all();
                 1
@@ -1542,6 +1871,18 @@ pub unsafe extern "win64" fn ReleaseSemaphore(
 #[cfg(all(test, not(windows)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signal_and_wait_consumes_auto_reset_event_and_validates_handles() {
+        let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        assert_ne!(event, 0);
+        assert_eq!(SignalObjectAndWait(event, 0, 0, 0), WAIT_FAILED);
+        assert_eq!(rt::guest_last_error(), 6);
+        assert_eq!(WaitForSingleObject(event, 0), WAIT_TIMEOUT);
+        assert_eq!(SignalObjectAndWait(event, event, 0, 0), WAIT_OBJECT_0);
+        assert_eq!(WaitForSingleObject(event, 0), WAIT_TIMEOUT);
+        crate::storage::CloseHandle(event);
+    }
 
     #[test]
     fn init_once_shares_completed_context_across_threads() {
@@ -1581,6 +1922,14 @@ mod tests {
         assert_ne!(first, 0);
         assert_ne!(second, 0);
         assert_ne!(first, second);
+        assert_eq!(WaitForSingleObject(first, 0), WAIT_OBJECT_0);
+        assert_eq!(WaitForSingleObject(second, 0), WAIT_OBJECT_0);
+        assert_eq!(ReleaseMutex(second), 0);
+        assert_eq!(rt::guest_last_error(), 5);
+        assert_eq!(release_mutant(first), Ok(-1));
+        let blocked = std::thread::spawn(move || WaitForSingleObject(second, 0));
+        assert_eq!(blocked.join().unwrap(), WAIT_TIMEOUT);
+        assert_eq!(release_mutant(first), Ok(0));
         assert_eq!(close_sync_handle(first), Some(1));
         let third = unsafe { OpenMutexW(0x100000, 0, name.as_ptr()) };
         assert_ne!(third, 0);

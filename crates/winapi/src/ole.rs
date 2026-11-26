@@ -7,11 +7,13 @@ pub(crate) mod automation_array;
 #[cfg(target_os = "linux")]
 pub(crate) mod file_dialog;
 #[cfg(target_os = "linux")]
-mod drop_data;
+pub(crate) mod drop_data;
 #[cfg(target_os = "linux")]
-pub use drop_data::ReleaseStgMedium;
+pub use drop_data::{ReleaseStgMedium, shell_selection_formats};
 #[cfg(target_os = "linux")]
 pub(crate) mod file_stream;
+#[cfg(target_os = "linux")]
+pub use file_stream::{MemoryStream as RegistryStreamMemory, open_registry_stream_memory, open_shell_stream_file};
 #[cfg(target_os = "linux")]
 pub(crate) mod property_store;
 #[cfg(target_os = "linux")]
@@ -135,90 +137,239 @@ fn com_security_initializes_once_after_validating_arguments() {
     assert_eq!(std::thread::spawn(move || call(null(), 0)).join().unwrap(), 0x8001_0119u32 as i32);
 }
 
-unsafe extern "win64" fn com_query_interface(
-    this: usize,
-    riid: *const u8,
-    ppv: *mut usize,
-) -> i32 {
-    let iid = format_guid_raw(riid);
-    rt::log(format_args!(
-        "VDS!QueryInterface(this=0x{this:X}, IID={iid}) -> S_OK"
-    ));
-    if ppv.is_null() {
-        return 0x8000_4003u32 as i32; // E_POINTER
+const VDS_UNKNOWN_IID: u128 = 0x46000000000000c00000000000000000;
+const VDS_LOADER_IID: u128 = 0x2927ee71b6e971ab4a9790d4e0393303;
+const VDS_SERVICE_IID: u128 = 0x1e77cc3328e2f9a640d89ba90818a8ef;
+
+#[repr(C)]
+struct VdsObject {
+    vtable: usize,
+    iid: u128,
+    refs: std::sync::atomic::AtomicU32,
+    subscriptions: std::sync::Mutex<VdsSubscriptions>,
+}
+
+#[derive(Default)]
+struct VdsSubscriptions {
+    next_cookie: u32,
+    sinks: std::collections::HashMap<u32, VdsSink>,
+}
+
+struct VdsSink(usize);
+
+impl VdsSink {
+    unsafe fn reference(&self, slot: usize) {
+        let table = unsafe { (self.0 as *const *const usize).read() };
+        let callback = unsafe { table.add(slot).read() };
+        unsafe { crate::user32::call_guest_win64(callback, self.0, 0, 0, 0) };
     }
-    ppv.write(this);
-    0 // S_OK
 }
 
-extern "win64" fn com_add_ref(_this: usize) -> u32 {
-    2
+impl Drop for VdsSink {
+    fn drop(&mut self) {
+        unsafe { self.reference(2) };
+    }
 }
 
-extern "win64" fn com_release(_this: usize) -> u32 {
-    1
+impl VdsObject {
+    fn allocate(vtable: usize, iid: u128) -> usize {
+        Box::into_raw(Box::new(Self {
+            vtable,
+            iid,
+            refs: std::sync::atomic::AtomicU32::new(1),
+            subscriptions: std::sync::Mutex::default(),
+        })) as usize
+    }
+}
+
+unsafe extern "win64" fn com_query_interface(
+    this: &VdsObject,
+    iid: *const u8,
+    out: *mut usize,
+) -> i32 {
+    if out.is_null() {
+        return VDS_POINTER;
+    }
+    unsafe { out.write_unaligned(0) };
+    if iid.is_null() {
+        return VDS_POINTER;
+    }
+    let iid = unsafe { iid.cast::<u128>().read_unaligned() };
+    if iid != this.iid && iid != VDS_UNKNOWN_IID {
+        return 0x8000_4002u32 as i32;
+    }
+    com_add_ref(this);
+    unsafe { out.write_unaligned(this as *const VdsObject as usize) };
+    0
+}
+
+extern "win64" fn com_add_ref(this: &VdsObject) -> u32 {
+    this.refs.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
+unsafe extern "win64" fn com_release(this: *mut VdsObject) -> u32 {
+    let remaining = unsafe { (*this).refs.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) } - 1;
+    if remaining == 0 {
+        drop(unsafe { Box::from_raw(this) });
+    }
+    remaining
+}
+
+#[repr(C)]
+struct VdsEnumerator {
+    vtable: &'static VdsEnumeratorVtable,
+    refs: std::sync::atomic::AtomicU32,
+}
+
+#[repr(C)]
+struct VdsEnumeratorVtable {
+    query: unsafe extern "win64" fn(&VdsEnumerator, *const u8, *mut usize) -> i32,
+    add_ref: extern "win64" fn(&VdsEnumerator) -> u32,
+    release: unsafe extern "win64" fn(*mut VdsEnumerator) -> u32,
+    next: unsafe extern "win64" fn(&VdsEnumerator, u32, *mut usize, *mut u32) -> i32,
+    skip: extern "win64" fn(&VdsEnumerator, u32) -> i32,
+    reset: extern "win64" fn(&VdsEnumerator) -> i32,
+    clone: unsafe extern "win64" fn(&VdsEnumerator, *mut usize) -> i32,
+}
+
+const VDS_POINTER: i32 = 0x8000_4003u32 as i32;
+
+unsafe extern "win64" fn vds_enum_query(
+    this: &VdsEnumerator, iid: *const u8, output: *mut usize,
+) -> i32 {
+    if output.is_null() { return VDS_POINTER; }
+    unsafe { output.write_unaligned(0) };
+    if iid.is_null() { return VDS_POINTER; }
+    const ENUM_IID: u128 = 0x4e8e78890850b8b540308d94118610b7;
+    const UNKNOWN_IID: u128 = 0x46000000000000c00000000000000000;
+    if !matches!(unsafe { iid.cast::<u128>().read_unaligned() }, ENUM_IID | UNKNOWN_IID) {
+        return 0x8000_4002u32 as i32;
+    }
+    vds_enum_add_ref(this);
+    unsafe { output.write_unaligned(this as *const VdsEnumerator as usize) };
+    0
+}
+
+extern "win64" fn vds_enum_add_ref(this: &VdsEnumerator) -> u32 {
+    this.refs.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
+unsafe extern "win64" fn vds_enum_release(this: *mut VdsEnumerator) -> u32 {
+    let remaining = unsafe { (*this).refs.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) } - 1;
+    if remaining == 0 {
+        drop(unsafe { Box::from_raw(this) });
+    }
+    remaining
 }
 
 unsafe extern "win64" fn vds_enum_next(
-    _this: usize,
-    _celt: u32,
-    pp_object_array: *mut usize,
-    pc_fetched: *mut u32,
+    _: &VdsEnumerator, count: u32, objects: *mut usize, fetched: *mut u32,
 ) -> i32 {
-    if !pp_object_array.is_null() {
-        pp_object_array.write(0);
+    if !fetched.is_null() {
+        unsafe { fetched.write_unaligned(0) };
     }
-    if !pc_fetched.is_null() {
-        pc_fetched.write(0);
+    if count == 0 {
+        return 0;
     }
-    1 // S_FALSE (0 objects returned: diskless runtime)
+    if objects.is_null() || (count != 1 && fetched.is_null()) {
+        return VDS_POINTER;
+    }
+    1 // S_FALSE: this backend has no VDS disk objects.
 }
 
-extern "win64" fn vds_enum_skip(_this: usize, _celt: u32) -> i32 {
-    1 // S_FALSE
+extern "win64" fn vds_enum_skip(_: &VdsEnumerator, count: u32) -> i32 {
+    i32::from(count != 0)
 }
 
-extern "win64" fn vds_enum_reset(_this: usize) -> i32 {
-    0 // S_OK
+extern "win64" fn vds_enum_reset(_: &VdsEnumerator) -> i32 {
+    0
 }
 
-unsafe extern "win64" fn vds_enum_clone(this: usize, pp_enum: *mut usize) -> i32 {
-    if !pp_enum.is_null() {
-        pp_enum.write(this);
-    }
-    0 // S_OK
+unsafe extern "win64" fn vds_enum_clone(_: &VdsEnumerator, output: *mut usize) -> i32 {
+    if output.is_null() { return VDS_POINTER; }
+    unsafe { output.write_unaligned(vds_empty_enum_object()) };
+    0
 }
 
 fn vds_empty_enum_object() -> usize {
-    static ENUM_OBJ: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *ENUM_OBJ.get_or_init(|| {
-        let vtbl = rt::arena().alloc_usize_array(8);
-        unsafe {
-            vtbl.add(0).write(com_query_interface as *const () as usize);
-            vtbl.add(1).write(com_add_ref as *const () as usize);
-            vtbl.add(2).write(com_release as *const () as usize);
-            vtbl.add(3).write(vds_enum_next as *const () as usize);
-            vtbl.add(4).write(vds_enum_skip as *const () as usize);
-            vtbl.add(5).write(vds_enum_reset as *const () as usize);
-            vtbl.add(6).write(vds_enum_clone as *const () as usize);
-        }
-        rt::arena().alloc_usize(vtbl as usize) as usize
-    })
+    static TABLE: VdsEnumeratorVtable = VdsEnumeratorVtable {
+        query: vds_enum_query,
+        add_ref: vds_enum_add_ref,
+        release: vds_enum_release,
+        next: vds_enum_next,
+        skip: vds_enum_skip,
+        reset: vds_enum_reset,
+        clone: vds_enum_clone,
+    };
+    Box::into_raw(Box::new(VdsEnumerator {
+        vtable: &TABLE,
+        refs: std::sync::atomic::AtomicU32::new(1),
+    })) as usize
+}
+
+#[cfg(test)]
+#[test]
+fn vds_empty_enumerator_clones_with_independent_com_lifetime() {
+    let original = vds_empty_enum_object() as *mut VdsEnumerator;
+    unsafe {
+        let table = (*original).vtable;
+        let mut cloned = 0;
+        assert_eq!((table.clone)(&*original, &mut cloned), 0);
+        assert_ne!(cloned, original as usize);
+        let iid = 0x4e8e78890850b8b540308d94118610b7_u128.to_le_bytes();
+        let mut interface = 0;
+        assert_eq!((table.query)(&*original, iid.as_ptr(), &mut interface), 0);
+        assert_eq!(interface, original as usize);
+        assert_eq!((table.release)(original), 1);
+        assert_eq!((table.release)(original), 0);
+        let cloned = cloned as *mut VdsEnumerator;
+        let mut fetched = 99;
+        let mut result = usize::MAX;
+        assert_eq!((table.next)(&*cloned, 1, &mut result, &mut fetched), 1);
+        assert_eq!(fetched, 0);
+        assert_eq!(result, usize::MAX);
+        assert_eq!((table.skip)(&*cloned, 0), 0);
+        assert_eq!((table.skip)(&*cloned, 1), 1);
+        assert_eq!((table.release)(cloned), 0);
+    }
 }
 
 extern "win64" fn vds_service_ok(_this: usize) -> i32 {
     0 // S_OK
 }
 
-unsafe extern "win64" fn vds_service_get_properties(_this: usize, props: *mut u8) -> i32 {
-    if !props.is_null() {
-        // VDS_SERVICE_PROP (16 bytes on x64): LPWSTR pwszVersion, ULONG ulFlags
-        let ver: Vec<u16> = "10.0.26100.1".encode_utf16().collect();
-        let ver_ptr = rt::arena().alloc_utf16(&ver) as usize;
-        props.cast::<usize>().write_unaligned(ver_ptr);
-        props.add(8).cast::<u32>().write_unaligned(0);
+const VDS_AUTO_MOUNT_OFF: u32 = 0x20;
+static VDS_SERVICE_FLAGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[repr(C)]
+struct VdsServiceProperties {
+    version: usize,
+    flags: u32,
+    reserved: u32,
+}
+
+unsafe extern "win64" fn vds_service_get_properties(
+    _this: usize, props: *mut VdsServiceProperties,
+) -> i32 {
+    if props.is_null() {
+        return VDS_POINTER;
     }
-    0 // S_OK
+    let version = crate::kernel32::GetVersion();
+    let version = format!("{}.{}.{}.1", version & 0xff, (version >> 8) & 0xff, version >> 16);
+    let units: Vec<_> = version.encode_utf16().chain([0]).collect();
+    let address = CoTaskMemAlloc(units.len() * size_of::<u16>());
+    if address == 0 {
+        return 0x8007_000eu32 as i32; // E_OUTOFMEMORY
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(units.as_ptr(), address as *mut u16, units.len());
+        props.write_unaligned(VdsServiceProperties {
+            version: address,
+            flags: VDS_SERVICE_FLAGS.load(std::sync::atomic::Ordering::Relaxed),
+            reserved: 0,
+        });
+    }
+    0
 }
 
 unsafe extern "win64" fn vds_service_query_providers(
@@ -229,17 +380,15 @@ unsafe extern "win64" fn vds_service_query_providers(
     rt::log(format_args!(
         "IVdsService::QueryProviders(masks=0x{masks:X}) -> empty enumerator"
     ));
-    if !pp_enum.is_null() {
-        pp_enum.write(vds_empty_enum_object());
-    }
-    0 // S_OK
+    unsafe { vds_service_query_disks(_this, pp_enum) }
 }
 
 unsafe extern "win64" fn vds_service_query_disks(_this: usize, pp_enum: *mut usize) -> i32 {
-    if !pp_enum.is_null() {
-        pp_enum.write(vds_empty_enum_object());
+    if pp_enum.is_null() {
+        return VDS_POINTER;
     }
-    0 // S_OK
+    unsafe { pp_enum.write_unaligned(vds_empty_enum_object()) };
+    0
 }
 
 unsafe extern "win64" fn vds_service_get_object(
@@ -256,49 +405,181 @@ unsafe extern "win64" fn vds_service_get_object(
 
 unsafe extern "win64" fn vds_service_query_drive_letters(
     _this: usize,
-    _first: u16,
+    first: u16,
     count: u32,
     arr: *mut u8,
 ) -> i32 {
-    if !arr.is_null() && count > 0 {
-        // VDS_DRIVE_LETTER_PROP is 24 bytes on x64
-        std::ptr::write_bytes(arr, 0, (count as usize) * 24);
+    const INVALID: i32 = 0x8007_0057_u32 as i32;
+    let Ok(first) = u8::try_from(first) else {
+        return INVALID;
+    };
+    let first = first.to_ascii_uppercase();
+    if !first.is_ascii_uppercase() || count > u32::from(b'Z' - first + 1)
+        || (count != 0 && arr.is_null())
+    {
+        return INVALID;
+    }
+    let used = crate::storage::GetLogicalDrives();
+    for index in 0..count {
+        let letter = first + index as u8;
+        // WCHAR, alignment padding, GUID, ULONG flags, BOOL used.
+        let entry = unsafe { arr.add(index as usize * 28) };
+        unsafe {
+            entry.write_bytes(0, 28);
+            entry.cast::<u16>().write_unaligned(u16::from(letter));
+            entry.add(24).cast::<u32>().write_unaligned((used >> (letter - b'A')) & 1);
+        }
     }
     0 // S_OK
+}
+
+#[cfg(test)]
+#[test]
+fn vds_drive_letters_report_mount_mask_with_windows_record_stride() {
+    let mut records = [0xffu8; 56];
+    let mask = crate::storage::GetLogicalDrives();
+    assert_eq!(unsafe { vds_service_query_drive_letters(0, b'c' as u16, 2, records.as_mut_ptr()) }, 0);
+    for (index, entry) in records.chunks_exact(28).enumerate() {
+        let letter = b'C' + index as u8;
+        assert_eq!(u16::from_le_bytes(entry[..2].try_into().unwrap()), u16::from(letter));
+        assert_eq!(&entry[2..24], &[0; 22]);
+        assert_eq!(u32::from_le_bytes(entry[24..28].try_into().unwrap()), (mask >> (letter - b'A')) & 1);
+    }
+    assert_eq!(unsafe { vds_service_query_drive_letters(0, b'Z' as u16, 2, records.as_mut_ptr()) } as u32, 0x8007_0057);
 }
 
 unsafe extern "win64" fn vds_service_query_fs_types(
     _this: usize,
-    pp_props: *mut usize,
-    p_count: *mut i32,
+    props: *mut usize,
+    count: *mut i32,
 ) -> i32 {
-    if !pp_props.is_null() {
-        pp_props.write(0);
+    if !props.is_null() {
+        unsafe { props.write_unaligned(0) };
     }
-    if !p_count.is_null() {
-        p_count.write(0);
+    if !count.is_null() {
+        unsafe { count.write_unaligned(0) };
     }
-    0 // S_OK
+    if props.is_null() || count.is_null() {
+        return VDS_POINTER;
+    }
+    // Configured guest drives are directory mappings. VDS has no volumes
+    // that it can format.
+    0
 }
 
 unsafe extern "win64" fn vds_service_advise(
-    _this: usize,
-    _sink: usize,
+    this: &VdsObject,
+    sink: usize,
     cookie: *mut u32,
 ) -> i32 {
-    if !cookie.is_null() {
-        cookie.write(1);
+    if cookie.is_null() {
+        return VDS_POINTER;
     }
-    0 // S_OK
+    unsafe { cookie.write_unaligned(0) };
+    if sink == 0 {
+        return 0x8007_0057u32 as i32; // E_INVALIDARG
+    }
+    let sink = VdsSink(sink);
+    unsafe { sink.reference(1) };
+    let mut subscriptions = this.subscriptions.lock().unwrap();
+    let id = loop {
+        subscriptions.next_cookie = subscriptions.next_cookie.wrapping_add(1).max(1);
+        let id = subscriptions.next_cookie;
+        if !subscriptions.sinks.contains_key(&id) {
+            break id;
+        }
+    };
+    subscriptions.sinks.insert(id, sink);
+    unsafe { cookie.write_unaligned(id) };
+    0
 }
 
-extern "win64" fn vds_service_u32_ok(_this: usize, _arg: u32) -> i32 {
-    0 // S_OK
+extern "win64" fn vds_service_unadvise(this: &VdsObject, cookie: u32) -> i32 {
+    // Drop the reference outside the registry lock. Release calls guest code.
+    let sink = this.subscriptions.lock().unwrap().sinks.remove(&cookie);
+    if sink.is_none() {
+        return 0x8007_0057u32 as i32; // E_INVALIDARG
+    }
+    drop(sink);
+    0
+}
+
+#[test]
+fn vds_notification_cookies_own_independent_sink_references() {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+    #[repr(C)]
+    struct Sink {
+        table: *const usize,
+        refs: AtomicU32,
+    }
+    unsafe extern "win64" fn add(this: &Sink, _: usize, _: usize, _: usize) -> usize {
+        this.refs.fetch_add(1, Relaxed) as usize + 1
+    }
+    unsafe extern "win64" fn release(this: &Sink, _: usize, _: usize, _: usize) -> usize {
+        this.refs.fetch_sub(1, Relaxed) as usize - 1
+    }
+
+    let table = [0, add as *const () as usize, release as *const () as usize];
+    let sink = Sink { table: table.as_ptr(), refs: AtomicU32::new(1) };
+    let pointer = &sink as *const Sink as usize;
+    let service = vds_service_object() as *mut VdsObject;
+    let object = unsafe { &*service };
+    let (mut first, mut second) = (0, 0);
+    assert_eq!(unsafe { vds_service_advise(object, pointer, &mut first) }, 0);
+    assert_eq!(unsafe { vds_service_advise(object, pointer, &mut second) }, 0);
+    assert_ne!(first, second);
+    assert_eq!(sink.refs.load(Relaxed), 3);
+    assert_eq!(vds_service_unadvise(object, first), 0);
+    assert_eq!(vds_service_unadvise(object, first) as u32, 0x8007_0057);
+    assert_eq!(sink.refs.load(Relaxed), 2);
+    assert_eq!(unsafe { com_release(service) }, 0);
+    assert_eq!(sink.refs.load(Relaxed), 1);
+}
+
+extern "win64" fn vds_service_set_flags(_: usize, flags: u32) -> i32 {
+    if flags & !VDS_AUTO_MOUNT_OFF != 0 {
+        return 0x8007_0057u32 as i32;
+    }
+    VDS_SERVICE_FLAGS.fetch_or(flags, std::sync::atomic::Ordering::Relaxed);
+    0
+}
+
+extern "win64" fn vds_service_clear_flags(_: usize, flags: u32) -> i32 {
+    if flags & !VDS_AUTO_MOUNT_OFF != 0 {
+        return 0x8007_0057u32 as i32;
+    }
+    VDS_SERVICE_FLAGS.fetch_and(!flags, std::sync::atomic::Ordering::Relaxed);
+    0
+}
+
+#[test]
+fn vds_service_properties_report_automount_policy_and_owned_version() {
+    use std::ptr::null_mut;
+    let mut props = VdsServiceProperties { version: 0, flags: u32::MAX, reserved: u32::MAX };
+    assert_eq!(vds_service_set_flags(0, VDS_AUTO_MOUNT_OFF), 0);
+    assert_eq!(vds_service_set_flags(0, 1) as u32, 0x8007_0057);
+    assert_eq!(unsafe { vds_service_get_properties(0, &mut props) }, 0);
+    assert_eq!(props.flags, VDS_AUTO_MOUNT_OFF);
+    assert_eq!(props.reserved, 0);
+    assert!(unsafe { rt::wide_to_string(props.version as *const u16) }.unwrap().starts_with("10.0."));
+    CoTaskMemFree(props.version as *mut u8);
+    assert_eq!(vds_service_clear_flags(0, VDS_AUTO_MOUNT_OFF), 0);
+    assert_eq!(unsafe { vds_service_get_properties(0, &mut props) }, 0);
+    assert_eq!(props.flags, 0);
+    CoTaskMemFree(props.version as *mut u8);
+    assert_eq!(unsafe { vds_service_get_properties(0, null_mut()) }, VDS_POINTER);
+
+    let (mut types, mut count) = (usize::MAX, -1);
+    assert_eq!(unsafe { vds_service_query_fs_types(0, &mut types, null_mut()) }, VDS_POINTER);
+    assert_eq!(types, 0);
+    assert_eq!(unsafe { vds_service_query_fs_types(0, &mut types, &mut count) }, 0);
+    assert_eq!((types, count), (0, 0));
 }
 
 fn vds_service_object() -> usize {
-    static SERVICE_OBJ: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *SERVICE_OBJ.get_or_init(|| {
+    static SERVICE_TABLE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let table = *SERVICE_TABLE.get_or_init(|| {
         let vtbl = rt::arena().alloc_usize_array(32);
         unsafe {
             vtbl.add(0).write(com_query_interface as *const () as usize);
@@ -324,16 +605,17 @@ fn vds_service_object() -> usize {
             vtbl.add(13).write(vds_service_ok as *const () as usize); // Refresh
             vtbl.add(14).write(vds_service_ok as *const () as usize); // CleanupObsoleteMountPoints
             vtbl.add(15).write(vds_service_advise as *const () as usize); // Advise
-            vtbl.add(16).write(vds_service_u32_ok as *const () as usize); // Unadvise
+            vtbl.add(16).write(vds_service_unadvise as *const () as usize); // Unadvise
             vtbl.add(17).write(vds_service_ok as *const () as usize); // Reboot
-            vtbl.add(18).write(vds_service_u32_ok as *const () as usize); // SetFlags
-            vtbl.add(19).write(vds_service_u32_ok as *const () as usize); // ClearFlags
+            vtbl.add(18).write(vds_service_set_flags as *const () as usize); // SetFlags
+            vtbl.add(19).write(vds_service_clear_flags as *const () as usize); // ClearFlags
             for slot in 20..32 {
                 vtbl.add(slot).write(vds_service_ok as *const () as usize);
             }
         }
-        rt::arena().alloc_usize(vtbl as usize) as usize
-    })
+        vtbl as usize
+    });
+    VdsObject::allocate(table, VDS_SERVICE_IID)
 }
 
 unsafe extern "win64" fn vds_loader_load_service(
@@ -348,13 +630,43 @@ unsafe extern "win64" fn vds_loader_load_service(
     if pp_service.is_null() {
         return 0x8000_4003u32 as i32; // E_POINTER
     }
-    pp_service.write(vds_service_object());
+    unsafe { pp_service.write_unaligned(vds_service_object()) };
     0 // S_OK
 }
 
+#[test]
+fn vds_loader_and_service_have_independent_com_lifetimes() {
+    use std::ptr::null;
+
+    let class = 0xdeecf05209c8eeae4728d5659c38ed61u128.to_le_bytes();
+    let loader_iid = VDS_LOADER_IID.to_le_bytes();
+    let service_iid = VDS_SERVICE_IID.to_le_bytes();
+    let unknown_iid = VDS_UNKNOWN_IID.to_le_bytes();
+    let mut loader = usize::MAX;
+    let activate = |iid: &[u8; 16], out: &mut usize| unsafe {
+        CoCreateInstance(class.as_ptr(), null(), 1, iid.as_ptr(), (out as *mut usize).cast())
+    };
+    assert_eq!(activate(&service_iid, &mut loader), 0x8000_4002u32 as i32);
+    assert_eq!(loader, 0);
+    assert_eq!(activate(&loader_iid, &mut loader), 0);
+    unsafe {
+        let mut service = 0;
+        assert_eq!(vds_loader_load_service(loader, null(), &mut service), 0);
+        let object = &*(service as *const VdsObject);
+        let mut interface = usize::MAX;
+        assert_eq!(com_query_interface(object, loader_iid.as_ptr(), &mut interface), 0x8000_4002u32 as i32);
+        assert_eq!(interface, 0);
+        assert_eq!(com_query_interface(object, unknown_iid.as_ptr(), &mut interface), 0);
+        assert_eq!(interface, service);
+        assert_eq!(com_release(loader as *mut VdsObject), 0);
+        assert_eq!(com_release(interface as *mut VdsObject), 1);
+        assert_eq!(com_release(service as *mut VdsObject), 0);
+    }
+}
+
 fn vds_loader_object() -> usize {
-    static LOADER_OBJ: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *LOADER_OBJ.get_or_init(|| {
+    static LOADER_TABLE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let table = *LOADER_TABLE.get_or_init(|| {
         let vtbl = rt::arena().alloc_usize_array(8);
         unsafe {
             vtbl.add(0).write(com_query_interface as *const () as usize);
@@ -366,8 +678,9 @@ fn vds_loader_object() -> usize {
                 vtbl.add(slot).write(vds_service_ok as *const () as usize);
             }
         }
-        rt::arena().alloc_usize(vtbl as usize) as usize
-    })
+        vtbl as usize
+    });
+    VdsObject::allocate(table, VDS_LOADER_IID)
 }
 
 #[cfg(target_os = "linux")]
@@ -428,13 +741,25 @@ pub unsafe extern "win64" fn CoCreateInstance(
     }
     let iid = unsafe { format_guid_raw(_iid) };
     // CLSID_VdsLoader {9C38ED61-D565-4728-AEEE-C80952F0ECDE} in little-endian memory order:
-    if clsid == "61ED389C65D52847AEEEC80952F0ECDE" && !out.is_null() {
-        let obj = vds_loader_object();
-        out.cast::<usize>().write_unaligned(obj);
-        rt::log(format_args!(
-            "CoCreateInstance(CLSID_VdsLoader, context=0x{_context:X}, IID={iid}) -> S_OK (0x{obj:X})"
-        ));
-        return 0; // S_OK
+    if clsid == "61ED389C65D52847AEEEC80952F0ECDE" {
+        if out.is_null() {
+            return VDS_POINTER;
+        }
+        unsafe { out.cast::<usize>().write_unaligned(0) };
+        if !_outer.is_null() {
+            return 0x8004_0110u32 as i32; // CLASS_E_NOAGGREGATION
+        }
+        if _iid.is_null() {
+            return VDS_POINTER;
+        }
+        if !matches!(
+            unsafe { _iid.cast::<u128>().read_unaligned() },
+            VDS_LOADER_IID | VDS_UNKNOWN_IID
+        ) {
+            return 0x8000_4002u32 as i32;
+        }
+        unsafe { out.cast::<usize>().write_unaligned(vds_loader_object()) };
+        return 0;
     }
     rt::log(format_args!(
         "CoCreateInstance(CLSID={clsid}, context=0x{_context:X}, IID={iid}) -> E_NOINTERFACE"

@@ -1584,13 +1584,11 @@ pub unsafe extern "win64" fn NtQuerySystemTime(output: *mut u64) -> NtStatus {
 }
 
 pub extern "win64" fn RtlGetSystemTimePrecise() -> u64 {
-    let mut result = 0;
-    unsafe { crate::host::GetSystemTimeAsFileTime(&mut result) };
-    result
+    crate::kernel32::guest_filetime_now()
 }
 
 #[cfg(target_os = "linux")]
-fn object_wait_status(wait: impl FnOnce() -> u32) -> NtStatus {
+pub fn object_wait_status(wait: impl FnOnce() -> u32) -> NtStatus {
     let previous_error = rt::guest_last_error();
     let result = wait();
     let status = if result == crate::sync::WAIT_FAILED {
@@ -1599,6 +1597,8 @@ fn object_wait_status(wait: impl FnOnce() -> u32) -> NtStatus {
             6 => 0xc000_0008, // STATUS_INVALID_HANDLE
             50 => 0xc000_00bb, // STATUS_NOT_SUPPORTED
             87 => 0xc000_000d, // STATUS_INVALID_PARAMETER
+            288 => 0xc000_0046, // STATUS_MUTANT_NOT_OWNED
+            298 => 0xc000_0047, // STATUS_SEMAPHORE_LIMIT_EXCEEDED
             _ => 0xc000_0001, // STATUS_UNSUCCESSFUL
         }
     } else {
@@ -1634,20 +1634,372 @@ pub unsafe extern "win64" fn NtWaitForMultipleObjects(
 }
 
 #[cfg(target_os = "linux")]
-pub unsafe extern "win64" fn NtDelayExecution(_alertable: u8, timeout: *const i64) -> NtStatus {
-    if timeout.is_null() {
-        return STATUS_INVALID_PARAMETER;
+unsafe fn update_event(handle: usize, state: bool, previous: *mut i32) -> NtStatus {
+    match crate::sync::update_event(handle, state) {
+        Ok(was_signaled) => {
+            if !previous.is_null() {
+                unsafe { previous.write_unaligned(i32::from(was_signaled)) };
+            }
+            STATUS_SUCCESS
+        }
+        Err(5) => 0xc000_0022u32 as i32, // STATUS_ACCESS_DENIED
+        Err(6) => 0xc000_0008u32 as i32, // STATUS_INVALID_HANDLE
+        Err(_) => 0xc000_0001u32 as i32, // STATUS_UNSUCCESSFUL
     }
-    let ticks = remaining_wait_ticks(unsafe { timeout.read_unaligned() });
-    if ticks == 0 {
-        std::thread::yield_now();
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn NtQueryEvent(
+    handle: usize, class: u32, output: *mut i32, length: u32, returned: *mut u32,
+) -> NtStatus {
+    unsafe {
+        query_sync_information(class, output, length, returned, || {
+            crate::sync::query_event(handle)
+                .map(|(manual, signaled)| (i32::from(!manual), i32::from(signaled)))
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn sync_object_name(attributes: *const u8, x86: bool) -> Result<(Vec<u16>, u32), NtStatus> {
+    let invalid = STATUS_INVALID_PARAMETER;
+    let (root, name, flags) = if attributes.is_null() {
+        (0, 0, 0)
+    } else if x86 {
+        let fields = attributes.cast::<u32>();
+        if unsafe { fields.read_unaligned() } != 24 {
+            return Err(invalid);
+        }
+        unsafe {
+            (fields.add(1).read_unaligned() as usize, fields.add(2).read_unaligned() as usize,
+             fields.add(3).read_unaligned())
+        }
     } else {
-        std::thread::sleep(std::time::Duration::new(
-            ticks / 10_000_000,
-            (ticks % 10_000_000) as u32 * 100,
-        ));
+        if unsafe { attributes.cast::<u32>().read_unaligned() } != 48 {
+            return Err(invalid);
+        }
+        unsafe {
+            (attributes.add(8).cast::<usize>().read_unaligned(),
+             attributes.add(16).cast::<usize>().read_unaligned(),
+             attributes.add(24).cast::<u32>().read_unaligned())
+        }
+    };
+    if root != 0 {
+        return Err(0xc000_0008u32 as i32); // STATUS_INVALID_HANDLE
+    }
+    let wide = if name == 0 {
+        Vec::new()
+    } else {
+        let name = name as *const u8;
+        let length = unsafe { name.cast::<u16>().read_unaligned() };
+        let maximum = unsafe { name.add(2).cast::<u16>().read_unaligned() };
+        let buffer = unsafe {
+            if x86 {
+                name.add(4).cast::<u32>().read_unaligned() as usize
+            } else {
+                name.add(8).cast::<usize>().read_unaligned()
+            }
+        } as *const u16;
+        if length == 0 || length % 2 != 0 || length > maximum || buffer.is_null() {
+            return Err(0xc000_0033u32 as i32); // STATUS_OBJECT_NAME_INVALID
+        }
+        let units: Vec<u16> = (0..usize::from(length / 2))
+            .map(|i| unsafe { buffer.add(i).read_unaligned() })
+            .collect();
+        let prefix: Vec<u16> = "\\BaseNamedObjects\\".encode_utf16().collect();
+        let units = units.strip_prefix(prefix.as_slice()).unwrap_or(&units);
+        if units.is_empty() || units.contains(&0) {
+            return Err(0xc000_0033u32 as i32);
+        }
+        units.iter().copied().chain([0]).collect()
+    };
+    Ok((wide, flags))
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe fn semaphore_handle(
+    access: u32, attributes: *const u8, initial: Option<(i32, i32)>, x86: bool,
+) -> Result<(usize, NtStatus), NtStatus> {
+    unsafe {
+        sync_object_handle(attributes, x86, initial.is_some(), |name| match initial {
+            Some((count, maximum)) => crate::sync::CreateSemaphoreExW(
+                std::ptr::null(), count, maximum, name, 0, access,
+            ),
+            None => crate::sync::OpenSemaphoreW(access, 0, name),
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe fn event_handle(
+    access: u32, attributes: *const u8, initial: Option<(u32, bool)>, x86: bool,
+) -> Result<(usize, NtStatus), NtStatus> {
+    if initial.is_some_and(|(event_type, _)| event_type > 1) {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    unsafe {
+        sync_object_handle(attributes, x86, initial.is_some(), |name| match initial {
+            Some((event_type, signaled)) => crate::sync::CreateEventExW(
+                std::ptr::null(), name, u32::from(event_type == 0) | (u32::from(signaled) << 1), access,
+            ),
+            None => crate::sync::OpenEventW(access, 0, name),
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe fn mutant_handle(
+    access: u32, attributes: *const u8, initial_owner: Option<bool>, x86: bool,
+) -> Result<(usize, NtStatus), NtStatus> {
+    unsafe {
+        sync_object_handle(attributes, x86, initial_owner.is_some(), |name| match initial_owner {
+            Some(owned) => crate::sync::CreateMutexExW(
+                std::ptr::null(), name, u32::from(owned), access,
+            ),
+            None => crate::sync::OpenMutexW(access, 0, name),
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn NtCreateMutant(
+    output: *mut usize, access: u32, attributes: *const u8, initial_owner: u8,
+) -> NtStatus {
+    unsafe {
+        publish_sync_handle(output, || mutant_handle(access, attributes, Some(initial_owner != 0), false))
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn NtOpenMutant(
+    output: *mut usize, access: u32, attributes: *const u8,
+) -> NtStatus {
+    unsafe { publish_sync_handle(output, || mutant_handle(access, attributes, None, false)) }
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn sync_object_handle(
+    attributes: *const u8, x86: bool, create: bool, open: impl FnOnce(*const u16) -> usize,
+) -> Result<(usize, NtStatus), NtStatus> {
+    let (wide, flags) = unsafe { sync_object_name(attributes, x86) }?;
+    if !create && wide.is_empty() {
+        return Err(0xc000_0033u32 as i32);
+    }
+    let name = if wide.is_empty() { std::ptr::null() } else { wide.as_ptr() };
+    let previous = rt::guest_last_error();
+    rt::set_guest_last_error(0);
+    let handle = open(name);
+    let error = rt::guest_last_error();
+    rt::set_guest_last_error(previous);
+    match (handle, error) {
+        (0, 2) => Err(0xc000_0034u32 as i32), // STATUS_OBJECT_NAME_NOT_FOUND
+        (0, 5) => Err(0xc000_0022u32 as i32),
+        (0, 87) => Err(STATUS_INVALID_PARAMETER),
+        (0, _) => Err(0xc000_0001u32 as i32),
+        (_, 183) if flags & 0x80 == 0 => {
+            crate::storage::CloseHandle(handle);
+            Err(0xc000_0035u32 as i32) // STATUS_OBJECT_NAME_COLLISION
+        }
+        (_, 183) => Ok((handle, 0x4000_0000)), // STATUS_OBJECT_NAME_EXISTS
+        _ => Ok((handle, STATUS_SUCCESS)),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn NtCreateEvent(
+    output: *mut usize, access: u32, attributes: *const u8, event_type: u32, state: u8,
+) -> NtStatus {
+    unsafe { publish_sync_handle(output, || event_handle(access, attributes, Some((event_type, state != 0)), false)) }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn NtOpenEvent(
+    output: *mut usize, access: u32, attributes: *const u8,
+) -> NtStatus {
+    unsafe { publish_sync_handle(output, || event_handle(access, attributes, None, false)) }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn NtCreateSemaphore(
+    output: *mut usize, access: u32, attributes: *const u8, count: i32, maximum: i32,
+) -> NtStatus {
+    unsafe { publish_sync_handle(output, || semaphore_handle(access, attributes, Some((count, maximum)), false)) }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn NtOpenSemaphore(
+    output: *mut usize, access: u32, attributes: *const u8,
+) -> NtStatus {
+    unsafe { publish_sync_handle(output, || semaphore_handle(access, attributes, None, false)) }
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn publish_sync_handle(
+    output: *mut usize, open: impl FnOnce() -> Result<(usize, NtStatus), NtStatus>,
+) -> NtStatus {
+    if output.is_null() {
+        return 0xc000_0005u32 as i32;
+    }
+    match open() {
+        Ok((handle, status)) => {
+            unsafe { output.write_unaligned(handle) };
+            status
+        }
+        Err(status) => status,
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn NtQuerySemaphore(
+    handle: usize, class: u32, output: *mut i32, length: u32, returned: *mut u32,
+) -> NtStatus {
+    unsafe {
+        query_sync_information(class, output, length, returned, || {
+            crate::sync::query_semaphore(handle)
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn query_sync_information(
+    class: u32, output: *mut i32, length: u32, returned: *mut u32,
+    query: impl FnOnce() -> Result<(i32, i32), NtStatus>,
+) -> NtStatus {
+    const BASIC_INFORMATION_SIZE: u32 = 8;
+    if class != 0 {
+        return 0xc000_0003u32 as i32; // STATUS_INVALID_INFO_CLASS
+    }
+    if length != BASIC_INFORMATION_SIZE {
+        return 0xc000_0004u32 as i32; // STATUS_INFO_LENGTH_MISMATCH
+    }
+    if output.is_null() {
+        return 0xc000_0005u32 as i32; // STATUS_ACCESS_VIOLATION
+    }
+    let (first, second) = match query() {
+        Ok(values) => values,
+        Err(status) => return status,
+    };
+    unsafe {
+        output.write_unaligned(first);
+        output.add(1).write_unaligned(second);
+        if !returned.is_null() {
+            returned.write_unaligned(BASIC_INFORMATION_SIZE);
+        }
     }
     STATUS_SUCCESS
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn NtReleaseMutant(handle: usize, previous: *mut i32) -> NtStatus {
+    match crate::sync::release_mutant(handle) {
+        Ok(count) => {
+            if !previous.is_null() {
+                unsafe { previous.write_unaligned(count) };
+            }
+            STATUS_SUCCESS
+        }
+        Err(status) => status,
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn NtReleaseSemaphore(
+    handle: usize, count: i32, previous: *mut i32,
+) -> NtStatus {
+    object_wait_status(|| {
+        if unsafe { crate::sync::ReleaseSemaphore(handle, count, previous) } != 0 {
+            0
+        } else {
+            crate::sync::WAIT_FAILED
+        }
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn NtSetEvent(handle: usize, previous: *mut i32) -> NtStatus {
+    unsafe { update_event(handle, true, previous) }
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn NtSetEventBoostPriority(handle: usize) -> NtStatus {
+    // A guest event can wake a waiter through the normal event path. Linux
+    // supplies the scheduling policy for the awakened host thread.
+    unsafe { NtSetEvent(handle, std::ptr::null_mut()) }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn NtResetEvent(handle: usize, previous: *mut i32) -> NtStatus {
+    unsafe { update_event(handle, false, previous) }
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn NtClearEvent(handle: usize) -> NtStatus {
+    unsafe { NtResetEvent(handle, std::ptr::null_mut()) }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn NtSignalAndWaitForSingleObject(
+    signal: usize, wait: usize, alertable: u8, timeout: *const i64,
+) -> NtStatus {
+    let millis = unsafe { wait_timeout_millis(timeout) };
+    object_wait_status(|| crate::sync::SignalObjectAndWait(signal, wait, millis, i32::from(alertable != 0)))
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn NtYieldExecution() -> NtStatus {
+    fn switches() -> Option<(libc::c_long, libc::c_long)> {
+        let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+        if unsafe { libc::getrusage(libc::RUSAGE_THREAD, usage.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        let usage = unsafe { usage.assume_init() };
+        Some((usage.ru_nvcsw, usage.ru_nivcsw))
+    }
+
+    let before = switches();
+    if unsafe { libc::sched_yield() } != 0 {
+        return 0x4000_0024; // STATUS_NO_YIELD_PERFORMED
+    }
+    match (before, switches()) {
+        (Some(before), Some(after)) if before == after => 0x4000_0024,
+        _ => STATUS_SUCCESS,
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn NtDelayExecution(alertable: u8, timeout: *const i64) -> NtStatus {
+    let duration = unsafe { delay_execution_timeout(timeout) };
+    if alertable != 0 {
+        use crate::kernel32::linux_apc::{dispatch_pending_apcs, take_apc_for};
+        if dispatch_pending_apcs(take_apc_for(duration)) {
+            return 0xc0; // STATUS_USER_APC
+        }
+    } else {
+        match duration {
+            Some(duration) if duration.is_zero() => {
+                let status = NtYieldExecution();
+                if unsafe { timeout.read_unaligned() } == 0 {
+                    return status;
+                }
+            }
+            Some(duration) => std::thread::sleep(duration),
+            None => crate::kernel32::linux_apc::sleep_nonalertable(u32::MAX),
+        }
+    }
+    STATUS_SUCCESS
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe fn delay_execution_timeout(timeout: *const i64) -> Option<std::time::Duration> {
+    if timeout.is_null() {
+        return None;
+    }
+    let interval = unsafe { timeout.read_unaligned() };
+    if interval == i64::MAX {
+        return None;
+    }
+    let ticks = remaining_wait_ticks(interval);
+    Some(std::time::Duration::new(ticks / 10_000_000, (ticks % 10_000_000) as u32 * 100))
 }
 
 #[cfg(target_os = "linux")]
@@ -1740,6 +2092,10 @@ pub extern "win64" fn RtlLeaveCriticalSection(cs: *mut u8) -> NtStatus {
 
 pub extern "win64" fn RtlTryEnterCriticalSection(cs: *mut u8) -> u8 {
     crate::kernel32::TryEnterCriticalSection(cs) as u8
+}
+
+pub extern "win64" fn RtlValidateHeap(heap: usize, flags: u32, pointer: usize) -> u8 {
+    crate::kernel32::HeapValidate(heap, flags, pointer) as u8
 }
 
 pub extern "win64" fn RtlFreeHeap(_heap: usize, _flags: u32, _base: usize) -> u8 {

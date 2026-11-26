@@ -713,6 +713,11 @@ pub(crate) mod linux_subclass;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux_caret;
 #[cfg(target_os = "linux")]
+pub use linux_caret::{
+    CreateCaret, DestroyCaret, GetCaretBlinkTime, GetCaretPos, HideCaret, SetCaretBlinkTime,
+    SetCaretPos, ShowCaret,
+};
+#[cfg(target_os = "linux")]
 pub(crate) mod linux_scroll;
 #[cfg(target_os = "linux")]
 pub use linux_scroll::{
@@ -759,6 +764,8 @@ struct Window {
     control_id: i32,
     style: u32,
     bounds: [i32; 4],
+    #[cfg(target_os = "linux")]
+    normal_bounds: [i32; 4],
     text: Vec<u16>,
     destroying: bool,
     #[cfg(target_os = "linux")]
@@ -879,8 +886,56 @@ pub extern "win64" fn GetMessageTime() -> i32 {
 }
 
 #[cfg(target_os = "linux")]
+static DOUBLE_CLICK_TIME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(500);
+
+#[cfg(target_os = "linux")]
 pub extern "win64" fn GetDoubleClickTime() -> u32 {
-    500
+    DOUBLE_CLICK_TIME.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn SetDoubleClickTime(milliseconds: u32) -> i32 {
+    let interval = if milliseconds == 0 { 500 } else { milliseconds.min(5000) };
+    DOUBLE_CLICK_TIME.store(interval, std::sync::atomic::Ordering::Relaxed);
+    1
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+struct PointerClick {
+    target: usize,
+    message: u32,
+    x: i32,
+    y: i32,
+    timestamp: u32,
+}
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    static LAST_POINTER_CLICK: std::cell::Cell<Option<PointerClick>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(target_os = "linux")]
+impl PointerClick {
+    fn follows(self, previous: Self, interval: u32) -> bool {
+        self.target == previous.target
+            && self.message == previous.message
+            && self.timestamp.wrapping_sub(previous.timestamp) <= interval
+            && self.x.abs_diff(previous.x) <= 2
+            && self.y.abs_diff(previous.y) <= 2
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn double_click_uses_target_button_distance_and_wrapping_event_time() {
+    let previous = PointerClick { target: 1, message: WM_LBUTTONDOWN, x: 10, y: 10, timestamp: u32::MAX - 5 };
+    let next = PointerClick { timestamp: 4, x: 12, ..previous };
+    assert!(next.follows(previous, 10));
+    assert!(!next.follows(previous, 9));
+    assert!(!PointerClick { x: 13, ..next }.follows(previous, 10));
+    assert!(!PointerClick { target: 2, ..next }.follows(previous, 10));
+    assert!(!PointerClick { message: WM_RBUTTONDOWN, ..next }.follows(previous, 10));
 }
 
 /// Enqueue a message for `GetMessageW` to deliver.
@@ -1007,11 +1062,42 @@ fn drain_host_events() {
             ..
         } = event;
         if linux_dialog_template::active().is_some_and(|active| active != hwnd)
-            && !matches!(kind, HostEventKind::Expose | HostEventKind::Resize { .. } | HostEventKind::VisibilityChanged) {
+            && !matches!(kind, HostEventKind::Expose | HostEventKind::Resize { .. } | HostEventKind::VisibilityChanged | HostEventKind::Minimized(_) | HostEventKind::Maximized(_)) {
             continue;
         }
         match kind {
             HostEventKind::VisibilityChanged => occlusion_changed = true,
+            HostEventKind::Maximized(maximized) => {
+                if let Some(window) = WINDOWS.lock().unwrap().iter_mut()
+                    .find(|window| window.hwnd == hwnd && !window.destroying)
+                {
+                    window.ui.size_state_pending |= maximized != (window.style & 0x0100_0000 != 0);
+                    if maximized {
+                        window.style |= 0x0100_0000;
+                    } else {
+                        window.style &= !0x0100_0000;
+                    }
+                }
+            }
+            HostEventKind::Minimized(minimized) => {
+                let mut windows = WINDOWS.lock().unwrap();
+                if let Some(window) = windows.iter_mut().find(|window| {
+                    window.hwnd == hwnd && !window.destroying && window.style & 0x1000_0000 != 0
+                }) {
+                    const MINIMIZED: u32 = 0x2000_0000;
+                    if minimized != (window.style & MINIMIZED != 0) {
+                        window.ui.size_state_pending = true;
+                        if minimized {
+                            window.ui.restore_to_maximized = window.style & 0x0100_0000 != 0;
+                            window.style |= MINIMIZED;
+                        } else {
+                            window.style &= !MINIMIZED;
+                            window.ui.dirty = true;
+                        }
+                    }
+                    occlusion_changed = true;
+                }
+            }
             HostEventKind::Expose => {
                 mead_host::linux_x11::restore_guest_frame(hwnd);
                 if let Some(window) = WINDOWS.lock().unwrap().iter_mut().find(|window| window.hwnd == hwnd) {
@@ -1051,10 +1137,10 @@ fn drain_host_events() {
             }
             HostEventKind::MouseMove => {
                 if POINTER_CAPTURE.get() != 0 || LEFT_DRAG_TARGET.get() != 0 || !linux_ui::menu_motion(hwnd, x, y) && !linux_edit::mouse(hwnd, x, y, PointerAction::Move) {
-                    post_pointer(hwnd, WM_MOUSEMOVE, x, y, modifiers);
+                    post_pointer(hwnd, WM_MOUSEMOVE, x, y, modifiers, None);
                 }
             }
-            HostEventKind::MouseDown => {
+            HostEventKind::MouseDown { timestamp } => {
                 if button_or_vk == 1 && (linux_ui::mouse_button(hwnd, x, y, true)
                     || (POINTER_CAPTURE.get() == 0 && linux_bars::pointer(hwnd, x, y, true))
                     || linux_tabs::pointer(hwnd, x, y, true)
@@ -1062,20 +1148,23 @@ fn drain_host_events() {
                     || linux_listbox::pointer(hwnd, x, y, None)
                     || linux_listview::pointer(hwnd, x, y, None)
                     || linux_treeview::pointer(hwnd, x, y, None)) {
+                    LAST_POINTER_CLICK.set(None);
                     continue;
                 }
                 if matches!(button_or_vk, 4 | 5) && (linux_edit::mouse(hwnd, x, y, PointerAction::Scroll { up: button_or_vk == 4 })
                     || linux_listbox::pointer(hwnd, x, y, Some(button_or_vk == 4))
                     || linux_listview::pointer(hwnd, x, y, Some(button_or_vk == 4))
                     || linux_treeview::pointer(hwnd, x, y, Some(button_or_vk == 4))) {
+                    LAST_POINTER_CLICK.set(None);
                     continue;
                 }
                 let message = match button_or_vk {
                     1 => WM_LBUTTONDOWN,
                     2 => WM_MBUTTONDOWN,
-                    _ => WM_RBUTTONDOWN,
+                    3 => WM_RBUTTONDOWN,
+                    _ => continue,
                 };
-                post_pointer(hwnd, message, x, y, modifiers);
+                post_pointer(hwnd, message, x, y, modifiers, Some(timestamp));
             }
             HostEventKind::MouseUp => {
                 if button_or_vk == 1 && POINTER_CAPTURE.get() == 0 && LEFT_DRAG_TARGET.get() == 0 && (linux_ui::mouse_button(hwnd, x, y, false)
@@ -1092,7 +1181,7 @@ fn drain_host_events() {
                     2 => WM_MBUTTONUP,
                     _ => WM_RBUTTONUP,
                 };
-                post_pointer(hwnd, message, x, y, modifiers);
+                post_pointer(hwnd, message, x, y, modifiers, None);
             }
         }
     }
@@ -1660,6 +1749,12 @@ pub unsafe extern "win64" fn CreateWindowExW(
         control_id: if style & WS_CHILD != 0 { menu as i32 } else { 0 },
         style,
         bounds: [x, y, x.saturating_add(width), y.saturating_add(height_pixels)],
+        #[cfg(target_os = "linux")]
+        normal_bounds: {
+            let left = if x == i32::MIN { 0 } else { x };
+            let top = if y == i32::MIN { 0 } else { y };
+            [left, top, left.saturating_add(width), top.saturating_add(height_pixels)]
+        },
         text: title.encode_utf16().collect(),
         destroying: false,
         #[cfg(target_os = "linux")]
@@ -1967,6 +2062,8 @@ pub extern "win64" fn ShowWindow(_window: usize, _command: i32) -> i32 {
             return 0;
         }
         const VISIBLE: u32 = 0x1000_0000;
+        const MINIMIZED: u32 = 0x2000_0000;
+        const MAXIMIZED: u32 = 0x0100_0000;
         let mut windows = WINDOWS.lock().unwrap();
         let Some(window) = windows.iter_mut().find(|window| window.hwnd == _window) else { return 0; };
         if std::env::var_os("MEAD_TRACE_WINDOW").is_some() {
@@ -1974,10 +2071,45 @@ pub extern "win64" fn ShowWindow(_window: usize, _command: i32) -> i32 {
         }
         let previous = window.style & VISIBLE != 0;
         let visible = _command != 0;
+        let was_minimized = window.style & MINIMIZED != 0;
+        let was_maximized = window.style & MAXIMIZED != 0;
+        match _command {
+            2 | 6 | 7 | 11 => {
+                if !was_minimized {
+                    window.ui.restore_to_maximized = was_maximized;
+                }
+                window.style |= MINIMIZED;
+            }
+            1 | 3 | 4 | 9 | 10 => window.style &= !MINIMIZED,
+            _ => {}
+        }
+        match _command {
+            3 => window.style |= MAXIMIZED,
+            1 | 4 | 10 => window.style &= !MAXIMIZED,
+            9 if was_minimized && window.ui.restore_to_maximized => window.style |= MAXIMIZED,
+            9 => window.style &= !MAXIMIZED,
+            _ => {}
+        }
+        let minimized = window.style & MINIMIZED != 0;
+        let maximized = window.style & MAXIMIZED != 0;
+        window.ui.size_state_pending |= was_minimized != minimized || was_maximized != maximized;
         if visible { window.style |= VISIBLE; } else { window.style &= !VISIBLE; }
         let xid = mead_host::linux_x11::window_xid(_window);
         if let Some(xid) = xid {
-            mead_host::linux_x11::show_window(mead_host::linux_x11::HostWindow { xid }, visible);
+            let host = mead_host::linux_x11::HostWindow { xid };
+            if visible && minimized {
+                if !previous {
+                    mead_host::linux_x11::show_window(host, true);
+                }
+                if !was_minimized || !previous {
+                    mead_host::linux_x11::minimize_window(host);
+                }
+            } else {
+                mead_host::linux_x11::show_window(host, visible);
+                if visible && (was_maximized != maximized || (!previous && maximized)) {
+                    mead_host::linux_x11::set_guest_maximized(host, maximized);
+                }
+            }
         }
         linux_ui::invalidate(&mut windows, _window);
         drop(windows);
@@ -2027,6 +2159,9 @@ pub extern "win64" fn MoveWindow(
                 let width = _width.max(0);
                 let height = _height.max(0);
                 window.bounds = [_x, _y, _x.saturating_add(width), _y.saturating_add(height)];
+                if window.style & 0x2100_0000 == 0 {
+                    window.normal_bounds = window.bounds;
+                }
                 if let Some(xid) = mead_host::linux_x11::window_xid(_window) {
                     mead_host::linux_x11::move_resize_window(
                         mead_host::linux_x11::HostWindow { xid }, _x, _y, width as u32, height as u32,
@@ -2998,6 +3133,11 @@ pub unsafe extern "win64" fn CreatePalette(palette: *const u16) -> usize {
 #[cfg(target_os = "linux")]
 pub extern "win64" fn SelectPalette(dc: usize, palette: usize, _background: i32) -> usize {
     linux_gdi::select_palette(dc, palette)
+}
+
+pub extern "win64" fn GdiFlush() -> i32 {
+    // Mead executes GDI operations synchronously, so there is no thread batch.
+    1
 }
 
 #[cfg(target_os = "linux")]
@@ -4155,26 +4295,96 @@ pub unsafe extern "win64" fn MessageBoxW(
     1 // IDOK
 }
 
-/// `GetForegroundWindow`/`SetForegroundWindow`/`GetActiveWindow` — tokens.
 pub extern "win64" fn GetForegroundWindow() -> usize {
     #[cfg(windows)]
     return unsafe { host_get_foreground_window() };
-    #[allow(unreachable_code)]
+    #[cfg(target_os = "linux")]
+    return mead_host::linux_x11::focused_guest_window().unwrap_or(0);
+    #[cfg(not(any(target_os = "linux", windows)))]
     0
 }
 
 pub extern "win64" fn SetForegroundWindow(_window: usize) -> i32 {
     #[cfg(windows)]
     return unsafe { host_set_foreground_window(_window) };
-    #[allow(unreachable_code)]
+    #[cfg(target_os = "linux")]
+    return i32::from(IsWindowVisible(_window) != 0
+        && mead_host::linux_x11::request_guest_activation(_window));
+    #[cfg(not(any(target_os = "linux", windows)))]
     1
 }
 
 pub extern "win64" fn GetActiveWindow() -> usize {
     #[cfg(windows)]
     return unsafe { host_get_active_window() };
-    #[allow(unreachable_code)]
+    #[cfg(target_os = "linux")]
+    {
+        let foreground = GetForegroundWindow();
+        let owner = crate::kernel32::GetCurrentThreadId();
+        return WINDOWS.lock().unwrap().iter()
+            .find(|window| window.hwnd == foreground && window.owner_thread == owner && !window.destroying)
+            .map_or(0, |window| window.hwnd);
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     0
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct GuiThreadInfo<H> {
+    size: u32,
+    flags: u32,
+    handles: [H; 6],
+    caret_rect: [i32; 4],
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn gui_thread_info<H>(
+    thread: u32, output: *mut u8, encode: impl FnMut(usize) -> H,
+) -> i32 {
+    let size = std::mem::size_of::<GuiThreadInfo<H>>() as u32;
+    if output.is_null() || unsafe { output.cast::<u32>().read_unaligned() } != size {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    let foreground = GetForegroundWindow();
+    let windows = WINDOWS.lock().unwrap();
+    let live = |window: &&Window| !window.destroying;
+    let owner = |hwnd| windows.iter().filter(live)
+        .find(|window| window.hwnd == hwnd).map(|window| window.owner_thread);
+    let thread = if thread == 0 { owner(foreground).unwrap_or(0) } else { thread };
+    if thread == 0 || !windows.iter().filter(live).any(|window| window.owner_thread == thread) {
+        rt::set_guest_last_error(1444); // ERROR_INVALID_THREAD_ID
+        return 0;
+    }
+    let on_thread = |hwnd| if owner(hwnd) == Some(thread) { hwnd } else { 0 };
+    let menu = windows.iter().filter(live)
+        .find(|window| window.owner_thread == thread && window.ui.menu_open())
+        .map_or(0, |window| window.hwnd);
+    let (capture, caret, rect, caret_visible) = if thread == crate::kernel32::GetCurrentThreadId() {
+        let (caret, rect, visible) = linux_caret::thread_info();
+        (on_thread(GetCapture()), on_thread(caret), rect, visible)
+    } else {
+        (0, 0, [0; 4], false)
+    };
+    let info = GuiThreadInfo {
+        size,
+        flags: u32::from(caret != 0 && caret_visible) | if menu != 0 { 0x14 } else { 0 },
+        handles: [on_thread(foreground), on_thread(linux_edit::focus()), capture, menu, 0, caret].map(encode),
+        caret_rect: if caret != 0 { rect } else { [0; 4] },
+    };
+    unsafe { output.cast::<GuiThreadInfo<H>>().write_unaligned(info) };
+    1
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn GetGUIThreadInfo(thread: u32, output: *mut u8) -> i32 {
+    unsafe { gui_thread_info(thread, output, |handle| handle) }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe fn get_gui_thread_info32(thread: u32, output: *mut u8) -> i32 {
+    unsafe { gui_thread_info(thread, output, |handle| handle as u32) }
 }
 
 /// `PostMessageW` — enqueue into the Linux message queue.
@@ -4731,7 +4941,7 @@ thread_local! {
 }
 
 #[cfg(target_os = "linux")]
-fn post_pointer(root: usize, message: u32, x: i32, y: i32, state: u32) {
+fn post_pointer(root: usize, message: u32, x: i32, y: i32, state: u32, timestamp: Option<u32>) {
     let windows = WINDOWS.lock().unwrap();
     let capture = POINTER_CAPTURE.get();
     let requested = if capture != 0 { capture } else { LEFT_DRAG_TARGET.get() };
@@ -4754,6 +4964,9 @@ fn post_pointer(root: usize, message: u32, x: i32, y: i32, state: u32) {
         })
     });
     let (target, left, top) = target.unwrap_or((root, 0, 0));
+    let class_atom = timestamp.and_then(|_| windows.iter().find(|window| window.hwnd == target)
+        .map(|window| window.class));
+    drop(windows);
     if message == WM_LBUTTONDOWN {
         LEFT_DRAG_TARGET.set(target);
     } else if message == WM_LBUTTONUP {
@@ -4773,6 +4986,19 @@ fn post_pointer(root: usize, message: u32, x: i32, y: i32, state: u32) {
         WM_MBUTTONDOWN => buttons |= 16,
         WM_MBUTTONUP => buttons &= !16,
         _ => {}
+    }
+    let mut message = message;
+    if let Some(timestamp) = timestamp {
+        let click = PointerClick { target, message, x, y, timestamp };
+        let previous = LAST_POINTER_CLICK.take();
+        let wants_double_click = class_atom.is_some_and(|atom| {
+            CLASSES.lock().unwrap().iter().any(|class| class.atom == atom && class.style & 8 != 0)
+        });
+        if wants_double_click && previous.is_some_and(|previous| click.follows(previous, GetDoubleClickTime())) {
+            message += 2; // Each WM_*BUTTONDBLCLK is two above WM_*BUTTONDOWN.
+        } else if wants_double_click {
+            LAST_POINTER_CLICK.set(Some(click));
+        }
     }
     post_queued(target, message, buttons, pack_mouse_lparam(x - left, y - top));
 }
@@ -6889,6 +7115,15 @@ pub unsafe extern "win64" fn LoadImageW(
     }
 }
 
+#[cfg(target_os = "linux")]
+fn window_placement_bounds(window: &Window) -> [i32; 4] {
+    let [left, top, ..] = window.bounds;
+    let left = if left == i32::MIN { 0 } else { left };
+    let top = if top == i32::MIN { 0 } else { top };
+    let (width, height) = window.ui.size;
+    [left, top, left.saturating_add(width as i32), top.saturating_add(height as i32)]
+}
+
 pub unsafe extern "win64" fn GetWindowPlacement(_window: usize, _placement: *mut u8) -> i32 {
     #[cfg(windows)]
     {
@@ -6905,11 +7140,20 @@ pub unsafe extern "win64" fn GetWindowPlacement(_window: usize, _placement: *mut
         let Some(window) = windows.iter().find(|entry| entry.hwnd == _window) else { return 0 };
         let [x, y] = root_screen_origin(&windows, window);
         let [left, top, right, bottom] = linux_ui::window_rect(&windows, window);
-        let bounds = [x.saturating_add(left), y.saturating_add(top),
+        let mut bounds = [x.saturating_add(left), y.saturating_add(top),
             x.saturating_add(right), y.saturating_add(bottom)];
+        if window.parent.is_none() && window.style & 0x2100_0000 != 0 {
+            bounds = window.normal_bounds;
+        }
         unsafe {
             _placement.add(4).write_bytes(0, 40);
-            _placement.add(8).cast::<u32>().write_unaligned(1);
+            let show = if window.style & 0x2000_0000 != 0 { 2 }
+                else if window.style & 0x0100_0000 != 0 { 3 }
+                else { 1 };
+            if show == 2 && window.ui.restore_to_maximized {
+                _placement.add(4).cast::<u32>().write_unaligned(2); // WPF_RESTORETOMAXIMIZED
+            }
+            _placement.add(8).cast::<u32>().write_unaligned(show);
             _placement.add(28).cast::<[i32; 4]>().write_unaligned(bounds);
         }
         return 1;
@@ -6934,10 +7178,29 @@ pub unsafe extern "win64" fn SetWindowPlacement(_window: usize, _placement: *con
         }
         let [left, top, right, bottom] = unsafe { _placement.add(28).cast::<[i32; 4]>().read_unaligned() };
         let command = unsafe { _placement.add(8).cast::<i32>().read_unaligned() };
+        let flags = unsafe { _placement.add(4).cast::<u32>().read_unaligned() };
         if right > left && bottom > top {
-            MoveWindow(_window, left, top, right.saturating_sub(left), bottom.saturating_sub(top), 1);
+            let keep_current_bounds = {
+                let mut windows = WINDOWS.lock().unwrap();
+                let Some(window) = windows.iter_mut().find(|window| window.hwnd == _window && !window.destroying) else {
+                    return 0;
+                };
+                window.normal_bounds = [left, top, right, bottom];
+                window.parent.is_none() && window.style & 0x2100_0000 != 0
+                    && matches!(command, 0 | 2 | 3 | 5 | 6 | 7 | 8 | 11)
+            };
+            if !keep_current_bounds {
+                MoveWindow(_window, left, top, right.saturating_sub(left), bottom.saturating_sub(top), 1);
+            }
         }
         ShowWindow(_window, command);
+        if flags & 2 != 0 {
+            if let Some(window) = WINDOWS.lock().unwrap().iter_mut()
+                .find(|window| window.hwnd == _window && !window.destroying && window.style & 0x2000_0000 != 0)
+            {
+                window.ui.restore_to_maximized = true;
+            }
+        }
         1
     }
     #[cfg(not(any(windows, target_os = "linux")))]
@@ -7004,8 +7267,36 @@ pub extern "win64" fn IsIconic(_window: usize) -> i32 {
         refresh_guest_tls_after_host_call();
         return res;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    return i32::from(WINDOWS.lock().unwrap().iter().any(|window| {
+        window.hwnd == _window && !window.destroying && window.style & 0x2000_0000 != 0
+    }));
+    #[cfg(not(any(target_os = "linux", windows)))]
     0
+}
+
+pub extern "win64" fn IsZoomed(window: usize) -> i32 {
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            #[link_name = "IsZoomed"]
+            fn host_is_zoomed(window: usize) -> i32;
+        }
+        let result = unsafe { host_is_zoomed(window) };
+        refresh_guest_tls_after_host_call();
+        result
+    }
+    #[cfg(target_os = "linux")]
+    return i32::from(WINDOWS.lock().unwrap().iter().any(|entry| {
+        entry.hwnd == window && !entry.destroying && entry.style & 0x0100_0000 != 0
+            && entry.style & 0x2000_0000 == 0
+    }));
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = window;
+        0
+    }
 }
 
 pub extern "win64" fn MessageBeep(_kind: u32) -> i32 {

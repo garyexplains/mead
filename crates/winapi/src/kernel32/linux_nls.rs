@@ -22,6 +22,14 @@ fn locale_name(id: u32) -> Option<&'static str> {
     }
 }
 
+pub(super) fn locale_name_for_lcid(id: u32) -> Option<&'static [u16]> {
+    const EN_US_NAME: &[u16] = &[b'e' as u16, b'n' as u16, b'-' as u16, b'U' as u16, b'S' as u16, 0];
+    match locale_name(super::ConvertDefaultLocale(id))? {
+        "" => Some(&[0]),
+        _ => Some(EN_US_NAME),
+    }
+}
+
 unsafe fn write(text: &str, output: *mut u16, len: i32, terminate: bool) -> i32 {
     let mut units: Vec<_> = text.encode_utf16().collect();
     if terminate {
@@ -97,16 +105,12 @@ pub unsafe extern "win64" fn EnumSystemLocalesEx(
     1
 }
 
-pub unsafe extern "win64" fn GetLocaleInfoEx(
-    name: *const u16,
-    kind: u32,
-    output: *mut u16,
-    count: i32,
-) -> i32 {
-    let Some(id) = locale(name) else {
-        rt::set_guest_last_error(87);
-        return 0;
-    };
+enum LocaleValue {
+    Text(&'static str),
+    Number(u32),
+}
+
+fn locale_value(id: u32, kind: u32) -> Option<LocaleValue> {
     const RETURN_NUMBER: u32 = 0x2000_0000;
     let field = kind & 0xffff;
     let value = match field {
@@ -147,42 +151,89 @@ pub unsafe extern "win64" fn GetLocaleInfoEx(
         0x0029 => "PM",
         0x005a => "en",
         0x005c => locale_name(id).unwrap(),
-        _ => {
-            rt::set_guest_last_error(87);
-            return 0;
-        }
+        _ => return None,
     };
-    if kind & RETURN_NUMBER != 0 {
-        let number = if field == 1 {
-            u32::from_str_radix(value, 16).ok()
-        } else {
-            value.parse::<u32>().ok()
-        };
-        let Some(number) = number else {
-            rt::set_guest_last_error(87);
-            return 0;
-        };
-        if count == 0 {
-            return 2;
-        }
-        if count < 2 || output.is_null() {
-            rt::set_guest_last_error(122);
-            return 0;
-        }
-        unsafe { output.cast::<u32>().write_unaligned(number) };
-        return 2;
+    if kind & RETURN_NUMBER == 0 {
+        return Some(LocaleValue::Text(value));
     }
-    unsafe { write(value, output, count, true) }
+    let number = if field == 1 {
+        u32::from_str_radix(value, 16).ok()?
+    } else {
+        value.parse().ok()?
+    };
+    Some(LocaleValue::Number(number))
+}
+
+unsafe fn write_locale_number(number: u32, output: *mut u8, count: i32, units: i32) -> i32 {
+    if count == 0 {
+        return units;
+    }
+    if count < 0 || output.is_null() {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    if count < units {
+        rt::set_guest_last_error(122);
+        return 0;
+    }
+    unsafe { output.cast::<u32>().write_unaligned(number) };
+    units
+}
+
+pub unsafe extern "win64" fn GetLocaleInfoEx(
+    name: *const u16,
+    kind: u32,
+    output: *mut u16,
+    count: i32,
+) -> i32 {
+    match locale(name).and_then(|id| locale_value(id, kind)) {
+        Some(LocaleValue::Text(value)) => unsafe { write(value, output, count, true) },
+        Some(LocaleValue::Number(number)) => unsafe { write_locale_number(number, output.cast(), count, 2) },
+        None => {
+            rt::set_guest_last_error(87);
+            0
+        }
+    }
+}
+
+pub(super) unsafe fn locale_info_ansi(
+    lcid: u32, kind: u32, output: *mut u8, count: i32,
+) -> i32 {
+    let id = super::ConvertDefaultLocale(lcid);
+    match locale_name(id).and_then(|_| locale_value(id, kind)) {
+        Some(LocaleValue::Text(value)) => {
+            // All current values in Mead's English and invariant tables are ASCII.
+            let needed = value.len() as i32 + 1;
+            if count == 0 {
+                return needed;
+            }
+            if count < 0 || output.is_null() {
+                rt::set_guest_last_error(87);
+                return 0;
+            }
+            if count < needed {
+                rt::set_guest_last_error(122);
+                return 0;
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(value.as_ptr(), output, value.len());
+                output.add(value.len()).write(0);
+            }
+            needed
+        }
+        Some(LocaleValue::Number(number)) => unsafe { write_locale_number(number, output, count, 4) },
+        None => {
+            rt::set_guest_last_error(87);
+            0
+        }
+    }
 }
 
 fn time_fields(input: *const u16) -> Option<[u16; 7]> {
-    use crate::ucrt::linux_time::{local_offset, utc_components};
     if input.is_null() {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?
-            .as_secs() as i64;
-        return utc_components(now.checked_add(local_offset(now)?)?);
+        let mut fields = [0; 8];
+        unsafe { super::GetLocalTime(fields.as_mut_ptr()) };
+        return (fields[0] != 0).then(|| fields[..7].try_into().unwrap());
     }
     Some(unsafe { input.cast::<[u16; 7]>().read_unaligned() })
 }
@@ -325,7 +376,12 @@ pub unsafe extern "win64" fn GetDateFormatEx(
         rt::set_guest_last_error(87);
         return 0;
     };
+    const DATE_STYLE: u32 = 0x8b;
+    let style = flags & DATE_STYLE;
     if locale(name).is_none()
+        || flags & !0xc000_00ff != 0
+        || style.count_ones() > 1
+        || (!format.is_null() && flags & 0xff != 0)
         || !calendar.is_null()
         || actual[..2] != fields[..2]
         || actual[3] != fields[3]
@@ -335,9 +391,10 @@ pub unsafe extern "win64" fn GetDateFormatEx(
     }
     fields[2] = actual[2];
     let pattern = unsafe { rt::wide_to_string(format) }.unwrap_or_else(|| {
-        match flags & 0xb {
+        match style {
             2 => "dddd, MMMM d, yyyy",
             8 => "MMMM yyyy",
+            0x80 => "MMMM d",
             _ => "M/d/yyyy",
         }
         .into()

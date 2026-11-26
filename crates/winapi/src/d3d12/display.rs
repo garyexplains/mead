@@ -72,7 +72,7 @@ pub(super) unsafe extern "win64" fn enumerate(
     if let Err(error) = unsafe { output(out) } {
         return error;
     }
-    let State::Adapter(index, _) = (unsafe { &(*this).state }) else {
+    let State::Adapter(index, ..) = (unsafe { &(*this).state }) else {
         unreachable!();
     };
     // User32 currently exposes one synthetic monitor. Associate it with the
@@ -302,7 +302,7 @@ mod tests {
     fn output_ownership_arbitrates_shared_and_exclusive_claims() {
         unsafe {
             let factory = Arc::from_raw(Object::new_ptr(State::Factory(Default::default())));
-            let adapter = Arc::from_raw(Object::new_ptr(State::Adapter(0, factory)));
+            let adapter = Arc::from_raw(Object::new_ptr(State::Adapter(0, factory, Default::default())));
             let first = Object::new_ptr(State::Output(adapter.clone()));
             let second = Object::new_ptr(State::Output(adapter));
             let take: unsafe extern "win64" fn(*const Object, usize, i32) -> i32 =

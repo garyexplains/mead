@@ -33,7 +33,7 @@ pub unsafe extern "win64" fn SHGetSpecialFolderLocation(
     0
 }
 
-pub(super) fn path_item(path: &str) -> *mut u16 {
+pub(crate) fn path_item(path: &str) -> *mut u16 {
     let Some(units) = filesystem_item_units(&path.encode_utf16().collect::<Vec<_>>()) else {
         return std::ptr::null_mut();
     };
@@ -427,5 +427,203 @@ mod tests {
             let release: Release = std::mem::transmute(method(array, 2));
             assert_eq!(release(array), 0);
         }
+    }
+}
+
+/// Serialized byte length including the zero SHITEMID terminator.
+pub unsafe fn serialized_pidl_size(item: *const u16) -> Option<u16> {
+    if item.is_null() {
+        return Some(0);
+    }
+    let items = unsafe { item_bytes(item) }?;
+    u16::try_from(items + 2).ok()
+}
+
+pub fn valid_serialized_pidl(mut bytes: &[u8]) -> bool {
+    while let Some(header) = bytes.get(..2) {
+        let length = usize::from(u16::from_le_bytes([header[0], header[1]]));
+        match length {
+            0 => return bytes.len() == 2,
+            1 => return false,
+            length => {
+                let Some(rest) = bytes.get(length..) else { return false };
+                bytes = rest;
+            }
+        }
+    }
+    false
+}
+
+pub unsafe extern "win64" fn ILGetSize(item: *const u16) -> u32 {
+    unsafe { item_bytes(item) }.map_or(0, |size| (size + 2) as u32)
+}
+
+fn comparable_path(item: &[u8]) -> Option<String> {
+    let payload = item.get(2..)?;
+    if !payload.starts_with(&PATH_ITEM.to_le_bytes()) || payload.len() < 4 || payload.len() % 2 != 0 {
+        return None;
+    }
+    let mut units: Vec<_> = payload[2..].chunks_exact(2)
+        .map(|unit| u16::from_le_bytes([unit[0], unit[1]])).collect();
+    if units.pop() != Some(0) || units.contains(&0) {
+        return None;
+    }
+    Some(String::from_utf16(&units).ok()?.replace('/', "\\").to_lowercase())
+}
+
+/// Return the byte offset at which the child list diverges from its parent.
+/// Both arguments are readable, zero-terminated ITEMIDLISTs.
+unsafe fn child_offset(parent: *const u16, child: *const u16) -> Option<usize> {
+    let parent_length = unsafe { item_bytes(parent) }?;
+    let child_length = unsafe { item_bytes(child) }?;
+    let mut offset = 0;
+    let mut remaining = unsafe { std::slice::from_raw_parts(child.cast::<u8>(), child_length) };
+    let mut prefix = unsafe { std::slice::from_raw_parts(parent.cast::<u8>(), parent_length) };
+    while !prefix.is_empty() {
+        let first = usize::from(u16::from_le_bytes(prefix[..2].try_into().ok()?));
+        let second = usize::from(u16::from_le_bytes(remaining.get(..2)?.try_into().ok()?));
+        let (left, rest) = prefix.split_at(first);
+        let (right, child_rest) = remaining.split_at(second);
+        if left != right && !comparable_path(left).zip(comparable_path(right)).is_some_and(|(a, b)| a == b) {
+            return None;
+        }
+        prefix = rest;
+        remaining = child_rest;
+        offset += second;
+    }
+    Some(offset)
+}
+
+pub unsafe extern "win64" fn ILIsEqual(left: *const u16, right: *const u16) -> i32 {
+    let Some(offset) = (unsafe { child_offset(left, right) }) else {
+        return 0;
+    };
+    let item = unsafe { right.cast::<u8>().add(offset).cast::<u16>().read_unaligned() };
+    i32::from(item == 0)
+}
+
+pub unsafe extern "win64" fn ILFindChild(parent: *const u16, child: *const u16) -> *const u16 {
+    if parent.is_null() {
+        return child;
+    }
+    let Some(offset) = (unsafe { child_offset(parent, child) }) else {
+        return std::ptr::null();
+    };
+    unsafe { child.cast::<u8>().add(offset).cast() }
+}
+
+pub unsafe extern "win64" fn ILIsParent(parent: *const u16, child: *const u16, immediate: i32) -> i32 {
+    let Some(offset) = (unsafe { child_offset(parent, child) }) else {
+        return 0;
+    };
+    if immediate == 0 {
+        return 1;
+    }
+    let relative = unsafe { child.cast::<u8>().add(offset) };
+    let size = unsafe { relative.cast::<u16>().read_unaligned() };
+    i32::from(size != 0 && unsafe { relative.add(usize::from(size)).cast::<u16>().read_unaligned() } == 0)
+}
+
+#[test]
+fn pidl_navigation_preserves_child_pointer_and_distinguishes_immediate_descendants() {
+    let parent = [3u8, 0, 11, 0, 0];
+    let child = [3u8, 0, 11, 3, 0, 22, 0, 0];
+    let grandchild = [3u8, 0, 11, 3, 0, 22, 3, 0, 33, 0, 0];
+    let (parent, child, grandchild) = (parent.as_ptr().cast(), child.as_ptr().cast(), grandchild.as_ptr().cast());
+    unsafe {
+        assert_eq!(ILGetSize(child), 8);
+        assert_eq!(ILIsEqual(parent, parent), 1);
+        assert_eq!(ILIsEqual(parent, child), 0);
+        assert_eq!(ILIsParent(parent, child, 1), 1);
+        assert_eq!(ILIsParent(parent, grandchild, 1), 0);
+        assert_eq!(ILIsParent(parent, grandchild, 0), 1);
+        assert_eq!(ILFindChild(parent, child), child.cast::<u8>().add(3).cast());
+        assert!(ILFindChild(child, parent).is_null());
+    }
+}
+
+pub fn filesystem_pidl_from_path(path: &str, mask: u32) -> Result<(Vec<u16>, u32), i32> {
+    if path.is_empty() {
+        return Err(INVALID_ARGUMENT);
+    }
+    let resolved = if path.starts_with('/') {
+        path.to_owned()
+    } else {
+        crate::kernel32::guest_absolute_path(path).ok_or_else(|| {
+            (0x8007_0000 | rt::guest_last_error().max(1)) as i32
+        })?
+    };
+    let metadata = super::folder::host_metadata(&resolved)
+        .map_err(|error| (0x8007_0000 | crate::storage::file_error(&error)) as i32)?;
+    let attributes = super::folder::item_attributes(&resolved, &metadata) & mask;
+    let item = filesystem_item_units(&resolved.encode_utf16().collect::<Vec<_>>())
+        .ok_or(0x8007_006fu32 as i32)?;
+    Ok((item, attributes))
+}
+
+pub unsafe extern "win64" fn SHParseDisplayName(
+    path: *const u16, _bind: usize, output: *mut usize, mask: u32, attributes: *mut u32,
+) -> i32 {
+    if output.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    unsafe { output.write_unaligned(0) };
+    if !attributes.is_null() {
+        unsafe { attributes.write_unaligned(0) };
+    }
+    let Some(path) = (unsafe { rt::wide_to_string(path) }) else {
+        return INVALID_ARGUMENT;
+    };
+    let (item, flags) = match filesystem_pidl_from_path(&path, mask) {
+        Ok(result) => result,
+        Err(status) => return status,
+    };
+    let address = crate::ole::CoTaskMemAlloc(item.len() * 2);
+    if address == 0 {
+        return 0x8007_000eu32 as i32;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(item.as_ptr(), address as *mut u16, item.len());
+        output.write_unaligned(address);
+        if !attributes.is_null() {
+            attributes.write_unaligned(flags);
+        }
+    }
+    0
+}
+
+pub unsafe extern "win64" fn SHILCreateFromPath(
+    path: *const u16, output: *mut usize, attributes: *mut u32,
+) -> i32 {
+    let mask = if attributes.is_null() { 0 } else { unsafe { attributes.read_unaligned() } };
+    unsafe { SHParseDisplayName(path, 0, output, mask, attributes) }
+}
+
+pub unsafe extern "win64" fn ILCreateFromPathW(path: *const u16) -> usize {
+    let mut output = 0;
+    unsafe { SHParseDisplayName(path, 0, &mut output, 0, std::ptr::null_mut()) };
+    output
+}
+
+pub unsafe extern "win64" fn ILCreateFromPathA(path: *const u8) -> usize {
+    let Some(path) = (unsafe { crate::storage::ansi_path(path) }) else { return 0 };
+    unsafe { ILCreateFromPathW(path.as_ptr()) }
+}
+
+#[test]
+fn filesystem_path_parser_allocates_pidls_and_masks_attributes() {
+    let temp = std::env::temp_dir();
+    let wide: Vec<_> = temp.to_string_lossy().encode_utf16().chain([0]).collect();
+    let mut output = 0;
+    let mut flags = 0;
+    unsafe {
+        assert_eq!(SHParseDisplayName(wide.as_ptr(), 0, &mut output, 0x6000_0000, &mut flags), 0);
+        assert_eq!(flags, 0x6000_0000);
+        assert_eq!(item_path(output as *const u16).as_deref(), temp.to_str());
+        crate::ole::CoTaskMemFree(output as *mut u8);
+        let missing: Vec<_> = temp.join(format!("mead-pidl-missing-{}", std::process::id()))
+            .to_string_lossy().encode_utf16().chain([0]).collect();
+        assert_ne!(SHParseDisplayName(missing.as_ptr(), 0, &mut output, u32::MAX, &mut flags), 0);
+        assert_eq!((output, flags), (0, 0));
     }
 }

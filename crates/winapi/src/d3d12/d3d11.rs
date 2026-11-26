@@ -94,6 +94,7 @@ type Rect = [i32; 4];
 #[derive(Default)]
 struct ContextState {
     topology: u32,
+    input_layout: Option<Arc<InputLayout>>,
     rasterizer: Option<Arc<RasterizerState>>,
     depth_stencil: Option<Arc<DepthStencilState>>,
     stencil_reference: u32,
@@ -1553,6 +1554,166 @@ struct StateObject<const N: usize> {
     private_data: PrivateData,
 }
 
+const INPUT_LAYOUT: Guid = Guid(
+    0xe4819ddc, 0x4cf0, 0x4025, [0xbd, 0x26, 0x5d, 0xe8, 0x2a, 0x3e, 0x07, 0xb7],
+);
+const INPUT_WORDS: usize = 1 + 32 * 6;
+type InputLayout = StateObject<INPUT_WORDS>;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct InputElement {
+    semantic: *const std::ffi::c_char,
+    index: u32,
+    format: u32,
+    slot: u32,
+    offset: u32,
+    class: u32,
+    step: u32,
+}
+
+fn input_signature(bytes: &[u8]) -> Option<Vec<(&[u8], u32, u32)>> {
+    fn word(bytes: &[u8], offset: usize) -> Option<u32> {
+        Some(u32::from_le_bytes(bytes.get(offset..)?.get(..4)?.try_into().ok()?))
+    }
+    if bytes.get(..4)? != b"DXBC" || word(bytes, 24)? as usize != bytes.len() {
+        return None;
+    }
+    let chunks = bytes.get(32..)?.get(..(word(bytes, 28)? as usize).checked_mul(4)?)?;
+    for entry in chunks.chunks_exact(4) {
+        let chunk = bytes.get(word(entry, 0)? as usize..)?;
+        let extended = match chunk.get(..4)? {
+            b"ISGN" => false,
+            b"ISG1" => true,
+            _ => continue,
+        };
+        let data = chunk.get(8..)?.get(..word(chunk, 4)? as usize)?;
+        let count = word(data, 0)? as usize;
+        let start = word(data, 4)? as usize;
+        let stride = if extended { 32 } else { 24 };
+        if count > 32 || start < 8 {
+            return None;
+        }
+        let records = data.get(start..)?.get(..count.checked_mul(stride)?)?;
+        return records.chunks_exact(stride).map(|record| {
+            let base = if extended { 4 } else { 0 };
+            let name = data.get(word(record, base)? as usize..)?;
+            let end = name.iter().position(|&byte| byte == 0)?;
+            Some((&name[..end], word(record, base + 4)?, word(record, base + 16)?))
+        }).collect();
+    }
+    None
+}
+
+fn vertex_format_size(format: u32) -> Option<u32> {
+    Some(match format {
+        2..=4 => 16,
+        6..=8 => 12,
+        10..=14 | 16..=18 => 8,
+        24..=26 | 28 | 30..=32 | 34..=38 | 41..=43 => 4,
+        49..=52 | 54 | 56..=59 => 2,
+        61..=64 => 1,
+        _ => return None,
+    })
+}
+
+unsafe extern "win64" fn create_input_layout(
+    this: *const Interface, elements: *const InputElement, count: u32,
+    bytecode: *const u8, length: usize, out: *mut usize,
+) -> i32 {
+    if !out.is_null() {
+        unsafe { out.write_unaligned(0) };
+    }
+    if count > 32 || (count != 0 && elements.is_null()) || bytecode.is_null()
+        || length > isize::MAX as usize
+    {
+        return E_INVALIDARG;
+    }
+    let Some(signature) = input_signature(unsafe { std::slice::from_raw_parts(bytecode, length) }) else {
+        return E_INVALIDARG;
+    };
+    let mut desc = [0; INPUT_WORDS];
+    desc[0] = count;
+    let mut semantics: Vec<(&[u8], u32)> = Vec::with_capacity(count as usize);
+    let mut slots = [None; VERTEX_SLOTS];
+    for index in 0..count as usize {
+        let element = unsafe { elements.add(index).read_unaligned() };
+        let Some(slot) = slots.get_mut(element.slot as usize) else { return E_INVALIDARG };
+        let Some(size) = vertex_format_size(element.format) else { return E_INVALIDARG };
+        if element.semantic.is_null() || element.class > 1 || (element.class == 0 && element.step != 0) {
+            return E_INVALIDARG;
+        }
+        let name = unsafe { std::ffi::CStr::from_ptr(element.semantic) }.to_bytes();
+        if name.is_empty() || semantics.iter().any(|&(other, index)| {
+            index == element.index && name.eq_ignore_ascii_case(other)
+        }) {
+            return E_INVALIDARG;
+        }
+        semantics.push((name, element.index));
+        let (end, class, step) = slot.unwrap_or((0u32, element.class, element.step));
+        if (class, step) != (element.class, element.step) {
+            return E_INVALIDARG;
+        }
+        let alignment = size.min(4);
+        let offset = if element.offset == u32::MAX { end.next_multiple_of(alignment) } else { element.offset };
+        let Some(end) = offset.checked_add(size).filter(|&end| end <= 2048) else { return E_INVALIDARG };
+        *slot = Some((end, class, step));
+        let register = signature.iter().find_map(|&(semantic, index, register)| {
+            (index == element.index && name.eq_ignore_ascii_case(semantic)).then_some(register)
+        }).unwrap_or(u32::MAX);
+        let start = 1 + index * 6;
+        desc[start..start + 6].copy_from_slice(&[register, element.slot, element.format, offset, class, step]);
+    }
+    if signature.iter().any(|&(name, index, _)| {
+        !name.eq_ignore_ascii_case(b"SV_VertexID") && !name.eq_ignore_ascii_case(b"SV_InstanceID")
+            && !semantics.iter().any(|&(other, slot)| slot == index && name.eq_ignore_ascii_case(other))
+    }) {
+        return E_INVALIDARG;
+    }
+    if out.is_null() {
+        return 1;
+    }
+    let owner = unsafe { (*this).owner };
+    let layout = Arc::new(InputLayout {
+        table: INPUT_LAYOUT_TABLE.as_ptr(), refs: Mutex::new(1), owner, desc,
+        iid: INPUT_LAYOUT, private_data: PrivateData::default(),
+    });
+    unsafe {
+        add_ref(&(*owner).device);
+        out.write_unaligned(Arc::into_raw(layout) as usize);
+    }
+    0
+}
+
+unsafe extern "win64" fn set_input_layout(this: *const Interface, layout: *const InputLayout) {
+    let owner = unsafe { (*this).owner };
+    let binding = if layout.is_null() {
+        None
+    } else {
+        if unsafe { (*layout).table != INPUT_LAYOUT_TABLE.as_ptr() || (*layout).owner != owner } {
+            return;
+        }
+        unsafe {
+            Arc::increment_strong_count(layout);
+            Some(Arc::from_raw(layout))
+        }
+    };
+    let old = std::mem::replace(&mut unsafe { &*owner }.pipeline.lock().unwrap().input_layout, binding);
+    drop(old);
+}
+
+unsafe extern "win64" fn get_input_layout(this: *const Interface, out: *mut *const InputLayout) {
+    if out.is_null() {
+        return;
+    }
+    let context = unsafe { &*(*this).owner }.pipeline.lock().unwrap();
+    let layout = context.input_layout.as_ref().map_or(ptr::null(), Arc::as_ptr);
+    if !layout.is_null() {
+        unsafe { state_add_ref(layout) };
+    }
+    unsafe { out.write_unaligned(layout) };
+}
+
 unsafe extern "win64" fn create_rasterizer(
     this: *const Interface, desc: *const RasterizerDesc, out: *mut usize,
 ) -> i32 {
@@ -2023,7 +2184,7 @@ pub(crate) unsafe extern "win64" fn D3D11CreateDevice(
             return E_INVALIDARG;
         }
         match unsafe { &(*adapter).state } {
-            State::Adapter(index, _) => Some(*index),
+            State::Adapter(index, ..) => Some(*index),
             _ => return E_INVALIDARG,
         }
     };
@@ -2055,7 +2216,7 @@ pub(crate) unsafe extern "win64" fn D3D11CreateDevice(
         let factory = unsafe {
             std::sync::Arc::from_raw(Object::new_ptr(State::Factory(Default::default())))
         };
-        unsafe { std::sync::Arc::from_raw(Object::new_ptr(State::Adapter(index, factory))) }
+        unsafe { std::sync::Arc::from_raw(Object::new_ptr(State::Adapter(index, factory, Default::default()))) }
     } else {
         unsafe { super::retain_object(adapter) }
     };
@@ -3544,6 +3705,8 @@ static RASTERIZER_TABLE: LazyLock<[usize; 8]> = LazyLock::new(state_table::<10>)
 static BLEND_TABLE: LazyLock<[usize; 8]> = LazyLock::new(state_table::<BLEND_DESC_WORDS>);
 static DEPTH_STENCIL_TABLE: LazyLock<[usize; 8]> = LazyLock::new(state_table::<13>);
 static SAMPLER_TABLE: LazyLock<[usize; 8]> = LazyLock::new(state_table::<13>);
+static INPUT_LAYOUT_TABLE: LazyLock<[usize; 7]> =
+    LazyLock::new(|| state_table::<INPUT_WORDS>()[..7].try_into().unwrap());
 
 fn table<const N: usize>(slots: &[(usize, *const ())]) -> [usize; N] {
     let mut table = [unsupported as *const () as usize; N];
@@ -3563,6 +3726,7 @@ static DEVICE_TABLE: LazyLock<[usize; 43]> = LazyLock::new(|| {
         (7, create_shader_resource_view as _),
         (8, create_unordered_access_view as _),
         (9, create_render_target_view as _),
+        (11, create_input_layout as _),
         (20, create_blend as _),
         (21, create_depth_stencil as _),
         (22, create_rasterizer as _),
@@ -3601,6 +3765,7 @@ static CONTEXT_TABLE: LazyLock<[usize; 115]> = LazyLock::new(|| {
         (14, map as _),
         (15, unmap as _),
         (16, set_constant_buffers::<1> as _),
+        (17, set_input_layout as _),
         (18, set_vertex_buffers as _),
         (19, set_index_buffer as _),
         (22, set_constant_buffers::<2> as _),
@@ -3645,6 +3810,7 @@ static CONTEXT_TABLE: LazyLock<[usize; 115]> = LazyLock::new(|| {
         (73, get_shader_resources::<1> as _),
         (75, get_samplers::<1> as _),
         (77, get_constant_buffers::<1> as _),
+        (78, get_input_layout as _),
         (79, get_vertex_buffers as _),
         (80, get_index_buffer as _),
         (81, get_constant_buffers::<2> as _),
@@ -4163,6 +4329,46 @@ mod tests {
         }
     }
 
+    unsafe fn check_input_layout_binding(device: *const Interface, context: *const Interface) {
+        let mut signature: Vec<u8> = [
+            2u32, 8, 56, 0, 0, 3, 0, 3, 65, 0, 0, 3, 1, 15,
+        ].into_iter().flat_map(u32::to_le_bytes).collect();
+        signature.extend_from_slice(b"POSITION\0COLOR\0");
+        let shader = crate::d3dcompiler::dxbc::container([(b"ISGN", signature)]);
+        let elements = [
+            InputElement { semantic: c"position".as_ptr(), index: 0, format: 16, slot: 0, offset: 0, class: 0, step: 0 },
+            InputElement { semantic: c"COLOR".as_ptr(), index: 0, format: 28, slot: 0, offset: u32::MAX, class: 0, step: 0 },
+        ];
+        unsafe {
+            let create: unsafe extern "win64" fn(*const Interface, *const InputElement, u32, *const u8, usize, *mut usize) -> i32 =
+                std::mem::transmute(DEVICE_TABLE[11]);
+            let set: unsafe extern "win64" fn(*const Interface, *const InputLayout) =
+                std::mem::transmute(CONTEXT_TABLE[17]);
+            let get: unsafe extern "win64" fn(*const Interface, *mut *const InputLayout) =
+                std::mem::transmute(CONTEXT_TABLE[78]);
+            let mut address = 0;
+            assert_eq!(create(device, elements.as_ptr(), 1, shader.as_ptr(), shader.len(), &mut address), E_INVALIDARG);
+            assert_eq!(address, 0);
+            assert_eq!(create(device, elements.as_ptr(), 2, shader.as_ptr(), shader.len(), ptr::null_mut()), 1);
+            assert_eq!(create(device, elements.as_ptr(), 2, shader.as_ptr(), shader.len(), &mut address), 0);
+            let layout = address as *const InputLayout;
+            assert_eq!(&(*layout).desc, &{
+                let mut expected = [0; INPUT_WORDS];
+                expected[..13].copy_from_slice(&[2, 0, 0, 16, 0, 0, 0, 1, 0, 28, 8, 0, 0]);
+                expected
+            });
+            set(context, layout);
+            assert_eq!(state_release(layout), 0);
+            let mut result = ptr::null();
+            get(context, &mut result);
+            assert_eq!(result, layout);
+            assert_eq!(state_release(result), 0);
+            clear_state(context);
+            get(context, &mut result);
+            assert!(result.is_null());
+        }
+    }
+
     unsafe fn check_context_state(context: *const Interface) {
         let set_topology: unsafe extern "win64" fn(*const Interface, u32) =
             unsafe { std::mem::transmute(CONTEXT_TABLE[24]) };
@@ -4304,6 +4510,7 @@ mod tests {
             check_rasterizer_binding(device, context);
             check_sampler_bindings(device, context);
             check_depth_stencil_binding(device, context);
+            check_input_layout_binding(device, context);
             check_blend_binding(device, context);
             check_event_query(device, context);
             let create_texture: unsafe extern "win64" fn(

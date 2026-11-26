@@ -40,7 +40,7 @@ struct Allocation {
 
 struct VirtualMemory {
     allocations: BTreeMap<usize, Allocation>,
-    heap: HashMap<usize, Layout>,
+    heap: HashMap<(usize, usize), Layout>,
     committed: usize,
     commit_limit: usize,
 }
@@ -75,6 +75,10 @@ static MEMORY: LazyLock<Mutex<VirtualMemory>> =
     LazyLock::new(|| Mutex::new(VirtualMemory::new(COMMIT_LIMIT.unwrap_or(usize::MAX))));
 
 pub(super) fn heap_resize(pointer: usize, size: usize) -> usize {
+    heap_resize_owned(super::PROCESS_HEAP, pointer, size)
+}
+
+pub(super) fn heap_resize_owned(owner: usize, pointer: usize, size: usize) -> usize {
     let Ok(layout) = Layout::from_size_align(size, 16) else {
         return error(8);
     };
@@ -82,7 +86,7 @@ pub(super) fn heap_resize(pointer: usize, size: usize) -> usize {
     let old = if pointer == 0 {
         None
     } else {
-        let Some(&old) = memory.heap.get(&pointer) else {
+        let Some(&old) = memory.heap.get(&(owner, pointer)) else {
             return error(87);
         };
         Some(old)
@@ -101,19 +105,23 @@ pub(super) fn heap_resize(pointer: usize, size: usize) -> usize {
         return error(8);
     }
     if old.is_some() {
-        memory.heap.remove(&pointer);
+        memory.heap.remove(&(owner, pointer));
         if size > old_size {
             unsafe { block.add(old_size).write_bytes(0, size - old_size) };
         }
     }
-    memory.heap.insert(block as usize, layout);
+    memory.heap.insert((owner, block as usize), layout);
     memory.committed = memory.committed - old_size + size;
     block as usize
 }
 
 pub(super) fn heap_free(pointer: usize) -> bool {
+    heap_free_owned(super::PROCESS_HEAP, pointer)
+}
+
+pub(super) fn heap_free_owned(owner: usize, pointer: usize) -> bool {
     let mut memory = MEMORY.lock().unwrap();
-    let Some(layout) = memory.heap.remove(&pointer) else {
+    let Some(layout) = memory.heap.remove(&(owner, pointer)) else {
         return false;
     };
     unsafe { alloc::dealloc(pointer as *mut u8, layout) };
@@ -122,7 +130,7 @@ pub(super) fn heap_free(pointer: usize) -> bool {
 }
 
 pub(super) fn heap_size(pointer: usize) -> Option<usize> {
-    MEMORY.lock().unwrap().heap.get(&pointer).map(Layout::size)
+    MEMORY.lock().unwrap().heap.get(&(super::PROCESS_HEAP, pointer)).map(Layout::size)
 }
 
 fn error<T: Default>(code: u32) -> T {

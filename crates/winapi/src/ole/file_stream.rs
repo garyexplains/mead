@@ -19,8 +19,96 @@ const READ_FAULT: i32 = 0x8003_001eu32 as i32;
 
 enum Backing {
     File { file: File, name: String },
-    Memory(Mutex<Vec<u8>>),
+    Memory(Mutex<MemoryStream>),
     Global(Mutex<GlobalMemory>),
+}
+
+pub struct MemoryStream {
+    bytes: Vec<u8>,
+    registry: Option<RegistryTarget>,
+    unavailable_registry: bool,
+}
+
+struct RegistryTarget {
+    key: usize,
+    name: Vec<u16>,
+    dirty: bool,
+}
+
+impl MemoryStream {
+    pub fn unavailable_registry() -> Self {
+        Self { bytes: Vec::new(), registry: None, unavailable_registry: true }
+    }
+
+    pub fn registry_read_unavailable(&self) -> bool {
+        self.unavailable_registry
+    }
+
+
+    pub fn size(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    pub fn read_at(&self, output: &mut [u8], offset: u64) -> usize {
+        let offset = usize::try_from(offset).unwrap_or(usize::MAX);
+        let available = self.bytes.get(offset..).unwrap_or_default();
+        let count = available.len().min(output.len());
+        output[..count].copy_from_slice(&available[..count]);
+        count
+    }
+
+    pub fn write_at(&mut self, input: &[u8], offset: u64) -> io::Result<usize> {
+        let offset = usize::try_from(offset).map_err(io::Error::other)?;
+        let end = offset.checked_add(input.len()).ok_or(io::ErrorKind::OutOfMemory)?;
+        if end > self.bytes.len() {
+            resize_memory(&mut self.bytes, end)?;
+        }
+        self.bytes[offset..end].copy_from_slice(input);
+        self.changed();
+        Ok(input.len())
+    }
+
+    pub fn set_len(&mut self, length: u64) -> io::Result<()> {
+        resize_memory(&mut self.bytes, usize::try_from(length).map_err(io::Error::other)?)?;
+        self.changed();
+        Ok(())
+    }
+
+    fn changed(&mut self) {
+        if let Some(target) = &mut self.registry {
+            target.dirty = true;
+        }
+    }
+
+    pub fn sync(&mut self) -> io::Result<()> {
+        let Some(target) = self.registry.as_mut().filter(|target| target.dirty) else {
+            return Ok(());
+        };
+        let size = u32::try_from(self.bytes.len()).map_err(io::Error::other)?;
+        let status = unsafe {
+            if size == 0 {
+                crate::advapi32::RegDeleteValueW(target.key, target.name.as_ptr())
+            } else {
+                crate::advapi32::RegSetValueExW(
+                    target.key, target.name.as_ptr(), 0, 3, self.bytes.as_ptr(), size,
+                )
+            }
+        };
+        if status != 0 && !(size == 0 && status == 2) {
+            return Err(io::Error::other(format!("registry write failed with status {status}")));
+        }
+        target.dirty = false;
+        Ok(())
+    }
+}
+
+impl Drop for MemoryStream {
+    fn drop(&mut self) {
+        let _ = self.sync();
+        if let Some(target) = &self.registry {
+            crate::advapi32::RegCloseKey(target.key);
+        }
+    }
 }
 
 struct GlobalMemory {
@@ -60,7 +148,7 @@ impl Backing {
     fn len(&self) -> io::Result<u64> {
         match self {
             Self::File { file, .. } => Ok(file.metadata()?.len()),
-            Self::Memory(data) => Ok(data.lock().unwrap().len() as u64),
+            Self::Memory(data) => Ok(data.lock().unwrap().size()),
             Self::Global(data) => Ok(data.lock().unwrap().length as u64),
         }
     }
@@ -83,14 +171,7 @@ impl Backing {
                 }
                 Ok(count)
             }
-            Self::Memory(data) => {
-                let data = data.lock().unwrap();
-                let offset = usize::try_from(offset).unwrap_or(usize::MAX);
-                let available = data.get(offset..).unwrap_or_default();
-                let count = available.len().min(bytes.len());
-                bytes[..count].copy_from_slice(&available[..count]);
-                Ok(count)
-            }
+            Self::Memory(data) => Ok(data.lock().unwrap().read_at(bytes, offset)),
         }
     }
 
@@ -115,18 +196,7 @@ impl Backing {
                 };
                 Ok(bytes.len())
             }
-            Self::Memory(data) => {
-                let offset = usize::try_from(offset).map_err(io::Error::other)?;
-                let end = offset
-                    .checked_add(bytes.len())
-                    .ok_or(io::ErrorKind::OutOfMemory)?;
-                let mut data = data.lock().unwrap();
-                if end > data.len() {
-                    resize_memory(&mut data, end)?;
-                }
-                data[offset..end].copy_from_slice(bytes);
-                Ok(bytes.len())
-            }
+            Self::Memory(data) => data.lock().unwrap().write_at(bytes, offset),
         }
     }
 
@@ -137,17 +207,15 @@ impl Backing {
                 .lock()
                 .unwrap()
                 .resize(usize::try_from(size).map_err(io::Error::other)?),
-            Self::Memory(data) => resize_memory(
-                &mut data.lock().unwrap(),
-                usize::try_from(size).map_err(io::Error::other)?,
-            ),
+            Self::Memory(data) => data.lock().unwrap().set_len(size),
         }
     }
 
     fn sync(&self) -> io::Result<()> {
         match self {
             Self::File { file, .. } => file.sync_all(),
-            Self::Memory(_) | Self::Global(_) => Ok(()),
+            Self::Memory(data) => data.lock().unwrap().sync(),
+            Self::Global(_) => Ok(()),
         }
     }
 }
@@ -210,7 +278,7 @@ enum Disposition {
     Replace,
 }
 
-pub(super) unsafe fn open(path: &str, context: usize, iid: *const u8, out: *mut usize) -> i32 {
+pub(crate) unsafe fn open(path: &str, context: usize, iid: *const u8, out: *mut usize) -> i32 {
     if !supports(unsafe { iid.cast::<u128>().read_unaligned() }) {
         return NO_INTERFACE;
     }
@@ -222,13 +290,33 @@ pub(super) unsafe fn open(path: &str, context: usize, iid: *const u8, out: *mut 
 }
 
 unsafe fn open_stream(path: &str, mode: u32, disposition: Disposition, out: *mut usize) -> i32 {
+    let result = open_file_backing(path, mode, disposition);
+    match result {
+        Ok(file) => {
+            unsafe {
+                out.write_unaligned(object(
+                    Arc::new(Backing::File {
+                        file,
+                        name: path.to_owned(),
+                    }),
+                    0,
+                    mode,
+                ) as usize)
+            };
+            0
+        }
+        Err(error) => (0x8007_0000 | crate::storage::file_error(&error)) as i32,
+    }
+}
+
+fn open_file_backing(path: &str, mode: u32, disposition: Disposition) -> io::Result<File> {
     let access = mode & 3;
     let guest_path = if access == 0 {
         crate::storage::host_path(path)
     } else {
         crate::storage::writable_host_path(path)
     };
-    let result = guest_path.and_then(|path| {
+    guest_path.and_then(|path| {
         const O_NONBLOCK: i32 = 0x800;
         let mut options = OpenOptions::new();
         options
@@ -252,23 +340,34 @@ unsafe fn open_stream(path: &str, mode: u32, disposition: Disposition, out: *mut
             file.set_len(0)?;
         }
         Ok(file)
-    });
-    match result {
-        Ok(file) => {
-            unsafe {
-                out.write_unaligned(object(
-                    Arc::new(Backing::File {
-                        file,
-                        name: path.to_owned(),
-                    }),
-                    0,
-                    mode,
-                ) as usize)
-            };
-            0
-        }
-        Err(error) => (0x8007_0000 | crate::storage::file_error(&error)) as i32,
+    })
+}
+
+pub fn open_shell_stream_file(
+    path: &str, mode: u32, attributes: u32, create: bool, template: usize,
+) -> Result<(File, u32), i32> {
+    if template != 0 || mode & !(0x73 | STGM_CREATE) != 0 || mode & 3 == 3 || mode & 0x70 > 0x40 {
+        return Err(INVALID);
     }
+    let disposition = if mode & STGM_CREATE != 0 {
+        Disposition::Replace
+    } else if create {
+        Disposition::New
+    } else {
+        Disposition::Existing
+    };
+    if !matches!(disposition, Disposition::Existing) {
+        if mode & 3 == 0 {
+            return Err(ACCESS_DENIED);
+        }
+        if !matches!(attributes, 0 | 0x80) {
+            return Err(INVALID_FLAG);
+        }
+    }
+    let mode = mode & !STGM_CREATE;
+    open_file_backing(path, mode, disposition)
+        .map(|file| (file, mode))
+        .map_err(|error| (0x8007_0000 | crate::storage::file_error(&error)) as i32)
 }
 
 pub unsafe extern "win64" fn SHCreateStreamOnFileEx(
@@ -286,25 +385,13 @@ pub unsafe extern "win64" fn SHCreateStreamOnFileEx(
     let Some(path) = (unsafe { mead_rt::wide_to_string(path) }) else {
         return INVALID;
     };
-    if template != 0 || mode & !(0x73 | STGM_CREATE) != 0 || mode & 3 == 3 || mode & 0x70 > 0x40 {
-        return INVALID;
-    }
-    let disposition = if mode & STGM_CREATE != 0 {
-        Disposition::Replace
-    } else if create != 0 {
-        Disposition::New
-    } else {
-        Disposition::Existing
+    let (file, mode) = match open_shell_stream_file(&path, mode, attributes, create != 0, template) {
+        Ok(value) => value,
+        Err(status) => return status,
     };
-    if !matches!(disposition, Disposition::Existing) {
-        if mode & 3 == 0 {
-            return ACCESS_DENIED;
-        }
-        if !matches!(attributes, 0 | 0x80) {
-            return INVALID_FLAG;
-        }
-    }
-    unsafe { open_stream(&path, mode & !STGM_CREATE, disposition, out) }
+    let backing = Backing::File { file, name: path };
+    unsafe { out.write_unaligned(object(Arc::new(backing), 0, mode) as usize) };
+    0
 }
 
 pub unsafe extern "win64" fn SHCreateStreamOnFileW(
@@ -340,7 +427,150 @@ pub unsafe extern "win64" fn SHCreateMemStream(initial: *const u8, size: u32) ->
         }
         unsafe { ptr::copy_nonoverlapping(initial, bytes.as_mut_ptr(), bytes.len()) };
     }
-    object(Arc::new(Backing::Memory(Mutex::new(bytes))), 0, 2) as usize
+    object(Arc::new(Backing::Memory(Mutex::new(MemoryStream { bytes, registry: None, unavailable_registry: false }))), 0, 2) as usize
+}
+
+fn unavailable_registry_stream() -> usize {
+    object(Arc::new(Backing::Memory(Mutex::new(MemoryStream::unavailable_registry()))), 0, 2) as usize
+}
+
+pub unsafe extern "win64" fn SHOpenRegStreamW(
+    parent: usize, subkey: *const u16, value: *const u16, mode: u32,
+) -> usize {
+    let stream = unsafe { SHOpenRegStream2W(parent, subkey, value, mode) };
+    if stream == 0 { unavailable_registry_stream() } else { stream }
+}
+
+pub unsafe extern "win64" fn SHOpenRegStreamA(
+    parent: usize, subkey: *const u8, value: *const u8, mode: u32,
+) -> usize {
+    let stream = unsafe { SHOpenRegStream2A(parent, subkey, value, mode) };
+    if stream == 0 { unavailable_registry_stream() } else { stream }
+}
+
+pub unsafe extern "win64" fn SHOpenRegStream2W(
+    parent: usize, subkey: *const u16, value: *const u16, mode: u32,
+) -> usize {
+    let Some(backing) = (unsafe { open_registry_stream_memory(parent, subkey, value, mode) }) else {
+        return 0;
+    };
+    object(Arc::new(Backing::Memory(Mutex::new(backing))), 0, mode) as usize
+}
+
+pub unsafe fn open_registry_stream_memory(
+    parent: usize, subkey: *const u16, value: *const u16, mode: u32,
+) -> Option<MemoryStream> {
+    use crate::advapi32::{RegCloseKey, RegCreateKeyExW, RegQueryValueExW, open_existing_key};
+
+    if mode & !0x73 != 0 || mode & 3 == 3 || mode & 0x70 > 0x40 {
+        return None;
+    }
+    let access = mode & 3;
+    let mut key = 0;
+    let status = unsafe {
+        if access == 0 {
+            open_existing_key(parent, subkey, &mut key)
+        } else {
+            RegCreateKeyExW(parent, subkey, 0, ptr::null(), 0, 0x2001f, ptr::null(), &mut key, ptr::null_mut())
+        }
+    };
+    if status != 0 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    if access != 1 {
+        let mut size = 0;
+        let status = unsafe { RegQueryValueExW(key, value, ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), &mut size) };
+        if status == 0 && size != 0 {
+            if resize_memory(&mut bytes, size as usize).is_err() {
+                RegCloseKey(key);
+                return None;
+            }
+            let status = unsafe {
+                RegQueryValueExW(key, value, ptr::null_mut(), ptr::null_mut(), bytes.as_mut_ptr(), &mut size)
+            };
+            if status != 0 {
+                RegCloseKey(key);
+                return None;
+            }
+            bytes.truncate(size as usize);
+        } else if status != 0 && !(status == 2 && access != 0) {
+            RegCloseKey(key);
+            return None;
+        }
+    }
+    let registry = if access == 0 {
+        RegCloseKey(key);
+        None
+    } else {
+        let name: Vec<_> = unsafe { mead_rt::wide_to_string(value) }.unwrap_or_default().encode_utf16().chain([0]).collect();
+        Some(RegistryTarget { key, name, dirty: access == 1 })
+    };
+    Some(MemoryStream { bytes, registry, unavailable_registry: false })
+}
+
+#[test]
+fn registry_stream_persists_after_commit_and_final_release() {
+    const CHILD: &str = "MEAD_TEST_REGISTRY_STREAM_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let dir = std::env::temp_dir().join(format!("mead-registry-stream-{}", std::process::id()));
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "ole::file_stream::registry_stream_persists_after_commit_and_final_release"])
+            .env(CHILD, "1").env("MEAD_CONFIG_DIR", &dir).status().unwrap();
+        assert!(status.success());
+        std::fs::remove_dir_all(dir).unwrap();
+        return;
+    }
+    let key: Vec<_> = "Software\\MeadStream".encode_utf16().chain([0]).collect();
+    let name: Vec<_> = "Value".encode_utf16().chain([0]).collect();
+    let open = |mode| unsafe {
+        SHOpenRegStream2W(0x8000_0001, key.as_ptr(), name.as_ptr(), mode) as *const Stream
+    };
+    assert!(open(0).is_null());
+    unsafe {
+        let legacy = SHOpenRegStreamW(0x8000_0001, key.as_ptr(), name.as_ptr(), 0) as *const Stream;
+        assert!(!legacy.is_null());
+        let mut received = 99;
+        let mut byte = 0xff;
+        assert_eq!(read(&*legacy, &mut byte, 1, &mut received) as u32, 0x8000_4001);
+        assert_eq!((received, byte), (0, 0xff));
+        assert_eq!(release(legacy), 0);
+    }
+    assert!(open(0).is_null());
+    unsafe {
+        let writer = open(2);
+        assert!(!writer.is_null());
+        assert_eq!(write(&*writer, b"a".as_ptr(), 1, ptr::null_mut()), 0);
+        assert_eq!(commit(&*writer, 0), 0);
+        let reader = open(0);
+        assert!(!reader.is_null());
+        let mut bytes = [0; 2];
+        assert_eq!(read(&*reader, bytes.as_mut_ptr(), 1, ptr::null_mut()), 0);
+        assert_eq!(bytes[0], b'a');
+        release(reader);
+        assert_eq!(write(&*writer, b"b".as_ptr(), 1, ptr::null_mut()), 0);
+        release(writer);
+        let reader = open(0);
+        assert!(!reader.is_null());
+        assert_eq!(read(&*reader, bytes.as_mut_ptr(), 2, ptr::null_mut()), 0);
+        assert_eq!(&bytes, b"ab");
+        release(reader);
+    }
+}
+
+pub unsafe extern "win64" fn SHOpenRegStream2A(
+    parent: usize, subkey: *const u8, value: *const u8, mode: u32,
+) -> usize {
+    let subkey = unsafe { crate::storage::ansi_path(subkey) };
+    let value = unsafe { crate::storage::ansi_path(value) };
+    unsafe {
+        SHOpenRegStream2W(
+            parent,
+            subkey.as_ref().map_or(ptr::null(), |path| path.as_ptr()),
+            value.as_ref().map_or(ptr::null(), |name| name.as_ptr()),
+            mode,
+        )
+    }
 }
 
 pub unsafe extern "win64" fn CreateStreamOnHGlobal(
@@ -352,25 +582,26 @@ pub unsafe extern "win64" fn CreateStreamOnHGlobal(
         return INVALID;
     }
     unsafe { out.write_unaligned(0) };
+    let backing = match global_backing(memory, delete_on_release != 0) {
+        Ok(backing) => backing,
+        Err(status) => return status,
+    };
+    unsafe { out.write_unaligned(object(Arc::new(backing), 0, 2) as usize) };
+    0
+}
+
+fn global_backing(memory: usize, delete_on_release: bool) -> Result<Backing, i32> {
     let (handle, length) = if memory == 0 {
         let handle = crate::kernel32::GlobalAlloc(2, 1);
         if handle == 0 {
-            return 0x8007_000eu32 as i32;
+            return Err(0x8007_000eu32 as i32);
         }
         (handle, 0)
     } else {
-        let Some(length) = crate::kernel32::heap_block_size(memory) else {
-            return INVALID;
-        };
+        let length = crate::kernel32::heap_block_size(memory).ok_or(INVALID)?;
         (memory, length)
     };
-    let backing = Backing::Global(Mutex::new(GlobalMemory {
-        handle,
-        length,
-        delete_on_release: delete_on_release != 0,
-    }));
-    unsafe { out.write_unaligned(object(Arc::new(backing), 0, 2) as usize) };
-    0
+    Ok(Backing::Global(Mutex::new(GlobalMemory { handle, length, delete_on_release })))
 }
 
 pub unsafe extern "win64" fn GetHGlobalFromStream(stream: *const usize, out: *mut usize) -> i32 {
@@ -418,6 +649,9 @@ unsafe extern "win64" fn release(this: *const Stream) -> u32 {
 unsafe extern "win64" fn read(this: &Stream, data: *mut u8, size: u32, read: *mut u32) -> i32 {
     if !read.is_null() {
         unsafe { read.write_unaligned(0) };
+    }
+    if matches!(&*this.backing, Backing::Memory(memory) if memory.lock().unwrap().registry_read_unavailable()) {
+        return 0x8000_4001u32 as i32; // E_NOTIMPL for the legacy fallback stream.
     }
     if this.mode & 3 == 1 {
         return ACCESS_DENIED;
@@ -656,6 +890,207 @@ unsafe extern "win64" fn stat(this: &Stream, out: *mut Stat, flags: u32) -> i32 
     }
     0
 }
+
+const LOCK_BYTES: u128 = 0x46000000000000c0000000000000000a;
+
+#[repr(C)]
+struct LockBytes {
+    table: *const LockBytesTable,
+    backing: Backing,
+}
+
+#[repr(C)]
+struct LockBytesTable {
+    query: unsafe extern "win64" fn(*const LockBytes, *const u128, *mut usize) -> i32,
+    add_ref: unsafe extern "win64" fn(*const LockBytes) -> u32,
+    release: unsafe extern "win64" fn(*const LockBytes) -> u32,
+    read: unsafe extern "win64" fn(&LockBytes, u64, *mut u8, u32, *mut u32) -> i32,
+    write: unsafe extern "win64" fn(&LockBytes, u64, *const u8, u32, *mut u32) -> i32,
+    flush: extern "win64" fn(&LockBytes) -> i32,
+    resize: extern "win64" fn(&LockBytes, u64) -> i32,
+    lock: extern "win64" fn(&LockBytes, u64, u64, u32) -> i32,
+    unlock: extern "win64" fn(&LockBytes, u64, u64, u32) -> i32,
+    stat: unsafe extern "win64" fn(&LockBytes, *mut Stat, u32) -> i32,
+}
+
+pub unsafe extern "win64" fn CreateILockBytesOnHGlobal(
+    memory: usize, delete_on_release: i32, out: *mut usize,
+) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe { out.write_unaligned(0) };
+    let backing = match global_backing(memory, delete_on_release != 0) {
+        Ok(backing) => backing,
+        Err(status) => return status,
+    };
+    let object = Arc::new(LockBytes { table: &LOCK_BYTES_TABLE, backing });
+    unsafe { out.write_unaligned(Arc::into_raw(object) as usize) };
+    0
+}
+
+pub unsafe extern "win64" fn GetHGlobalFromILockBytes(object: *const usize, out: *mut usize) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe { out.write_unaligned(0) };
+    if object.is_null() || unsafe { object.read_unaligned() } != &LOCK_BYTES_TABLE as *const LockBytesTable as usize {
+        return INVALID;
+    }
+    let object = unsafe { &*object.cast::<LockBytes>() };
+    let Backing::Global(data) = &object.backing else { return INVALID };
+    unsafe { out.write_unaligned(data.lock().unwrap().handle) };
+    0
+}
+
+unsafe extern "win64" fn lock_bytes_query(this: *const LockBytes, iid: *const u128, out: *mut usize) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe { out.write_unaligned(0) };
+    if iid.is_null() {
+        return INVALID;
+    }
+    if !matches!(unsafe { iid.read_unaligned() }, UNKNOWN | LOCK_BYTES) {
+        return NO_INTERFACE;
+    }
+    unsafe {
+        lock_bytes_add_ref(this);
+        out.write_unaligned(this as usize);
+    }
+    0
+}
+
+unsafe extern "win64" fn lock_bytes_add_ref(this: *const LockBytes) -> u32 {
+    unsafe { Arc::increment_strong_count(this) };
+    let object = std::mem::ManuallyDrop::new(unsafe { Arc::from_raw(this) });
+    Arc::strong_count(&object) as u32
+}
+
+unsafe extern "win64" fn lock_bytes_release(this: *const LockBytes) -> u32 {
+    let object = unsafe { Arc::from_raw(this) };
+    (Arc::strong_count(&object) - 1) as u32
+}
+
+unsafe extern "win64" fn lock_bytes_read(
+    this: &LockBytes, offset: u64, buffer: *mut u8, bytes: u32, count: *mut u32,
+) -> i32 {
+    if !count.is_null() {
+        unsafe { count.write_unaligned(0) };
+    }
+    if bytes == 0 {
+        return 0;
+    }
+    if buffer.is_null() {
+        return INVALID;
+    }
+    let output = unsafe { std::slice::from_raw_parts_mut(buffer, bytes as usize) };
+    let Ok(read) = this.backing.read_at(output, offset) else { return READ_FAULT };
+    if !count.is_null() {
+        unsafe { count.write_unaligned(read as u32) };
+    }
+    0
+}
+
+unsafe extern "win64" fn lock_bytes_write(
+    this: &LockBytes, offset: u64, buffer: *const u8, bytes: u32, count: *mut u32,
+) -> i32 {
+    if !count.is_null() {
+        unsafe { count.write_unaligned(0) };
+    }
+    if bytes == 0 {
+        return 0;
+    }
+    if buffer.is_null() {
+        return INVALID;
+    }
+    let input = unsafe { std::slice::from_raw_parts(buffer, bytes as usize) };
+    let Ok(written) = this.backing.write_at(input, offset) else { return WRITE_FAULT };
+    if !count.is_null() {
+        unsafe { count.write_unaligned(written as u32) };
+    }
+    if written == bytes as usize { 0 } else { WRITE_FAULT }
+}
+
+extern "win64" fn lock_bytes_flush(_: &LockBytes) -> i32 {
+    0 // Global-memory writes are immediately visible.
+}
+
+extern "win64" fn lock_bytes_resize(this: &LockBytes, size: u64) -> i32 {
+    if this.backing.set_len(size).is_ok() { 0 } else { WRITE_FAULT }
+}
+
+extern "win64" fn lock_bytes_region(_: &LockBytes, _: u64, _: u64, _: u32) -> i32 {
+    INVALID_FUNCTION
+}
+
+unsafe extern "win64" fn lock_bytes_stat(this: &LockBytes, output: *mut Stat, flags: u32) -> i32 {
+    if output.is_null() {
+        return INVALID;
+    }
+    if flags > 1 {
+        return INVALID_FLAG;
+    }
+    let Ok(size) = this.backing.len() else { return READ_FAULT };
+    unsafe {
+        output.write_unaligned(Stat {
+            name: 0,
+            kind: 3, // STGTY_LOCKBYTES
+            size,
+            times: [[0; 2]; 3],
+            mode: 2,
+            locks: 0,
+            class: [0; 16],
+            state: 0,
+            reserved: 0,
+        });
+    }
+    0
+}
+
+#[test]
+fn hglobal_lock_bytes_reads_at_offsets_and_owns_the_current_handle() {
+    let mut object = 0;
+    unsafe {
+        assert_eq!(CreateILockBytesOnHGlobal(0, 1, &mut object), 0);
+        let pointer = object as *const LockBytes;
+        let bytes = &*pointer;
+        let table = &*bytes.table;
+        let mut queried = 0;
+        assert_eq!((table.query)(pointer, &LOCK_BYTES, &mut queried), 0);
+        assert_eq!(queried, object);
+        let mut count = 0;
+        assert_eq!((table.write)(bytes, 3, b"data".as_ptr(), 4, &mut count), 0);
+        assert_eq!(count, 4);
+        let mut output = [0xffu8; 8];
+        assert_eq!((table.read)(bytes, 1, output.as_mut_ptr(), 8, &mut count), 0);
+        assert_eq!(count, 6);
+        assert_eq!(&output[..6], b"\0\0data");
+        let mut info = std::mem::MaybeUninit::uninit();
+        assert_eq!((table.stat)(bytes, info.as_mut_ptr(), 1), 0);
+        let info = info.assume_init();
+        assert_eq!((info.kind, info.size, info.locks), (3, 7, 0));
+        assert_eq!((table.resize)(bytes, 2), 0);
+        let mut handle = 0;
+        assert_eq!(GetHGlobalFromILockBytes(pointer.cast(), &mut handle), 0);
+        assert_eq!((table.release)(queried as *const LockBytes), 1);
+        assert_eq!((table.release)(pointer), 0);
+        assert_eq!(crate::kernel32::GlobalSize(handle), 0);
+    }
+}
+
+static LOCK_BYTES_TABLE: LockBytesTable = LockBytesTable {
+    query: lock_bytes_query,
+    add_ref: lock_bytes_add_ref,
+    release: lock_bytes_release,
+    read: lock_bytes_read,
+    write: lock_bytes_write,
+    flush: lock_bytes_flush,
+    resize: lock_bytes_resize,
+    lock: lock_bytes_region,
+    unlock: lock_bytes_region,
+    stat: lock_bytes_stat,
+};
 
 unsafe extern "win64" fn clone_stream(this: &Stream, out: *mut *const Stream) -> i32 {
     if out.is_null() {
@@ -915,5 +1350,127 @@ mod tests {
             assert_eq!(release(clone), 0);
             assert_eq!(release(stream), 0);
         }
+    }
+}
+
+unsafe fn stream_method(stream: usize, slot: usize) -> Option<usize> {
+    if stream == 0 {
+        return None;
+    }
+    let table = unsafe { (stream as *const usize).read_unaligned() };
+    if table == 0 {
+        return None;
+    }
+    let method = unsafe { (table as *const usize).add(slot).read_unaligned() };
+    (method != 0).then_some(method)
+}
+
+unsafe fn stream_transfer(stream: usize, data: usize, bytes: u32, slot: usize) -> i32 {
+    let Some(method) = (unsafe { stream_method(stream, slot) }) else { return INVALID };
+    let mut transferred = 0u32;
+    let status = unsafe {
+        crate::user32::call_guest_win64(
+            method, stream, data, bytes as usize, (&mut transferred as *mut u32) as usize,
+        )
+    } as i32;
+    if status >= 0 && transferred != bytes { 0x8000_4005u32 as i32 } else { status }
+}
+
+pub unsafe extern "win64" fn IStream_Read(stream: usize, data: *mut u8, bytes: u32) -> i32 {
+    unsafe { stream_transfer(stream, data as usize, bytes, 3) }
+}
+
+pub unsafe extern "win64" fn IStream_Write(stream: usize, data: *const u8, bytes: u32) -> i32 {
+    unsafe { stream_transfer(stream, data as usize, bytes, 4) }
+}
+
+pub unsafe extern "win64" fn IStream_Reset(stream: usize) -> i32 {
+    let Some(method) = (unsafe { stream_method(stream, 5) }) else { return INVALID };
+    unsafe { crate::user32::call_guest_win64(method, stream, 0, 0, 0) as i32 }
+}
+
+pub unsafe extern "win64" fn IStream_Size(stream: usize, output: *mut u64) -> i32 {
+    let Some(method) = (unsafe { stream_method(stream, 12) }) else { return INVALID };
+    let mut stat = std::mem::MaybeUninit::<Stat>::zeroed();
+    let status = unsafe {
+        crate::user32::call_guest_win64(method, stream, stat.as_mut_ptr() as usize, 1, 0)
+    } as i32;
+    if status >= 0 && !output.is_null() {
+        unsafe { output.write_unaligned(stat.assume_init().size) };
+    }
+    status
+}
+
+#[test]
+fn shell_stream_helpers_require_full_transfers_and_reset_position() {
+    unsafe {
+        let stream = SHCreateMemStream(b"abc".as_ptr(), 3);
+        assert_ne!(stream, 0);
+        let mut buffer = [0; 4];
+        assert_eq!(IStream_Read(stream, buffer.as_mut_ptr(), 4) as u32, 0x8000_4005);
+        assert_eq!(&buffer[..3], b"abc");
+        assert_eq!(IStream_Reset(stream), 0);
+        assert_eq!(IStream_Write(stream, b"xy".as_ptr(), 2), 0);
+        let mut length = 0;
+        assert_eq!(IStream_Size(stream, &mut length), 0);
+        assert_eq!(length, 3);
+        assert_eq!(IStream_Reset(stream), 0);
+        assert_eq!(IStream_Read(stream, buffer.as_mut_ptr(), 3), 0);
+        assert_eq!(&buffer[..3], b"xyc");
+        assert_eq!(release(stream as *const Stream), 0);
+    }
+}
+
+pub unsafe extern "win64" fn ILSaveToStream(stream: usize, pidl: *const u16) -> i32 {
+    let Some(size) = (unsafe { crate::shell32::serialized_pidl_size(pidl) }) else { return INVALID };
+    let status = unsafe { IStream_Write(stream, size.to_le_bytes().as_ptr(), 2) };
+    if status < 0 || size == 0 {
+        return status;
+    }
+    unsafe { IStream_Write(stream, pidl.cast(), u32::from(size)) }
+}
+
+pub unsafe extern "win64" fn ILLoadFromStream(stream: usize, out: *mut usize) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe { out.write_unaligned(0) };
+    let mut prefix = [0; 2];
+    let status = unsafe { IStream_Read(stream, prefix.as_mut_ptr(), 2) };
+    let size = u16::from_le_bytes(prefix);
+    if status < 0 || size == 0 {
+        return status;
+    }
+    let allocation = super::CoTaskMemAlloc(size as usize);
+    if allocation == 0 {
+        return 0x8007_000eu32 as i32;
+    }
+    let data = allocation as *mut u8;
+    let status = unsafe { IStream_Read(stream, data, u32::from(size)) };
+    if status < 0 || !crate::shell32::valid_serialized_pidl(unsafe { std::slice::from_raw_parts(data, size as usize) }) {
+        super::CoTaskMemFree(data);
+        return if status < 0 { status } else { 0x8000_4005u32 as i32 };
+    }
+    unsafe { out.write_unaligned(allocation) };
+    status
+}
+
+#[test]
+fn pidl_stream_round_trip_rejects_truncated_payload() {
+    let item = crate::shell32::filesystem_item_units(&[67, 58, 92]).unwrap();
+    unsafe {
+        let stream = SHCreateMemStream(ptr::null(), 0);
+        assert_eq!(ILSaveToStream(stream, item.as_ptr()), 0);
+        assert_eq!(IStream_Reset(stream), 0);
+        let mut loaded = 0;
+        assert_eq!(ILLoadFromStream(stream, &mut loaded), 0);
+        assert_eq!(std::slice::from_raw_parts(loaded as *const u16, item.len()), item);
+        super::CoTaskMemFree(loaded as *mut u8);
+        release(stream as *const Stream);
+
+        let stream = SHCreateMemStream([4, 0, 2, 0].as_ptr(), 4);
+        assert_eq!(ILLoadFromStream(stream, &mut loaded) as u32, 0x8000_4005);
+        assert_eq!(loaded, 0);
+        release(stream as *const Stream);
     }
 }

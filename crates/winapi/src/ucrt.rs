@@ -395,7 +395,9 @@ pub extern "win64" fn acrt_iob_func(index: u32) -> usize {
 }
 
 mod descriptors;
-pub use descriptors::{close_fd, commit_fd, dup, dup2, eof_fd, get_osfhandle, length_fd, length_fd64, open_osfhandle, pipe_fds, resize_fd, resize_fd64, seek_fd, seek_fd64, setmode, tell_fd, tell_fd64};
+#[cfg(target_os = "linux")]
+pub(crate) use descriptors::{clear_descriptor_eof, descriptor_uses_utf8};
+pub use descriptors::{close_fd, commit_fd, dup, dup2, eof_fd, get_osfhandle, length_fd, length_fd64, open_osfhandle, open_fd, open_wide_fd, pipe_fds, read_fd, write_fd, resize_fd, resize_fd64, seek_fd, seek_fd64, setmode, tell_fd, tell_fd64};
 
 pub extern "win64" fn wpopen(_command: *const u16, _mode: *const u16) -> usize {
     0
@@ -598,18 +600,52 @@ pub(crate) fn run_thread_local_exe_atexit_callback() {
     }
 }
 
-/// UCRT's `_set_new_mode`: accept the setting, but keep mead's allocator mode.
-pub extern "win64" fn set_new_mode(_mode: i32) -> i32 {
+static NEW_MODE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static APP_TYPE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+pub extern "win64" fn set_new_mode(mode: i32) -> i32 {
+    if !matches!(mode, 0 | 1) {
+        set_crt_errno(22);
+        return -1;
+    }
+    NEW_MODE.swap(mode, Ordering::Relaxed)
+}
+
+pub extern "win64" fn query_new_mode() -> i32 {
+    NEW_MODE.load(Ordering::Relaxed)
+}
+
+pub extern "win64" fn set_app_type(mode: i32) {
+    APP_TYPE.store(mode, Ordering::Relaxed);
+}
+
+pub extern "win64" fn query_app_type() -> i32 {
+    APP_TYPE.load(Ordering::Relaxed)
+}
+
+fn set_crt_errno(error: i32) {
+    unsafe { (crate::msvcrt::_errno() as *mut i32).write(error) };
+}
+
+pub extern "win64" fn set_fmode(mode: i32) -> i32 {
+    if !matches!(mode, 0x4000 | 0x8000 | 0x10000) {
+        invalid_parameter_noinfo();
+        set_crt_errno(22);
+        return 22;
+    }
+    unsafe { std::sync::atomic::AtomicI32::from_ptr(p_fmode()) }
+        .store(mode, Ordering::Relaxed);
     0
 }
 
-/// UCRT's `_set_app_type`: record the application type (console vs GUI).
-pub extern "win64" fn set_app_type(_mode: i32) -> i32 {
-    0
-}
-
-/// UCRT's `_set_fmode`: text mode is the default guest file mode.
-pub extern "win64" fn set_fmode(_mode: i32) -> i32 {
+pub unsafe extern "win64" fn get_fmode(out: *mut i32) -> i32 {
+    if out.is_null() {
+        invalid_parameter_noinfo();
+        set_crt_errno(22);
+        return 22;
+    }
+    let mode = unsafe { std::sync::atomic::AtomicI32::from_ptr(p_fmode()) }.load(Ordering::Relaxed);
+    unsafe { out.write_unaligned(mode) };
     0
 }
 
@@ -621,8 +657,36 @@ pub extern "win64" fn p_commode() -> *mut i32 {
 
 /// UCRT's `__p__fmode`: pointer to writable CRT state.
 pub extern "win64" fn p_fmode() -> *mut i32 {
-    static VALUE: OnceLock<usize> = OnceLock::new();
-    *VALUE.get_or_init(|| rt::arena().alloc_i32(0) as usize) as *mut i32
+    crate::msvcrt::_fmode() as *mut i32
+}
+
+#[test]
+fn crt_mode_accessors_consistently_report_and_validate_state() {
+    let mut original = 0;
+    assert_eq!(unsafe { get_fmode(&mut original) }, 0);
+    assert_eq!(set_fmode(0x8000), 0);
+    assert_eq!(unsafe { p_fmode().read() }, 0x8000);
+    assert_eq!(set_fmode(17), 22);
+    assert_eq!(unsafe { (crate::msvcrt::_errno() as *const i32).read() }, 22);
+    let mut output = 0;
+    assert_eq!(unsafe { get_fmode(&mut output) }, 0);
+    assert_eq!(output, 0x8000);
+    assert_eq!(set_fmode(original), 0);
+
+    use crate::msvcrt::{_query_new_handler, _set_new_handler, malloc};
+    extern "win64" fn stop(size: usize) -> i32 {
+        assert_eq!(size, usize::MAX);
+        0
+    }
+    let previous = set_new_mode(1);
+    let old_handler = _set_new_handler(stop as *const () as usize);
+    assert_eq!(_query_new_handler(), stop as *const () as usize);
+    assert!(unsafe { malloc(usize::MAX) }.is_null());
+    assert_eq!(unsafe { (crate::msvcrt::_errno() as *const i32).read() }, 12);
+    _set_new_handler(old_handler);
+    assert_eq!(query_new_mode(), 1);
+    assert_eq!(set_new_mode(2), -1);
+    assert_eq!(set_new_mode(previous), 1);
 }
 
 /// Thread-local locale selection is process-local in the current runtime.

@@ -74,6 +74,15 @@ fn path(name: &str) -> Option<PathBuf> {
         .find(|path| path.is_file() && mead_winapi::storage::guest_dll_allowed(path))
 }
 
+pub fn path_from_address(runtime: &Runtime, address: u32) -> Option<String> {
+    let modules = runtime.dlls.lock().unwrap();
+    let module = modules.entries.values().find(|module| {
+        let start = module._mapping.base() as u32;
+        address >= start && ((address - start) as usize) < module._mapping.size()
+    })?;
+    mead_winapi::storage::guest_file_path(&module.path).or_else(|| Some(module.path.to_string_lossy().into_owned()))
+}
+
 pub fn find(runtime: &Runtime, name: &str) -> Option<u32> {
     let resolved = (!name.is_empty() && name.contains(['/', '\\', ':'])).then(|| path(name));
     let dlls = runtime.dlls.lock().unwrap();

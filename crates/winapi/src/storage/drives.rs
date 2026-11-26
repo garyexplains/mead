@@ -789,14 +789,23 @@ mod tests {
     fn network_drive_profile_reports_an_offline_mapping() {
         const CHILD: &str = "MEAD_TEST_OFFLINE_NETWORK_PROFILE";
         if std::env::var_os(CHILD).is_some() {
+            let path_is_network = |path: &str| {
+                let path: Vec<_> = path.encode_utf16().chain([0]).collect();
+                unsafe { super::super::PathIsNetworkPathW(path.as_ptr()) }
+            };
             initialize(&std::env::current_exe().unwrap()).unwrap();
             assert_eq!(network_connection(b'X'), Err(1200));
+            assert_eq!(path_is_network(r"x:\folder"), 0);
+            assert_eq!(path_is_network(r"\\server\share"), 1);
+            assert_eq!(path_is_network(r"C:\folder"), 0);
             crate::advapi32::installer_registry_write_strings(vec![
                 (NETWORK_PROFILE.to_owned(), "X".to_owned(), r"\\mead-offline-test\share".to_owned()),
             ]).unwrap();
             assert_eq!(network_connection(b'X'), Err(1201));
+            assert_eq!(path_is_network(r"x:\folder"), 1);
             assert_eq!(disconnect_smb(b'X', true), Ok(()));
             assert_eq!(network_connection(b'X'), Err(1200));
+            assert_eq!(path_is_network(r"x:\folder"), 0);
             return;
         }
         let fixture = Fixture::new();

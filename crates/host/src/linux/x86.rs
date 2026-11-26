@@ -22,9 +22,29 @@ pub struct Registers {
     pub fs_selector: u32,
     float_pending: u32,
     float_result: f64,
+    cx: u32,
+    flags: u32,
 }
 
 impl Registers {
+    /// General-purpose state available at a PE32 import gate.
+    pub fn exception_context(&self, ip: u32, sp: u32) -> [u32; 179] {
+        let mut context = [0; 179];
+        context[0] = 0x0001_0003; // CONTEXT_i386 | CONTROL | INTEGER
+        context[36] = self.fs_selector;
+        context[39..=45].copy_from_slice(&[self.di, self.si, self.bx, self.dx, self.cx, self.ax, self.bp]);
+        context[46..=50].copy_from_slice(&[ip, 0x23, self.flags, sp, 0x2b]);
+        context
+    }
+
+    pub fn restore_exception_context(&mut self, context: &[u32; 179]) {
+        [self.di, self.si, self.bx, self.dx, self.cx, self.ax, self.bp] =
+            context[39..=45].try_into().unwrap();
+        self.ip = context[46];
+        self.sp = context[49];
+        self.flags = context[48];
+    }
+
     pub fn set_float_result(&mut self, value: f64) {
         self.float_result = value;
         self.float_pending = 1;
@@ -56,6 +76,13 @@ std::arch::global_asm!(
     "mov ax, 0x2b",
     "mov ds, ax",
     "mov es, ax",
+    // Restore arithmetic flags and DF in the guest. Clear host-sensitive
+    // control flags such as TF and NT before the far return.
+    "mov ecx, [r14 + 52]",
+    "and ecx, 0xcd5",
+    "or ecx, 0x202",
+    "push rcx",
+    "popfq",
     "mov esp, [r14 + 4]",
     "push 0x23",
     "mov eax, [r14]",
@@ -66,19 +93,26 @@ std::arch::global_asm!(
     "mov ebp, [r14 + 20]",
     "mov esi, [r14 + 24]",
     "mov edi, [r14 + 28]",
+    "mov ecx, [r14 + 48]",
     "retfq",
     ".global mead_x86_gate",
     ".global mead_x86_gate_end",
     "mead_x86_gate:",
-    "mov [r14 + 4], esp",
+    "lea r9d, [rsp + 4]",
+    "mov [r14 + 4], r9d",
+    "mov r9d, [rsp]",
+    "mov [r14 + 48], r9d",
     "mov [r14 + 8], eax",
     "mov [r14 + 12], edx",
     "mov [r14 + 16], ebx",
     "mov [r14 + 20], ebp",
     "mov [r14 + 24], esi",
     "mov [r14 + 28], edi",
-    "cld",
     "mov rsp, r15",
+    "pushfq",
+    "pop r9",
+    "mov [r14 + 52], r9d",
+    "cld",
     "mov r8d, ecx",
     "mov rsi, [rsp]",
     "test rsi, rsi",
@@ -278,13 +312,13 @@ impl Gates {
         unsafe { std::ptr::copy_nonoverlapping(start, mapping.as_mut_ptr(), length) };
         for index in 0..=count {
             let id = if index == count { EXIT } else { index as u32 };
-            // mov ecx, id; push 0x33; push target; retf
+            // push ecx; mov ecx, id; push 0x33; push target; retf
             let mut gate = [0xcc; GATE_SIZE];
-            gate[0] = 0xb9;
-            gate[1..5].copy_from_slice(&id.to_le_bytes());
-            gate[5..8].copy_from_slice(&[0x6a, 0x33, 0x68]);
-            gate[8..12].copy_from_slice(&target.to_le_bytes());
-            gate[12] = 0xcb;
+            gate[..2].copy_from_slice(&[0x51, 0xb9]);
+            gate[2..6].copy_from_slice(&id.to_le_bytes());
+            gate[6..9].copy_from_slice(&[0x6a, 0x33, 0x68]);
+            gate[9..13].copy_from_slice(&target.to_le_bytes());
+            gate[13] = 0xcb;
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     gate.as_ptr(),
@@ -452,5 +486,32 @@ mod tests {
             assert_eq!(gates.resume(&mut registers).unwrap(), None);
             assert_eq!(registers.ax, 42);
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn import_gate_captures_and_restores_ecx_and_arithmetic_flags() {
+    let gates = Gates::new(1).unwrap();
+    let mut memory = ExecutableMapping::allocate_x86(4096, 0).unwrap();
+    let base = memory.base() as u32;
+    let entry = [0xb9, 0x44, 0x33, 0x22, 0x11, 0xf9, 0xff, 0xe0]; // mov ecx, imm; stc; jmp eax
+    let resume = [0x89, 0xc8, 0x83, 0xd0, 0x00, 0xc3]; // mov eax, ecx; adc eax, 0; ret
+    unsafe {
+        std::ptr::copy_nonoverlapping(entry.as_ptr(), memory.as_mut_ptr(), entry.len());
+        std::ptr::copy_nonoverlapping(resume.as_ptr(), memory.as_mut_ptr().add(32), resume.len());
+        let mut registers = Registers {
+            ip: base, sp: base + 0xff0, ax: gates.import(0), ..Registers::default()
+        };
+        (registers.sp as *mut u32).write(gates.exit());
+        assert_eq!(gates.resume(&mut registers).unwrap(), Some(0));
+        let mut context = registers.exception_context(base + 32, registers.sp);
+        assert_eq!(context[43], 0x1122_3344);
+        assert_eq!(context[48] & 1, 1);
+        context[43] = 99;
+        context[48] &= !1;
+        registers.restore_exception_context(&context);
+        assert_eq!(gates.resume(&mut registers).unwrap(), None);
+        assert_eq!(registers.ax, 99);
     }
 }

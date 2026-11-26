@@ -1,9 +1,17 @@
-//! Read-only XML DOM and PE32 COM vtables for the MSXML document classes.
+//! XML DOM and PE32 COM vtables for the MSXML document classes.
+
+mod automation_value;
+mod binary_value;
+mod dtd;
+mod temporal_value;
+mod dispatch_invoke;
+mod dispatch_names;
 
 use super::{allocate_bstr, ExecutableMapping, Runtime};
 use std::{
+    borrow::Cow,
     collections::HashMap,
-    sync::{Arc, RwLock},
+    sync::{Arc, RwLock, atomic::{AtomicBool, Ordering}},
 };
 
 const DOCUMENT: u128 = 0x603e984fc0000eb2_11d27b362933bf81;
@@ -12,6 +20,16 @@ const IMPLEMENTATION: u128 = DOCUMENT + 14;
 const NODE: u128 = DOCUMENT - 1;
 const ELEMENT: u128 = DOCUMENT + 5;
 const ATTRIBUTE: u128 = DOCUMENT + 4;
+const CHARACTER_DATA: u128 = DOCUMENT + 3;
+const TEXT_NODE: u128 = DOCUMENT + 6;
+const COMMENT: u128 = DOCUMENT + 7;
+const PROCESSING_INSTRUCTION: u128 = DOCUMENT + 8;
+const CDATA: u128 = DOCUMENT + 9;
+const DOCUMENT_TYPE: u128 = DOCUMENT + 10;
+const NOTATION: u128 = DOCUMENT + 11;
+const ENTITY: u128 = DOCUMENT + 12;
+const ENTITY_REFERENCE: u128 = DOCUMENT + 13;
+const DOCUMENT_FRAGMENT: u128 = 0x82787af800006f83_11d2272f3efaa413;
 const LIST: u128 = DOCUMENT + 1;
 const MAP: u128 = DOCUMENT + 2;
 const PARSE_ERROR: u128 = 0x82787af800006f83_11d2272f3efaa426;
@@ -23,6 +41,8 @@ const CLASS30: u128 = 0x21e21ff80000b989_11d3c551f5078f32;
 const POINTER: u32 = 0x80004003;
 const NOT_IMPL: u32 = 0x80004001;
 const INVALID: u32 = 0x80070057;
+const XDR_DATATYPES: &str = "urn:schemas-microsoft-com:datatypes";
+const XML_NAMESPACE: &str = "http://www.w3.org/XML/1998/namespace";
 
 // Argument counts include this. PE32 VARIANT values occupy four stack words.
 const NODE_ARGS: &[u32] = &[
@@ -40,6 +60,10 @@ const MAP_ARGS: &[u32] = &[3, 3, 3, 3, 2, 4, 4, 2, 1, 2];
 const ERROR_ARGS: &[u32] = &[2; 7];
 const ENUM_ARGS: &[u32] = &[4, 2, 1, 2];
 const IMPLEMENTATION_ARGS: &[u32] = &[4];
+const DOCTYPE_ARGS: &[u32] = &[2, 2, 2];
+const DECLARATION_ARGS: &[u32] = &[2, 2, 2];
+const PI_ARGS: &[u32] = &[2, 2, 2];
+const CHARACTER_ARGS: &[u32] = &[2, 2, 2, 4, 2, 3, 3, 4, 3];
 
 pub fn args() -> impl Iterator<Item = u32> {
     [
@@ -52,6 +76,10 @@ pub fn args() -> impl Iterator<Item = u32> {
         ERROR_ARGS,
         ENUM_ARGS,
         IMPLEMENTATION_ARGS,
+        CHARACTER_ARGS,
+        PI_ARGS,
+        DOCTYPE_ARGS,
+        DECLARATION_ARGS,
     ]
     .into_iter()
     .flatten()
@@ -65,25 +93,34 @@ const LIST_END: usize = ATTRIBUTE_END + 5;
 const MAP_END: usize = LIST_END + 10;
 const ERROR_END: usize = MAP_END + ERROR_ARGS.len();
 const ENUM_END: usize = ERROR_END + ENUM_ARGS.len();
+const CHARACTER_START: usize = ENUM_END + IMPLEMENTATION_ARGS.len();
+const PI_START: usize = CHARACTER_START + CHARACTER_ARGS.len();
+const DOCTYPE_START: usize = PI_START + PI_ARGS.len();
+const DECLARATION_START: usize = DOCTYPE_START + DOCTYPE_ARGS.len();
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Settings {
     asynchronous: bool,
     validate: bool,
     external: bool,
     whitespace: bool,
+    prohibit_dtd: bool,
     selection_language: Option<String>,
     selection_namespaces: String,
 }
 
 #[derive(Default)]
 struct Model {
-    source: String,
-    nodes: Vec<Node>,
+    source: Arc<str>,
+    dtd_attributes: Arc<dtd::AttributeTypes>,
+    dtd_declarations: Arc<[dtd::Declaration]>,
+    structural_edits: AtomicBool,
+    nodes: RwLock<Vec<Node>>,
+    removed_child_spans: RwLock<Vec<std::ops::Range<usize>>>,
     namespaces: Arc<RwLock<HashMap<String, String>>>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Node {
     name: String,
     local: String,
@@ -92,17 +129,25 @@ struct Node {
     value: String,
     kind: u32,
     span: std::ops::Range<usize>,
+    serialized: Option<String>,
     parent: Option<usize>,
     children: Vec<usize>,
     attributes: Vec<usize>,
+    lexical_namespaces: Vec<(String, String)>,
+    attribute_changed: bool,
+    attribute_removed: bool,
+    inserted_character: bool,
+    declaration: Option<dtd::Declaration>,
 }
 
 #[derive(Default, Clone)]
 struct ParseError {
+    code: u32,
     reason: String,
     source_line: Option<String>,
     line: u32,
     column: u32,
+    file_position: u32,
     url: String,
 }
 
@@ -114,15 +159,23 @@ enum Kind {
         url: String,
     },
     Node(Arc<Model>, usize),
-    Collection(Arc<Model>, Arc<[usize]>, usize, bool),
+    Collection(Arc<Model>, CollectionItems, usize),
     Enumerator(Arc<Model>, Arc<[usize]>, usize),
     Error(ParseError),
     Implementation,
 }
 
+enum CollectionItems {
+    List(Arc<[usize]>),
+    Children(usize),
+    Attributes(usize),
+    DeclarationMap(Arc<[usize]>),
+}
+
 pub struct Object {
     _memory: ExecutableMapping,
     refs: u32,
+    owner: Option<u32>,
     kind: Kind,
 }
 
@@ -135,25 +188,77 @@ impl Kind {
             || match self {
                 Self::Document { .. } => matches!(iid, NODE | DOCUMENT | DOCUMENT2),
                 Self::Node(model, index) => {
-                    iid == NODE
-                        || (iid == ELEMENT && model.nodes[*index].kind == 1)
-                        || (iid == ATTRIBUTE && model.nodes[*index].kind == 2)
+                    iid == NODE || match model.nodes.read().unwrap()[*index].kind {
+                        1 => iid == ELEMENT,
+                        2 => iid == ATTRIBUTE,
+                        3 => matches!(iid, CHARACTER_DATA | TEXT_NODE),
+                        4 => matches!(iid, CHARACTER_DATA | TEXT_NODE | CDATA),
+                        8 => matches!(iid, CHARACTER_DATA | COMMENT),
+                        10 => iid == DOCUMENT_TYPE,
+                        5 => iid == ENTITY_REFERENCE,
+                        6 => iid == ENTITY,
+                        12 => iid == NOTATION,
+                        7 => iid == PROCESSING_INSTRUCTION,
+                        11 => iid == DOCUMENT_FRAGMENT,
+                        _ => false,
+                    }
                 }
-                Self::Collection(_, _, _, map) => iid == if *map { MAP } else { LIST },
+                Self::Collection(_, items, _) => iid == match items {
+                    CollectionItems::List(_) | CollectionItems::Children(_) => LIST,
+                    CollectionItems::Attributes(_) | CollectionItems::DeclarationMap(_) => MAP,
+                },
                 Self::Error(_) => iid == PARSE_ERROR,
                 Self::Implementation => iid == IMPLEMENTATION,
                 Self::Enumerator(..) => false,
             }
     }
 
+    fn dispatch_member(&self, name: &str) -> Option<&'static dispatch_names::Member> {
+        use dispatch_names as names;
+        let (primary, inherited, node_base) = match self {
+            Self::Document { .. } => (names::DOCUMENT2, names::DOCUMENT, names::NODE),
+            Self::Node(model, id) => match model.nodes.read().unwrap()[*id].kind {
+                1 => (names::ELEMENT, names::NODE, &[][..]),
+                2 => (names::ATTRIBUTE, names::NODE, &[][..]),
+                3 | 4 => (names::TEXT, names::CHARACTER, names::NODE),
+                8 => (names::CHARACTER, names::NODE, &[][..]),
+                7 => (names::PI, names::NODE, &[][..]),
+                6 => (names::ENTITY, names::NODE, &[][..]),
+                12 => (names::NOTATION, names::NODE, &[][..]),
+                10 => (names::DOCTYPE, names::NODE, &[][..]),
+                _ => (names::NODE, &[][..], &[][..]),
+            },
+            Self::Collection(_, CollectionItems::List(_) | CollectionItems::Children(_), _) =>
+                (names::LIST, &[][..], &[][..]),
+            Self::Collection(_, CollectionItems::Attributes(_) | CollectionItems::DeclarationMap(_), _) => (names::MAP, &[][..], &[][..]),
+            Self::Error(_) => (names::ERROR, &[][..], &[][..]),
+            Self::Implementation => (names::IMPLEMENTATION, &[][..], &[][..]),
+            Self::Enumerator(..) => return None,
+        };
+        primary.iter().chain(inherited).chain(node_base)
+            .find(|(member, ..)| name.eq_ignore_ascii_case(member))
+    }
+
     fn slots(&self) -> impl Iterator<Item = usize> {
         let (base, extra) = match self {
             Self::Document { .. } => (DOC_END, 0..0),
-            Self::Node(model, i) if model.nodes[*i].kind == 1 => (43, DOC_END..ELEMENT_END),
-            Self::Node(model, i) if model.nodes[*i].kind == 2 => (43, ELEMENT_END..ATTRIBUTE_END),
+            Self::Node(model, i) if model.nodes.read().unwrap()[*i].kind == 1 => (43, DOC_END..ELEMENT_END),
+            Self::Node(model, i) if model.nodes.read().unwrap()[*i].kind == 2 => (43, ELEMENT_END..ATTRIBUTE_END),
+            Self::Node(model, i) if matches!(model.nodes.read().unwrap()[*i].kind, 3 | 4) =>
+                (43, CHARACTER_START..CHARACTER_START + CHARACTER_ARGS.len()),
+            Self::Node(model, i) if model.nodes.read().unwrap()[*i].kind == 8 =>
+                (43, CHARACTER_START..CHARACTER_START + CHARACTER_ARGS.len() - 1),
+            Self::Node(model, i) if model.nodes.read().unwrap()[*i].kind == 7 =>
+                (43, PI_START..PI_START + PI_ARGS.len()),
+            Self::Node(model, i) if model.nodes.read().unwrap()[*i].kind == 10 =>
+                (43, DOCTYPE_START..DOCTYPE_START + DOCTYPE_ARGS.len()),
+            Self::Node(model, i) if model.nodes.read().unwrap()[*i].kind == 6 =>
+                (43, DECLARATION_START..DECLARATION_START + DECLARATION_ARGS.len()),
+            Self::Node(model, i) if model.nodes.read().unwrap()[*i].kind == 12 =>
+                (43, DECLARATION_START..DECLARATION_START + 2),
             Self::Node(..) => (43, 0..0),
-            Self::Collection(_, _, _, false) => (7, ATTRIBUTE_END..LIST_END),
-            Self::Collection(_, _, _, true) => (7, LIST_END..MAP_END),
+            Self::Collection(_, CollectionItems::List(_) | CollectionItems::Children(_), _) => (7, ATTRIBUTE_END..LIST_END),
+            Self::Collection(_, CollectionItems::Attributes(_) | CollectionItems::DeclarationMap(_), _) => (7, LIST_END..MAP_END),
             Self::Error(_) => (7, MAP_END..ERROR_END),
             Self::Enumerator(..) => (3, ERROR_END..ENUM_END),
             Self::Implementation => (7, ENUM_END..ENUM_END + IMPLEMENTATION_ARGS.len()),
@@ -170,7 +275,13 @@ fn guid(address: u32) -> u128 {
     }
 }
 
-fn object(runtime: &Runtime, objects: &mut HashMap<u32, Object>, kind: Kind) -> Result<u32, u32> {
+fn object(
+    runtime: &Runtime,
+    objects: &mut HashMap<u32, Object>,
+    kind: Kind,
+    owner: Option<u32>,
+) -> Result<u32, u32> {
+    let owner = owner.filter(|_| matches!(kind, Kind::Node(..) | Kind::Collection(..) | Kind::Enumerator(..)));
     let mut memory = ExecutableMapping::allocate_x86(4096, 0).map_err(|_| 0x8007000eu32)?;
     let base = memory.base() as u32;
     let words = memory.as_mut_ptr().cast::<u32>();
@@ -182,15 +293,32 @@ fn object(runtime: &Runtime, objects: &mut HashMap<u32, Object>, kind: Kind) -> 
                 .write(runtime.gates.import(runtime.xml_offset + slot))
         };
     }
+    if let Some(owner) = owner {
+        objects.get_mut(&owner).unwrap().refs += 1;
+    }
     objects.insert(
         base,
         Object {
             _memory: memory,
             refs: 1,
+            owner,
             kind,
         },
     );
     Ok(base)
+}
+
+fn release(objects: &mut HashMap<u32, Object>, address: u32) -> u32 {
+    let object = objects.get_mut(&address).unwrap();
+    object.refs -= 1;
+    let remaining = object.refs;
+    if remaining == 0 {
+        let removed = objects.remove(&address).unwrap();
+        if let Some(owner) = removed.owner {
+            release(objects, owner);
+        }
+    }
+    remaining
 }
 
 pub fn create(runtime: &Runtime, a: &[u32]) -> Option<u32> {
@@ -218,11 +346,44 @@ pub fn create(runtime: &Runtime, a: &[u32]) -> Option<u32> {
                 return Err(0x80004002);
             }
             let mut objects = runtime.xml_objects.lock().unwrap();
-            put(a[4], object(runtime, &mut objects, kind)?)?;
+            put(a[4], object(runtime, &mut objects, kind, None)?)?;
             Ok(0)
         })()
         .unwrap_or_else(|error| error),
     )
+}
+
+fn get_dispatch_ids(kind: &Kind, args: &[u32]) -> Result<u32, u32> {
+    const UNKNOWN_NAME: u32 = 0x8002_0006;
+    const UNKNOWN_INTERFACE: u32 = 0x8002_0001;
+    let [_, iid, names, count, _, output] = args[..6].try_into().unwrap();
+    if iid == 0 || names == 0 || count == 0 || output == 0 {
+        return Err(INVALID);
+    }
+    if guid(iid) != 0 {
+        return Err(UNKNOWN_INTERFACE);
+    }
+    let bytes = count.checked_mul(4).ok_or(INVALID)?;
+    names.checked_add(bytes).ok_or(INVALID)?;
+    output.checked_add(bytes).ok_or(INVALID)?;
+    let name_at = |index: u32| text(unsafe { ((names + index * 4) as *const u32).read_unaligned() });
+    let member = kind.dispatch_member(&name_at(0));
+    let mut status = 0;
+    for index in 0..count {
+        let id = member.and_then(|(_, id, params)| {
+            if index == 0 {
+                Some(*id)
+            } else {
+                let name = name_at(index);
+                params.iter().position(|p| name.eq_ignore_ascii_case(p)).map(|id| id as i32)
+            }
+        }).unwrap_or(-1);
+        if id == -1 {
+            status = UNKNOWN_NAME;
+        }
+        put(output + index * 4, id)?;
+    }
+    Ok(status)
 }
 
 fn put<T>(address: u32, value: T) -> Result<(), u32> {
@@ -259,20 +420,102 @@ fn variant(runtime: &Runtime, address: u32, value: Option<&str>) -> Result<u32, 
     Ok(if value.is_some() { 0 } else { 1 })
 }
 
+const XML_PARSE_ERROR: u32 = 0xc00c_e556;
+
+fn error_position(source: &str, row: u32, column: u32) -> (Option<String>, u32, u32) {
+    let mut lines = source.split('\n');
+    let mut preceding = 0usize;
+    for line in lines.by_ref().take(row.saturating_sub(1) as usize) {
+        preceding += line.encode_utf16().count() + 1;
+    }
+    let Some(line) = lines.next() else {
+        return (None, column, preceding.min(i32::MAX as usize) as u32);
+    };
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    let before_error: usize = line.chars().take(column.saturating_sub(1) as usize)
+        .map(char::len_utf16).sum();
+    let clamp = |count: usize| count.min(i32::MAX as usize) as u32;
+    (Some(line.to_owned()), clamp(before_error + 1), clamp(preceding + before_error))
+}
+
+fn doctype_span(source: &str) -> Option<(std::ops::Range<usize>, &str)> {
+    let mut rest = source.trim_start_matches('\u{feff}').trim_start();
+    while rest.starts_with("<?") || rest.starts_with("<!--") {
+        let close = if rest.starts_with("<?") { "?>" } else { "-->" };
+        rest = rest[rest.find(close)? + close.len()..].trim_start();
+    }
+    let start = source.len() - rest.len();
+    let body = rest.strip_prefix("<!DOCTYPE")?;
+    let name = body.trim_start().split(|c: char| c.is_whitespace() || c == '[' || c == '>').next()?;
+    let mut offset = "<!DOCTYPE".len();
+    let mut bracket = false;
+    let mut quote = None;
+    while offset < rest.len() {
+        if quote.is_none() {
+            let token = &rest[offset..];
+            if token.starts_with("<!--") || token.starts_with("<?") {
+                let close = if token.starts_with("<!--") { "-->" } else { "?>" };
+                offset += token.find(close)? + close.len();
+                continue;
+            }
+        }
+        let character = rest[offset..].chars().next()?;
+        match (quote, character) {
+            (Some(delimiter), c) if delimiter == c => quote = None,
+            (None, '\'' | '"') => quote = Some(character),
+            (None, '[') => bracket = true,
+            (None, ']') => bracket = false,
+            (None, '>') if !bracket => return Some((start..start + offset + 1, name)),
+            _ => {}
+        }
+        offset += character.len_utf8();
+    }
+    None
+}
+
+#[cfg(test)]
 fn parse(source: String, whitespace: bool) -> Result<Model, ParseError> {
-    let parsed = roxmltree::Document::parse(&source).map_err(|error| {
+    parse_document(source, whitespace, false)
+}
+
+fn parse_document(source: String, whitespace: bool, prohibit_dtd: bool) -> Result<Model, ParseError> {
+    let options = roxmltree::ParsingOptions { allow_dtd: !prohibit_dtd, ..Default::default() };
+    let parsed = roxmltree::Document::parse_with_options(&source, options).map_err(|error| {
+        use roxmltree::Error;
+        let code = match &error {
+            Error::UnexpectedCloseTag(..) => 0xc00c_e56d,
+            Error::DuplicatedAttribute(..) | Error::DuplicatedNamespace(..) => 0xc00c_e554,
+            Error::NoRootNode => 0xc00c_e558,
+            Error::InvalidXmlPrefixUri(..) | Error::UnexpectedXmlUri(..)
+                | Error::UnexpectedXmlnsUri(..) | Error::InvalidElementNamePrefix(..) => 0xc00c_e568,
+            _ => XML_PARSE_ERROR,
+        };
         let pos = error.pos();
+        let (source_line, column, file_position) = error_position(&source, pos.row, pos.col);
         ParseError {
+            code,
             reason: error.to_string(),
-            source_line: source.lines().nth(pos.row.saturating_sub(1) as usize).map(str::to_owned),
+            source_line,
             line: pos.row,
-            column: pos.col,
+            column,
+            file_position,
             ..ParseError::default()
         }
     })?;
+    let declaration = doctype_span(&source);
+    let dtd_attributes = declaration.as_ref()
+        .map(|(span, _)| dtd::attribute_types(&source[span.clone()])).unwrap_or_default();
+    let dtd_declarations = declaration.as_ref()
+        .map(|(span, _)| dtd::named_declarations(&source[span.clone()])).unwrap_or_default();
     let mut nodes = Vec::<Node>::new();
     let mut ids = HashMap::new();
     for item in parsed.root().descendants() {
+        if item.parent().is_some_and(|parent| parent.is_root())
+            && (item.is_comment() || item.is_pi())
+            && declaration.as_ref().is_some_and(|(span, _)| span.contains(&item.range().start))
+        {
+            continue;
+        }
         if !whitespace && item.is_text() && item.text().is_some_and(|s| s.trim().is_empty()) {
             continue;
         }
@@ -318,6 +561,12 @@ fn parse(source: String, whitespace: bool) -> Result<Model, ParseError> {
                 .into(),
             kind,
             span,
+            lexical_namespaces: if kind == 1 {
+                item.namespaces().filter(|ns| ns.name() != Some("xml"))
+                    .map(|ns| (ns.name().unwrap_or_default().into(), ns.uri().into())).collect()
+            } else {
+                Vec::new()
+            },
             parent,
             ..Node::default()
         });
@@ -347,19 +596,288 @@ fn parse(source: String, whitespace: bool) -> Result<Model, ParseError> {
             nodes[id].attributes.push(attr_id);
         }
     }
+    if let Some((span, name)) = declaration {
+        let index = nodes.len();
+        let position = nodes[0].children.iter().position(|&id| nodes[id].span.start > span.start)
+            .unwrap_or(nodes[0].children.len());
+        nodes[0].children.insert(position, index);
+        nodes.push(Node {
+            name: name.into(), local: name.into(), kind: 10, span, parent: Some(0),
+            ..Node::default()
+        });
+    }
     Ok(Model {
-        source,
-        nodes,
+        source: source.into(),
+        dtd_attributes: Arc::new(dtd_attributes),
+        dtd_declarations: dtd_declarations.into(),
+        nodes: RwLock::new(nodes),
         ..Model::default()
     })
 }
 
 impl Model {
+    fn clone_subtree(&self, root: usize, deep: bool) -> Self {
+        let mut copy = Self {
+            source: self.source.clone(),
+            dtd_attributes: self.dtd_attributes.clone(),
+            dtd_declarations: self.dtd_declarations.clone(),
+            structural_edits: AtomicBool::new(self.structural_edits.load(Ordering::Relaxed)),
+            removed_child_spans: RwLock::new(self.removed_child_spans.read().unwrap().clone()),
+            namespaces: Arc::new(RwLock::new(self.namespaces.read().unwrap().clone())),
+            ..Self::default()
+        };
+        let nodes = self.nodes.read().unwrap();
+        let Some(original) = nodes.get(root) else {
+            return copy;
+        };
+        let copied = copy.nodes.get_mut().unwrap();
+        let mut pending = vec![(root, None)];
+        while let Some((old_index, parent)) = pending.pop() {
+            let mut node = nodes[old_index].clone();
+            let index = copied.len();
+            node.parent = parent.map(|(index, _): (usize, bool)| index);
+            if let Some((parent, attribute)) = parent {
+                let owner = &mut copied[parent];
+                if attribute {
+                    owner.attributes.push(index);
+                } else {
+                    owner.children.push(index);
+                }
+            }
+            if deep || node.kind == 2 {
+                pending.extend(node.children.iter().rev().map(|&child| (child, Some((index, false)))));
+            }
+            pending.extend(node.attributes.iter().rev().map(|&attribute| (attribute, Some((index, true)))));
+            node.children.clear();
+            node.attributes.clear();
+            copied.push(node);
+        }
+        if !deep {
+            if original.kind == 9 {
+                copy.source = Arc::default();
+            } else if original.kind == 1 && original.serialized.is_none() {
+                let markup = &self.source[original.span.clone()];
+                copied[0].serialized = Some(empty_element(markup));
+            }
+        }
+        copy
+    }
+
+    fn node_xml<'a>(&'a self, node: &'a Node) -> &'a str {
+        if node.kind == 9 {
+            &self.source
+        } else {
+            node.serialized.as_deref().unwrap_or_else(|| {
+                self.source.get(node.span.clone()).unwrap_or_default()
+            })
+        }
+    }
+
+    fn edited_xml(&self, index: usize) -> Cow<'_, str> {
+        let nodes = self.nodes.read().unwrap();
+        let Some(node) = nodes.get(index) else {
+            return Cow::Borrowed(&self.source);
+        };
+        if self.structural_edits.load(Ordering::Relaxed) && matches!(node.kind, 1 | 9 | 11) {
+            return Cow::Owned(self.render_tree(&nodes, index));
+        }
+        let original = self.node_xml(node);
+        let serialized_attribute = |attr: &Node| format!("{}=\"{}\"", attr.name, escape_attribute(&attr.value));
+        if node.kind == 2 && node.attribute_changed {
+            return Cow::Owned(serialized_attribute(node));
+        }
+        if !matches!(node.kind, 1 | 9) {
+            return Cow::Owned(original.to_owned());
+        }
+        let start = if node.kind == 9 { 0 } else { node.span.start };
+        let end = start + original.len();
+        let in_range = |span: &std::ops::Range<usize>| span.start >= start && span.end <= end;
+        let removed_children = self.removed_child_spans.read().unwrap();
+        let mut patches: Vec<_> = nodes.iter().filter_map(|entry| {
+            let edited_attribute = entry.kind == 2 && (entry.attribute_changed || entry.attribute_removed);
+            let edited_character = matches!(entry.kind, 3 | 4 | 7 | 8)
+                && entry.serialized.is_some() && (!entry.span.is_empty() || entry.inserted_character);
+            ((edited_attribute || edited_character) && in_range(&entry.span))
+                .then_some((&entry.span, Some(entry)))
+        }).collect();
+        patches.extend(removed_children.iter().filter(|span| {
+            in_range(span) && (node.kind == 9 || **span != node.span)
+        }).map(|span| (span, None)));
+        patches.sort_by_key(|(span, entry)| {
+            let position = entry.filter(|entry| entry.inserted_character)
+                .and_then(|entry| entry.parent.map(|parent| (entry, parent)))
+                .and_then(|(entry, parent)| nodes[parent].children.iter()
+                    .position(|&id| std::ptr::eq(&nodes[id], entry)))
+                .unwrap_or(0);
+            // Insertions at a boundary precede a replacement beginning there.
+            (span.start, !span.is_empty(), std::cmp::Reverse(span.end), position)
+        });
+        let mut result = String::new();
+        let mut cursor = 0;
+        for (span, attribute) in patches {
+            let offset = span.start - start;
+            if offset < cursor {
+                continue;
+            }
+            result.push_str(&original[cursor..offset]);
+            if let Some(attribute) = attribute.filter(|attr| !attr.attribute_removed) {
+                if attribute.kind == 2 {
+                    if span.is_empty() {
+                        result.push(' ');
+                    }
+                    result.push_str(&serialized_attribute(attribute));
+                } else if let Some(serialized) = &attribute.serialized {
+                    result.push_str(serialized);
+                }
+            }
+            cursor = span.end - start;
+        }
+        result.push_str(&original[cursor..]);
+        Cow::Owned(result)
+    }
+
+    fn render_tree(&self, nodes: &[Node], root: usize) -> String {
+        use std::fmt::Write;
+        let mut result = String::new();
+        if nodes[root].kind == 9 && self.source.starts_with("<?xml ") {
+            if let Some(end) = self.source.find("?>") {
+                result.push_str(&self.source[..end + 2]);
+            }
+        }
+        let mut pending = vec![(root, false)];
+        while let Some((id, closing)) = pending.pop() {
+            let node = &nodes[id];
+            if closing {
+                let _ = write!(result, "</{}>", node.name);
+                continue;
+            }
+            match node.kind {
+                9 | 11 => pending.extend(node.children.iter().rev().map(|&id| (id, false))),
+                1 => {
+                    let _ = write!(result, "<{}", node.name);
+                    let mut namespaces = node.lexical_namespaces.clone();
+                    let mut bind = |prefix: &str, uri: &str| {
+                        if prefix == "xml" || prefix == "xmlns" || (!prefix.is_empty() && uri.is_empty()) {
+                            return;
+                        }
+                        if let Some((_, existing)) = namespaces.iter_mut().find(|(key, _)| key == prefix) {
+                            *existing = uri.to_owned();
+                        } else {
+                            namespaces.push((prefix.into(), uri.into()));
+                        }
+                    };
+                    bind(&node.prefix, &node.namespace);
+                    for attr in node.attributes.iter().map(|&id| &nodes[id]).filter(|a| !a.attribute_removed) {
+                        if !attr.prefix.is_empty() {
+                            bind(&attr.prefix, &attr.namespace);
+                        }
+                    }
+                    for (prefix, uri) in namespaces {
+                        let declared = if prefix.is_empty() { "xmlns".into() } else { format!("xmlns:{prefix}") };
+                        if !node.attributes.iter().any(|&id| {
+                            !nodes[id].attribute_removed && nodes[id].name == declared
+                        }) {
+                            let _ = write!(result, " {declared}=\"{}\"", escape_attribute(&uri));
+                        }
+                    }
+                    for attr in node.attributes.iter().map(|&id| &nodes[id]).filter(|a| !a.attribute_removed) {
+                        let _ = write!(result, " {}=\"{}\"", attr.name, escape_attribute(&attr.value));
+                    }
+                    if node.children.is_empty() {
+                        result.push_str("/>");
+                    } else {
+                        result.push('>');
+                        pending.push((id, true));
+                        pending.extend(node.children.iter().rev().map(|&id| (id, false)));
+                    }
+                }
+                _ => result.push_str(self.node_xml(node)),
+            }
+        }
+        result
+    }
+
+    fn attributes(&self, element: usize) -> Vec<usize> {
+        let nodes = self.nodes.read().unwrap();
+        nodes[element].attributes.iter().copied().filter(|&id| !nodes[id].attribute_removed).collect()
+    }
+
+    fn find_xml_id(&self, value: &str) -> Option<usize> {
+        if value.is_empty() || self.nodes.read().unwrap().is_empty() {
+            return None;
+        }
+        self.descendants(0).find(|&id| {
+            let nodes = self.nodes.read().unwrap();
+            let element = &nodes[id];
+            let declared = self.dtd_attributes.get(&element.name);
+            element.attributes.iter().any(|&id| {
+                let attr = &nodes[id];
+                let xml_id = attr.local == "id" && attr.namespace == XML_NAMESPACE;
+                let dtd_id = declared.and_then(|types| types.get(&attr.name)) == Some(&true);
+                !attr.attribute_removed && (xml_id || dtd_id)
+                    && attr.value.split_ascii_whitespace().eq([value])
+            })
+        })
+    }
+
+    fn entity_declaration(&self, name: &str) -> Option<&dtd::Declaration> {
+        self.dtd_declarations.iter().find(|item| item.kind == 6 && item.name == name)
+    }
+
+    fn entity_text(&self, name: &str) -> Option<String> {
+        let declaration = self.entity_declaration(name)?;
+        if declaration.system_id.is_some() {
+            return None;
+        }
+        let (span, _) = doctype_span(&self.source)?;
+        let xml = format!("{}<meadEntity>&{name};</meadEntity>", &self.source[span]);
+        let options = roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
+        let document = roxmltree::Document::parse_with_options(&xml, options).ok()?;
+        Some(document.root_element().descendants().filter(|node| node.is_text())
+            .filter_map(|node| node.text()).collect())
+    }
+
+    fn declaration_map(&self, kind: u32) -> Kind {
+        let nodes = self.dtd_declarations.iter().filter(|item| item.kind == kind)
+            .map(declaration_node).collect::<Vec<_>>();
+        let ids = (0..nodes.len()).collect::<Vec<_>>();
+        let model = Self { nodes: RwLock::new(nodes), ..Self::default() };
+        Kind::Collection(Arc::new(model), CollectionItems::DeclarationMap(ids.into()), 0)
+    }
+
+    fn data_type(&self, index: usize) -> Option<String> {
+        let nodes = self.nodes.read().unwrap();
+        nodes.get(index)?.attributes.iter().find_map(|&id| {
+            let attr = &nodes[id];
+            (!attr.attribute_removed && attr.namespace == XDR_DATATYPES && attr.local == "dt")
+                .then(|| attr.value.clone())
+        })
+    }
+
+    fn descendant_text(&self, index: usize) -> String {
+        let ids: Vec<_> = self.descendants(index).collect();
+        let nodes = self.nodes.read().unwrap();
+        let mut text = String::new();
+        for id in ids {
+            let node = &nodes[id];
+            match node.kind {
+                3 | 4 => text.push_str(&node.value),
+                5 => {
+                    if let Some(expansion) = self.entity_text(&node.name) {
+                        text.push_str(&expansion);
+                    }
+                }
+                _ => {}
+            }
+        }
+        text
+    }
+
     fn descendants(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
-        let mut pending = Vec::from_iter(self.nodes[index].children.iter().rev().copied());
+        let mut pending = Vec::from_iter(self.nodes.read().unwrap()[index].children.iter().rev().copied());
         std::iter::from_fn(move || {
             let next = pending.pop()?;
-            pending.extend(self.nodes[next].children.iter().rev().copied());
+            pending.extend(self.nodes.read().unwrap()[next].children.iter().rev().copied());
             Some(next)
         })
     }
@@ -400,7 +918,8 @@ impl Model {
                 .strip_prefix('@')
                 .map_or((false, part), |name| (true, name));
             let matches = |id: &usize| {
-                let node = &self.nodes[*id];
+                let nodes = self.nodes.read().unwrap();
+                let node = &nodes[*id];
                 match name {
                     "*" => node.kind == if attribute { 2 } else { 1 },
                     "node()" => true,
@@ -427,12 +946,12 @@ impl Model {
                             vec![id]
                         };
                         ids.into_iter()
-                            .flat_map(|i| self.nodes[i].attributes.iter().copied())
+                            .flat_map(|i| self.attributes(i))
                             .collect::<Vec<_>>()
                     } else if descend {
                         self.descendants(id).collect()
                     } else {
-                        self.nodes[id].children.clone()
+                        self.nodes.read().unwrap()[id].children.clone()
                     }
                 })
                 .filter(matches)
@@ -440,6 +959,251 @@ impl Model {
         }
         current
     }
+}
+
+fn escape_attribute(value: &str) -> String {
+    value.replace('&', "&amp;")
+        .replace('<', "&lt;").replace('"', "&quot;")
+        .replace('\r', "&#13;").replace('\n', "&#10;").replace('\t', "&#9;")
+}
+
+fn detached_node(kind: u32, name: String, namespace: String) -> Result<Kind, u32> {
+    if matches!(kind, 3 | 4 | 8) {
+        return character_node(kind, String::new());
+    }
+    if kind == 7 {
+        return processing_instruction(name, String::new());
+    }
+    if kind == 11 {
+        return Ok(detached(Node { name: "#document-fragment".into(), kind, ..Node::default() }));
+    }
+    if !matches!(kind, 1 | 2 | 5) {
+        return Err(INVALID);
+    }
+    if kind == 5 && (name.contains(':') || !namespace.is_empty()) {
+        return Err(INVALID);
+    }
+    let (prefix, local) = name.split_once(':').unwrap_or(("", &name));
+    // Parse a single unqualified name and compare it exactly to reject markup,
+    // whitespace, and incomplete names while accepting XML's Unicode names.
+    let valid_name = |part: &str| {
+        let markup = format!("<{part}/>");
+        roxmltree::Document::parse(&markup).is_ok_and(|doc| {
+            let root = doc.root_element();
+            root.tag_name().name() == part && root.tag_name().namespace().is_none()
+        })
+    };
+    if !valid_name(local) || (name.contains(':') && !valid_name(prefix)) {
+        return Err(INVALID);
+    }
+    let mut serialized = match kind {
+        1 => format!("<{name}"),
+        2 => format!("{name}=\"\""),
+        5 => format!("&{name};"),
+        _ => unreachable!(),
+    };
+    if kind == 1 {
+        if !namespace.is_empty() {
+            let declaration = if prefix.is_empty() { "xmlns".into() } else { format!("xmlns:{prefix}") };
+            let escaped = escape_attribute(&namespace);
+            serialized.push_str(&format!(" {declaration}=\"{escaped}\""));
+        }
+        serialized.push_str("/>");
+    }
+    let node = Node {
+        local: local.to_owned(),
+        prefix: prefix.to_owned(),
+        name,
+        namespace,
+        kind,
+        serialized: Some(serialized),
+        ..Node::default()
+    };
+    Ok(detached(node))
+}
+
+fn declaration_node(item: &dtd::Declaration) -> Node {
+    Node {
+        name: item.name.clone(), local: item.name.clone(), kind: item.kind,
+        value: item.replacement.clone(), serialized: Some(item.markup.clone()),
+        declaration: Some(item.clone()), ..Node::default()
+    }
+}
+
+fn detached(node: Node) -> Kind {
+    Kind::Node(Arc::new(Model { nodes: RwLock::new(vec![node]), ..Model::default() }), 0)
+}
+
+fn creation_type(variant_type: u16, value: u32) -> Result<u32, u32> {
+    match variant_type {
+        16 | 17 => Ok(u32::from(value as u8)), // VT_I1, VT_UI1
+        2 | 18 => Ok(u32::from(value as u16)), // VT_I2, VT_UI2
+        3 | 19 | 22 | 23 => Ok(value), // VT_I4, VT_UI4, VT_INT, VT_UINT
+        8 => match text(value).trim() {
+            "element" => Ok(1),
+            "attribute" => Ok(2),
+            "text" => Ok(3),
+            "cdatasection" => Ok(4),
+            "comment" => Ok(8),
+            "processinginstruction" => Ok(7),
+            "entityreference" => Ok(5),
+            "documentfragment" => Ok(11),
+            name => name.parse().map_err(|_| INVALID),
+        },
+        _ => Err(INVALID),
+    }
+}
+
+fn serialize_instruction(target: &str, value: &str) -> Result<String, u32> {
+    if value.contains("?>") {
+        return Err(INVALID);
+    }
+    let markup = if value.is_empty() { format!("<?{target}?>") } else { format!("<?{target} {value}?>") };
+    let probe = format!("{markup}<root/>");
+    let document = roxmltree::Document::parse(&probe).map_err(|_| INVALID)?;
+    if target != "xml" && !document.root().children().next()
+        .and_then(|node| node.pi()).is_some_and(|pi| pi.target == target)
+    {
+        return Err(INVALID);
+    }
+    Ok(markup)
+}
+
+fn processing_instruction(target: String, value: String) -> Result<Kind, u32> {
+    let serialized = serialize_instruction(&target, &value)?;
+    Ok(detached(Node {
+        local: target.clone(), name: target, kind: 7, value,
+        serialized: Some(serialized), ..Node::default()
+    }))
+}
+
+fn serialize_character(kind: u32, value: &str) -> Result<String, u32> {
+    Ok(match kind {
+        3 => value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+            .replace('\r', "&#13;"),
+        4 => format!("<![CDATA[{}]]>", value.replace("]]>", "]]]]><![CDATA[>")),
+        8 if !value.contains("--") && !value.ends_with('-') => format!("<!--{value}-->"),
+        _ => return Err(INVALID),
+    })
+}
+
+fn character_node(kind: u32, value: String) -> Result<Kind, u32> {
+    let name = match kind {
+        3 => "#text",
+        4 => "#cdata-section",
+        8 => "#comment",
+        _ => return Err(INVALID),
+    };
+    Ok(detached(Node {
+        name: name.into(), kind, serialized: Some(serialize_character(kind, &value)?),
+        value, ..Node::default()
+    }))
+}
+
+fn character_method(
+    runtime: &Runtime, model: &Arc<Model>, id: usize, node: &Node, slot: usize, a: &[u32],
+) -> Result<Output, u32> {
+    let operation = slot - CHARACTER_START;
+    let units = node.value.encode_utf16().collect::<Vec<_>>();
+    let range = |offset: u32, count: u32| {
+        if (offset as i32) < 0 || (count as i32) < 0 || offset as usize > units.len() {
+            return Err(INVALID);
+        }
+        let start = offset as usize;
+        Ok(start..start + (count as usize).min(units.len() - start))
+    };
+    let new_value = match operation {
+        0 => {
+            bstr(runtime, a[1], &node.value)?;
+            return Ok(Output::Status(0));
+        }
+        1 => text(a[1]),
+        2 => {
+            put(a[1], units.len() as u32)?;
+            return Ok(Output::Status(0));
+        }
+        3 => {
+            let substring = String::from_utf16(&units[range(a[1], a[2])?]).map_err(|_| INVALID)?;
+            bstr(runtime, a[3], &substring)?;
+            return Ok(Output::Status(0));
+        }
+        4 => format!("{}{}", node.value, text(a[1])),
+        5..=7 => {
+            let (count, replacement) = match operation {
+                5 => (0, text(a[2])),
+                6 => (a[2], String::new()),
+                7 => (a[2], text(a[3])),
+                _ => unreachable!(),
+            };
+            let location = range(a[1], count)?;
+            let mut modified = units;
+            modified.splice(location, replacement.encode_utf16());
+            String::from_utf16(&modified).map_err(|_| INVALID)?
+        }
+        8 if matches!(node.kind, 3 | 4) => {
+            if a[2] == 0 {
+                return Err(INVALID);
+            }
+            put(a[2], 0u32)?;
+            let location = range(a[1], 0)?.start;
+            if location == units.len() {
+                return Ok(Output::Status(1));
+            }
+            let first = String::from_utf16(&units[..location]).map_err(|_| INVALID)?;
+            let second = String::from_utf16(&units[location..]).map_err(|_| INVALID)?;
+            let first_xml = serialize_character(node.kind, &first)?;
+            let second_xml = serialize_character(node.kind, &second)?;
+            let second_id = {
+                let mut nodes = model.nodes.write().unwrap();
+                let second_id = nodes.len();
+                let mut second_node = node.clone();
+                second_node.value = second;
+                second_node.serialized = Some(second_xml);
+                second_node.span = node.span.end..node.span.end;
+                second_node.inserted_character = node.parent.is_some();
+                if let Some(parent) = node.parent {
+                    let siblings = &mut nodes[parent].children;
+                    let index = siblings.iter().position(|&child| child == id).ok_or(INVALID)?;
+                    siblings.insert(index + 1, second_id);
+                }
+                nodes[id].value = first;
+                nodes[id].serialized = Some(first_xml);
+                nodes.push(second_node);
+                second_id
+            };
+            return Ok(node_output(model, a[2], Some(second_id)));
+        }
+        _ => return Err(NOT_IMPL),
+    };
+    update_character(model, id, node.kind, new_value)?;
+    Ok(Output::Status(0))
+}
+
+fn update_character(model: &Model, id: usize, kind: u32, value: String) -> Result<(), u32> {
+    let serialized = serialize_character(kind, &value)?;
+    let mut nodes = model.nodes.write().unwrap();
+    nodes[id].value = value;
+    nodes[id].serialized = Some(serialized);
+    Ok(())
+}
+
+fn opening_tag_end(markup: &str) -> Option<usize> {
+    let mut quote = None;
+    for (index, ch) in markup.char_indices() {
+        match (quote, ch) {
+            (Some(delimiter), ch) if delimiter == ch => quote = None,
+            (None, '\'' | '"') => quote = Some(ch),
+            (None, '>') => return Some(index),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn empty_element(markup: &str) -> String {
+    let Some(end) = opening_tag_end(markup) else { return markup.to_owned() };
+    let start = markup[..end].trim_end_matches('/');
+    format!("{start}/>")
 }
 
 enum Output {
@@ -452,12 +1216,140 @@ fn node_output(model: &Arc<Model>, address: u32, id: Option<usize>) -> Output {
     Output::Object(address, id.map(|id| Kind::Node(model.clone(), id)))
 }
 
-fn collection(model: &Arc<Model>, address: u32, ids: Vec<usize>, map: bool) -> Output {
-    Output::Object(address, Some(Kind::Collection(model.clone(), ids.into(), 0, map)))
+fn collection(model: &Arc<Model>, address: u32, ids: Vec<usize>) -> Output {
+    Output::Object(address, Some(Kind::Collection(model.clone(), CollectionItems::List(ids.into()), 0)))
 }
 
 fn boolean(address: u32, value: bool) -> Result<(), u32> {
     put(address, if value { -1i16 } else { 0 })
+}
+
+fn detach_attribute(attribute: &mut Node) {
+    attribute.attribute_removed = true;
+    attribute.parent = None;
+}
+
+fn attribute_variant(words: [u32; 4]) -> Result<String, u32> {
+    let value = automation_value::Value::read(words)?;
+    if value.kind == 1 { Ok(String::new()) } else { value.string() }
+}
+
+fn typed_scalar(kind: &str, value: &str) -> Result<Option<(u32, u64)>, u32> {
+    const TYPE_MISMATCH: u32 = 0x8002_0005;
+    let text = value.trim();
+    if let Some(kind) = temporal_value::DateType::from_datatype(kind) {
+        return Ok(Some((7, kind.parse(text)?.to_bits())));
+    }
+    macro_rules! integer {
+        ($type:ty, $vartype:expr) => {
+            ($vartype, text.parse::<$type>().map_err(|_| TYPE_MISMATCH)? as u64)
+        };
+    }
+    let (vartype, bits) = match kind {
+        "i1" => integer!(i8, 16),
+        "i2" => integer!(i16, 2),
+        "i4" | "int" => integer!(i32, 3),
+        "i8" => integer!(i64, 20),
+        "ui1" => integer!(u8, 17),
+        "ui2" => integer!(u16, 18),
+        "ui4" => integer!(u32, 19),
+        "ui8" => integer!(u64, 21),
+        "r4" => (4, u64::from(text.parse::<f32>().map_err(|_| TYPE_MISMATCH)?.to_bits())),
+        "r8" | "float" => (5, text.parse::<f64>().map_err(|_| TYPE_MISMATCH)?.to_bits()),
+        "fixed.14.4" => (6, temporal_value::currency(text)?),
+        "boolean" => (11, match text {
+            "1" | "true" => 0xffff,
+            "0" | "false" => 0,
+            _ => return Err(TYPE_MISMATCH),
+        }),
+        _ => return Ok(None),
+    };
+    Ok(Some((vartype, bits)))
+}
+
+fn typed_element_value(runtime: &Runtime, model: &Model, id: usize, output: u32) -> Result<u32, u32> {
+    let value = model.descendant_text(id);
+    put(output, [0u32; 4])?;
+    if let Some(kind) = model.data_type(id) {
+        if let Some(encoding) = binary_value::Encoding::from_datatype(&kind) {
+            let bytes = encoding.decode(&value)?;
+            let status = unsafe { super::safearray::init_byte_variant(&runtime.allocations, &bytes, output) };
+            return if status == 0 { Ok(0) } else { Err(status) };
+        }
+        if let Some((vartype, bits)) = typed_scalar(&kind, &value)? {
+            put(output, [vartype, 0, bits as u32, (bits >> 32) as u32])?;
+            return Ok(0);
+        }
+    }
+    variant(runtime, output, Some(&value))
+}
+
+fn set_element_type(model: &Model, id: usize, kind: String) -> Result<(), u32> {
+    let value = model.descendant_text(id);
+    if let Some(encoding) = binary_value::Encoding::from_datatype(&kind) {
+        encoding.decode(&value)?;
+    } else if typed_scalar(&kind, &value)?.is_none() && kind != "string" {
+        return Err(INVALID);
+    }
+    let mut nodes = model.nodes.write().unwrap();
+    let element = &nodes[id];
+    let existing = element.attributes.iter().copied().find(|&index| {
+        let attribute = &nodes[index];
+        !attribute.attribute_removed && attribute.namespace == XDR_DATATYPES && attribute.local == "dt"
+    });
+    let attribute = if let Some(existing) = existing {
+        existing
+    } else {
+        let available = |prefix: &str| {
+            (element.prefix != prefix || element.namespace == XDR_DATATYPES)
+                && !element.lexical_namespaces.iter().any(|(key, uri)| key == prefix && uri != XDR_DATATYPES)
+                && !element.attributes.iter().any(|&id| {
+                    let attr = &nodes[id];
+                    !attr.attribute_removed && ((attr.prefix == prefix && attr.namespace != XDR_DATATYPES)
+                        || (attr.prefix == "xmlns" && attr.local == prefix && attr.value != XDR_DATATYPES))
+                })
+        };
+        let mut prefix = "dt".to_owned();
+        for suffix in 1.. {
+            if available(&prefix) {
+                break;
+            }
+            prefix = format!("dt{suffix}");
+        }
+        let attribute = Node {
+            name: format!("{prefix}:dt"), local: "dt".into(), prefix,
+            namespace: XDR_DATATYPES.into(), kind: 2, ..Node::default()
+        };
+        model.structural_edits.store(true, Ordering::Relaxed);
+        insert_attribute(model, &mut nodes, id, attribute)?
+    };
+    nodes[attribute].value = kind;
+    nodes[attribute].attribute_changed = true;
+    Ok(())
+}
+
+fn set_element_text(model: &Model, id: usize, value: String) -> Result<(), u32> {
+    let text = if value.is_empty() {
+        None
+    } else {
+        Some(Node {
+            name: "#text".into(), kind: 3, parent: Some(id),
+            serialized: Some(serialize_character(3, &value)?), value, ..Node::default()
+        })
+    };
+    let mut nodes = model.nodes.write().unwrap();
+    let children = std::mem::take(&mut nodes[id].children);
+    for child in children {
+        nodes[child].parent = None;
+        nodes[child].inserted_character = false;
+    }
+    if let Some(text) = text {
+        let index = nodes.len();
+        nodes.push(text);
+        nodes[id].children.push(index);
+    }
+    model.structural_edits.store(true, Ordering::Relaxed);
+    Ok(())
 }
 
 fn read_node(
@@ -467,26 +1359,161 @@ fn read_node(
     slot: usize,
     a: &[u32],
 ) -> Result<Output, u32> {
-    let node = model.nodes.get(id);
+    let node = model.nodes.read().unwrap().get(id).cloned();
+    let node = node.as_ref();
     let children = node.map_or(&[][..], |n| n.children.as_slice());
-    let attributes = node.map_or(&[][..], |n| n.attributes.as_slice());
+    let attributes = node.map_or_else(Vec::new, |_| model.attributes(id));
+    let type_ = node.map_or(9, |n| n.kind);
+    if let Some(node) = node.filter(|node| node.kind == 7) {
+        match slot {
+            PI_START => {
+                bstr(runtime, a[1], &node.name)?;
+                return Ok(Output::Status(0));
+            }
+            slot if slot == PI_START + 1 => {
+                bstr(runtime, a[1], &node.value)?;
+                return Ok(Output::Status(0));
+            }
+            slot if slot == PI_START + 2 || matches!(slot, 9 | 27 | 31) => {
+                let value = if matches!(slot, 9 | 31) {
+                    attribute_variant(a[1..5].try_into().unwrap())?
+                } else {
+                    text(a[1])
+                };
+                let serialized = serialize_instruction(&node.name, &value)?;
+                let mut nodes = model.nodes.write().unwrap();
+                nodes[id].value = value;
+                nodes[id].serialized = Some(serialized);
+                return Ok(Output::Status(0));
+            }
+            _ => {}
+        }
+    }
+    if matches!(type_, 3 | 4 | 8) {
+        if slot >= CHARACTER_START {
+            return character_method(runtime, model, id, node.unwrap(), slot, a);
+        }
+        if matches!(slot, 9 | 27 | 31) {
+            let value = if slot == 27 { text(a[1]) } else { attribute_variant(a[1..5].try_into().unwrap())? };
+            update_character(model, id, type_, value)?;
+            return Ok(Output::Status(0));
+        }
+    }
+    if type_ == 2 && matches!(slot, 9 | 27 | 31 | 93) {
+        let value = if slot == 27 {
+            text(a[1])
+        } else {
+            attribute_variant(a[1..5].try_into().unwrap())?
+        };
+        let mut nodes = model.nodes.write().unwrap();
+        nodes[id].value = value;
+        nodes[id].attribute_changed = true;
+        return Ok(Output::Status(0));
+    }
+    if type_ == 1 && matches!(slot, 84 | 85) {
+        let name = text(a[1]);
+        let mut nodes = model.nodes.write().unwrap();
+        let attribute = attributes.iter().copied().find(|&id| nodes[id].name == name);
+        if slot == 85 {
+            if let Some(attribute) = attribute {
+                detach_attribute(&mut nodes[attribute]);
+            }
+            return Ok(Output::Status(0));
+        }
+        let value = attribute_variant(a[2..6].try_into().unwrap())?;
+        let attribute = match attribute {
+            Some(attribute) => attribute,
+            None => {
+                let Kind::Node(detached, _) = detached_node(2, name, String::new())? else {
+                    unreachable!()
+                };
+                let attribute = detached.nodes.write().unwrap().pop().unwrap();
+                insert_attribute(model, &mut nodes, id, attribute)?
+            }
+        };
+        nodes[attribute].value = value;
+        nodes[attribute].attribute_changed = true;
+        return Ok(Output::Status(0));
+    }
     let item_value = node
         .filter(|n| matches!(n.kind, 2 | 3 | 4 | 7 | 8))
         .map(|n| n.value.as_str());
-    let type_ = node.map_or(9, |n| n.kind);
     match slot {
+        DOCTYPE_START if type_ == 10 => bstr(runtime, a[1], &node.unwrap().name)?,
+        slot if type_ == 10 && matches!(slot.checked_sub(DOCTYPE_START), Some(1 | 2)) => {
+            let kind = if slot == DOCTYPE_START + 1 { 6 } else { 12 };
+            return Ok(Output::Object(a[1], Some(model.declaration_map(kind))));
+        }
+        slot if matches!(type_, 6 | 12) && slot >= DECLARATION_START => {
+            let declaration = node.and_then(|node| node.declaration.as_ref()).ok_or(INVALID)?;
+            return match slot - DECLARATION_START {
+                0 => Ok(Output::Status(variant(runtime, a[1], declaration.public_id.as_deref())?)),
+                1 => Ok(Output::Status(variant(runtime, a[1], declaration.system_id.as_deref())?)),
+                2 if type_ == 6 => {
+                    bstr(runtime, a[1], &declaration.notation)?;
+                    Ok(Output::Status(0))
+                }
+                _ => Err(NOT_IMPL),
+            };
+        }
         7 | DOC_END | ELEMENT_END => {
             bstr(runtime, a[1], node.map_or("#document", |n| n.name.as_str()))?
         }
+        27 if type_ == 1 => set_element_text(model, id, text(a[1]))?,
+        31 if type_ == 1 => {
+            let words: [u32; 4] = a[1..5].try_into().unwrap();
+            let kind = model.data_type(id);
+            let encoding = kind.as_deref().and_then(binary_value::Encoding::from_datatype);
+            let value = if let Some(encoding) = encoding {
+                match words[0] as u16 {
+                    0x2011 => with_byte_array(words[2], |bytes| encoding.encode(bytes))?,
+                    0x6011 if words[2] != 0 => {
+                        let array = unsafe { (words[2] as *const u32).read_unaligned() };
+                        with_byte_array(array, |bytes| encoding.encode(bytes))?
+                    }
+                    _ => {
+                        let value = attribute_variant(words)?;
+                        encoding.decode(&value)?;
+                        value
+                    }
+                }
+            } else {
+                let input = automation_value::Value::read(words)?;
+                let value = match (kind.as_deref(), input.kind) {
+                    (Some("boolean"), 11) =>
+                        if input.data as u16 == 0 { "0" } else { "1" }.into(),
+                    (Some("fixed.14.4"), 6) => temporal_value::currency_text(input.data as i64),
+                    (Some(kind), 7) => {
+                        let date = temporal_value::DateType::from_datatype(kind).ok_or(0x8002_0005u32)?;
+                        date.format(f64::from_bits(input.data))?
+                    }
+                    _ => attribute_variant(words)?,
+                };
+                if let Some(kind) = kind {
+                    typed_scalar(&kind, &value)?;
+                }
+                value
+            };
+            set_element_text(model, id, value)?;
+        }
+        33 if type_ == 1 => set_element_type(model, id, text(a[1]))?,
+        30 if type_ == 1 => return Ok(Output::Status(typed_element_value(runtime, model, id, a[1])?)),
+        32 => return Ok(Output::Status(variant(runtime, a[1], model.data_type(id).as_deref())?)),
         8 | 30 | 92 => return Ok(Output::Status(variant(runtime, a[1], item_value)?)),
         10 => put(a[1], type_)?,
-        11 => return Ok(node_output(model, a[1], node.and_then(|n| n.parent))),
-        12 => return Ok(collection(model, a[1], children.to_vec(), false)),
+        11 => {
+            let parent = node.and_then(|n| n.parent);
+            return Ok(node_output(model, a[1], parent));
+        }
+        12 => return Ok(Output::Object(a[1], Some(Kind::Collection(
+            model.clone(), CollectionItems::Children(id), 0,
+        )))),
         13 => return Ok(node_output(model, a[1], children.first().copied())),
         14 => return Ok(node_output(model, a[1], children.last().copied())),
         15 | 16 => {
             let sibling = node.and_then(|n| n.parent).and_then(|parent| {
-                let siblings = &model.nodes[parent].children;
+                let nodes = model.nodes.read().unwrap();
+                let siblings = &nodes[parent].children;
                 let index = siblings.iter().position(|&child| child == id)?;
                 let index = if slot == 15 {
                     index.checked_sub(1)?
@@ -499,12 +1526,16 @@ fn read_node(
         }
         17 => {
             return Ok(if type_ == 1 {
-                collection(model, a[1], attributes.to_vec(), true)
+                Output::Object(a[1], Some(Kind::Collection(model.clone(), CollectionItems::Attributes(id), 0)))
             } else {
                 Output::Object(a[1], None)
             })
         }
         22 => boolean(a[1], !children.is_empty())?,
+        24 => {
+            let clone = Arc::new(model.clone_subtree(id, a[1] as u16 != 0));
+            return Ok(node_output(&clone, a[2], Some(0)));
+        }
         25 => bstr(
             runtime,
             a[1],
@@ -512,38 +1543,33 @@ fn read_node(
                 1 => "element",
                 2 => "attribute",
                 3 => "text",
+                4 => "cdatasection",
+                5 => "entityreference",
+                6 => "entity",
+                12 => "notation",
                 7 => "processinginstruction",
                 8 => "comment",
+                10 => "documenttype",
+                11 => "documentfragment",
                 _ => "document",
             },
         )?,
         26 => {
-            let value: String = if let Some(value) = item_value {
+            let value: String = if type_ == 6 {
+                node.unwrap().value.clone()
+            } else if let Some(value) = item_value {
                 value.into()
             } else if node.is_some() {
-                model
-                    .descendants(id)
-                    .filter_map(|i| {
-                        let node = &model.nodes[i];
-                        (node.kind == 3).then_some(node.value.as_str())
-                    })
-                    .collect()
+                model.descendant_text(id)
             } else {
                 String::new()
             };
             bstr(runtime, a[1], &value)?;
         }
         28 | 38 => boolean(a[1], true)?,
-        34 => bstr(
-            runtime,
-            a[1],
-            if id == 0 {
-                &model.source
-            } else {
-                node.and_then(|n| model.source.get(n.span.clone()))
-                    .unwrap_or("")
-            },
-        )?,
+        34 => {
+            bstr(runtime, a[1], &model.edited_xml(id))?;
+        }
         36 | 37 => {
             let query = text(a[1]);
             let results = if node.is_some() {
@@ -558,7 +1584,7 @@ fn read_node(
                 ));
             }
             return Ok(if slot == 36 {
-                collection(model, a[2], results, false)
+                collection(model, a[2], results)
             } else {
                 node_output(model, a[2], results.first().copied())
             });
@@ -578,28 +1604,31 @@ fn read_node(
                 model
                     .descendants(id)
                     .filter(|&i| {
-                        let n = &model.nodes[i];
+                        let nodes = model.nodes.read().unwrap();
+                        let n = &nodes[i];
                         n.kind == 1 && (name == "*" || name == n.name)
                     })
                     .collect()
             } else {
                 vec![]
             };
-            return Ok(collection(model, a[2], ids, false));
+            return Ok(collection(model, a[2], ids));
         }
+        90 if type_ == 1 => normalize_element(model, id)?,
         83 | 86 => {
+            let nodes = model.nodes.read().unwrap();
             let name = text(a[1]);
             let attr = attributes
                 .iter()
                 .copied()
-                .find(|&id| model.nodes[id].name == name);
+                .find(|&id| nodes[id].name == name);
             if slot == 86 {
                 return Ok(node_output(model, a[2], attr));
             }
             return Ok(Output::Status(variant(
                 runtime,
                 a[2],
-                attr.map(|id| model.nodes[id].value.as_str()),
+                attr.map(|id| nodes[id].value.as_str()),
             )?));
         }
         _ => return Err(NOT_IMPL),
@@ -800,6 +1829,10 @@ struct ByteArray32 {
 }
 
 fn decode_byte_array(address: u32) -> Result<Result<String, String>, u32> {
+    with_byte_array(address, decode_xml)
+}
+
+fn with_byte_array<T>(address: u32, read: impl FnOnce(&[u8]) -> T) -> Result<T, u32> {
     if address == 0 {
         return Err(INVALID);
     }
@@ -817,7 +1850,7 @@ fn decode_byte_array(address: u32) -> Result<Result<String, String>, u32> {
     } else {
         unsafe { std::slice::from_raw_parts(array.data as *const u8, array.elements as usize) }
     };
-    Ok(decode_xml(bytes))
+    Ok(read(bytes))
 }
 
 fn invoke(
@@ -831,19 +1864,54 @@ fn invoke(
             error,
             url,
         } => match slot {
-            43 => return Ok(Output::Object(a[1], None)),
+            24 => {
+                let clone = Kind::Document {
+                    model: Arc::new(model.clone_subtree(0, a[1] as u16 != 0)),
+                    settings: settings.clone(),
+                    error: ParseError::default(),
+                    url: String::new(),
+                };
+                return Ok(Output::Object(a[2], Some(clone)));
+            }
+            23 => return Ok(Output::Object(a[1], None)),
+            43 => {
+                let nodes = model.nodes.read().unwrap();
+                let declaration = nodes.first().and_then(|root| root.children.iter().copied()
+                    .find(|&id| nodes[id].kind == 10));
+                return Ok(node_output(model, a[1], declaration));
+            }
             44 => return Ok(Output::Object(a[1], Some(Kind::Implementation))),
-            45 => {
-                return Ok(node_output(
-                    model,
-                    a[1],
-                    model.nodes.first().and_then(|root| {
-                        root.children
-                            .iter()
-                            .copied()
-                            .find(|&id| model.nodes[id].kind == 1)
-                    }),
-                ))
+            45 => return Ok(node_output(model, a[1], document_root(model))),
+            52 => {
+                put(a[3], 0u32)?;
+                return Ok(Output::Object(a[3], Some(processing_instruction(text(a[1]), text(a[2]))?)));
+            }
+            49..=51 => {
+                put(a[2], 0u32)?;
+                let kind = match slot { 49 => 3, 50 => 8, 51 => 4, _ => unreachable!() };
+                return Ok(Output::Object(a[2], Some(character_node(kind, text(a[1]))?)));
+            }
+            47 | 48 | 53 | 54 | 56 => {
+                let (kind, name, namespace, output) = match slot {
+                    47 => (Ok(1), a[1], 0, a[2]),
+                    48 => (Ok(11), 0, 0, a[1]),
+                    53 => (Ok(2), a[1], 0, a[2]),
+                    54 => (Ok(5), a[1], 0, a[2]),
+                    56 => (creation_type(a[1] as u16, a[3]), a[5], a[6], a[7]),
+                    _ => unreachable!(),
+                };
+                if output == 0 {
+                    return Err(INVALID);
+                }
+                put(output, 0u32)?;
+                let node = detached_node(kind?, text(name), text(namespace))?;
+                return Ok(Output::Object(output, Some(node)));
+            }
+            57 => {
+                if a[2] == 0 {
+                    return Err(INVALID);
+                }
+                return Ok(node_output(model, a[2], model.find_xml_id(&text(a[1]))));
             }
             58 | 65 => {
                 let result_address = if slot == 65 { a[2] } else { a[5] };
@@ -869,10 +1937,11 @@ fn invoke(
                 };
                 match source
                     .map_err(|reason| ParseError {
+                        code: XML_PARSE_ERROR,
                         reason,
                         ..ParseError::default()
                     })
-                    .and_then(|source| parse(source, settings.whitespace))
+                    .and_then(|source| parse_document(source, settings.whitespace, settings.prohibit_dtd))
                 {
                     Ok(mut parsed) => {
                         parsed.namespaces = model.namespaces.clone();
@@ -893,7 +1962,7 @@ fn invoke(
                     }
                 }
             }
-            59 => put(a[1], if model.nodes.is_empty() { 0u32 } else { 4 })?,
+            59 => put(a[1], if model.nodes.read().unwrap().is_empty() { 0u32 } else { 4 })?,
             60 => return Ok(Output::Object(a[1], Some(Kind::Error(error.clone())))),
             61 => bstr(runtime, a[1], url)?,
             62 => boolean(a[1], settings.asynchronous)?,
@@ -904,6 +1973,10 @@ fn invoke(
             70 => settings.external = a[1] as u16 != 0,
             71 => boolean(a[1], settings.whitespace)?,
             72 => settings.whitespace = a[1] as u16 != 0,
+            80 if text(a[1]).eq_ignore_ascii_case("ProhibitDTD") => {
+                let value = automation_value::Value::read(a[2..6].try_into().unwrap())?;
+                settings.prohibit_dtd = value.boolean()? != 0;
+            }
             80 if a[2] & 0xffff == 8 => {
                 let value = text(a[4]);
                 match text(a[1]).as_str() {
@@ -925,6 +1998,11 @@ fn invoke(
             }
             81 => {
                 let name = text(a[1]);
+                if name.eq_ignore_ascii_case("ProhibitDTD") {
+                    let value = if settings.prohibit_dtd { 0xffff } else { 0 };
+                    put(a[2], [11u32, 0, value, 0])?;
+                    return Ok(Output::Status(0));
+                }
                 let value = match name.as_str() {
                     "SelectionLanguage" => settings
                         .selection_language
@@ -938,13 +2016,19 @@ fn invoke(
             _ => return read_node(runtime, model, 0, slot, a),
         },
         Kind::Node(model, id) => return read_node(runtime, model, *id, slot, a),
-        Kind::Collection(model, ids, cursor, map) => {
-            let slot = if *map {
-                slot - LIST_END
-            } else {
-                slot - ATTRIBUTE_END
+        Kind::Collection(model, items, cursor) => {
+            let (map, base, ids) = match items {
+                CollectionItems::List(ids) => (false, ATTRIBUTE_END, ids.clone()),
+                CollectionItems::Children(parent) => {
+                    let nodes = model.nodes.read().unwrap();
+                    let ids = nodes.get(*parent).map_or(&[][..], |node| node.children.as_slice());
+                    (false, ATTRIBUTE_END, Arc::from(ids))
+                }
+                CollectionItems::Attributes(element) => (true, LIST_END, Arc::from(model.attributes(*element))),
+                CollectionItems::DeclarationMap(ids) => (true, LIST_END, ids.clone()),
             };
-            match (*map, slot) {
+            let slot = slot.checked_sub(base).ok_or(NOT_IMPL)?;
+            match (map, slot) {
                 (false, 0) | (true, 3) => {
                     return Ok(node_output(model, a[2], ids.get(a[1] as usize).copied()))
                 }
@@ -958,22 +2042,37 @@ fn invoke(
                 }
                 (false, 3) | (true, 8) => *cursor = 0,
                 (false, 4) | (true, 9) => {
-                    let enumerator = Kind::Enumerator(model.clone(), ids.clone(), 0);
+                    let enumerator = Kind::Enumerator(model.clone(), ids, 0);
                     return Ok(Output::Object(a[1], Some(enumerator)));
                 }
-                (true, 0) => {
+                (true, 0 | 2 | 5 | 6) => {
                     let name = text(a[1]);
-                    let item = ids.iter().copied().find(|&id| model.nodes[id].name == name);
-                    return Ok(node_output(model, a[2], item));
-                }
-                (true, 5) => {
-                    let name = text(a[1]);
-                    let uri = text(a[2]);
-                    let item = ids.iter().copied().find(|&id| {
-                        let node = &model.nodes[id];
-                        node.local == name && node.namespace == uri
-                    });
-                    return Ok(node_output(model, a[3], item));
+                    let qualified = matches!(slot, 5 | 6);
+                    let uri = qualified.then(|| text(a[2]));
+                    let output = a[if qualified { 3 } else { 2 }];
+                    put(output, 0u32)?;
+                    let item = {
+                        let nodes = model.nodes.read().unwrap();
+                        ids.iter().copied().find(|&id| {
+                            let node = &nodes[id];
+                            match &uri {
+                                Some(uri) => node.local == name && node.namespace == *uri,
+                                None => node.name == name,
+                            }
+                        })
+                    };
+                    if matches!(slot, 2 | 6) && matches!(items, CollectionItems::DeclarationMap(_)) {
+                        return Err(0x8000_4005);
+                    }
+                    if let Some(id) = item.filter(|_| matches!(slot, 2 | 6)) {
+                        let mut nodes = model.nodes.write().unwrap();
+                        detach_attribute(&mut nodes[id]);
+                        // Preserve iteration over the same next item when an earlier item is removed.
+                        if ids[..(*cursor).min(ids.len())].contains(&id) {
+                            *cursor -= 1;
+                        }
+                    }
+                    return Ok(node_output(model, output, item));
                 }
                 _ => return Err(NOT_IMPL),
             }
@@ -989,14 +2088,7 @@ fn invoke(
         }
         Kind::Implementation => return Err(NOT_IMPL),
         Kind::Error(error) => match slot - MAP_END {
-            0 => put(
-                a[1],
-                if error.reason.is_empty() {
-                    0u32
-                } else {
-                    0xc00ce556
-                },
-            )?,
+            0 => put(a[1], error.code)?,
             1 => bstr(runtime, a[1], &error.url)?,
             2 => bstr(runtime, a[1], &error.reason)?,
             3 => match &error.source_line {
@@ -1005,7 +2097,10 @@ fn invoke(
             },
             4 => put(a[1], error.line)?,
             5 => put(a[1], error.column)?,
-            6 => put(a[1], 0u32)?,
+            6 => {
+                put(a[1], error.file_position)?;
+                return Ok(Output::Status(u32::from(error.code == 0)));
+            }
             _ => return Err(NOT_IMPL),
         },
     }
@@ -1051,8 +2146,433 @@ fn enumerate(
     }
 }
 
+fn attribute_offset(model: &Model, element: &Node) -> Result<usize, u32> {
+    if model.structural_edits.load(Ordering::Relaxed) {
+        return Ok(0);
+    }
+    let markup = model.node_xml(element);
+    let end = opening_tag_end(markup).ok_or(INVALID)?;
+    Ok(element.span.start + end - usize::from(markup[..end].ends_with('/')))
+}
+
+fn insert_attribute(
+    model: &Model, nodes: &mut Vec<Node>, element: usize, mut attribute: Node,
+) -> Result<usize, u32> {
+    let offset = attribute_offset(model, &nodes[element])?;
+    attribute.span = offset..offset;
+    attribute.parent = Some(element);
+    attribute.attribute_changed = true;
+    attribute.attribute_removed = false;
+    let index = nodes.len();
+    nodes.push(attribute);
+    nodes[element].attributes.push(index);
+    Ok(index)
+}
+
+fn set_attribute_node(
+    runtime: &Runtime, objects: &mut HashMap<u32, Object>, target: u32, attribute: u32,
+    output: u32, named_item: bool,
+) -> Result<u32, u32> {
+    if output != 0 {
+        put(output, 0u32)?;
+    }
+    if attribute == 0 {
+        return Err(INVALID);
+    }
+    const FAIL: u32 = 0x8000_4005;
+    let target = objects.get(&target).ok_or(POINTER)?;
+    let owner = target.owner;
+    let (model, element) = match &target.kind {
+        Kind::Node(model, element) if !named_item => (model.clone(), *element),
+        Kind::Collection(model, CollectionItems::Attributes(element), _) if named_item => {
+            (model.clone(), *element)
+        }
+        _ => return Err(INVALID),
+    };
+    let Kind::Node(source, index) = &objects.get(&attribute).ok_or(FAIL)?.kind else {
+        return Err(FAIL);
+    };
+    let (source, index) = (source.clone(), *index);
+    let incoming = source.nodes.read().unwrap()[index].clone();
+    if incoming.kind != 2 || incoming.parent.is_some() {
+        return Err(FAIL);
+    }
+    let replaced = {
+        let nodes = model.nodes.read().unwrap();
+        let element = &nodes[element];
+        if element.kind != 1 {
+            return Err(INVALID);
+        }
+        attribute_offset(&model, element)?;
+        element.attributes.iter().copied().find(|&id| {
+            !nodes[id].attribute_removed && nodes[id].name == incoming.name
+        })
+    };
+    let replaced_output = if output != 0 && !named_item {
+        replaced.map(|id| object(runtime, objects, Kind::Node(model.clone(), id), owner)).transpose()?
+    } else {
+        None
+    };
+    let insertion = {
+        let mut nodes = model.nodes.write().unwrap();
+        let index = insert_attribute(&model, &mut nodes, element, incoming)?;
+        if let Some(replaced) = replaced {
+            detach_attribute(&mut nodes[replaced]);
+        }
+        index
+    };
+    // Every extant wrapper for the detached node now refers to the attached node.
+    let mut previous_owners = Vec::new();
+    for wrapper in objects.values_mut() {
+        if let Kind::Node(node_model, node) = &wrapper.kind {
+            if *node == index && Arc::ptr_eq(node_model, &source) {
+                wrapper.kind = Kind::Node(model.clone(), insertion);
+                if wrapper.owner != owner {
+                    previous_owners.push(wrapper.owner);
+                    wrapper.owner = owner;
+                }
+            }
+        }
+    }
+    if let Some(owner) = owner {
+        objects.get_mut(&owner).unwrap().refs += previous_owners.len() as u32;
+    }
+    for previous_owner in previous_owners.into_iter().flatten() {
+        release(objects, previous_owner);
+    }
+    if output != 0 {
+        if named_item {
+            objects.get_mut(&attribute).unwrap().refs += 1;
+            put(output, attribute)?;
+        } else if let Some(previous) = replaced_output {
+            put(output, previous)?;
+        }
+    }
+    Ok(0)
+}
+
+fn document_root(model: &Model) -> Option<usize> {
+    let nodes = model.nodes.read().unwrap();
+    nodes.first()?.children.iter().copied().find(|&id| nodes[id].kind == 1)
+}
+
+fn set_document_element(
+    runtime: &Runtime, objects: &mut HashMap<u32, Object>, document: u32, element: u32,
+) -> Result<u32, u32> {
+    let Kind::Document { model, .. } = &objects.get(&document).ok_or(POINTER)?.kind else {
+        return Err(INVALID);
+    };
+    let Kind::Node(element_model, id) = &objects.get(&element).ok_or(INVALID)?.kind else {
+        return Err(INVALID);
+    };
+    if element_model.nodes.read().unwrap()[*id].kind != 1 {
+        return Err(INVALID);
+    }
+    let root = document_root(model);
+    let Some(root) = root else {
+        return insert_child(objects, document, element, 0, 0, false);
+    };
+    let reference = object(runtime, objects, Kind::Node(model.clone(), root), Some(document))?;
+    let status = insert_child(objects, document, element, reference, 0, true);
+    release(objects, reference);
+    status
+}
+
+fn normalize_element(model: &Model, id: usize) -> Result<(), u32> {
+    let mut nodes = model.nodes.write().unwrap();
+    let mut pending = vec![id];
+    let mut changed = false;
+    while let Some(parent) = pending.pop() {
+        let children = nodes[parent].children.clone();
+        let mut previous: Option<usize> = None;
+        let mut retained = Vec::with_capacity(children.len());
+        for child in children {
+            if nodes[child].kind != 3 {
+                previous = None;
+                if nodes[child].kind == 1 {
+                    pending.push(child);
+                }
+                retained.push(child);
+                continue;
+            }
+            if !nodes[child].value.is_empty() {
+                if let Some(previous) = previous {
+                    let joined = format!("{}{}", nodes[previous].value, nodes[child].value);
+                    nodes[previous].serialized = Some(serialize_character(3, &joined)?);
+                    nodes[previous].value = joined;
+                } else {
+                    previous = Some(child);
+                    retained.push(child);
+                    continue;
+                }
+            }
+            nodes[child].parent = None;
+            nodes[child].inserted_character = false;
+            changed = true;
+        }
+        nodes[parent].children = retained;
+    }
+    if changed {
+        model.structural_edits.store(true, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+fn insert_child(
+    objects: &mut HashMap<u32, Object>, parent: u32, child: u32, reference: u32, output: u32, replace: bool,
+) -> Result<u32, u32> {
+    if output != 0 {
+        put(output, 0u32)?;
+    }
+    let target = objects.get(&parent).ok_or(POINTER)?;
+    let (destination, parent_id, owner) = match &target.kind {
+        Kind::Document { model, .. } => (model.clone(), 0, Some(parent)),
+        Kind::Node(model, index) => (model.clone(), *index, target.owner),
+        _ => return Err(INVALID),
+    };
+    let Kind::Node(source, child_id) = &objects.get(&child).ok_or(INVALID)?.kind else {
+        return Err(INVALID);
+    };
+    let (source, child_id) = (source.clone(), *child_id);
+    if replace && reference == 0 {
+        return Err(INVALID);
+    }
+    let before = if reference == 0 {
+        None
+    } else {
+        let Kind::Node(reference, index) = &objects.get(&reference).ok_or(INVALID)?.kind else {
+            return Err(INVALID);
+        };
+        if !Arc::ptr_eq(reference, &destination) {
+            return Err(INVALID);
+        }
+        Some(*index)
+    };
+    let same_model = Arc::ptr_eq(&destination, &source);
+    let (incoming, incoming_kinds) = {
+        let nodes = source.nodes.read().unwrap();
+        let node = &nodes[child_id];
+        let incoming = if node.kind == 11 { node.children.clone() } else { vec![child_id] };
+        let kinds = incoming.iter().map(|&id| nodes[id].kind).collect::<Vec<_>>();
+        (incoming, kinds)
+    };
+    {
+        let nodes = destination.nodes.read().unwrap();
+        let parent_kind = nodes.get(parent_id).map_or(9, |node| node.kind);
+        if !matches!(parent_kind, 1 | 9 | 11) || incoming_kinds.iter().any(|kind| {
+            !matches!(kind, 1 | 3..=5 | 7 | 8)
+                || (parent_kind == 9 && !matches!(kind, 1 | 7 | 8))
+        }) {
+            return Err(INVALID);
+        }
+        if let Some(before) = before {
+            if replace && nodes.get(before).is_some_and(|node| node.kind == 10) {
+                return Err(0x8000_4005);
+            }
+            if !nodes.get(parent_id).is_some_and(|node| node.children.contains(&before)) {
+                return Err(INVALID);
+            }
+        }
+        if same_model {
+            let mut current = Some(parent_id);
+            while let Some(index) = current {
+                if index == child_id || incoming.contains(&index) {
+                    return Err(INVALID);
+                }
+                current = nodes.get(index).and_then(|node| node.parent);
+            }
+        }
+        if parent_kind == 9 {
+            let existing_roots = nodes.get(parent_id).map_or(0, |node| {
+                node.children.iter().filter(|&&id| {
+                    nodes[id].kind == 1
+                        && (!same_model || !incoming.contains(&id))
+                        && (!replace || before != Some(id))
+                }).count()
+            });
+            if existing_roots + incoming_kinds.iter().filter(|&&kind| kind == 1).count() > 1 {
+                return Err(INVALID);
+            }
+        }
+    }
+    let noop = same_model && before == Some(child_id);
+    if !noop && (!incoming.is_empty() || replace) {
+        let insertions = if same_model {
+            let mut nodes = destination.nodes.write().unwrap();
+            for &id in &incoming {
+                if let Some(old_parent) = nodes[id].parent {
+                    nodes[old_parent].children.retain(|&child| child != id);
+                }
+            }
+            incoming
+        } else {
+            let mut original = source.nodes.write().unwrap();
+            let mut nodes = destination.nodes.write().unwrap();
+            if nodes.is_empty() {
+                nodes.push(Node { name: "#document".into(), kind: 9, ..Node::default() });
+            }
+            for &id in &incoming {
+                if let Some(old_parent) = original[id].parent.take() {
+                    original[old_parent].children.retain(|&child| child != id);
+                    source.structural_edits.store(true, Ordering::Relaxed);
+                }
+            }
+            let mut moved = HashMap::new();
+            let mut pending = incoming.iter().rev().map(|&id| (id, None)).collect::<Vec<_>>();
+            while let Some((index, parent)) = pending.pop() {
+                let mut node = original[index].clone();
+                let next = nodes.len();
+                moved.insert(index, next);
+                node.parent = parent.map(|(id, _): (usize, bool)| id);
+                if let Some((id, attribute)) = parent {
+                    if attribute { nodes[id].attributes.push(next); } else { nodes[id].children.push(next); }
+                }
+                pending.extend(node.children.iter().rev().map(|&child| (child, Some((next, false)))));
+                pending.extend(node.attributes.iter().rev().filter(|&&id| !original[id].attribute_removed)
+                    .map(|&attribute| (attribute, Some((next, true)))));
+                if !matches!(node.kind, 1 | 2 | 9 | 11) {
+                    node.serialized = Some(source.node_xml(&node).to_owned());
+                }
+                node.span = 0..0;
+                node.inserted_character = false;
+                node.children.clear();
+                node.attributes.clear();
+                nodes.push(node);
+            }
+            drop(nodes);
+            drop(original);
+            move_node_wrappers(objects, &source, &destination, &moved, owner);
+            incoming.into_iter().map(|id| moved[&id]).collect()
+        };
+        let mut nodes = destination.nodes.write().unwrap();
+        let children = &mut nodes[parent_id].children;
+        let position = before.and_then(|before| children.iter().position(|&id| id == before))
+            .unwrap_or(children.len());
+        let end = position + usize::from(replace);
+        children.splice(position..end, insertions.iter().copied());
+        if replace {
+            let removed = &mut nodes[before.unwrap()];
+            removed.parent = None;
+            removed.inserted_character = false;
+        }
+        for id in insertions {
+            nodes[id].parent = Some(parent_id);
+        }
+        destination.structural_edits.store(true, Ordering::Relaxed);
+    }
+    if output != 0 {
+        let returned = if replace { reference } else { child };
+        objects.get_mut(&returned).unwrap().refs += 1;
+        put(output, returned)?;
+    }
+    Ok(0)
+}
+
+fn move_node_wrappers(
+    objects: &mut HashMap<u32, Object>, source: &Arc<Model>, destination: &Arc<Model>,
+    moved: &HashMap<usize, usize>, owner: Option<u32>,
+) {
+    let mut previous_owners = Vec::new();
+    for wrapper in objects.values_mut() {
+        let location = match &mut wrapper.kind {
+            Kind::Node(model, index) |
+            Kind::Collection(model, CollectionItems::Children(index) | CollectionItems::Attributes(index), _) => {
+                Some((model, index))
+            }
+            _ => None,
+        };
+        if let Some((model, index)) = location {
+            if let Some(&new_index) = moved.get(index).filter(|_| Arc::ptr_eq(model, source)) {
+                *model = destination.clone();
+                *index = new_index;
+                if wrapper.owner != owner {
+                    previous_owners.push(wrapper.owner);
+                    wrapper.owner = owner;
+                }
+            }
+        }
+    }
+    if let Some(owner) = owner {
+        objects.get_mut(&owner).unwrap().refs += previous_owners.len() as u32;
+    }
+    for owner in previous_owners.into_iter().flatten() {
+        release(objects, owner);
+    }
+}
+
+fn remove_child(
+    objects: &mut HashMap<u32, Object>, parent: u32, child: u32, output: u32,
+) -> Result<u32, u32> {
+    if output != 0 {
+        put(output, 0u32)?;
+    }
+    let (model, parent_id) = match &objects.get(&parent).ok_or(POINTER)?.kind {
+        Kind::Document { model, .. } => (model, 0),
+        Kind::Node(model, id) => (model, *id),
+        _ => return Err(INVALID),
+    };
+    let Kind::Node(child_model, child_id) = &objects.get(&child).ok_or(INVALID)?.kind else {
+        return Err(INVALID);
+    };
+    if !Arc::ptr_eq(model, child_model) {
+        return Err(INVALID);
+    }
+    {
+        let mut nodes = model.nodes.write().unwrap();
+        let position = nodes[parent_id].children.iter().position(|id| id == child_id).ok_or(INVALID)?;
+        if nodes[*child_id].kind == 10 {
+            return Err(0x8000_4005);
+        }
+        nodes[parent_id].children.remove(position);
+        nodes[*child_id].parent = None;
+        nodes[*child_id].inserted_character = false;
+        let span = nodes[*child_id].span.clone();
+        if !span.is_empty() {
+            model.removed_child_spans.write().unwrap().push(span);
+        }
+    }
+    if output != 0 {
+        objects.get_mut(&child).unwrap().refs += 1;
+        put(output, child)?;
+    }
+    Ok(0)
+}
+
+fn remove_attribute_node(
+    objects: &mut HashMap<u32, Object>, element: u32, attribute: u32, output: u32,
+) -> Result<u32, u32> {
+    if output != 0 {
+        put(output, 0u32)?;
+    }
+    let Kind::Node(model, element_id) = &objects.get(&element).ok_or(POINTER)?.kind else {
+        return Err(INVALID);
+    };
+    let Kind::Node(attribute_model, attribute_id) = &objects.get(&attribute).ok_or(INVALID)?.kind else {
+        return Err(INVALID);
+    };
+    if !Arc::ptr_eq(model, attribute_model) {
+        return Err(INVALID);
+    }
+    {
+        let mut nodes = model.nodes.write().unwrap();
+        let node = &mut nodes[*attribute_id];
+        if node.kind != 2 || node.parent != Some(*element_id) {
+            return Err(INVALID);
+        }
+        detach_attribute(node);
+    }
+    if output != 0 {
+        objects.get_mut(&attribute).unwrap().refs += 1;
+        put(output, attribute)?;
+    }
+    Ok(0)
+}
+
 pub fn call(runtime: &Arc<Runtime>, slot: usize, a: &[u32]) -> u32 {
     let result = (|| -> Result<u32, u32> {
+        if slot == 6 {
+            return dispatch_invoke::invoke(runtime, a);
+        }
         if slot == 66 {
             let model = {
                 let objects = runtime.xml_objects.lock().unwrap();
@@ -1063,12 +2583,13 @@ pub fn call(runtime: &Arc<Runtime>, slot: usize, a: &[u32]) -> u32 {
                 model.clone()
             };
             // Stream implementations are guest COM objects and may call back into MSXML.
+            let xml = model.edited_xml(0);
             if a[1] as u16 == 13 {
-                return save_stream(&model.source, a[3], |method, args| {
+                return save_stream(&xml, a[3], |method, args| {
                     runtime.call_guest(method, args)
                 });
             }
-            return Ok(unsafe { save_document(&model.source, &a[1..]) });
+            return Ok(unsafe { save_document(&xml, &a[1..]) });
         }
         let stream_source = if slot == 58 && a[1] as u16 == 13 {
             boolean(a[5], false)?;
@@ -1084,7 +2605,74 @@ pub fn call(runtime: &Arc<Runtime>, slot: usize, a: &[u32]) -> u32 {
             None
         };
         let mut objects = runtime.xml_objects.lock().unwrap();
+        if slot == 87 || slot == LIST_END + 1 {
+            return set_attribute_node(runtime, &mut objects, a[0], a[1], a[2], slot != 87);
+        }
+        if matches!(slot, 18 | 21) {
+            let (before, output) = if slot == 18 {
+                let before = match a[2] as u16 {
+                    0 | 1 => 0,
+                    9 | 13 => a[4],
+                    _ => return Err(INVALID),
+                };
+                (before, a[6])
+            } else {
+                (0, a[2])
+            };
+            return insert_child(&mut objects, a[0], a[1], before, output, false);
+        }
+        if slot == 46 {
+            return set_document_element(runtime, &mut objects, a[0], a[1]);
+        }
+        if slot == 19 {
+            return insert_child(&mut objects, a[0], a[1], a[2], a[3], true);
+        }
+        if slot == 20 {
+            return remove_child(&mut objects, a[0], a[1], a[2]);
+        }
+        if slot == 88 {
+            return remove_attribute_node(&mut objects, a[0], a[1], a[2]);
+        }
+        if matches!(slot, 26 | 29) {
+            let source = objects.get(&a[0]).ok_or(POINTER)?;
+            if let Kind::Node(model, id) = &source.kind {
+                let node = model.nodes.read().unwrap()[*id].clone();
+                if node.kind == 5 {
+                    let owner = source.owner;
+                    let declarations = owner.and_then(|owner| match &objects.get(&owner)?.kind {
+                        Kind::Document { model, .. } => Some(model.as_ref()),
+                        _ => None,
+                    }).filter(|_| model.entity_declaration(&node.name).is_none()).unwrap_or(model);
+                    if slot == 26 {
+                        let value = declarations.entity_text(&node.name).unwrap_or_default();
+                        bstr(runtime, a[1], &value)?;
+                        return Ok(0);
+                    }
+                    put(a[1], 0u32)?;
+                    let Some(declaration) = declarations.entity_declaration(&node.name) else {
+                        return Ok(1);
+                    };
+                    let kind = detached(declaration_node(declaration));
+                    put(a[1], object(runtime, &mut objects, kind, owner)?)?;
+                    return Ok(0);
+                }
+            }
+        }
         let object = objects.get_mut(&a[0]).ok_or(POINTER)?;
+        let owner = if matches!(object.kind, Kind::Document { .. }) {
+            Some(a[0])
+        } else {
+            object.owner
+        };
+        if slot == 23 && matches!(object.kind, Kind::Node(..)) {
+            put(a[1], 0u32)?;
+            if let Some(owner) = owner {
+                objects.get_mut(&owner).unwrap().refs += 1;
+                put(a[1], owner)?;
+                return Ok(0);
+            }
+            return Ok(1);
+        }
         let output = match slot {
             0 => {
                 put(a[2], 0u32)?;
@@ -1099,19 +2687,13 @@ pub fn call(runtime: &Arc<Runtime>, slot: usize, a: &[u32]) -> u32 {
                 object.refs += 1;
                 return Ok(object.refs);
             }
-            2 => {
-                object.refs -= 1;
-                let remaining = object.refs;
-                if remaining == 0 {
-                    objects.remove(&a[0]);
-                }
-                return Ok(remaining);
-            }
+            2 => return Ok(release(&mut objects, a[0])),
             3 => {
                 put(a[1], 0u32)?;
                 return Ok(0);
             }
-            4..=6 => return Err(NOT_IMPL),
+            5 => return get_dispatch_ids(&object.kind, a),
+            4 => return Err(NOT_IMPL),
             _ => invoke(runtime, &mut object.kind, slot, a, stream_source)?,
         };
         match output {
@@ -1122,11 +2704,11 @@ pub fn call(runtime: &Arc<Runtime>, slot: usize, a: &[u32]) -> u32 {
                 a[2].checked_add(bytes).ok_or(INVALID)?;
                 let mut nodes = Vec::with_capacity(ids.len());
                 for id in ids {
-                    match self::object(runtime, &mut objects, Kind::Node(model.clone(), id)) {
+                    match self::object(runtime, &mut objects, Kind::Node(model.clone(), id), owner) {
                         Ok(node) => nodes.push(node),
                         Err(error) => {
                             for node in nodes {
-                                objects.remove(&node);
+                                release(&mut objects, node);
                             }
                             return Err(error);
                         }
@@ -1149,7 +2731,17 @@ pub fn call(runtime: &Arc<Runtime>, slot: usize, a: &[u32]) -> u32 {
                 let Some(kind) = kind else {
                     return Ok(1);
                 };
-                put(address, self::object(runtime, &mut objects, kind)?)?;
+                if let (Some(owner), Kind::Node(model, 0)) = (owner, &kind) {
+                    let document = objects.get_mut(&owner).unwrap();
+                    if let Kind::Document { model: current, .. } = &document.kind {
+                        if Arc::ptr_eq(model, current) {
+                            document.refs += 1;
+                            put(address, owner)?;
+                            return Ok(0);
+                        }
+                    }
+                }
+                put(address, self::object(runtime, &mut objects, kind, owner)?)?;
                 Ok(0)
             }
         }
@@ -1167,8 +2759,585 @@ pub fn call(runtime: &Arc<Runtime>, slot: usize, a: &[u32]) -> u32 {
 }
 
 #[cfg(test)]
+pub(super) fn verify_document_nodes(runtime: &Arc<Runtime>) {
+    use super::low_allocate;
+    let scratch = low_allocate(&runtime.allocations, 384);
+    assert_ne!(scratch, 0);
+    let output = scratch + 32;
+    let xml = scratch + 64;
+    put(scratch, CLASS30).unwrap();
+    put(scratch + 16, DOCUMENT).unwrap();
+    let markup: Vec<_> = "<root flag='old'><child>abcd</child></root>".encode_utf16().chain([0]).collect();
+    unsafe { std::ptr::copy_nonoverlapping(markup.as_ptr(), xml as *mut u16, markup.len()) };
+    let read = |address| unsafe { (address as *const u32).read_unaligned() };
+    let invoke = |object, slot: u32, rest: &[u32]| {
+        let table = read(object);
+        let method = read(table + slot * 4);
+        let args = std::iter::once(object).chain(rest.iter().copied()).collect::<Vec<_>>();
+        runtime.call_guest(method, &args).unwrap()
+    };
+    assert_eq!(create(runtime, &[scratch, 0, 1, scratch + 16, output]), Some(0));
+    let document = read(output);
+    let iid_null = scratch + 192;
+    let names = scratch + 208;
+    let member = scratch + 216;
+    let parameter = scratch + 240;
+    put(iid_null, 0u128).unwrap();
+    put(names, [member, parameter]).unwrap();
+    put(member, [76u16, 79, 65, 68, 120, 109, 108, 0]).unwrap(); // LOADxml
+    put(parameter, [80u16, 0]).unwrap(); // p
+    assert_eq!(invoke(document, 5, &[iid_null, names, 2, 0, output]), 0);
+    assert_eq!([read(output), read(output + 4)], [63, 0]);
+    put(parameter, [88u16, 0]).unwrap(); // unknown parameter
+    assert_eq!(invoke(document, 5, &[iid_null, names, 2, 0, output]), 0x8002_0006);
+    assert_eq!([read(output), read(output + 4)], [63, u32::MAX]);
+
+    let parameters = scratch + 256;
+    let arguments = scratch + 272;
+    let error_index = scratch + 320;
+    assert_eq!(invoke(document, 47, &[member, output]), 0);
+    let first_root = read(output);
+    assert_eq!(invoke(document, 46, &[first_root]), 0);
+    assert_eq!(invoke(document, 47, &[member, output]), 0);
+    let replacement_root = read(output);
+    let property_put = scratch + 336;
+    put(property_put, -3i32).unwrap();
+    put(parameters, [arguments, property_put, 1, 1]).unwrap();
+    put(arguments, [9u32, 0, replacement_root, 0]).unwrap();
+    assert_eq!(invoke(document, 6, &[40, iid_null, 0, 8, parameters, output, 0, error_index]), 0);
+    assert_eq!(invoke(first_root, 11, &[output]), 1);
+    assert_eq!(invoke(replacement_root, 11, &[output]), 0);
+    assert_eq!(read(output), document);
+    invoke(document, 2, &[]);
+    invoke(first_root, 2, &[]);
+    invoke(replacement_root, 2, &[]);
+    put(parameters, [arguments, 0, 1, 0]).unwrap();
+    put(arguments, [9u32, 0, 0, 0]).unwrap();
+    let load = &[63, iid_null, 0, 1, parameters, output, 0, error_index];
+    assert_eq!(invoke(document, 6, load), 0x8002_0005);
+    assert_eq!(read(error_index), 0);
+    put(arguments, [8u32, 0, xml, 0]).unwrap();
+    assert_eq!(invoke(document, 6, load), 0);
+    assert_eq!(read(output), 11);
+    assert_eq!(read(output + 8) as u16, u16::MAX);
+    put(parameters, [0u32; 4]).unwrap();
+    assert_eq!(invoke(document, 6, &[40, iid_null, 0, 2, parameters, output, 0, 0]), 0);
+    assert_eq!(read(output), 9);
+    invoke(read(output + 8), 2, &[]);
+    assert_eq!(invoke(document, 45, &[output]), 0);
+    let saved_root = read(output);
+    let fragment_iid = scratch + 352;
+    put(fragment_iid, DOCUMENT_FRAGMENT).unwrap();
+    assert_eq!(invoke(document, 48, &[output]), 0);
+    let fragment = read(output);
+    assert_eq!(invoke(fragment, 0, &[fragment_iid, output]), 0);
+    assert_eq!(read(output), fragment);
+    invoke(fragment, 2, &[]);
+    assert_eq!(invoke(fragment, 10, &[output]), 0);
+    assert_eq!(read(output), 11);
+    assert_eq!(invoke(fragment, 23, &[output]), 0);
+    assert_eq!(read(output), document);
+    invoke(document, 2, &[]);
+    assert_eq!(invoke(fragment, 2, &[]), 0);
+    put(output, saved_root).unwrap();
+    let root = read(output);
+    assert_eq!(invoke(root, 17, &[output]), 0);
+    let map = read(output);
+    assert_eq!(invoke(map, 11, &[output]), 0); // length
+    assert_eq!(read(output), 1);
+    let indirect = scratch + 352;
+    put(indirect, 0i16).unwrap();
+    put(parameters, [arguments, 0, 1, 0]).unwrap();
+    put(arguments, [0x4002u32, 0, indirect, 0]).unwrap(); // VT_BYREF | VT_I2
+    assert_eq!(invoke(map, 6, &[0, iid_null, 0, 2, parameters, output, 0, error_index]), 0);
+    assert_eq!(read(output), 9);
+    invoke(read(output + 8), 2, &[]);
+
+    let name = scratch + 144;
+    let value = scratch + 176;
+    put(name, [102u16, 108, 97, 103, 0]).unwrap(); // flag
+    assert_eq!(invoke(document, 49, &[name, output]), 0);
+    let data_node = read(output);
+    put(fragment_iid, TEXT_NODE).unwrap();
+    assert_eq!(invoke(data_node, 0, &[fragment_iid, output]), 0);
+    invoke(data_node, 2, &[]);
+    assert_eq!(invoke(data_node, 45, &[output]), 0);
+    assert_eq!(read(output), 4);
+    assert_eq!(invoke(data_node, 47, &[name]), 0);
+    assert_eq!(invoke(data_node, 46, &[2, 4, output]), 0);
+    let bstr = read(output);
+    assert_eq!(text(bstr), "agfl");
+    runtime.allocations.lock().unwrap().remove(&(bstr - 4));
+    assert_eq!(invoke(data_node, 2, &[]), 0);
+    put(fragment_iid, PROCESSING_INSTRUCTION).unwrap();
+    assert_eq!(invoke(document, 52, &[name, 0, output]), 0);
+    let instruction = read(output);
+    assert_eq!(invoke(instruction, 0, &[fragment_iid, output]), 0);
+    invoke(instruction, 2, &[]);
+    assert_eq!(invoke(instruction, 43, &[output]), 0);
+    let bstr = read(output);
+    assert_eq!(text(bstr), "flag");
+    runtime.allocations.lock().unwrap().remove(&(bstr - 4));
+    assert_eq!(invoke(instruction, 45, &[name]), 0);
+    assert_eq!(invoke(instruction, 34, &[output]), 0);
+    let bstr = read(output);
+    assert_eq!(text(bstr), "<?flag flag?>");
+    runtime.allocations.lock().unwrap().remove(&(bstr - 4));
+    assert_eq!(invoke(instruction, 2, &[]), 0);
+    put(fragment_iid, ENTITY_REFERENCE).unwrap();
+    assert_eq!(invoke(document, 54, &[name, output]), 0);
+    let reference = read(output);
+    assert_eq!(invoke(reference, 0, &[fragment_iid, output]), 0);
+    invoke(reference, 2, &[]);
+    assert_eq!(invoke(reference, 34, &[output]), 0);
+    let bstr = read(output);
+    assert_eq!(text(bstr), "&flag;");
+    runtime.allocations.lock().unwrap().remove(&(bstr - 4));
+    assert_eq!(invoke(reference, 2, &[]), 0);
+    put(value, [38u16, 34, 10, 0]).unwrap(); // & followed by quote and newline
+    let named_ids = scratch + 336;
+    put(named_ids, [0i32, 1]).unwrap();
+    put(parameters, [arguments, named_ids, 2, 2]).unwrap();
+    put(arguments, [8u32, 0, name, 0]).unwrap();
+    put(arguments + 16, [9u32, 0, 0, 0]).unwrap();
+    let qualified = &[87, iid_null, 0, 1, parameters, output, 0, error_index];
+    assert_eq!(invoke(map, 6, qualified), 0x8002_0005);
+    assert_eq!(read(error_index), 1);
+    put(arguments + 16, [8u32, 0, 0, 0]).unwrap();
+    assert_eq!(invoke(map, 6, qualified), 0);
+    assert_eq!(read(output), 9);
+    invoke(read(output + 8), 2, &[]);
+    assert_eq!(invoke(root, 47, &[name, output]), 0); // IXMLDOMElement::getAttributeNode
+    let attribute = read(output);
+    assert_eq!(invoke(root, 47, &[name, output]), 0);
+    let alias = read(output);
+    assert_eq!(invoke(attribute, 9, &[8, 0, value, 0]), 0);
+    assert_eq!(invoke(alias, 8, &[output]), 0);
+    let bstr = read(output + 8);
+    assert_eq!(text(bstr), "&\"\n");
+    runtime.allocations.lock().unwrap().remove(&(bstr - 4));
+    assert_eq!(invoke(document, 34, &[output]), 0);
+    let bstr = read(output);
+    assert_eq!(text(bstr), r#"<root flag="&amp;&quot;&#10;"><child>abcd</child></root>"#);
+    runtime.allocations.lock().unwrap().remove(&(bstr - 4));
+    assert_eq!(invoke(root, 45, &[name, 8, 0, value, 0]), 0); // setAttribute
+    assert_eq!(invoke(root, 46, &[name]), 0); // removeAttribute
+    assert_eq!(invoke(map, 11, &[output]), 0);
+    assert_eq!(read(output), 0);
+    assert_eq!(invoke(map, 7, &[name, output]), 1); // getNamedItem
+
+    assert_eq!(invoke(root, 47, &[name, output]), 1);
+    assert_eq!(read(output), 0);
+    assert_eq!(invoke(document, 34, &[output]), 0);
+    let bstr = read(output);
+    let serialized = text(bstr);
+    assert_eq!(serialized, "<root ><child>abcd</child></root>");
+    runtime.allocations.lock().unwrap().remove(&(bstr - 4));
+    assert_eq!(invoke(alias, 8, &[output]), 0);
+    let bstr = read(output + 8);
+    assert_eq!(text(bstr), "&\"\n");
+    runtime.allocations.lock().unwrap().remove(&(bstr - 4));
+    assert_eq!(invoke(root, 45, &[name, 8, 0, value, 0]), 0);
+    assert_eq!(invoke(root, 47, &[name, output]), 0);
+    let inserted = read(output);
+    assert_ne!(inserted, alias);
+    assert_eq!(invoke(root, 34, &[output]), 0);
+    let bstr = read(output);
+    let rendered = text(bstr);
+    let parsed = roxmltree::Document::parse(&rendered).unwrap();
+    assert_eq!(parsed.root_element().attribute("flag"), Some("&\"\n"));
+    runtime.allocations.lock().unwrap().remove(&(bstr - 4));
+    assert_eq!(invoke(map, 11, &[output]), 0);
+    assert_eq!(read(output), 1);
+    assert_eq!(invoke(map, 9, &[name, output]), 0); // removeNamedItem
+    let removed = read(output);
+    assert_eq!(invoke(removed, 11, &[output]), 1);
+    assert_eq!(invoke(map, 11, &[output]), 0);
+    assert_eq!(read(output), 0);
+    assert_eq!(invoke(root, 49, &[removed, output]), 0x8007_0057);
+    assert_eq!(read(output), 0);
+    assert_eq!(invoke(root, 45, &[name, 8, 0, value, 0]), 0);
+    assert_eq!(invoke(root, 47, &[name, output]), 0);
+    let attached = read(output);
+    assert_eq!(invoke(root, 49, &[attached, output]), 0); // removeAttributeNode
+    assert_eq!(read(output), attached);
+    assert_eq!(invoke(attached, 2, &[]), 1);
+    assert_eq!(invoke(attached, 2, &[]), 0);
+    assert_eq!(invoke(map, 8, &[removed, output]), 0); // setNamedItem
+    assert_eq!(read(output), removed);
+    assert_eq!(invoke(removed, 2, &[]), 1);
+    assert_eq!(invoke(document, 53, &[name, output]), 0); // createAttribute
+    let replacement = read(output);
+    assert_eq!(invoke(replacement, 9, &[8, 0, value, 0]), 0);
+    assert_eq!(invoke(root, 48, &[replacement, output]), 0); // setAttributeNode
+    let previous = read(output);
+    assert_ne!(previous, 0);
+    assert_eq!(invoke(previous, 11, &[output]), 1);
+    assert_eq!(invoke(replacement, 11, &[output]), 0);
+    let parent = read(output);
+    assert_eq!(invoke(parent, 2, &[]), 0);
+    assert_eq!(invoke(map, 11, &[output]), 0);
+    assert_eq!(read(output), 1);
+    invoke(previous, 2, &[]);
+    invoke(replacement, 2, &[]);
+    invoke(removed, 2, &[]);
+    invoke(map, 2, &[]);
+    invoke(inserted, 2, &[]);
+    invoke(alias, 2, &[]);
+    invoke(attribute, 2, &[]);
+    assert_eq!(invoke(root, 11, &[output]), 0);
+    assert_eq!(read(output), document);
+    invoke(document, 2, &[]);
+    assert_eq!(invoke(root, 12, &[output]), 0);
+    let nodes = read(output);
+    invoke(document, 2, &[]);
+    assert_eq!(invoke(nodes, 7, &[0, output]), 0);
+    let child = read(output);
+    assert_eq!(invoke(root, 20, &[child, output]), 0);
+    assert_eq!(read(output), child);
+    assert_eq!(invoke(child, 2, &[]), 1);
+    assert_eq!(invoke(child, 11, &[output]), 1);
+    assert_eq!(read(output), 0);
+    assert_eq!(invoke(nodes, 8, &[output]), 0);
+    assert_eq!(read(output), 0);
+    assert_eq!(invoke(root, 34, &[output]), 0);
+    let bstr = read(output);
+    let saved = text(bstr);
+    let parsed = roxmltree::Document::parse(&saved).unwrap();
+    assert_eq!(parsed.root_element().children().count(), 0);
+    runtime.allocations.lock().unwrap().remove(&(bstr - 4));
+    assert_eq!(invoke(child, 34, &[output]), 0);
+    let bstr = read(output);
+    assert_eq!(text(bstr), "<child>abcd</child>");
+    runtime.allocations.lock().unwrap().remove(&(bstr - 4));
+    assert_eq!(invoke(child, 13, &[output]), 0); // firstChild
+    let original_text = read(output);
+    assert_eq!(invoke(original_text, 51, &[2, output]), 0); // splitText
+    let tail = read(output);
+    assert_eq!(invoke(original_text, 51, &[1, output]), 0);
+    let middle = read(output);
+    assert_eq!(invoke(tail, 51, &[2, output]), 1);
+    assert_eq!(read(output), 0);
+    assert_eq!(invoke(child, 34, &[output]), 0);
+    let bstr = read(output);
+    assert_eq!(text(bstr), "<child>abcd</child>");
+    assert_eq!(invoke(child, 20, &[middle, 0]), 0);
+    assert_eq!(invoke(child, 34, &[output]), 0);
+    let after_removal = read(output);
+    assert_eq!(text(after_removal), "<child>acd</child>");
+    runtime.allocations.lock().unwrap().remove(&(after_removal - 4));
+    assert_eq!(invoke(document, 47, &[name, output]), 0);
+    let appended = read(output);
+    assert_eq!(invoke(child, 21, &[appended, output]), 0);
+    assert_eq!(read(output), appended);
+    assert_eq!(invoke(appended, 2, &[]), 1);
+    assert_eq!(invoke(child, 18, &[appended, 9, 0, original_text, 0, output]), 0);
+    assert_eq!(read(output), appended);
+    assert_eq!(invoke(appended, 2, &[]), 1);
+    assert_eq!(invoke(appended, 21, &[child, output]), INVALID);
+    assert_eq!(invoke(child, 34, &[output]), 0);
+    let inserted_xml = read(output);
+    let markup = text(inserted_xml);
+    let parsed = roxmltree::Document::parse(&markup).unwrap();
+    let rendered_root = parsed.root_element();
+    assert_eq!(rendered_root.first_element_child().unwrap().tag_name().name(), "flag");
+    assert_eq!(rendered_root.last_child().unwrap().text(), Some("acd"));
+    runtime.allocations.lock().unwrap().remove(&(inserted_xml - 4));
+    assert_eq!(invoke(document, 48, &[output]), 0);
+    let batch = read(output);
+    assert_eq!(invoke(batch, 12, &[output]), 0);
+    let batch_children = read(output);
+    assert_eq!(invoke(document, 47, &[name, output]), 0);
+    let first = read(output);
+    assert_eq!(invoke(batch, 21, &[first, 0]), 0);
+    assert_eq!(invoke(document, 47, &[name, output]), 0);
+    let second = read(output);
+    assert_eq!(invoke(batch, 21, &[second, 0]), 0);
+    assert_eq!(invoke(document, 21, &[batch, 0]), INVALID);
+    assert_eq!(invoke(batch_children, 8, &[output]), 0);
+    assert_eq!(read(output), 2);
+    assert_eq!(invoke(child, 19, &[batch, appended, output]), 0);
+    assert_eq!(read(output), appended);
+    assert_eq!(invoke(appended, 2, &[]), 1);
+    assert_eq!(invoke(batch_children, 8, &[output]), 0);
+    assert_eq!(read(output), 0);
+    assert_eq!(invoke(first, 16, &[output]), 0);
+    let next = read(output);
+    assert_eq!(invoke(next, 11, &[output]), 0);
+    invoke(read(output), 2, &[]);
+    invoke(next, 2, &[]);
+    assert_eq!(invoke(child, 34, &[output]), 0);
+    let result = read(output);
+    let markup = text(result);
+    let parsed = roxmltree::Document::parse(&markup).unwrap();
+    assert_eq!(parsed.root_element().children().filter(roxmltree::Node::is_element).count(), 2);
+    runtime.allocations.lock().unwrap().remove(&(result - 4));
+    invoke(first, 2, &[]);
+    invoke(second, 2, &[]);
+    invoke(batch_children, 2, &[]);
+    invoke(batch, 2, &[]);
+    assert_eq!(invoke(appended, 2, &[]), 0);
+    invoke(middle, 2, &[]);
+    assert_eq!(invoke(child, 51, &[]), 0); // IXMLDOMElement::normalize
+    assert_eq!(invoke(tail, 11, &[output]), 1);
+    assert_eq!(invoke(original_text, 26, &[output]), 0);
+    let data = read(output);
+    assert_eq!(text(data), "acd");
+    runtime.allocations.lock().unwrap().remove(&(data - 4));
+    invoke(tail, 2, &[]);
+    invoke(original_text, 2, &[]);
+    runtime.allocations.lock().unwrap().remove(&(bstr - 4));
+    invoke(root, 2, &[]);
+    invoke(nodes, 2, &[]);
+    assert_eq!(invoke(child, 23, &[output]), 0);
+    assert_eq!(read(output), document);
+    assert_eq!(invoke(document, 23, &[output]), 1);
+    assert_eq!(read(output), 0);
+    invoke(document, 2, &[]);
+    invoke(child, 2, &[]);
+    assert!(runtime.xml_objects.lock().unwrap().is_empty());
+    let typed_markup = r#"<root xmlns:d="urn:schemas-microsoft-com:datatypes"><child xml:id="flag" d:dt="i4">42</child><child id="plain"/></root>"#;
+    let units: Vec<_> = typed_markup.encode_utf16().chain([0]).collect();
+    let typed_xml = low_allocate(&runtime.allocations, (units.len() * 2).max(512));
+    assert_ne!(typed_xml, 0);
+    unsafe { std::ptr::copy_nonoverlapping(units.as_ptr(), typed_xml as *mut u16, units.len()) };
+    assert_eq!(create(runtime, &[scratch, 0, 1, scratch + 16, output]), Some(0));
+    let typed_document = read(output);
+    assert_eq!(invoke(typed_document, 65, &[typed_xml, output]), 0);
+    put(name, [102u16, 108, 97, 103, 0]).unwrap();
+    assert_eq!(invoke(typed_document, 57, &[name, output]), 0);
+    let typed_node = read(output);
+    assert_eq!(invoke(typed_node, 30, &[output]), 0);
+    assert_eq!([read(output), read(output + 8)], [3, 42]);
+    assert_eq!(invoke(typed_node, 32, &[output]), 0);
+    let bstr = read(output + 8);
+    assert_eq!(text(bstr), "i4");
+    runtime.allocations.lock().unwrap().remove(&(bstr - 4));
+    put(name, [105u16, 50, 0]).unwrap(); // i2
+    assert_eq!(invoke(typed_node, 33, &[name]), 0);
+    assert_eq!(invoke(typed_node, 31, &[3, 0, 123, 0]), 0);
+    assert_eq!(invoke(typed_node, 31, &[3, 0, 32768, 0]), 0x8002_0005);
+    assert_eq!(invoke(typed_node, 30, &[output]), 0);
+    assert_eq!(read(output), 2);
+    assert_eq!(read(output + 8) as u16, 123);
+    assert_eq!(invoke(typed_node, 16, &[output]), 0);
+    let untyped = read(output);
+    put(value, [52u16, 50, 0]).unwrap(); // 42
+    assert_eq!(invoke(untyped, 27, &[value]), 0);
+    assert_eq!(invoke(untyped, 33, &[name]), 0);
+    assert_eq!(invoke(untyped, 34, &[output]), 0);
+    let bstr = read(output);
+    let serialized = text(bstr);
+    let parsed = roxmltree::Document::parse(&serialized).unwrap();
+    assert_eq!(parsed.root_element().attribute((XDR_DATATYPES, "dt")), Some("i2"));
+    assert_eq!(parsed.root_element().text(), Some("42"));
+    runtime.allocations.lock().unwrap().remove(&(bstr - 4));
+    put(name, [98u16, 105, 110, 46, 104, 101, 120, 0]).unwrap(); // bin.hex
+    put(value, [48u16, 48, 102, 102, 0]).unwrap(); // 00ff
+    assert_eq!(invoke(untyped, 27, &[value]), 0);
+    assert_eq!(invoke(untyped, 33, &[name]), 0);
+    assert_eq!(invoke(untyped, 30, &[output]), 0);
+    assert_eq!(read(output), 0x2011);
+    let array = read(output + 8);
+    assert_eq!(with_byte_array(array, |bytes| bytes.to_vec()), Ok(vec![0, 255]));
+    put(value, [0u16]).unwrap();
+    assert_eq!(invoke(untyped, 27, &[value]), 0);
+    put(name, [98u16, 105, 110, 46, 98, 97, 115, 101, 54, 52, 0]).unwrap(); // bin.base64
+    assert_eq!(invoke(untyped, 33, &[name]), 0);
+    assert_eq!(invoke(untyped, 31, &[0x2011, 0, array, 0]), 0);
+    assert_eq!(unsafe { super::safearray::destroy(&runtime.allocations, array) }, 0);
+    assert_eq!(invoke(untyped, 26, &[output]), 0);
+    let bstr = read(output);
+    assert_eq!(text(bstr), "AP8=");
+    runtime.allocations.lock().unwrap().remove(&(bstr - 4));
+    let write_wide = |address, value: &str| {
+        let units: Vec<_> = value.encode_utf16().chain([0]).collect();
+        unsafe { std::ptr::copy_nonoverlapping(units.as_ptr(), address as *mut u16, units.len()) };
+    };
+    write_wide(name, "dateTime");
+    write_wide(xml, "1899-12-29T06:00:00");
+    assert_eq!(invoke(untyped, 27, &[xml]), 0);
+    assert_eq!(invoke(untyped, 33, &[name]), 0);
+    assert_eq!(invoke(untyped, 30, &[output]), 0);
+    assert_eq!(read(output), 7);
+    let date = unsafe { ((output + 8) as *const f64).read_unaligned() };
+    assert_eq!(date, -1.25);
+    let date = 2.5f64.to_bits();
+    assert_eq!(invoke(untyped, 31, &[7, 0, date as u32, (date >> 32) as u32]), 0);
+    assert_eq!(invoke(untyped, 26, &[output]), 0);
+    let bstr = read(output);
+    assert_eq!(text(bstr), "1900-01-01T12:00:00");
+    runtime.allocations.lock().unwrap().remove(&(bstr - 4));
+    write_wide(name, "fixed.14.4");
+    write_wide(xml, "-12.3456");
+    assert_eq!(invoke(untyped, 27, &[xml]), 0);
+    assert_eq!(invoke(untyped, 33, &[name]), 0);
+    assert_eq!(invoke(untyped, 30, &[output]), 0);
+    assert_eq!(read(output), 6);
+    assert_eq!(unsafe { ((output + 8) as *const i64).read_unaligned() }, -123456);
+    invoke(untyped, 2, &[]);
+    put(name, [112u16, 108, 97, 105, 110, 0]).unwrap();
+    assert_eq!(invoke(typed_document, 57, &[name, output]), 1);
+    assert_eq!(read(output), 0);
+    invoke(typed_node, 2, &[]);
+    assert_eq!(invoke(typed_document, 60, &[output]), 0);
+    let no_error = read(output);
+    assert_eq!(invoke(no_error, 13, &[output]), 1);
+    assert_eq!(read(output), 0);
+    invoke(no_error, 2, &[]);
+    write_wide(xml, "<root>\r\n  😀</wrong>");
+    assert_eq!(invoke(typed_document, 65, &[xml, output]), 1);
+    assert_eq!(invoke(typed_document, 60, &[output]), 0);
+    let error = read(output);
+    for (slot, expected) in [(7, 0xc00c_e56d), (11, 2), (12, 5), (13, 12)] {
+        assert_eq!(invoke(error, slot, &[output]), 0);
+        assert_eq!(read(output), expected);
+    }
+    assert_eq!(invoke(error, 10, &[output]), 0);
+    let bstr = read(output);
+    assert_eq!(text(bstr), "  😀</wrong>");
+    runtime.allocations.lock().unwrap().remove(&(bstr - 4));
+    invoke(error, 2, &[]);
+    write_wide(typed_xml,
+        "<!DOCTYPE root [<!ENTITY word 'hello'><!NOTATION media SYSTEM 'image/png'><!ATTLIST root key ID #REQUIRED>]><root key=' a '>&word;</root>",
+    );
+    assert_eq!(invoke(typed_document, 65, &[typed_xml, output]), 0);
+    assert_eq!(invoke(typed_document, 43, &[output]), 0);
+    let declaration = read(output);
+    put(fragment_iid, DOCUMENT_TYPE).unwrap();
+    assert_eq!(invoke(declaration, 0, &[fragment_iid, output]), 0);
+    invoke(declaration, 2, &[]);
+    assert_eq!(invoke(declaration, 43, &[output]), 0);
+    let bstr = read(output);
+    assert_eq!(text(bstr), "root");
+    runtime.allocations.lock().unwrap().remove(&(bstr - 4));
+    assert_eq!(invoke(typed_document, 45, &[output]), 0);
+    let parsed_root = read(output);
+    assert_eq!(invoke(parsed_root, 26, &[output]), 0);
+    let bstr = read(output);
+    assert_eq!(text(bstr), "hello");
+    runtime.allocations.lock().unwrap().remove(&(bstr - 4));
+    write_wide(name, "a");
+    assert_eq!(invoke(typed_document, 57, &[name, output]), 0);
+    let found = read(output);
+    assert_eq!(invoke(found, 7, &[output]), 0);
+    let bstr = read(output);
+    assert_eq!(text(bstr), "root");
+    runtime.allocations.lock().unwrap().remove(&(bstr - 4));
+    invoke(found, 2, &[]);
+    write_wide(name, "word");
+    assert_eq!(invoke(typed_document, 54, &[name, output]), 0);
+    let entity_ref = read(output);
+    assert_eq!(invoke(entity_ref, 29, &[output]), 0);
+    let definition = read(output);
+    put(fragment_iid, ENTITY).unwrap();
+    assert_eq!(invoke(definition, 0, &[fragment_iid, output]), 0);
+    invoke(definition, 2, &[]);
+    invoke(definition, 2, &[]);
+    assert_eq!(invoke(entity_ref, 26, &[output]), 0);
+    let bstr = read(output);
+    assert_eq!(text(bstr), "hello");
+    runtime.allocations.lock().unwrap().remove(&(bstr - 4));
+    assert_eq!(invoke(parsed_root, 21, &[entity_ref, 0]), 0);
+    assert_eq!(invoke(parsed_root, 26, &[output]), 0);
+    let bstr = read(output);
+    assert_eq!(text(bstr), "hellohello");
+    runtime.allocations.lock().unwrap().remove(&(bstr - 4));
+    invoke(entity_ref, 2, &[]);
+    invoke(parsed_root, 2, &[]);
+    assert_eq!(invoke(declaration, 44, &[output]), 0);
+    let entities = read(output);
+    write_wide(name, "word");
+    assert_eq!(invoke(entities, 7, &[name, output]), 0);
+    let entity = read(output);
+    assert_eq!(invoke(entity, 26, &[output]), 0);
+    let bstr = read(output);
+    assert_eq!(text(bstr), "hello");
+    runtime.allocations.lock().unwrap().remove(&(bstr - 4));
+    assert_eq!(invoke(entities, 9, &[name, output]), 0x8000_4005);
+    assert_eq!(read(output), 0);
+    invoke(entity, 2, &[]);
+    invoke(entities, 2, &[]);
+    assert_eq!(invoke(declaration, 45, &[output]), 0);
+    let notations = read(output);
+    write_wide(name, "media");
+    assert_eq!(invoke(notations, 7, &[name, output]), 0);
+    let notation = read(output);
+    assert_eq!(invoke(notation, 44, &[output]), 0);
+    let bstr = read(output + 8);
+    assert_eq!(text(bstr), "image/png");
+    runtime.allocations.lock().unwrap().remove(&(bstr - 4));
+    invoke(notation, 2, &[]);
+    invoke(notations, 2, &[]);
+    invoke(declaration, 2, &[]);
+    write_wide(name, "ProhibitDTD");
+    assert_eq!(invoke(typed_document, 80, &[name, 11, 0, 0xffff, 0]), 0);
+    assert_eq!(invoke(typed_document, 65, &[typed_xml, output]), 1);
+    assert_eq!(invoke(typed_document, 43, &[output]), 1);
+    assert_eq!(invoke(typed_document, 2, &[]), 0);
+    runtime.allocations.lock().unwrap().remove(&typed_xml);
+    runtime.allocations.lock().unwrap().remove(&scratch);
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn created_element_and_attribute_expose_detached_node_data() {
+        let Kind::Node(model, index) = detached_node(1, "p:élément".into(), "urn:mead".into())
+            .unwrap_or_else(|status| panic!("{status:#x}")) else { unreachable!() };
+        let nodes = model.nodes.read().unwrap();
+        let node = &nodes[index];
+        assert_eq!((&*node.local, &*node.prefix, &*node.namespace), ("élément", "p", "urn:mead"));
+        assert_eq!(model.node_xml(node), r#"<p:élément xmlns:p="urn:mead"/>"#);
+        assert!(node.parent.is_none());
+        drop(nodes);
+        assert!(Kind::Node(model, index).supports(ELEMENT));
+
+        let attribute = detached_node(2, "test".into(), String::new()).unwrap_or_else(|status| panic!("{status:#x}"));
+        assert!(attribute.supports(ATTRIBUTE));
+        assert!(matches!(attribute, Kind::Node(ref model, id) if model.node_xml(&model.nodes.read().unwrap()[id]) == r#"test="""#));
+        for name in ["", "missing:", ":missing", "two:many:parts", "a x='y'", "a/><b"] {
+            assert!(matches!(detached_node(1, name.into(), String::new()), Err(INVALID)));
+        }
+        assert_eq!(creation_type(16, 0xdead_be01), Ok(1));
+        assert_eq!(creation_type(2, 0xdead_0002), Ok(2));
+    }
+
+    #[test]
+    fn clone_subtree_detaches_root_and_preserves_attributes_and_child_order() {
+        let source = r#"<outer><item flag=">"><first/><second/></item></outer>"#;
+        let model = parse(source.into(), false).unwrap_or_else(|error| panic!("{}", error.reason));
+        let outer = model.nodes.read().unwrap()[0].children[0];
+        let item = model.nodes.read().unwrap()[outer].children[0];
+
+        let shallow = model.clone_subtree(item, false);
+        let shallow_nodes = shallow.nodes.read().unwrap();
+        assert_eq!(shallow_nodes.len(), 2);
+        let root = &shallow_nodes[0];
+        assert!(root.parent.is_none());
+        assert!(root.children.is_empty());
+        assert_eq!(shallow.node_xml(root), r#"<item flag=">"/>"#);
+        let attribute = &shallow_nodes[root.attributes[0]];
+        assert_eq!((&*attribute.name, &*attribute.value, attribute.parent), ("flag", ">", Some(0)));
+
+        let deep = model.clone_subtree(item, true);
+        let deep_nodes = deep.nodes.read().unwrap();
+        let root = &deep_nodes[0];
+        assert!(root.parent.is_none());
+        assert_eq!(deep.node_xml(root), r#"<item flag=">"><first/><second/></item>"#);
+        let names: Vec<_> = root.children.iter().map(|&id| deep_nodes[id].name.as_str()).collect();
+        assert_eq!(names, ["first", "second"]);
+        assert!(root.children.iter().all(|&id| deep_nodes[id].parent == Some(0)));
+        assert_eq!(model.nodes.read().unwrap()[item].parent, Some(outer));
+
+        let empty_document = model.clone_subtree(0, false);
+        assert!(empty_document.nodes.read().unwrap()[0].children.is_empty());
+        assert_eq!(empty_document.node_xml(&empty_document.nodes.read().unwrap()[0]), "");
+        let full_document = model.clone_subtree(0, true);
+        assert_eq!(full_document.node_xml(&full_document.nodes.read().unwrap()[0]), source);
+    }
 
     #[test]
     fn dom_implementation_reports_supported_features_and_vtable() {
@@ -1373,12 +3542,12 @@ mod tests {
         let ids = model.select(0, "/b:Bundle//b:Payload/@Id", &namespaces);
         assert_eq!(
             ids.iter()
-                .map(|&id| model.nodes[id].value.as_str())
+                .map(|&id| model.nodes.read().unwrap()[id].value.clone())
                 .collect::<Vec<_>>(),
             ["one", "two"]
         );
-        let root = model.nodes[0].children[0];
-        assert_eq!(model.nodes[root].children.len(), 2);
+        let root = model.nodes.read().unwrap()[0].children[0];
+        assert_eq!(model.nodes.read().unwrap()[root].children.len(), 2);
         assert!(parse("<invalid>".into(), false).is_err());
     }
 }

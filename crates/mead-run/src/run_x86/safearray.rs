@@ -103,22 +103,32 @@ pub(super) unsafe fn init_variant_from_buffer(
     if out == 0 {
         return INVALID;
     }
-    let out = out as *mut u8;
-    unsafe { out.write_bytes(0, 16) };
+    unsafe { (out as *mut u8).write_bytes(0, 16) };
     if bytes != 0 && source == 0 {
         return INVALID;
     }
-    let array = create(allocations, 17, 0, bytes);
+    let data = if bytes == 0 { &[][..] } else {
+        unsafe { std::slice::from_raw_parts(source as *const u8, bytes as usize) }
+    };
+    unsafe { init_byte_variant(allocations, data, out) }
+}
+
+pub(super) unsafe fn init_byte_variant(
+    allocations: &Mutex<Allocations>, bytes: &[u8], out: u32,
+) -> u32 {
+    if out == 0 {
+        return INVALID;
+    }
+    let out = out as *mut u8;
+    unsafe { out.write_bytes(0, 16) };
+    let Ok(count) = u32::try_from(bytes.len()) else { return OOM };
+    let array = create(allocations, 17, 0, count);
     if array == 0 {
         return OOM;
     }
     unsafe {
-        if bytes != 0 {
-            ptr::copy_nonoverlapping(
-                source as *const u8,
-                (*(array as *const Array)).data as *mut u8,
-                bytes as usize,
-            );
+        if !bytes.is_empty() {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), (*(array as *const Array)).data as *mut u8, bytes.len());
         }
         out.add(8).cast::<u32>().write_unaligned(array);
         out.cast::<u16>().write_unaligned(0x2011);
@@ -521,6 +531,6 @@ mod tests {
             assert_eq!((result as *const [u16; 3]).read_unaligned(), [65, 0, 66]);
             free_bstr(&mut allocations.lock().unwrap(), result);
         }
-        assert_eq!(allocations.lock().unwrap().0.len(), 1);
+        assert_eq!(allocations.lock().unwrap().blocks.len(), 1);
     }
 }

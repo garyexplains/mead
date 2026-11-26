@@ -225,6 +225,166 @@ pub unsafe extern "win64" fn SHCreateItemFromIDList(
     unsafe { query_item(path, iid, out) }
 }
 
+pub unsafe extern "win64" fn SHGetIDListFromObject(object: usize, out: *mut usize) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe { out.write_unaligned(0) };
+    if object == 0 {
+        return NO_INTERFACE;
+    }
+    let table = unsafe { (object as *const *const usize).read() };
+    let query = unsafe { table.read() };
+    const SHELL_ITEM: u128 = 0xfe7bc361e2a155bc42eee71843826d1e;
+    const PERSIST_FOLDER: u128 = 0x4fea97976000be9511d1175c1ac3d9f0;
+    const FOLDER_VIEW: u128 = 0xceb4fa725d327e914519ccc9cde725b0;
+    for iid in [
+        0xd537684fc0000d8e11d329bd1079acfc_u128, // IPersistIDList
+        PERSIST_FOLDER,
+        super::drop_data::DATA_OBJECT,
+        FOLDER_VIEW,
+        SHELL_ITEM,
+    ] {
+        let mut target = 0usize;
+        let status = unsafe { crate::user32::call_guest_win64(
+            query, object, iid.to_le_bytes().as_ptr() as usize, &mut target as *mut usize as usize, 0,
+        ) } as i32;
+        if status < 0 || target == 0 {
+            continue;
+        }
+        let target = super::bind_context::GuestObject(target);
+        if iid == super::drop_data::DATA_OBJECT {
+            let Some(path) = (unsafe { super::drop_data::first_file_path(target.0, true, true) }) else {
+                continue;
+            };
+            let item = crate::shell32::item_id::path_item(&path);
+            if item.is_null() {
+                return 0x8007_000e_u32 as i32;
+            }
+            unsafe { out.write_unaligned(item as usize) };
+            return 0;
+        }
+        let target = if iid == FOLDER_VIEW {
+            let table = unsafe { (target.0 as *const *const usize).read() };
+            let mut folder = 0usize;
+            let status = unsafe { crate::user32::call_guest_win64(
+                table.add(5).read(), target.0, PERSIST_FOLDER.to_le_bytes().as_ptr() as usize,
+                &mut folder as *mut usize as usize, 0,
+            ) } as i32;
+            if status < 0 || folder == 0 {
+                continue;
+            }
+            super::bind_context::GuestObject(folder)
+        } else {
+            target
+        };
+        let mut result = 0usize;
+        let status = if iid == SHELL_ITEM {
+            let table = unsafe { (target.0 as *const *const usize).read() };
+            (unsafe { crate::user32::call_guest_win64(
+                table.add(5).read(), target.0, 0x8005_8000, &mut result as *mut usize as usize, 0,
+            ) }) as i32
+        } else {
+            (unsafe { target.call(5, &mut result as *mut usize as usize) }) as i32
+        };
+        if status < 0 || result == 0 {
+            continue;
+        }
+        if iid == SHELL_ITEM {
+            let path = unsafe { mead_rt::wide_to_string(result as *const u16) };
+            super::CoTaskMemFree(result as *mut u8);
+            let Some(path) = path.filter(|path| !path.is_empty()) else { return INVALID };
+            result = crate::shell32::item_id::path_item(&path) as usize;
+            if result == 0 {
+                return 0x8007_000e_u32 as i32;
+            }
+        }
+        unsafe { out.write_unaligned(result) };
+        return status;
+    }
+    NO_INTERFACE
+}
+
+pub unsafe extern "win64" fn SHGetItemFromDataObject(
+    data: usize, flags: u32, iid: *const u8, out: *mut usize,
+) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe { out.write_unaligned(0) };
+    if data == 0 || iid.is_null() || flags & !0xf != 0 {
+        return INVALID;
+    }
+    const NO_HDROP: u32 = 2;
+    const ONLY_IF_ONE: u32 = 8;
+    let Some(path) = (unsafe {
+        super::drop_data::first_file_path(data, flags & ONLY_IF_ONE != 0, flags & NO_HDROP == 0)
+    }) else {
+        return FAIL;
+    };
+    unsafe { query_item(path, iid, out) }
+}
+
+pub unsafe extern "win64" fn SHCreateItemInKnownFolder(
+    id: *const u8, flags: u32, name: *const u16, iid: *const u8, out: *mut usize,
+) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe { out.write_unaligned(0) };
+    if id.is_null() || iid.is_null() {
+        return INVALID;
+    }
+    let folder = unsafe { id.cast::<[u8; 16]>().read_unaligned() };
+    let path = match crate::shell32::known_folder_path(folder, flags, 0) {
+        Ok(path) => path,
+        Err(status) => return status as i32,
+    };
+    if name.is_null() {
+        return unsafe { query_item(path.to_owned(), iid, out) };
+    }
+    let parent = super::bind_context::GuestObject(object(Kind::Item(path.to_owned())));
+    unsafe { SHCreateItemFromRelativeName(parent.0, name, 0, iid, out) }
+}
+
+pub unsafe extern "win64" fn SHCreateItemFromRelativeName(
+    parent: usize, name: *const u16, context: usize, iid: *const u8, out: *mut usize,
+) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe { out.write_unaligned(0) };
+    if parent == 0 || name.is_null() || iid.is_null() {
+        return INVALID;
+    }
+    let handler = SHELL_FOLDER_HANDLER.to_le_bytes();
+    let folder_iid = 0x46000000000000c000000000000214e6_u128.to_le_bytes();
+    let mut folder = 0;
+    let status = unsafe { bind_child_item(parent, context, handler.as_ptr(), folder_iid.as_ptr(), &mut folder) };
+    if status < 0 {
+        return status;
+    }
+    if folder == 0 {
+        return NO_INTERFACE;
+    }
+    let folder = super::bind_context::GuestObject(folder);
+    let table = unsafe { (folder.0 as *const *const usize).read() };
+    type Parse = unsafe extern "win64" fn(
+        usize, usize, usize, *const u16, *mut u32, *mut usize, *mut u32,
+    ) -> i32;
+    let parse: Parse = unsafe { std::mem::transmute(table.add(3).read()) };
+    let mut item = 0;
+    let status = unsafe {
+        parse(folder.0, 0, context, name, std::ptr::null_mut(), &mut item, std::ptr::null_mut())
+    };
+    if status < 0 {
+        return status;
+    }
+    let result = unsafe { SHCreateItemFromIDList(item as *const u16, iid, out) };
+    super::CoTaskMemFree(item as *mut u8);
+    result
+}
+
 pub unsafe extern "win64" fn SHCreateShellItemArrayFromIDLists(
     count: u32,
     items: *const *const u16,
@@ -248,6 +408,25 @@ pub unsafe extern "win64" fn SHCreateShellItemArrayFromIDLists(
         };
         paths.push(path);
     }
+    unsafe { publish(Kind::Array(ShellItems::Paths(paths.into())), out) }
+}
+
+pub unsafe extern "win64" fn SHCreateShellItemArrayFromDataObject(
+    data: usize, iid: *const u8, out: *mut usize,
+) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe { out.write_unaligned(0) };
+    if data == 0 || iid.is_null() {
+        return INVALID;
+    }
+    if !matches!(unsafe { super::format_guid_raw(iid) }.as_str(), ARRAY_IID | UNKNOWN_IID) {
+        return NO_INTERFACE;
+    }
+    let Some(paths) = (unsafe { super::drop_data::file_paths(data, false, true, usize::MAX) }) else {
+        return FAIL;
+    };
     unsafe { publish(Kind::Array(ShellItems::Paths(paths.into())), out) }
 }
 
@@ -714,6 +893,9 @@ unsafe extern "win64" fn get_name(this: usize, out: *mut usize) -> i32 {
     unsafe { write_text(&dialog(this).name, out) }
 }
 
+const DATA_OBJECT_HANDLER: u128 = 0xc4e84f0c39d5e683455ced24b8c0bd9f;
+const SHELL_FOLDER_HANDLER: u128 = 0xd537684fc0003a8e11d3f5593981e224;
+
 unsafe extern "win64" fn item_bind(
     this: usize,
     context: usize,
@@ -732,8 +914,18 @@ unsafe extern "win64" fn item_bind(
         return INVALID;
     };
     const ENUM_ITEMS_HANDLER: u128 = 0x398086845ed15aaa4924285094f60519;
+    const SHELL_UI_OBJECT_HANDLER: u128 = 0xd537684fc0003a8e11d3f5593981e225;
     const STREAM_HANDLER: u128 = 0x83cbc416ca9217a4499a7c101cebb3ab;
     match unsafe { handler.cast::<u128>().read_unaligned() } {
+        SHELL_FOLDER_HANDLER => return unsafe {
+            crate::shell32::folder::bind_filesystem_folder(path, iid, out)
+        },
+        SHELL_UI_OBJECT_HANDLER
+            if unsafe { iid.cast::<u128>().read_unaligned() } == super::drop_data::DATA_OBJECT =>
+        {
+            return unsafe { super::drop_data::create(std::slice::from_ref(path), iid, out) };
+        }
+        DATA_OBJECT_HANDLER => return unsafe { super::drop_data::create(std::slice::from_ref(path), iid, out) },
         PROPERTY_STORE_HANDLER => return unsafe { super::property_store::open(path, iid, out) },
         STREAM_HANDLER => return unsafe { super::file_stream::open(path, context, iid, out) },
         ENUM_ITEMS_HANDLER => {}
@@ -862,6 +1054,9 @@ pub(crate) unsafe fn filesystem_display_name(path: &str, form: u32, out: *mut us
     unsafe { out.write_unaligned(0) };
     let trimmed = path.trim_end_matches(['\\', '/']);
     let name = trimmed.rsplit(['\\', '/']).next().filter(|name| !name.is_empty()).unwrap_or(path);
+    if form == 0x8006_8000 { // SIGDN_URL
+        return unsafe { write_text(&crate::storage::url_from_path(path).0, out) };
+    }
     let text = match form {
         // Normal display and parent-relative forms use the final component.
         0 | 0x8001_8001 | 0x8003_1001 | 0x8007_c001 | 0x8008_0001 | 0x8009_4001 => name,
@@ -1026,8 +1221,17 @@ unsafe extern "win64" fn at(this: usize, index: u32, out: *mut usize) -> i32 {
     0
 }
 
+unsafe fn bind_child_item(
+    item: usize, context: usize, handler: *const u8, iid: *const u8, out: *mut usize,
+) -> i32 {
+    let table = unsafe { (item as *const *const usize).read() };
+    type Bind = unsafe extern "win64" fn(usize, usize, *const u8, *const u8, *mut usize) -> i32;
+    let bind: Bind = unsafe { std::mem::transmute(table.add(3).read()) };
+    unsafe { bind(item, context, handler, iid, out) }
+}
+
 unsafe extern "win64" fn array_bind(
-    this: usize, _: usize, handler: *const u8, iid: *const u8, out: *mut usize,
+    this: usize, context: usize, handler: *const u8, iid: *const u8, out: *mut usize,
 ) -> i32 {
     if out.is_null() {
         return INVALID;
@@ -1036,13 +1240,15 @@ unsafe extern "win64" fn array_bind(
     if handler.is_null() || iid.is_null() {
         return INVALID;
     }
-    const DATA_OBJECT_HANDLER: u128 = 0xc4e84f0c39d5e683455ced24b8c0bd9f;
     if unsafe { handler.cast::<u128>().read_unaligned() } != DATA_OBJECT_HANDLER {
         return NO_INTERFACE;
     }
     match unsafe { &(*(this as *const Object)).kind } {
         Kind::Array(ShellItems::Paths(paths)) if !paths.is_empty() => {
             unsafe { super::drop_data::create(paths, iid, out) }
+        }
+        Kind::Array(ShellItems::Single(item)) => {
+            unsafe { bind_child_item(item.0, context, handler, iid, out) }
         }
         _ => NO_INTERFACE,
     }
@@ -1059,10 +1265,7 @@ unsafe extern "win64" fn array_property_store(this: usize, flags: u32, iid: *con
         ShellItems::Paths(paths) => unsafe { super::property_store::open_array(paths, flags, iid, out) },
         ShellItems::Single(item) => {
             let handler = PROPERTY_STORE_HANDLER.to_le_bytes();
-            let table = unsafe { (item.0 as *const *const usize).read() };
-            type Bind = unsafe extern "win64" fn(usize, usize, *const u8, *const u8, *mut usize) -> i32;
-            let bind: Bind = unsafe { std::mem::transmute(table.add(3).read()) };
-            unsafe { bind(item.0, 0, handler.as_ptr(), iid, out) }
+            unsafe { bind_child_item(item.0, 0, handler.as_ptr(), iid, out) }
         }
     }
 }
@@ -1340,6 +1543,69 @@ mod tests {
     use super::*;
 
     #[test]
+    fn folder_view_exposes_current_folder_id_list() {
+        #[repr(C)]
+        struct Mock {
+            table: *const usize,
+            value: usize,
+        }
+        unsafe extern "win64" fn query_view(this: usize, iid: *const u128, out: *mut usize) -> i32 {
+            if unsafe { iid.read_unaligned() } != 0xceb4fa725d327e914519ccc9cde725b0 {
+                return NO_INTERFACE;
+            }
+            unsafe { out.write(this) };
+            0
+        }
+        unsafe extern "win64" fn get_folder(this: &Mock, iid: *const u128, out: *mut usize) -> i32 {
+            assert_eq!(unsafe { iid.read_unaligned() }, 0x4fea97976000be9511d1175c1ac3d9f0);
+            unsafe { out.write(this.value) };
+            0
+        }
+        unsafe extern "win64" fn current_folder(this: &Mock, out: *mut usize) -> i32 {
+            unsafe { out.write(this.value) };
+            0
+        }
+        extern "win64" fn release_mock(_: usize) -> u32 { 1 }
+
+        let view_table = [query_view as *const (), std::ptr::null(), release_mock as *const (),
+            std::ptr::null(), std::ptr::null(), get_folder as *const ()];
+        let folder_table = [std::ptr::null(), std::ptr::null(), release_mock as *const (),
+            std::ptr::null(), std::ptr::null(), current_folder as *const ()];
+        let path = r"C:\Current";
+        let item = crate::shell32::item_id::path_item(path);
+        let folder = Mock { table: folder_table.as_ptr().cast(), value: item as usize };
+        let view = Mock { table: view_table.as_ptr().cast(), value: &folder as *const Mock as usize };
+        let mut out = 0;
+        assert_eq!(unsafe { SHGetIDListFromObject(&view as *const Mock as usize, &mut out) }, 0);
+        assert_eq!(out, item as usize);
+        assert_eq!(unsafe { crate::shell32::item_id::item_path(out as *const u16) }.as_deref(), Some(path));
+        super::super::CoTaskMemFree(item.cast());
+    }
+
+    #[test]
+    fn shell_item_url_and_shlwapi_share_windows_path_conversion() {
+        let path = r"C:\Program Files\Mead%\a#b.txt";
+        let expected = "file:///C:/Program%20Files/Mead%25/a%23b.txt";
+        let mut address = 0;
+        assert_eq!(unsafe { filesystem_display_name(path, 0x8006_8000, &mut address) }, 0);
+        assert_eq!(unsafe { mead_rt::wide_to_string(address as *const u16) }.as_deref(), Some(expected));
+        crate::ole::CoTaskMemFree(address as *mut u8);
+        let mut output = [0u8; 128];
+        let mut short = 1;
+        assert_eq!(unsafe {
+            crate::storage::UrlCreateFromPathA(c"C:\\Program Files\\Mead%\\a#b.txt".as_ptr().cast(), output.as_mut_ptr(), &mut short, 0)
+        }, 0x8000_4003u32 as i32);
+        assert_eq!(short as usize, expected.len() + 1);
+        assert_eq!(unsafe {
+            crate::storage::UrlCreateFromPathA(c"C:\\Program Files\\Mead%\\a#b.txt".as_ptr().cast(), output.as_mut_ptr(), &mut short, 0)
+        }, 0);
+        assert_eq!(&output[..short as usize], expected.as_bytes());
+        assert_eq!(output[short as usize], 0);
+        assert_eq!(crate::storage::url_from_path(r"\\server\share\a").0, "file://server/share/a");
+        assert_eq!(crate::storage::url_from_path("https://host/path").1, 1);
+    }
+
+    #[test]
     fn dialog_uses_the_requested_one_based_filter_as_picker_default() {
         let picker = object(Kind::Dialog(Dialog::default()));
         unsafe {
@@ -1406,6 +1672,29 @@ mod tests {
             assert_eq!(bind(folder, 0, iid.as_ptr(), iid.as_ptr(), &mut enumerator), NO_INTERFACE);
             assert_eq!(enumerator, 0);
             assert_eq!(bind(folder, 0, handler.as_ptr(), iid.as_ptr(), &mut enumerator), 0);
+            let shell_handler = 0xd537684fc0003a8e11d3f5593981e224_u128.to_le_bytes();
+            let shell_folder_iid = 0x46000000000000c000000000000214e6_u128.to_le_bytes();
+            let mut shell_folder = 0;
+            assert_eq!(bind(folder, 0, shell_handler.as_ptr(), shell_folder_iid.as_ptr(), &mut shell_folder), 0);
+            assert_ne!(shell_folder, 0);
+            drop(super::super::bind_context::GuestObject(shell_folder));
+            let child_name: Vec<_> = "Cargo.toml".encode_utf16().chain([0]).collect();
+            let mut child = 0;
+            assert_eq!(SHCreateItemFromRelativeName(
+                folder, child_name.as_ptr(), 0, shell_folder_iid.as_ptr(), &mut child,
+            ), NO_INTERFACE);
+            assert_eq!(child, 0);
+            let shell_item_iid = 0xfe7bc361e2a155bc42eee71843826d1e_u128.to_le_bytes();
+            assert_eq!(SHCreateItemFromRelativeName(
+                folder, child_name.as_ptr(), 0, shell_item_iid.as_ptr(), &mut child,
+            ), 0);
+            let Kind::Item(path) = &(*(child as *const Object)).kind else { unreachable!() };
+            assert_eq!(crate::storage::host_path(path).unwrap(), directory.join("Cargo.toml"));
+            let mut pidl = 0;
+            assert_eq!(SHGetIDListFromObject(child, &mut pidl), 0);
+            assert_eq!(crate::shell32::item_id::item_path(pidl as *const u16).as_deref(), Some(path.as_str()));
+            super::super::CoTaskMemFree(pidl as *mut u8);
+            assert_eq!(release(child), 0);
             assert_eq!(release(folder), 0);
             let expected = directory.join("Cargo.toml");
             let mut found = false;
@@ -1572,6 +1861,22 @@ mod tests {
             assert_eq!(at(array, 0, &mut retrieved), 0);
             assert_eq!(retrieved, item);
             assert_eq!(release(retrieved), 1);
+            let mut data = 0;
+            let handler = DATA_OBJECT_HANDLER.to_le_bytes();
+            let data_iid = super::super::drop_data::DATA_OBJECT.to_le_bytes();
+            assert_eq!(array_bind(array, 0, handler.as_ptr(), data_iid.as_ptr(), &mut data), 0);
+            assert_ne!(data, 0);
+            let mut pidl = 0;
+            assert_eq!(SHGetIDListFromObject(data, &mut pidl), 0);
+            assert_eq!(crate::shell32::item_id::item_path(pidl as *const u16).as_deref(), path.to_str());
+            super::super::CoTaskMemFree(pidl as *mut u8);
+            drop(super::super::bind_context::GuestObject(data));
+            let ui_handler = 0xd537684fc0003a8e11d3f5593981e225_u128.to_le_bytes();
+            assert_eq!(item_bind(item, 0, ui_handler.as_ptr(), data_iid.as_ptr(), &mut data), 0);
+            assert_ne!(data, 0);
+            drop(super::super::bind_context::GuestObject(data));
+            assert_eq!(item_bind(item, 0, ui_handler.as_ptr(), iid.as_ptr(), &mut data), NO_INTERFACE);
+            assert_eq!(data, 0);
             let mut flags = 0;
             assert_eq!(array_attributes(array, 1, 0x2000_0000, &mut flags), 0);
             assert_eq!(flags, 0x2000_0000);

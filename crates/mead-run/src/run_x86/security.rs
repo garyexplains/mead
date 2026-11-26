@@ -52,29 +52,6 @@ pub unsafe fn dispatch(
                 }
             }
         }
-        "DecryptFileW" => {
-            if a[1] != 0 || a[0] == 0 {
-                mead_rt::set_guest_last_error(87);
-                (2, 0)
-            } else {
-                let path =
-                    unsafe { mead_rt::wide_to_string(a[0] as *const u16) }.unwrap_or_default();
-                let exists = mead_winapi::storage::host_path(&path).and_then(std::fs::metadata);
-                match exists {
-                    Ok(_) => (2, 1), // Mead files are not encrypted with guest EFS.
-                    Err(error) => {
-                        mead_rt::set_guest_last_error(
-                            if error.kind() == std::io::ErrorKind::NotFound {
-                                2
-                            } else {
-                                5
-                            },
-                        );
-                        (2, 0)
-                    }
-                }
-            }
-        }
         "GetUserNameW" if a[1] != 0 => {
             let name: Vec<_> = "Default".encode_utf16().chain([0]).collect();
             let size = a[1] as *mut u32;

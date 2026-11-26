@@ -173,6 +173,7 @@ fn push_file(host: HostFile) -> usize {
 
 #[cfg(target_os = "linux")]
 pub(crate) mod file_lock;
+pub mod url_hash;
 
 fn with_file<T>(handle: usize, f: impl FnOnce(&mut HostFile) -> T) -> Option<T> {
     let mut files = FILES.lock().unwrap();
@@ -596,7 +597,7 @@ pub unsafe extern "win64" fn ReadFile(
     if is_console_handle(handle) {
         let target = std::slice::from_raw_parts_mut(buffer, bytes as usize);
         let result = match handle {
-            mead_console::HSTD_INPUT => std::io::stdin().read(target),
+            mead_console::HSTD_INPUT => crate::kernel32::read_guest_console(target),
             _ => Ok(0),
         };
         return match result {
@@ -620,7 +621,7 @@ pub unsafe extern "win64" fn ReadFile(
         HostFile::Disk { file, .. } => unsafe {
             disk_io_at_offset(file, overlapped, false, |file| file.read(target))
         },
-        HostFile::ConsoleIn => std::io::stdin().read(target),
+        HostFile::ConsoleIn => crate::kernel32::read_guest_console(target),
         _ => Ok(0),
     });
     match result {
@@ -697,8 +698,8 @@ pub unsafe extern "win64" fn WriteFile(
     }
     if is_console_handle(handle) {
         let result = match handle {
-            mead_console::HSTD_OUTPUT => std::io::stdout().write_all(source).map(|()| source.len()),
-            mead_console::HSTD_ERROR => std::io::stderr().write_all(source).map(|()| source.len()),
+            mead_console::HSTD_OUTPUT => crate::kernel32::write_guest_console(false, source),
+            mead_console::HSTD_ERROR => crate::kernel32::write_guest_console(true, source),
             _ => Ok(0),
         };
         return match result {
@@ -721,8 +722,8 @@ pub unsafe extern "win64" fn WriteFile(
         HostFile::Disk { file, .. } => unsafe {
             disk_io_at_offset(file, overlapped, true, |file| file.write(source))
         },
-        HostFile::ConsoleOut => std::io::stdout().write_all(source).map(|()| source.len()),
-        HostFile::ConsoleErr => std::io::stderr().write_all(source).map(|()| source.len()),
+        HostFile::ConsoleOut => crate::kernel32::write_guest_console(false, source),
+        HostFile::ConsoleErr => crate::kernel32::write_guest_console(true, source),
         HostFile::ConsoleIn => Ok(0),
     });
     match result {
@@ -2365,8 +2366,37 @@ pub unsafe extern "win64" fn FindFirstFileExW(
 #[cfg(target_os = "linux")]
 static STREAM_SEARCHES: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 
+#[cfg(windows)]
+static NATIVE_STREAM_SEARCHES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<usize, usize>>,
+> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    #[link_name = "FindFirstStreamW"]
+    fn host_find_first_stream(path: *const u16, level: i32, output: *mut u8, flags: u32) -> usize;
+    #[link_name = "FindNextStreamW"]
+    fn host_find_next_stream(handle: usize, output: *mut u8) -> i32;
+    #[link_name = "FindClose"]
+    fn host_find_close(handle: usize) -> i32;
+}
+
+#[cfg(windows)]
+fn stream_search_error() {
+    rt::set_guest_last_error(std::io::Error::last_os_error().raw_os_error().unwrap_or(31) as u32);
+}
+
 /// `FindClose` — close a search handle.
 pub extern "win64" fn FindClose(handle: usize) -> i32 {
+    #[cfg(windows)]
+    if let Some(native) = NATIVE_STREAM_SEARCHES.lock().unwrap().remove(&handle) {
+        let result = unsafe { host_find_close(native) };
+        if result == 0 {
+            stream_search_error();
+        }
+        return result;
+    }
     #[cfg(target_os = "linux")]
     STREAM_SEARCHES.lock().unwrap().retain(|&search| search != handle);
     SEARCH_HANDLES.lock().unwrap().remove(&handle);
@@ -3182,6 +3212,822 @@ pub unsafe extern "win64" fn PathFindExtensionW(path: *const u16) -> *const u16 
     path.add(last_dot.unwrap_or(len))
 }
 
+fn compare_url_units<T: Ord + Copy>(left: &[T], right: &[T], slash: Option<T>) -> i32 {
+    let trim_slash = |value: &[T]| usize::from(slash.is_some_and(|slash| value.last() == Some(&slash)));
+    let left = &left[..left.len() - trim_slash(left)];
+    let right = &right[..right.len() - trim_slash(right)];
+    match left.cmp(right) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    }
+}
+
+pub unsafe extern "win64" fn UrlCompareA(left: *const u8, right: *const u8, ignore_slash: i32) -> i32 {
+    let bytes = |address: *const u8| {
+        if address.is_null() {
+            &[][..]
+        } else {
+            unsafe { std::ffi::CStr::from_ptr(address.cast()) }.to_bytes()
+        }
+    };
+    compare_url_units(bytes(left), bytes(right), (ignore_slash != 0).then_some(b'/'))
+}
+
+pub unsafe extern "win64" fn UrlCompareW(left: *const u16, right: *const u16, ignore_slash: i32) -> i32 {
+    let units = |address: *const u16| -> Vec<u16> {
+        if address.is_null() {
+            return Vec::new();
+        }
+        (0..).map(|index| unsafe { address.add(index).read_unaligned() })
+            .take_while(|&unit| unit != 0).collect()
+    };
+    compare_url_units(&units(left), &units(right), (ignore_slash != 0).then_some(u16::from(b'/')))
+}
+
+#[cfg(test)]
+#[test]
+fn url_compare_is_case_sensitive_and_ignores_only_one_final_slash() {
+    let compare = |left: &std::ffi::CStr, right: &std::ffi::CStr, ignore| unsafe {
+        UrlCompareA(left.as_ptr().cast(), right.as_ptr().cast(), ignore)
+    };
+    assert_eq!(compare(c"http://host/a", c"http://host/a/", 1), 0);
+    assert!(compare(c"http://host/a", c"http://host/a/", 0) < 0);
+    assert!(compare(c"http://host/a//", c"http://host/a", 1) > 0);
+    assert_ne!(compare(c"http://host/A", c"http://host/a", 1), 0);
+    assert_eq!(compare(c"", c"/", 1), 0);
+    let left = [0xd800, 0];
+    let right = [0xd801, 0];
+    assert!(unsafe { UrlCompareW(left.as_ptr(), right.as_ptr(), 0) } < 0);
+}
+
+fn url_scheme(url: &str) -> Option<(&str, &str)> {
+    let (scheme, suffix) = url.split_once(':')?;
+    (scheme.len() > 1 && scheme.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.')
+    })).then_some((scheme, suffix))
+}
+
+fn apply_url_scheme(input: &str, flags: u32, default_prefix: impl FnOnce() -> String) -> Option<String> {
+    let has_scheme = url_scheme(input).is_some();
+    let bytes = input.as_bytes();
+    let drive = matches!(bytes, [letter, b':', ..] if letter.is_ascii_alphabetic());
+    if flags & 4 != 0 && (drive || input.starts_with("\\\\")) {
+        return Some(url_from_path(input).0);
+    }
+    if !has_scheme && flags & 2 != 0 {
+        for (name, prefix) in [("ftp.", "ftp://"), ("www.", "http://")] {
+            if input.get(..name.len()).is_some_and(|head| head.eq_ignore_ascii_case(name)) {
+                return Some(format!("{prefix}{input}"));
+            }
+        }
+    }
+    if flags & 1 != 0 && (!has_scheme || flags & 8 != 0) {
+        return Some(format!("{}{input}", default_prefix()));
+    }
+    None
+}
+
+fn default_url_prefix() -> String {
+    #[cfg(target_os = "linux")]
+    if let Ok(Some(prefix)) = crate::advapi32::installer_registry_string(
+        r"HKLM\Software\Microsoft\Windows\CurrentVersion\URL\DefaultPrefix", "",
+    ) {
+        return prefix;
+    }
+    "http://".into()
+}
+
+pub unsafe extern "win64" fn UrlApplySchemeW(
+    input: *const u16, output: *mut u16, length: *mut u32, flags: u32,
+) -> i32 {
+    if output.is_null() || length.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    let Some(input) = (unsafe { read_url_text(input as usize, true) }) else { return 0x8007_0057u32 as i32 };
+    let Some(url) = apply_url_scheme(&input, flags, default_url_prefix) else { return 1 };
+    let units: Vec<_> = url.encode_utf16().collect();
+    unsafe { write_path_url(&units, output, length, 0) }
+}
+
+pub unsafe extern "win64" fn UrlApplySchemeA(
+    input: *const u8, output: *mut u8, length: *mut u32, flags: u32,
+) -> i32 {
+    if output.is_null() || length.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    let Some(input) = (unsafe { read_url_text(input as usize, false) }) else { return 0x8007_0057u32 as i32 };
+    let Some(url) = apply_url_scheme(&input, flags, default_url_prefix) else { return 1 };
+    let bytes: Vec<_> = url.chars().map(|ch| u8::try_from(ch).unwrap_or(b'?')).collect();
+    unsafe { write_path_url(&bytes, output, length, 0) }
+}
+
+#[cfg(test)]
+#[test]
+fn url_apply_scheme_distinguishes_guess_default_and_force() {
+    let apply = |input, flags| apply_url_scheme(input, flags, || "https://".into());
+    assert_eq!(apply("ftp.example.com", 2).as_deref(), Some("ftp://ftp.example.com"));
+    assert_eq!(apply("example.com", 2), None);
+    assert_eq!(apply("example.com", 1).as_deref(), Some("https://example.com"));
+    assert_eq!(apply("http://example.com", 1), None);
+    assert_eq!(apply("http://example.com", 9).as_deref(), Some("https://http://example.com"));
+    assert_eq!(apply(r"C:\a b", 4).as_deref(), Some("file:///C:/a%20b"));
+    assert_eq!(apply(r"\\server\share", 4).as_deref(), Some("file://server/share"));
+    let mut length = 8;
+    let mut buffer = *b"initial\0";
+    assert_eq!(unsafe {
+        UrlApplySchemeA(c"https://example.com".as_ptr().cast(), buffer.as_mut_ptr(), &mut length, 1)
+    }, 1);
+    assert_eq!(buffer, *b"initial\0");
+    assert_eq!(length, 8);
+}
+
+unsafe fn read_url_text(address: usize, wide: bool) -> Option<String> {
+    if address == 0 {
+        return None;
+    }
+    if wide {
+        return unsafe { mead_rt::wide_to_string(address as *const u16) };
+    }
+    let bytes = unsafe { std::ffi::CStr::from_ptr(address as *const std::ffi::c_char) }.to_bytes();
+    Some(bytes.iter().copied().map(char::from).collect())
+}
+
+pub unsafe extern "win64" fn PathIsURLW(path: *const u16) -> i32 {
+    i32::from(unsafe { read_url_text(path as usize, true) }.is_some_and(|text| url_scheme(&text).is_some()))
+}
+
+pub unsafe extern "win64" fn PathIsURLA(path: *const u8) -> i32 {
+    i32::from(unsafe { read_url_text(path as usize, false) }.is_some_and(|text| url_scheme(&text).is_some()))
+}
+
+fn url_is(text: &str, kind: u32) -> bool {
+    let parsed = url_scheme(text);
+    let scheme_is = |names: &[&str]| parsed.is_some_and(|(scheme, _)| {
+        names.iter().any(|name| scheme.eq_ignore_ascii_case(name))
+    });
+    match kind {
+        0 => parsed.is_some(),
+        1 => scheme_is(&["mailto", "shell", "javascript", "vbscript", "about"]),
+        2 => scheme_is(&["javascript", "vbscript", "about"]),
+        3 => scheme_is(&["file"]),
+        4 => parsed.is_some() || text.split(['/', '\\', '?', '#']).next().is_some_and(|host| {
+            host.contains('.') && host.split('.').all(|label| {
+                !label.is_empty() && label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            })
+        }),
+        5 => text.ends_with(['/', '\\']),
+        6 => parsed.is_some_and(|(_, suffix)| suffix.split('#').next().is_some_and(|s| s.contains('?'))),
+        _ => false,
+    }
+}
+
+pub unsafe extern "win64" fn UrlIsA(url: *const u8, kind: u32) -> i32 {
+    i32::from(unsafe { read_url_text(url as usize, false) }.is_some_and(|text| url_is(&text, kind)))
+}
+
+pub unsafe extern "win64" fn UrlIsW(url: *const u16, kind: u32) -> i32 {
+    i32::from(unsafe { read_url_text(url as usize, true) }.is_some_and(|text| url_is(&text, kind)))
+}
+
+pub unsafe extern "win64" fn UrlIsOpaqueA(url: *const u8) -> i32 { unsafe { UrlIsA(url, 1) } }
+pub unsafe extern "win64" fn UrlIsOpaqueW(url: *const u16) -> i32 { unsafe { UrlIsW(url, 1) } }
+pub unsafe extern "win64" fn UrlIsNoHistoryA(url: *const u8) -> i32 { unsafe { UrlIsA(url, 2) } }
+pub unsafe extern "win64" fn UrlIsNoHistoryW(url: *const u16) -> i32 { unsafe { UrlIsW(url, 2) } }
+
+unsafe fn url_location_offset(url: usize, wide: bool) -> Option<usize> {
+    let text = unsafe { read_url_text(url, wide) }?;
+    let (scheme, _) = url_scheme(&text)?;
+    if scheme.eq_ignore_ascii_case("file") {
+        return None;
+    }
+    let prefix = text.split_once('#')?.0;
+    Some(if wide { prefix.encode_utf16().count() } else { prefix.chars().count() })
+}
+
+pub unsafe extern "win64" fn UrlGetLocationA(url: *const u8) -> *const u8 {
+    unsafe { url_location_offset(url as usize, false) }
+        .map_or(std::ptr::null(), |offset| unsafe { url.add(offset) })
+}
+
+pub unsafe extern "win64" fn UrlGetLocationW(url: *const u16) -> *const u16 {
+    unsafe { url_location_offset(url as usize, true) }
+        .map_or(std::ptr::null(), |offset| unsafe { url.add(offset) })
+}
+
+fn url_part(input: &str, part: u32, flags: u32) -> Result<(String, i32), i32> {
+    const INVALID: i32 = 0x8007_0057u32 as i32;
+    const FAIL: i32 = 0x8000_4005u32 as i32;
+    if !(1..=6).contains(&part) {
+        return Err(INVALID);
+    }
+    let parsed = url_scheme(input);
+    let (scheme, suffix) = parsed.unwrap_or(("", ""));
+    if part == 1 {
+        return Ok((scheme.to_ascii_lowercase(), i32::from(scheme.is_empty())));
+    }
+    let authority = suffix.as_bytes().get(..2)
+        .filter(|prefix| prefix.iter().all(|byte| matches!(byte, b'/' | b'\\')))
+        .map(|_| &suffix[2..]);
+    if part == 6 {
+        let query = authority.and_then(|tail| tail.split_once('?')).map_or("", |(_, query)| query);
+        return Ok((query.to_owned(), i32::from(query.is_empty())));
+    }
+    let file = scheme.eq_ignore_ascii_case("file");
+    let allows_authority_parts = ["ftp", "gopher", "http", "https", "telnet", "news", "nntp", "snews"]
+        .iter().any(|name| scheme.eq_ignore_ascii_case(name));
+    if file && part != 2 || !file && !allows_authority_parts {
+        return Err(FAIL);
+    }
+    let authority = match authority {
+        Some(tail) => tail.split(['/', '\\', '?', '#']).next().unwrap_or(""),
+        None if file => "",
+        None => return Err(FAIL),
+    };
+    let value = if file {
+        if authority.as_bytes().get(1) == Some(&b':') { "" } else { authority }
+    } else {
+        let (credentials, host) = authority.split_once('@')
+            .map_or((None, authority), |(credentials, host)| (Some(credentials), host));
+        let (user, password) = credentials.map_or((None, None), |value| {
+            value.split_once(':').map_or((Some(value), None), |(user, pass)| (Some(user), Some(pass)))
+        });
+        let (hostname, port) = if host.starts_with('[') {
+            if let Some(bracket) = host.find(']') {
+                (&host[..=bracket], host[bracket + 1..].strip_prefix(':'))
+            } else {
+                (host, None)
+            }
+        } else {
+            host.split_once(':').map_or((host, None), |(name, port)| (name, Some(port)))
+        };
+        match part {
+            2 => hostname,
+            3 => user.ok_or(INVALID)?,
+            4 => password.ok_or(INVALID)?,
+            5 => port.ok_or(INVALID)?,
+            _ => unreachable!(),
+        }
+    };
+    if flags == 1 && !file {
+        return Ok((format!("{scheme}:{value}"), 0));
+    }
+    Ok((value.to_owned(), i32::from(value.is_empty())))
+}
+
+pub unsafe extern "win64" fn UrlGetPartW(
+    input: *const u16, output: *mut u16, length: *mut u32, part: u32, flags: u32,
+) -> i32 {
+    const INVALID: i32 = 0x8007_0057u32 as i32;
+    if output.is_null() || length.is_null() || unsafe { length.read_unaligned() } == 0 {
+        return INVALID;
+    }
+    let Some(input) = (unsafe { read_url_text(input as usize, true) }) else { return INVALID };
+    let (part, status) = match url_part(&input, part, flags) {
+        Ok(result) => result,
+        Err(error) => return error,
+    };
+    let units: Vec<_> = part.encode_utf16().collect();
+    unsafe { write_path_url(&units, output, length, status) }
+}
+
+pub unsafe extern "win64" fn UrlGetPartA(
+    input: *const u8, output: *mut u8, length: *mut u32, part: u32, flags: u32,
+) -> i32 {
+    const INVALID: i32 = 0x8007_0057u32 as i32;
+    if output.is_null() || length.is_null() || unsafe { length.read_unaligned() } == 0 {
+        return INVALID;
+    }
+    let Some(input) = (unsafe { read_url_text(input as usize, false) }) else { return INVALID };
+    let (part, status) = match url_part(&input, part, flags) {
+        Ok(result) => result,
+        Err(error) => return error,
+    };
+    let bytes: Vec<_> = part.chars().map(|ch| ch as u8).collect();
+    unsafe { write_path_url(&bytes, output, length, status) }
+}
+
+#[cfg(test)]
+#[test]
+fn url_get_part_handles_authority_components_and_buffer_sizes() {
+    let input = "HTTP://user:secret@localhost:8080/a?query=x";
+    for (part, expected) in [(1, "http"), (2, "localhost"), (3, "user"), (4, "secret"), (5, "8080"), (6, "query=x")] {
+        assert_eq!(url_part(input, part, 0).unwrap(), (expected.into(), 0));
+    }
+    assert_eq!(url_part("file:///C:/file", 2, 0).unwrap(), (String::new(), 1));
+    assert_eq!(url_part("http://[::1]:80", 2, 0).unwrap(), ("[::1]".into(), 0));
+    let mut output = [0u8; 32];
+    let mut size = 1;
+    let input = c"http://host/a";
+    let get = |output: &mut [u8], size: &mut u32| unsafe {
+        UrlGetPartA(input.as_ptr().cast(), output.as_mut_ptr(), size, 2, 1)
+    };
+    assert_eq!(get(&mut output, &mut size), 0x8000_4003u32 as i32);
+    assert_eq!(size, 10);
+    assert_eq!(get(&mut output, &mut size), 0);
+    assert_eq!(&output[..10], b"http:host\0");
+}
+
+#[cfg(test)]
+#[test]
+fn url_classification_and_location_use_the_original_string() {
+    assert!(url_is("MAILTO:user@example.com", 1));
+    assert!(url_is("file:///C:/folder/", 3));
+    assert!(url_is("https://example.com/?query#fragment", 6));
+    assert!(!url_is("https://example.com/#fragment?text", 6));
+    let input: Vec<_> = "https://example.com/😀#section\0".encode_utf16().collect();
+    let location = unsafe { UrlGetLocationW(input.as_ptr()) };
+    assert_eq!(location, unsafe { input.as_ptr().add(22) });
+    assert!(unsafe { UrlGetLocationA(c"file:///C:/a#b".as_ptr().cast()) }.is_null());
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct ParsedUrl {
+    size: u32,
+    protocol: usize,
+    protocol_len: u32,
+    suffix: usize,
+    suffix_len: u32,
+    scheme: u32,
+}
+
+unsafe fn parsed_url(address: usize, wide: bool) -> Option<ParsedUrl> {
+    const SCHEMES: &[&str] = &[
+        "ftp", "http", "gopher", "mailto", "news", "nntp", "telnet", "wais", "file",
+        "mk", "https", "shell", "snews", "local", "javascript", "vbscript", "about",
+        "res", "ms-shell-rooted", "ms-shell-idlist", "ms-help", "ms-shell-device",
+        "*", "search-ms", "search", "knownfolder",
+    ];
+    let text = unsafe { read_url_text(address, wide) }?;
+    let (scheme, suffix) = url_scheme(&text)?;
+    let unit_size = if wide { 2 } else { 1 };
+    let suffix_len = if wide { suffix.encode_utf16().count() } else { suffix.chars().count() };
+    Some(ParsedUrl {
+        size: std::mem::size_of::<ParsedUrl>() as u32,
+        protocol: address,
+        protocol_len: u32::try_from(scheme.len()).ok()?,
+        suffix: address.checked_add((scheme.len() + 1).checked_mul(unit_size)?)?,
+        suffix_len: u32::try_from(suffix_len).ok()?,
+        scheme: SCHEMES.iter().position(|name| scheme.eq_ignore_ascii_case(name))
+            .map_or(0, |index| index as u32 + 1),
+    })
+}
+
+unsafe fn parse_url(address: usize, output: *mut ParsedUrl, wide: bool) -> i32 {
+    if output.is_null() || address == 0
+        || unsafe { output.cast::<u32>().read_unaligned() } != std::mem::size_of::<ParsedUrl>() as u32
+    {
+        return 0x8007_0057u32 as i32;
+    }
+    let Some(result) = (unsafe { parsed_url(address, wide) }) else {
+        unsafe { std::ptr::addr_of_mut!((*output).protocol).write_unaligned(0) };
+        return 0x8004_1001u32 as i32;
+    };
+    unsafe { output.write_unaligned(result) };
+    0
+}
+
+pub unsafe extern "win64" fn ParseURLW(url: *const u16, output: *mut ParsedUrl) -> i32 {
+    unsafe { parse_url(url as usize, output, true) }
+}
+
+pub unsafe extern "win64" fn ParseURLA(url: *const u8, output: *mut ParsedUrl) -> i32 {
+    unsafe { parse_url(url as usize, output, false) }
+}
+
+pub unsafe fn parse_url_x86(address: u32, output: *mut u32, wide: bool) -> i32 {
+    if output.is_null() || address == 0 || unsafe { output.read_unaligned() } != 24 {
+        return 0x8007_0057u32 as i32;
+    }
+    let Some(parsed) = (unsafe { parsed_url(address as usize, wide) }) else {
+        unsafe { output.add(1).write_unaligned(0) };
+        return 0x8004_1001u32 as i32;
+    };
+    let fields = [24, address, parsed.protocol_len, parsed.suffix as u32, parsed.suffix_len, parsed.scheme];
+    unsafe { output.cast::<[u32; 6]>().write_unaligned(fields) };
+    0
+}
+
+pub(crate) fn url_from_path(path: &str) -> (String, i32) {
+    if url_scheme(path).is_some() {
+        return (path.to_owned(), 1); // S_FALSE, already a URL.
+    }
+    let normalized = path.replace('\\', "/");
+    let mut url = String::from("file:");
+    if normalized.as_bytes().get(1) == Some(&b':') && normalized.as_bytes()[0].is_ascii_alphabetic() {
+        url.push_str("///");
+    } else if normalized.starts_with('/') && !normalized.starts_with("//") {
+        url.push_str("//");
+    }
+    for byte in normalized.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@/".contains(&byte) {
+            url.push(char::from(byte));
+        } else {
+            use std::fmt::Write;
+            let _ = write!(url, "%{byte:02X}");
+        }
+    }
+    (url, 0)
+}
+
+#[cfg(test)]
+#[test]
+fn parse_url_preserves_borrowed_guest_pointers_and_units() {
+    let input: Vec<u16> = "FiLe:😀\0".encode_utf16().collect();
+    let mut result = ParsedUrl { size: 40, ..ParsedUrl::default() };
+    assert_eq!(unsafe { ParseURLW(input.as_ptr(), &mut result) }, 0);
+    assert_eq!(result.protocol, input.as_ptr() as usize);
+    assert_eq!(result.protocol_len, 4);
+    assert_eq!(result.suffix, unsafe { input.as_ptr().add(5) } as usize);
+    assert_eq!((result.suffix_len, result.scheme), (2, 9));
+    assert_eq!(unsafe { PathIsURLA(c"C:\\folder".as_ptr().cast()) }, 0);
+    assert_eq!(unsafe { PathIsURLA(c"custom:".as_ptr().cast()) }, 1);
+    assert_eq!(unsafe { ParseURLA(c"C:\\folder".as_ptr().cast(), &mut result) }, 0x8004_1001u32 as i32);
+    assert_eq!(result.protocol, 0);
+}
+
+fn percent_byte(input: &[u16]) -> Option<u8> {
+    let [0x25, high, low, ..] = input else { return None };
+    let digit = |unit| char::from_u32(u32::from(unit))?.to_digit(16);
+    Some((digit(*high)? * 16 + digit(*low)?) as u8)
+}
+
+fn unescape_url(mut input: &[u16], flags: u32, wide: bool) -> Vec<u16> {
+    const AS_UTF8: u32 = 0x0004_0000;
+    const KEEP_EXTRA_INFO: u32 = 0x0200_0000;
+    let mut decoded = Vec::with_capacity(input.len());
+    while let Some((&first, tail)) = input.split_first() {
+        if flags & KEEP_EXTRA_INFO != 0 && matches!(first, 0x23 | 0x3f) {
+            decoded.extend_from_slice(input);
+            break;
+        }
+        if let Some(byte) = percent_byte(input) {
+            input = &input[3..];
+            if wide && flags & AS_UTF8 != 0 && byte >= 128 {
+                let mut bytes = [byte, 0, 0, 0];
+                let width = match byte {
+                    0xc2..=0xdf => 2,
+                    0xe0..=0xef => 3,
+                    0xf0..=0xf4 => 4,
+                    _ => 1,
+                };
+                let mut count = 1;
+                while count < width {
+                    let Some(next @ 0x80..=0xbf) = percent_byte(input) else { break };
+                    bytes[count] = next;
+                    input = &input[3..];
+                    count += 1;
+                }
+                decoded.extend(String::from_utf8_lossy(&bytes[..count]).encode_utf16());
+            } else {
+                decoded.push(u16::from(byte));
+            }
+        } else {
+            decoded.push(first);
+            input = tail;
+        }
+    }
+    decoded
+}
+
+const URL_UNESCAPE_INPLACE: u32 = 0x0010_0000;
+
+unsafe fn finish_unescape<T: Copy + Default>(
+    source: *mut T, output: *mut T, length: *mut u32, flags: u32, value: &[T],
+) -> i32 {
+    if flags & URL_UNESCAPE_INPLACE != 0 {
+        for (index, unit) in value.iter().copied().chain([T::default()]).enumerate() {
+            unsafe { source.add(index).write_unaligned(unit) };
+        }
+        0
+    } else {
+        unsafe { write_path_url(value, output, length, 0) }
+    }
+}
+
+pub unsafe extern "win64" fn UrlUnescapeW(
+    url: *mut u16, output: *mut u16, length: *mut u32, flags: u32,
+) -> i32 {
+    if url.is_null() || flags & URL_UNESCAPE_INPLACE == 0 && (output.is_null() || length.is_null()) {
+        return 0x8007_0057u32 as i32;
+    }
+    let input: Vec<_> = (0..).map(|index| unsafe { url.add(index).read_unaligned() })
+        .take_while(|&unit| unit != 0).collect();
+    let decoded = unescape_url(&input, flags, true);
+    unsafe { finish_unescape(url, output, length, flags, &decoded) }
+}
+
+pub unsafe extern "win64" fn UrlUnescapeA(
+    url: *mut u8, output: *mut u8, length: *mut u32, flags: u32,
+) -> i32 {
+    if url.is_null() || flags & URL_UNESCAPE_INPLACE == 0 && (output.is_null() || length.is_null()) {
+        return 0x8007_0057u32 as i32;
+    }
+    let bytes = unsafe { std::ffi::CStr::from_ptr(url.cast()) }.to_bytes();
+    let input: Vec<_> = bytes.iter().copied().map(u16::from).collect();
+    let decoded: Vec<_> = unescape_url(&input, flags, false).into_iter().map(|unit| unit as u8).collect();
+    unsafe { finish_unescape(url, output, length, flags, &decoded) }
+}
+
+#[cfg(test)]
+#[test]
+fn url_unescape_decodes_utf8_in_place_and_can_preserve_the_query() {
+    let mut input: Vec<_> = "x%F0%9F%98%80?x=%20\0".encode_utf16().collect();
+    let flags = URL_UNESCAPE_INPLACE | 0x0004_0000 | 0x0200_0000;
+    assert_eq!(unsafe { UrlUnescapeW(input.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), flags) }, 0);
+    assert_eq!(unsafe { mead_rt::wide_to_string(input.as_ptr()) }.as_deref(), Some("x😀?x=%20"));
+    let mut input = *b"a%20b%GG\0";
+    let mut output = [0; 8];
+    let mut size = 1;
+    assert_eq!(unsafe { UrlUnescapeA(input.as_mut_ptr(), output.as_mut_ptr(), &mut size, 0) }, 0x8000_4003u32 as i32);
+    assert_eq!(size, 7);
+    assert_eq!(unsafe { UrlUnescapeA(input.as_mut_ptr(), output.as_mut_ptr(), &mut size, 0) }, 0);
+    assert_eq!(&output[..7], b"a b%GG\0");
+}
+
+unsafe fn write_path_url<T: Copy + Default>(value: &[T], output: *mut T, length: *mut u32, status: i32) -> i32 {
+    let capacity = unsafe { length.read_unaligned() } as usize;
+    let Ok(required) = u32::try_from(value.len().saturating_add(1)) else { return 0x8007_0057u32 as i32 };
+    if capacity < required as usize {
+        unsafe { length.write_unaligned(required) };
+        return 0x8000_4003u32 as i32; // E_POINTER
+    }
+    for (index, unit) in value.iter().copied().enumerate() {
+        unsafe { output.add(index).write_unaligned(unit) };
+    }
+    unsafe {
+        output.add(value.len()).write_unaligned(T::default());
+        length.write_unaligned(required - 1);
+    }
+    status
+}
+
+fn escape_url(input: &str, flags: u32) -> String {
+    use std::fmt::Write;
+
+    let spaces_only = flags & 0x0400_0000 != 0;
+    let component = !spaces_only && flags & 0x0008_0000 != 0;
+    let segment = !spaces_only && flags & 0x0000_2000 != 0;
+    let utf8 = !spaces_only && flags & 0x0004_0000 != 0;
+    let escape_percent = flags & 0x0000_1000 != 0;
+    let parsed = url_scheme(input).filter(|_| !segment && !component && !spaces_only);
+    let scheme_is = |name: &str| parsed.is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case(name));
+    let file = scheme_is("file");
+    let mail = scheme_is("mailto");
+    let web = scheme_is("http") || scheme_is("https");
+    let escape_slash = segment || mail || parsed.is_some_and(|(_, suffix)| {
+        !file && !suffix.starts_with('/') && !(web && suffix.starts_with('\\'))
+    });
+    let mut result = String::with_capacity(input.len());
+    let mut body = input;
+    if file {
+        let (scheme, suffix) = parsed.unwrap();
+        result.push_str(scheme);
+        result.push(':');
+        body = suffix.trim_start_matches(['/', '\\']);
+        let slashes = suffix.len() - body.len();
+        if slashes == 2 && body.get(..9).is_some_and(|prefix| prefix.eq_ignore_ascii_case("localhost"))
+            && body[9..].starts_with(['/', '\\'])
+        {
+            result.push_str("///");
+            body = &body[10..];
+        } else {
+            result.push_str(match slashes {
+                0 => "",
+                1 | 3 => "///",
+                _ => "//",
+            });
+        }
+    }
+    for (position, mut ch) in body.char_indices() {
+        if !segment && !component && !spaces_only && !mail && (ch == '?' || ch == '#' && !file) {
+            result.push_str(&body[position..]);
+            break;
+        }
+        if (file || web) && ch == '\\' {
+            ch = '/';
+        }
+        let escape = if spaces_only {
+            ch == ' '
+        } else if component && ch.is_ascii() {
+            !ch.is_ascii_alphanumeric() && !matches!(ch, '-' | '.' | '_' | '~')
+        } else {
+            ch.is_ascii_control() || ('\u{7f}'..='\u{ff}').contains(&ch)
+                || utf8 && !ch.is_ascii()
+                || " <>\"{}|\\^[]`&".contains(ch)
+                || ch == '%' && escape_percent
+                || ch == '/' && escape_slash
+                || ch == '?' && (segment || mail)
+                || ch == '#' && (segment || mail || file)
+        };
+        if !escape {
+            result.push(ch);
+        } else if utf8 {
+            let mut buffer = [0; 4];
+            for byte in ch.encode_utf8(&mut buffer).bytes() {
+                let _ = write!(result, "%{byte:02X}");
+            }
+        } else {
+            let _ = write!(result, "%{:02X}", ch as u32);
+        }
+    }
+    result
+}
+
+pub unsafe extern "win64" fn UrlEscapeW(url: *const u16, output: *mut u16, length: *mut u32, flags: u32) -> i32 {
+    if output.is_null() || length.is_null() || unsafe { length.read_unaligned() } == 0 {
+        return 0x8007_0057u32 as i32;
+    }
+    let Some(url) = (unsafe { read_url_text(url as usize, true) }) else { return 0x8007_0057u32 as i32 };
+    let escaped: Vec<_> = escape_url(&url, flags).encode_utf16().collect();
+    unsafe { write_path_url(&escaped, output, length, 0) }
+}
+
+pub unsafe extern "win64" fn UrlEscapeA(url: *const u8, output: *mut u8, length: *mut u32, flags: u32) -> i32 {
+    if output.is_null() || length.is_null() || unsafe { length.read_unaligned() } == 0 {
+        return 0x8007_0057u32 as i32;
+    }
+    let Some(url) = (unsafe { read_url_text(url as usize, false) }) else { return 0x8007_0057u32 as i32 };
+    let escaped: Vec<_> = escape_url(&url, flags).chars().map(|ch| ch as u8).collect();
+    unsafe { write_path_url(&escaped, output, length, 0) }
+}
+
+#[cfg(test)]
+#[test]
+fn url_escape_handles_segments_utf8_and_query_boundaries() {
+    assert_eq!(escape_url("https://host/a b?x=a b", 0), "https://host/a%20b?x=a b");
+    assert_eq!(escape_url("file://localhost/C:/a#b", 0), "file:///C:/a%23b");
+    assert_eq!(escape_url("a/b?c#d%", 0x3000), "a%2Fb%3Fc%23d%25");
+    assert_eq!(escape_url("😀/a", 0x000c_0000), "%F0%9F%98%80%2Fa");
+    assert_eq!(escape_url("a?x=a b%", 0x0400_1000), "a?x=a%20b%");
+}
+
+pub unsafe extern "win64" fn UrlCreateFromPathW(
+    path: *const u16, output: *mut u16, length: *mut u32, reserved: u32,
+) -> i32 {
+    if path.is_null() || output.is_null() || length.is_null() || reserved != 0 {
+        return 0x8007_0057u32 as i32;
+    }
+    let (url, status) = url_from_path(&unsafe { mead_rt::wide_to_string(path) }.unwrap_or_default());
+    let units: Vec<_> = url.encode_utf16().collect();
+    unsafe { write_path_url(&units, output, length, status) }
+}
+
+pub unsafe extern "win64" fn UrlCreateFromPathA(
+    path: *const u8, output: *mut u8, length: *mut u32, reserved: u32,
+) -> i32 {
+    if path.is_null() || output.is_null() || length.is_null() || reserved != 0 {
+        return 0x8007_0057u32 as i32;
+    }
+    let bytes = unsafe { std::ffi::CStr::from_ptr(path.cast()) }.to_bytes();
+    let path: String = bytes.iter().copied().map(char::from).collect();
+    let (url, status) = url_from_path(&path);
+    let bytes: Vec<_> = url.chars().map(|ch| u8::try_from(ch).unwrap_or(b'?')).collect();
+    unsafe { write_path_url(&bytes, output, length, status) }
+}
+
+pub fn path_from_file_url(url: &str) -> Option<String> {
+    let (scheme, tail) = url.split_once(':')?;
+    if !scheme.eq_ignore_ascii_case("file") {
+        return None;
+    }
+    let normalized = tail.replace('/', "\\");
+    let body = normalized.trim_start_matches('\\');
+    let slashes = normalized.len() - body.len();
+    let drive = |value: &str| {
+        matches!(value.as_bytes(), [letter, b':' | b'|', ..] if letter.is_ascii_alphabetic())
+    };
+    let mut path = match slashes {
+        0 => body.to_owned(),
+        1 | 3 if drive(body) => body.to_owned(),
+        1 | 3 => format!("\\{body}"),
+        2 if drive(body) => body.to_owned(),
+        2 => {
+            if let Some((authority, rest)) = body.split_once('\\') {
+                if authority.eq_ignore_ascii_case("localhost") {
+                    rest.to_owned()
+                } else if drive(rest) {
+                    format!("\\\\{authority}{rest}")
+                } else {
+                    format!("\\\\{body}")
+                }
+            } else {
+                format!("\\\\{body}")
+            }
+        }
+        4 if drive(body) => body.to_owned(),
+        _ => format!("\\\\{body}"),
+    };
+    if drive(&path) && path.as_bytes()[1] == b'|' {
+        path.replace_range(1..2, ":");
+    }
+    if slashes == 4 || (slashes == 2 && drive(body)) {
+        return Some(path); // These legacy forms are already unescaped.
+    }
+    let bytes = path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(high), Some(low)) = (char::from(bytes[i + 1]).to_digit(16), char::from(bytes[i + 2]).to_digit(16)) {
+                let byte = (high * 16 + low) as u8;
+                if byte == 0 {
+                    return None;
+                }
+                decoded.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    Some(String::from_utf8(decoded).unwrap_or_else(|error| {
+        error.into_bytes().into_iter().map(char::from).collect()
+    }))
+}
+
+pub unsafe extern "win64" fn PathCreateFromUrlW(
+    url: *const u16, output: *mut u16, length: *mut u32, _: u32,
+) -> i32 {
+    const INVALID: i32 = 0x8007_0057u32 as i32;
+    if output.is_null() || length.is_null() || unsafe { length.read_unaligned() } == 0 {
+        return INVALID;
+    }
+    let Some(path) = unsafe { mead_rt::wide_to_string(url) }.and_then(|url| path_from_file_url(&url)) else {
+        return INVALID;
+    };
+    let units: Vec<_> = path.encode_utf16().collect();
+    unsafe { write_path_url(&units, output, length, 0) }
+}
+
+pub unsafe extern "win64" fn PathCreateFromUrlA(
+    url: *const u8, output: *mut u8, length: *mut u32, _: u32,
+) -> i32 {
+    const INVALID: i32 = 0x8007_0057u32 as i32;
+    if url.is_null() || output.is_null() || length.is_null() || unsafe { length.read_unaligned() } == 0 {
+        return INVALID;
+    }
+    let url: String = unsafe { std::ffi::CStr::from_ptr(url.cast()) }.to_bytes()
+        .iter().copied().map(char::from).collect();
+    let Some(path) = path_from_file_url(&url) else { return INVALID };
+    let bytes: Vec<_> = path.chars().map(|ch| u8::try_from(ch).unwrap_or(b'?')).collect();
+    unsafe { write_path_url(&bytes, output, length, 0) }
+}
+
+pub unsafe extern "win64" fn PathCreateFromUrlAlloc(
+    url: *const u16, output: *mut *mut u16, _: u32,
+) -> i32 {
+    const INVALID: i32 = 0x8007_0057u32 as i32;
+    if output.is_null() {
+        return INVALID;
+    }
+    unsafe { output.write_unaligned(std::ptr::null_mut()) };
+    let Some(path) = unsafe { mead_rt::wide_to_string(url) }.and_then(|url| path_from_file_url(&url)) else {
+        return INVALID;
+    };
+    let units: Vec<_> = path.encode_utf16().chain([0]).collect();
+    let address = crate::kernel32::LocalAlloc(0, std::mem::size_of_val(units.as_slice())) as *mut u16;
+    if address.is_null() {
+        return 0x8007_000eu32 as i32; // E_OUTOFMEMORY
+    }
+    unsafe {
+        address.copy_from_nonoverlapping(units.as_ptr(), units.len());
+        output.write_unaligned(address);
+    }
+    0
+}
+
+#[cfg(test)]
+#[test]
+fn path_create_from_url_round_trips_windows_paths() {
+    for path in [r"C:\Données\100% #.txt", r"\\server\share\foo bar", r"\folder\a", r"relative\file"] {
+        assert_eq!(path_from_file_url(&url_from_path(path).0).as_deref(), Some(path));
+    }
+    assert_eq!(path_from_file_url("FILE://localhost/c|/a%2fb").as_deref(), Some(r"c:\a/b"));
+    assert_eq!(path_from_file_url("file://c:/a%20b").as_deref(), Some(r"c:\a%20b"));
+    assert!(path_from_file_url("https://example.com/a").is_none());
+    assert!(path_from_file_url("file:///C:/a%00b").is_none());
+    let mut buffer = [0u8; 16];
+    let mut size = 1;
+    let url = c"file:///C:/a%20b";
+    let convert = |buffer: &mut [u8], size: &mut u32| unsafe {
+        PathCreateFromUrlA(url.as_ptr().cast(), buffer.as_mut_ptr(), size, 0)
+    };
+    assert_eq!(convert(&mut buffer, &mut size), 0x8000_4003u32 as i32);
+    assert_eq!(size, 7);
+    assert_eq!(convert(&mut buffer, &mut size), 0);
+    assert_eq!(&buffer[..7], b"C:\\a b\0");
+    assert_eq!(size, 6);
+
+    let wide: Vec<_> = "file:///C:/a%20b\0".encode_utf16().collect();
+    let mut allocated = std::ptr::null_mut();
+    assert_eq!(unsafe { PathCreateFromUrlAlloc(wide.as_ptr(), &mut allocated, 0) }, 0);
+    assert_eq!(unsafe { mead_rt::wide_to_string(allocated) }.as_deref(), Some(r"C:\a b"));
+    assert_eq!(crate::kernel32::LocalFree(allocated as usize), 0);
+}
+
 pub unsafe extern "win64" fn PathRemoveExtensionW(path: *mut u16) {
     let extension = unsafe { PathFindExtensionW(path) };
     if !extension.is_null() {
@@ -3200,10 +4046,6 @@ pub unsafe extern "win64" fn SHStrDupW(src: *const u16, ppwsz: *mut *mut u16) ->
     std::ptr::copy_nonoverlapping(units.as_ptr(), dst, units.len());
     ppwsz.write(dst);
     0 // S_OK
-}
-
-pub extern "win64" fn ShcoreOrdinal170(_a: usize, _b: usize) -> i32 {
-    0
 }
 
 // --- cmd.exe storage / filesystem / environment surface ---------------------
@@ -3950,12 +4792,33 @@ pub unsafe extern "win64" fn CreateHardLinkW(
     }
 }
 
-pub extern "win64" fn CreateSymbolicLinkW(
-    _symlink_file_name: *const u16,
-    _target_file_name: *const u16,
-    _flags: u32,
+pub unsafe extern "win64" fn CreateSymbolicLinkW(
+    symlink_file_name: *const u16,
+    target_file_name: *const u16,
+    flags: u32,
 ) -> u8 {
-    0
+    if symlink_file_name.is_null() || target_file_name.is_null() || flags & !3 != 0 {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            #[link_name = "CreateSymbolicLinkW"]
+            fn host_create_symbolic_link(link: *const u16, target: *const u16, flags: u32) -> u8;
+        }
+        let result = unsafe { host_create_symbolic_link(symlink_file_name, target_file_name, flags) };
+        if result == 0 {
+            rt::set_guest_last_error(std::io::Error::last_os_error().raw_os_error().unwrap_or(31) as u32);
+        }
+        result
+    }
+    #[cfg(not(windows))]
+    {
+        rt::set_guest_last_error(50); // ERROR_NOT_SUPPORTED
+        0
+    }
 }
 
 static GUEST_ENV: std::sync::LazyLock<std::sync::Mutex<Vec<(String, String)>>> =
@@ -4027,7 +4890,18 @@ pub unsafe extern "win64" fn SetEnvironmentVariableW(name: *const u16, value: *c
     1
 }
 
-pub extern "win64" fn SetEnvironmentStringsW(_new_env: *const u16) -> i32 {
+pub unsafe extern "win64" fn SetEnvironmentStringsW(new_env: *const u16) -> i32 {
+    let block = match unsafe { read_process_environment(new_env.cast(), true) } {
+        Ok(block) => block,
+        Err(error) => {
+            rt::set_guest_last_error(error);
+            return 0;
+        }
+    };
+    if replace_guest_environment(&block).is_err() {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
     1
 }
 
@@ -4134,17 +5008,14 @@ pub unsafe extern "win64" fn GetSystemDirectoryW(buffer: *mut u16, size: u32) ->
     units.len() as u32
 }
 
-#[cfg(target_os = "linux")]
 pub(crate) const MAX_ENVIRONMENT_UNITS: usize = 1 << 20;
 
-#[cfg(target_os = "linux")]
 pub(crate) fn replace_guest_environment(block: &[u16]) -> std::io::Result<()> {
     let variables = parse_environment(block)?;
     *GUEST_ENV.lock().unwrap() = variables;
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 fn parse_environment(block: &[u16]) -> std::io::Result<Vec<(String, String)>> {
     use std::io::ErrorKind::InvalidData;
     if !block.ends_with(&[0, 0]) {
@@ -4172,11 +5043,13 @@ fn parse_environment(block: &[u16]) -> std::io::Result<Vec<(String, String)>> {
     Ok(variables)
 }
 
-#[cfg(target_os = "linux")]
 pub(crate) unsafe fn read_process_environment(
     source: *const u8,
     unicode: bool,
 ) -> Result<Vec<u16>, u32> {
+    if source.is_null() {
+        return Err(87);
+    }
     let limit = if unicode { MAX_ENVIRONMENT_UNITS } else { 32_767 };
     let mut block = Vec::new();
     for index in 0..limit {
@@ -4211,18 +5084,79 @@ pub fn guest_environment_block() -> Vec<u16> {
     wide
 }
 
+static ENVIRONMENT_SNAPSHOTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<usize, usize>>,
+> = std::sync::LazyLock::new(Default::default);
+
 /// `GetEnvironmentStringsW` — the guest environment as a double-NUL wide block.
 pub unsafe extern "win64" fn GetEnvironmentStringsW() -> usize {
-    rt::arena().alloc_utf16(&guest_environment_block()) as usize
+    let block = guest_environment_block().into_boxed_slice();
+    let length = block.len();
+    let address = Box::into_raw(block) as *mut u16 as usize;
+    ENVIRONMENT_SNAPSHOTS.lock().unwrap().insert(address, length);
+    address
 }
 
-/// `FreeEnvironmentStringsW` — the block is arena-owned.
-pub extern "win64" fn FreeEnvironmentStringsW(_block: usize) -> i32 {
+pub extern "win64" fn FreeEnvironmentStringsW(block: usize) -> i32 {
+    let Some(length) = ENVIRONMENT_SNAPSHOTS.lock().unwrap().remove(&block) else {
+        rt::set_guest_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    };
+    let allocation = std::ptr::slice_from_raw_parts_mut(block as *mut u16, length);
+    // The exact allocation was removed from the registry by this caller.
+    drop(unsafe { Box::from_raw(allocation) });
     1
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn environment_snapshots_can_be_freed_independently() {
+        let first = unsafe { super::GetEnvironmentStringsW() };
+        let second = unsafe { super::GetEnvironmentStringsW() };
+        assert_ne!(first, second);
+        assert_eq!(super::FreeEnvironmentStringsW(first + 2), 0);
+        assert_eq!(super::FreeEnvironmentStringsW(first), 1);
+        assert_eq!(super::FreeEnvironmentStringsW(first), 0);
+        assert_eq!(super::FreeEnvironmentStringsW(second), 1);
+    }
+
+    #[test]
+    fn environment_exports_replace_the_guest_block_and_apply_search_policy() {
+        const CHILD: &str = "MEAD_TEST_ENVIRONMENT_EXPORTS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "storage::tests::environment_exports_replace_the_guest_block_and_apply_search_policy"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+            return;
+        }
+
+        use crate::kernel32::NeedCurrentDirectoryForExePathW;
+        let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<_>>();
+        let bare = wide("program.exe");
+        let relative = wide(r".\program.exe");
+        let old = wide("Old=old\0");
+        let replacement = wide("NODEFAULTCURRENTDIRECTORYINEXEPATH=\0=C:=C:\\demo\0");
+        let malformed = wide("MissingEquals\0");
+        unsafe {
+            assert_eq!(super::SetEnvironmentStringsW(old.as_ptr()), 1);
+            assert_eq!(NeedCurrentDirectoryForExePathW(bare.as_ptr()), 1);
+            assert_eq!(super::SetEnvironmentStringsW(replacement.as_ptr()), 1);
+            assert_eq!(NeedCurrentDirectoryForExePathW(bare.as_ptr()), 0);
+            assert_eq!(NeedCurrentDirectoryForExePathW(relative.as_ptr()), 1);
+            assert_eq!(super::lookup_guest_env("Old"), None);
+            assert_eq!(super::lookup_guest_env("=c:").as_deref(), Some(r"C:\demo"));
+            assert_eq!(super::SetEnvironmentStringsW(malformed.as_ptr()), 0);
+            assert_eq!(super::SetEnvironmentStringsW(std::ptr::null()), 0);
+            assert_eq!(super::guest_environment_block(), replacement);
+            assert_eq!(super::SetEnvironmentStringsW([0u16; 2].as_ptr()), 1);
+            assert_eq!(NeedCurrentDirectoryForExePathW(bare.as_ptr()), 1);
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[cfg(target_os = "linux")]
     #[test]
@@ -4955,10 +5889,33 @@ mod tests {
 }
 
 
-#[cfg(target_os = "linux")]
 pub unsafe extern "win64" fn PathIsNetworkPathW(path: *const u16) -> i32 {
     let Some(path) = (unsafe { rt::wide_to_string(path) }) else { return 0 };
-    i32::from(path.starts_with(r"\\"))
+    if path.starts_with(r"\\") {
+        return 1;
+    }
+    let [letter, b':', ..] = path.as_bytes() else { return 0 };
+    if !letter.is_ascii_alphabetic() {
+        return 0;
+    }
+    let letter = letter.to_ascii_uppercase();
+    #[cfg(target_os = "linux")]
+    return i32::from(matches!(drives::network_connection(letter), Ok(_) | Err(1201)));
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            #[link_name = "GetDriveTypeW"]
+            fn host_get_drive_type(root: *const u16) -> u32;
+        }
+        let root = [letter as u16, b':' as u16, b'\\' as u16, 0];
+        return i32::from(unsafe { host_get_drive_type(root.as_ptr()) } == 4);
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = letter;
+        0
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -5013,6 +5970,42 @@ pub unsafe extern "win64" fn PathCanonicalizeW(output: *mut u16, path: *const u1
 
 #[cfg(target_os = "linux")]
 const DEFAULT_DATA_STREAM: &str = "::$DATA";
+
+#[cfg(windows)]
+pub unsafe extern "win64" fn FindFirstStreamW(
+    path: *const u16, level: i32, output: *mut u8, flags: u32,
+) -> usize {
+    if path.is_null() || output.is_null() || level != 0 || flags != 0 {
+        rt::set_guest_last_error(87);
+        return usize::MAX;
+    }
+    let native = unsafe { host_find_first_stream(path, level, output, flags) };
+    if native == usize::MAX {
+        stream_search_error();
+        return usize::MAX;
+    }
+    let handle = NEXT_SEARCH_HANDLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    NATIVE_STREAM_SEARCHES.lock().unwrap().insert(handle, native);
+    handle
+}
+
+#[cfg(windows)]
+pub extern "win64" fn FindNextStreamW(handle: usize, output: *mut u8) -> i32 {
+    let searches = NATIVE_STREAM_SEARCHES.lock().unwrap();
+    let Some(&native) = searches.get(&handle) else {
+        rt::set_guest_last_error(6);
+        return 0;
+    };
+    if output.is_null() {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    let result = unsafe { host_find_next_stream(native, output) };
+    if result == 0 {
+        stream_search_error();
+    }
+    result
+}
 
 #[cfg(target_os = "linux")]
 pub unsafe extern "win64" fn FindFirstStreamW(

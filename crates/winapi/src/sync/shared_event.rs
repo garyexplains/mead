@@ -12,6 +12,7 @@ use std::{
 const SIGNALED: u32 = 1;
 const MANUAL: u32 = 2;
 pub(super) const EVENT_RIGHTS: u32 = 0x001f_0003;
+pub(super) const QUERY: u32 = 1;
 pub(super) const MODIFY: u32 = 2;
 pub(super) const WAIT: u32 = 0x0010_0000;
 
@@ -82,17 +83,21 @@ impl Event {
         self.file.try_clone().map(Into::into)
     }
 
-    pub(super) fn set(&self, signaled: bool) -> i32 {
+    pub(super) fn set(&self, signaled: bool) -> Result<bool, u32> {
         if self.access & MODIFY == 0 {
-            mead_rt::set_guest_last_error(5);
-            return 0;
+            return Err(5);
         }
-        if signaled {
-            self.state().fetch_or(SIGNALED, Ordering::AcqRel);
+        let previous = if signaled {
+            self.state().fetch_or(SIGNALED, Ordering::AcqRel)
         } else {
-            self.state().fetch_and(!SIGNALED, Ordering::AcqRel);
-        }
-        1
+            self.state().fetch_and(!SIGNALED, Ordering::AcqRel)
+        };
+        Ok(previous & SIGNALED != 0)
+    }
+
+    pub(super) fn snapshot(&self) -> (bool, bool) {
+        let state = self.state().load(Ordering::Acquire);
+        (state & MANUAL != 0, state & SIGNALED != 0)
     }
 
     pub(super) fn signaled(&self, consume: bool) -> bool {
