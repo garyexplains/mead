@@ -6,39 +6,59 @@ const INVALID_ARGUMENT: i32 = 0x8007_0057u32 as i32;
 const PATH_ITEM: u16 = 0x4d50;
 const MAX_PATH: usize = 260;
 
-pub unsafe extern "win64" fn SHGetSpecialFolderLocation(
-    window: usize,
-    folder: i32,
-    output: *mut usize,
+pub fn folder_location_units(window: usize, folder: i32, token: usize, flags: u32) -> Result<Vec<u16>, i32> {
+    if flags != 0 || (token != 0 && token != usize::MAX) {
+        return Err(INVALID_ARGUMENT);
+    }
+    if folder & 0xff == 0 {
+        return Ok(vec![0]); // Root of the shell namespace.
+    }
+    let mut path = [0u16; MAX_PATH];
+    let status = unsafe { super::SHGetFolderPathW(window, folder, 0, 0, path.as_mut_ptr()) };
+    if status < 0 {
+        return Err(status);
+    }
+    let length = path.iter().position(|&unit| unit == 0).unwrap_or(path.len());
+    filesystem_item_units(&path[..length]).ok_or(0x8007_000eu32 as i32)
+}
+
+pub unsafe extern "win64" fn SHGetFolderLocation(
+    window: usize, folder: i32, token: usize, flags: u32, output: *mut usize,
 ) -> i32 {
     if output.is_null() {
         return INVALID_ARGUMENT;
     }
     unsafe { output.write_unaligned(0) };
-    if folder & 0xff == 0 {
-        let desktop = crate::ole::CoTaskMemAlloc(2) as *mut u16;
-        unsafe {
-            desktop.write(0);
-            output.write_unaligned(desktop as usize);
-        }
-        return 0;
+    let units = match folder_location_units(window, folder, token, flags) {
+        Ok(units) => units,
+        Err(status) => return status,
+    };
+    let item = alloc_item(&units);
+    if item.is_null() {
+        return 0x8007_000eu32 as i32;
     }
-    let mut path = [0u16; MAX_PATH];
-    let status = unsafe { super::SHGetFolderPathW(window, folder, 0, 0, path.as_mut_ptr()) };
-    if status != 0 {
-        return status;
-    }
-    let path = unsafe { rt::wide_to_string(path.as_ptr()) }.unwrap_or_default();
-    unsafe { output.write_unaligned(path_item(&path) as usize) };
+    unsafe { output.write_unaligned(item as usize) };
     0
+}
+
+pub unsafe extern "win64" fn SHGetSpecialFolderLocation(
+    window: usize, folder: i32, output: *mut usize,
+) -> i32 {
+    unsafe { SHGetFolderLocation(window, folder, 0, 0, output) }
 }
 
 pub(crate) fn path_item(path: &str) -> *mut u16 {
     let Some(units) = filesystem_item_units(&path.encode_utf16().collect::<Vec<_>>()) else {
         return std::ptr::null_mut();
     };
+    alloc_item(&units)
+}
+
+fn alloc_item(units: &[u16]) -> *mut u16 {
     let item = crate::ole::CoTaskMemAlloc(units.len() * 2) as *mut u16;
-    unsafe { item.copy_from_nonoverlapping(units.as_ptr(), units.len()) };
+    if !item.is_null() {
+        unsafe { item.copy_from_nonoverlapping(units.as_ptr(), units.len()) };
+    }
     item
 }
 
@@ -313,6 +333,46 @@ pub unsafe extern "win64" fn ILCombine(left: *const u16, right: *const u16) -> *
         return std::ptr::null_mut();
     }
     unsafe { copy_items(left, left_bytes, right, right_bytes) }
+}
+
+pub unsafe fn append_id_bytes(list: *const u16, item: *const u16, append: bool) -> Option<Vec<u8>> {
+    if item.is_null() {
+        return None;
+    }
+    let item_size = unsafe { item.read_unaligned() } as usize;
+    if item_size == 1 {
+        return None;
+    }
+    let list_size = if list.is_null() { 0 } else { unsafe { item_bytes(list) }? };
+    let full_size = list_size.checked_add(item_size)?.checked_add(2)?;
+    if full_size > u16::MAX as usize {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(full_size).ok()?;
+    let parts = if append { [(list, list_size), (item, item_size)] }
+        else { [(item, item_size), (list, list_size)] };
+    for (source, size) in parts {
+        if size != 0 {
+            bytes.extend_from_slice(unsafe { std::slice::from_raw_parts(source.cast::<u8>(), size) });
+        }
+    }
+    bytes.extend([0, 0]);
+    Some(bytes)
+}
+
+pub unsafe extern "win64" fn ILAppendID(list: *mut u16, item: *const u16, append: i32) -> *mut u16 {
+    let Some(bytes) = (unsafe { append_id_bytes(list, item, append != 0) }) else {
+        return std::ptr::null_mut();
+    };
+    let output = crate::ole::CoTaskMemAlloc(bytes.len()) as *mut u8;
+    if !output.is_null() {
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len());
+            crate::ole::CoTaskMemFree(list.cast());
+        }
+    }
+    output.cast()
 }
 
 pub unsafe extern "win64" fn ILFindLastID(item: *const u16) -> *const u16 {

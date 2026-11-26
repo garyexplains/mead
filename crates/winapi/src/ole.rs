@@ -9,7 +9,7 @@ pub(crate) mod file_dialog;
 #[cfg(target_os = "linux")]
 pub(crate) mod drop_data;
 #[cfg(target_os = "linux")]
-pub use drop_data::{ReleaseStgMedium, shell_selection_formats};
+pub use drop_data::{ReleaseStgMedium, shell_id_list_format, shell_id_list_pidl, shell_selection_formats};
 #[cfg(target_os = "linux")]
 pub(crate) mod file_stream;
 #[cfg(target_os = "linux")]
@@ -44,12 +44,183 @@ mod running_objects;
 #[cfg(target_os = "linux")]
 pub use running_objects::GetRunningObjectTable;
 
+mod error_info;
+pub use error_info::{
+    GetErrorInfo, GetRestrictedErrorInfo, SetErrorInfo, SetRestrictedErrorInfo,
+    RoCaptureErrorContext, RoClearError, RoFailFastWithErrorContext, RoGetErrorReportingFlags, RoGetMatchingRestrictedErrorInfo,
+    RoOriginateError, RoOriginateErrorW, RoReportUnhandledError, RoSetErrorReportingFlags, RoTransformError, RoTransformErrorW, clear_thread_error_info, originate_error_message, terminate_winrt_error,
+};
+
 mod wait;
 pub use wait::CoWaitForMultipleHandles;
 
+#[derive(Default)]
+struct Apartments {
+    main_sta: u32,
+    mta_threads: usize,
+    mta_cookies: std::collections::BTreeSet<u32>,
+    next_mta_cookie: u32,
+    mta_token: u32,
+}
+
+static APARTMENTS: std::sync::Mutex<Apartments> =
+    std::sync::Mutex::new(Apartments {
+        main_sta: 0,
+        mta_threads: 0,
+        mta_cookies: std::collections::BTreeSet::new(),
+        next_mta_cookie: 1,
+        mta_token: 0,
+    });
+
+impl Apartments {
+    fn mta_active(&self) -> bool {
+        self.mta_threads != 0 || !self.mta_cookies.is_empty()
+    }
+
+    fn clear_inactive_mta_token(&mut self) {
+        if !self.mta_active() {
+            self.mta_token = 0;
+        }
+    }
+}
+
+struct ApartmentRegistration {
+    id: u32,
+    sta: bool,
+    token: u32,
+}
+
+impl Drop for ApartmentRegistration {
+    fn drop(&mut self) {
+        let mut apartments = APARTMENTS.lock().unwrap();
+        if self.sta {
+            if apartments.main_sta == self.id {
+                apartments.main_sta = 0;
+            }
+        } else {
+            apartments.mta_threads -= 1;
+            apartments.clear_inactive_mta_token();
+        }
+    }
+}
+
+fn allocate_com_thread_id() -> u32 {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT_ID: AtomicU32 = AtomicU32::new(0x4000_0000);
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 thread_local! {
+    static COM_THREAD_ID: u32 = allocate_com_thread_id();
+    static APARTMENT: std::cell::RefCell<Option<ApartmentRegistration>> = const { std::cell::RefCell::new(None) };
     static COM_STATE: std::cell::Cell<(u32, bool)> = const { std::cell::Cell::new((0, false)) };
 }
+
+pub extern "win64" fn CoGetCurrentProcess() -> u32 {
+    COM_THREAD_ID.with(|id| *id)
+}
+
+pub unsafe fn increment_mta_usage(output: *mut u8, x86: bool) -> i32 {
+    if output.is_null() {
+        return 0x8007_0057u32 as i32; // E_INVALIDARG
+    }
+    let mut apartments = APARTMENTS.lock().unwrap();
+    let cookie = apartments.next_mta_cookie;
+    let Some(next) = cookie.checked_add(1) else {
+        return 0x8007_000eu32 as i32; // E_OUTOFMEMORY
+    };
+    apartments.next_mta_cookie = next;
+    apartments.mta_cookies.insert(cookie);
+    unsafe {
+        if x86 {
+            output.cast::<u32>().write_unaligned(cookie);
+        } else {
+            output.cast::<usize>().write_unaligned(cookie as usize);
+        }
+    }
+    0
+}
+
+pub unsafe extern "win64" fn CoIncrementMTAUsage(output: *mut u8) -> i32 {
+    unsafe { increment_mta_usage(output, false) }
+}
+
+pub extern "win64" fn CoDecrementMTAUsage(cookie: usize) -> i32 {
+    let mut apartments = APARTMENTS.lock().unwrap();
+    if u32::try_from(cookie).is_ok_and(|cookie| apartments.mta_cookies.remove(&cookie)) {
+        apartments.clear_inactive_mta_token();
+        0
+    } else {
+        0x8007_0057u32 as i32 // E_INVALIDARG
+    }
+}
+
+fn allocate_context_token() -> u32 {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+pub unsafe fn get_context_token(output: *mut u8, x86: bool) -> i32 {
+    if output.is_null() {
+        return 0x8000_4003u32 as i32; // E_POINTER
+    }
+    let sta_token = APARTMENT.with(|registration| {
+        registration.borrow().as_ref().filter(|registration| registration.sta)
+            .map(|registration| registration.token)
+    });
+    let token = if let Some(token) = sta_token {
+        token
+    } else {
+        let mut apartments = APARTMENTS.lock().unwrap();
+        if !apartments.mta_active() {
+            return 0x8004_01f0u32 as i32; // CO_E_NOTINITIALIZED
+        }
+        if apartments.mta_token == 0 {
+            apartments.mta_token = allocate_context_token();
+        }
+        apartments.mta_token
+    };
+    unsafe {
+        if x86 {
+            output.cast::<u32>().write_unaligned(token);
+        } else {
+            output.cast::<usize>().write_unaligned(token as usize);
+        }
+    }
+    0
+}
+
+pub unsafe extern "win64" fn CoGetContextToken(output: *mut usize) -> i32 {
+    unsafe { get_context_token(output.cast(), false) }
+}
+
+pub unsafe extern "win64" fn CoGetApartmentType(apartment: *mut i32, qualifier: *mut i32) -> i32 {
+    if apartment.is_null() || qualifier.is_null() {
+        return 0x8007_0057u32 as i32; // E_INVALIDARG
+    }
+    let (count, sta) = COM_STATE.with(std::cell::Cell::get);
+    let active = APARTMENTS.lock().unwrap();
+    let (kind, qualifier_value, status) = if count == 0 {
+        if !active.mta_active() {
+            (-1, 0, 0x8004_01f0u32 as i32) // CO_E_NOTINITIALIZED
+        } else {
+            (1, 1, 0) // APTTYPE_MTA, APTTYPEQUALIFIER_IMPLICIT_MTA
+        }
+    } else if sta {
+        (if active.main_sta == CoGetCurrentProcess() { 3 } else { 0 }, 0, 0)
+    } else {
+        (1, 0, 0)
+    };
+    unsafe {
+        apartment.write_unaligned(kind);
+        qualifier.write_unaligned(qualifier_value);
+    }
+    status
+}
+
+mod threading_info;
+pub use threading_info::{CoGetCurrentLogicalThreadId, CoGetObjectContext};
 
 pub extern "win64" fn CoInitialize(reserved: *mut u8) -> i32 {
     CoInitializeEx(reserved, 2)
@@ -65,6 +236,21 @@ pub extern "win64" fn CoInitializeEx(reserved: *mut u8, co_init: u32) -> i32 {
         if count != 0 && previous_sta != sta {
             return 0x8001_0106u32 as i32; // RPC_E_CHANGED_MODE
         }
+        if count == 0 {
+            let id = CoGetCurrentProcess();
+            let mut apartments = APARTMENTS.lock().unwrap();
+            if sta {
+                if apartments.main_sta == 0 {
+                    apartments.main_sta = id;
+                }
+            } else {
+                apartments.mta_threads += 1;
+            }
+            let token = if sta { allocate_context_token() } else { 0 };
+            APARTMENT.with(|registration| {
+                *registration.borrow_mut() = Some(ApartmentRegistration { id, sta, token });
+            });
+        }
         state.set((count.saturating_add(1), sta));
         i32::from(count != 0)
     })
@@ -74,6 +260,9 @@ pub extern "win64" fn CoUninitialize() {
     COM_STATE.with(|state| {
         let (count, sta) = state.get();
         state.set((count.saturating_sub(1), sta));
+        if count == 1 {
+            APARTMENT.with(|registration| registration.borrow_mut().take());
+        }
         #[cfg(target_os = "linux")]
         if count == 1 {
             running_objects::clear();
@@ -1060,6 +1249,7 @@ struct HStringHeader {
 struct OwnedHString {
     header: HStringHeader,
     _data: Box<[u16]>,
+    refs: std::sync::atomic::AtomicU32,
 }
 
 const HSTRING_REFERENCE: u32 = 1;
@@ -1081,12 +1271,16 @@ pub unsafe extern "win64" fn WindowsCreateString(
     }
     let units = unsafe { std::slice::from_raw_parts(source_string, length as usize) };
     let data: Box<[u16]> = units.iter().copied().chain(std::iter::once(0)).collect();
-    let owned = Box::new(OwnedHString {
-        header: HStringHeader { flags: 0, length, reserved: [0; 2], data: data.as_ptr() },
-        _data: data,
-    });
-    unsafe { string.write_unaligned(Box::into_raw(owned) as usize) };
+    unsafe { string.write_unaligned(owned_hstring(data, length)) };
     0
+}
+
+fn owned_hstring(mut data: Box<[u16]>, length: u32) -> usize {
+    Box::into_raw(Box::new(OwnedHString {
+        header: HStringHeader { flags: 0, length, reserved: [0; 2], data: data.as_mut_ptr() },
+        _data: data,
+        refs: 1.into(),
+    })) as usize
 }
 
 pub unsafe extern "win64" fn WindowsCreateStringReference(
@@ -1124,10 +1318,300 @@ pub unsafe extern "win64" fn WindowsDeleteString(string: usize) -> i32 {
     if string != 0 {
         let header = unsafe { (string as *const HStringHeader).read_unaligned() };
         if header.flags & HSTRING_REFERENCE == 0 {
-            drop(unsafe { Box::from_raw(string as *mut OwnedHString) });
+            let owned = string as *mut OwnedHString;
+            if unsafe { (*owned).refs.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) } == 1 {
+                drop(unsafe { Box::from_raw(owned) });
+            }
         }
     }
     0
+}
+
+static HSTRING_BUFFERS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<usize, usize>>,
+> = std::sync::LazyLock::new(Default::default);
+
+pub unsafe extern "win64" fn WindowsPreallocateStringBuffer(
+    length: u32, data: *mut *mut u16, buffer: *mut usize,
+) -> i32 {
+    if data.is_null() || buffer.is_null() {
+        return 0x8000_4003u32 as i32;
+    }
+    if length == 0 {
+        let empty = unsafe { WindowsGetStringRawBuffer(0, std::ptr::null_mut()) };
+        unsafe {
+            data.write_unaligned(empty.cast_mut());
+            buffer.write_unaligned(0);
+        }
+        return 0;
+    }
+    let mut units = Vec::new();
+    if units.try_reserve_exact(length as usize + 1).is_err() {
+        return 0x8007_000eu32 as i32;
+    }
+    units.resize(length as usize + 1, 0);
+    let owned = owned_hstring(units.into_boxed_slice(), length);
+    let address = unsafe { (*(owned as *const HStringHeader)).data.cast_mut() };
+    HSTRING_BUFFERS.lock().unwrap().insert(address as usize, owned);
+    unsafe {
+        data.write_unaligned(address);
+        buffer.write_unaligned(address as usize);
+    }
+    0
+}
+
+pub unsafe extern "win64" fn WindowsPromoteStringBuffer(buffer: usize, output: *mut usize) -> i32 {
+    if output.is_null() {
+        return 0x8000_4003u32 as i32;
+    }
+    if buffer == 0 {
+        unsafe { output.write_unaligned(0) };
+        return 0;
+    }
+    let mut buffers = HSTRING_BUFFERS.lock().unwrap();
+    let Some(&string) = buffers.get(&buffer) else { return 0x8007_0057u32 as i32 };
+    let length = unsafe { (*(string as *const HStringHeader)).length };
+    if unsafe { (buffer as *const u16).add(length as usize).read() } != 0 {
+        return 0x8007_0057u32 as i32;
+    }
+    buffers.remove(&buffer);
+    unsafe { output.write_unaligned(string) };
+    0
+}
+
+pub unsafe extern "win64" fn WindowsDeleteStringBuffer(buffer: usize) -> i32 {
+    if buffer == 0 {
+        return 0;
+    }
+    let Some(string) = HSTRING_BUFFERS.lock().unwrap().remove(&buffer) else {
+        return 0x8007_0057u32 as i32;
+    };
+    unsafe { WindowsDeleteString(string) }
+}
+
+#[test]
+fn hstring_buffer_transfers_backing_storage_on_promotion() {
+    let mut data = std::ptr::null_mut();
+    let mut buffer = 0;
+    let mut string = 0;
+    unsafe {
+        assert_eq!(WindowsPreallocateStringBuffer(2, &mut data, &mut buffer), 0);
+        (data as *mut [u16; 3]).write([65, 0, 66]);
+        assert_eq!(WindowsPromoteStringBuffer(buffer, &mut string), 0x8007_0057u32 as i32);
+        data.add(2).write(0);
+        assert_eq!(WindowsPromoteStringBuffer(buffer, &mut string), 0);
+        assert_eq!(WindowsGetStringRawBuffer(string, std::ptr::null_mut()), data);
+        assert_eq!(WindowsGetStringLen(string), 2);
+        assert_eq!(WindowsDeleteStringBuffer(buffer), 0x8007_0057u32 as i32);
+        assert_eq!(WindowsDeleteString(string), 0);
+    }
+}
+
+pub unsafe extern "win64" fn WindowsDuplicateString(string: usize, output: *mut usize) -> i32 {
+    if output.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    if string != 0 {
+        let header = unsafe { (string as *const HStringHeader).read_unaligned() };
+        if header.flags & HSTRING_REFERENCE != 0 {
+            return unsafe { WindowsCreateString(header.data, header.length, output) };
+        }
+        let owned = string as *const OwnedHString;
+        unsafe { (*owned).refs.fetch_add(1, std::sync::atomic::Ordering::Relaxed) };
+    }
+    unsafe { output.write_unaligned(string) };
+    0
+}
+
+pub unsafe extern "win64" fn WindowsCompareStringOrdinal(left: usize, right: usize, result: *mut i32) -> i32 {
+    if result.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    let (mut left_len, mut right_len) = (0, 0);
+    let left = unsafe { WindowsGetStringRawBuffer(left, &mut left_len) };
+    let right = unsafe { WindowsGetStringRawBuffer(right, &mut right_len) };
+    let order = unsafe { compare_hstring_units(left, left_len, right, right_len) };
+    unsafe { result.write_unaligned(order) };
+    0
+}
+
+pub unsafe fn compare_hstring_units(left: *const u16, left_len: u32, right: *const u16, right_len: u32) -> i32 {
+    let order = (0..left_len.min(right_len) as usize)
+        .map(|index| unsafe { left.add(index).read_unaligned().cmp(&right.add(index).read_unaligned()) })
+        .find(|&order| order != std::cmp::Ordering::Equal)
+        .unwrap_or_else(|| left_len.cmp(&right_len));
+    order as i32
+}
+
+pub unsafe extern "win64" fn WindowsConcatString(left: usize, right: usize, output: *mut usize) -> i32 {
+    if output.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    if left == 0 || right == 0 {
+        return unsafe { WindowsDuplicateString(left | right, output) };
+    }
+    let (mut left_len, mut right_len) = (0, 0);
+    let left = unsafe { WindowsGetStringRawBuffer(left, &mut left_len) };
+    let right = unsafe { WindowsGetStringRawBuffer(right, &mut right_len) };
+    let Some(length) = left_len.checked_add(right_len) else { return 0x8007_0057u32 as i32 };
+    let mut text = Vec::new();
+    if text.try_reserve_exact(length as usize + 1).is_err() {
+        return 0x8007_000eu32 as i32;
+    }
+    for (data, count) in [(left, left_len), (right, right_len)] {
+        text.extend((0..count as usize).map(|index| unsafe { data.add(index).read_unaligned() }));
+    }
+    text.push(0);
+    unsafe { output.write_unaligned(owned_hstring(text.into_boxed_slice(), length)) };
+    0
+}
+
+pub fn hstring_substring_length(total: u32, start: u32, count: Option<u32>) -> Result<u32, i32> {
+    let bounds = 0x8000_000bu32 as i32;
+    let remaining = total.checked_sub(start).ok_or(bounds)?;
+    let count = count.unwrap_or(remaining);
+    start.checked_add(count).ok_or(0x8007_0057u32 as i32)?;
+    if count > remaining {
+        return Err(bounds);
+    }
+    Ok(count)
+}
+
+unsafe fn substring_hstring(string: usize, start: u32, count: Option<u32>, output: *mut usize) -> i32 {
+    if output.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    let mut length = 0;
+    let data = unsafe { WindowsGetStringRawBuffer(string, &mut length) };
+    match hstring_substring_length(length, start, count) {
+        Ok(count) => unsafe { WindowsCreateString(data.add(start as usize), count, output) },
+        Err(status) => status,
+    }
+}
+
+pub unsafe extern "win64" fn WindowsSubstring(string: usize, start: u32, output: *mut usize) -> i32 {
+    unsafe { substring_hstring(string, start, None, output) }
+}
+
+pub unsafe extern "win64" fn WindowsSubstringWithSpecifiedLength(
+    string: usize, start: u32, count: u32, output: *mut usize,
+) -> i32 {
+    unsafe { substring_hstring(string, start, Some(count), output) }
+}
+
+pub unsafe fn hstring_trim_range(
+    source: *const u16, length: u32, set: *const u16, set_len: u32, from_end: bool,
+) -> (u32, u32) {
+    let is_trimmed = |index: &u32| {
+        let unit = unsafe { source.add(*index as usize).read_unaligned() };
+        (0..set_len as usize).any(|index| unsafe { set.add(index).read_unaligned() } == unit)
+    };
+    if from_end {
+        let removed = (0..length).rev().take_while(is_trimmed).count() as u32;
+        (0, length - removed)
+    } else {
+        let removed = (0..length).take_while(is_trimmed).count() as u32;
+        (removed, length - removed)
+    }
+}
+
+unsafe fn trim_hstring(string: usize, trim: usize, output: *mut usize, from_end: bool) -> i32 {
+    if output.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    let (mut length, mut trim_len) = (0, 0);
+    let set = unsafe { WindowsGetStringRawBuffer(trim, &mut trim_len) };
+    if trim_len == 0 {
+        return 0x8007_0057u32 as i32;
+    }
+    let source = unsafe { WindowsGetStringRawBuffer(string, &mut length) };
+    let (start, count) = unsafe { hstring_trim_range(source, length, set, trim_len, from_end) };
+    if count == length {
+        unsafe { WindowsDuplicateString(string, output) }
+    } else {
+        unsafe { WindowsCreateString(source.add(start as usize), count, output) }
+    }
+}
+
+pub unsafe extern "win64" fn WindowsTrimStringStart(string: usize, trim: usize, output: *mut usize) -> i32 {
+    unsafe { trim_hstring(string, trim, output, false) }
+}
+
+pub unsafe extern "win64" fn WindowsTrimStringEnd(string: usize, trim: usize, output: *mut usize) -> i32 {
+    unsafe { trim_hstring(string, trim, output, true) }
+}
+
+pub unsafe fn replace_hstring_units(
+    source: (*const u16, u32), needle: (*const u16, u32), replacement: (*const u16, u32),
+) -> Result<Option<Vec<u16>>, i32> {
+    const INVALID_ARG: i32 = 0x8007_0057u32 as i32;
+    const OUT_OF_MEMORY: i32 = 0x8007_000eu32 as i32;
+    if needle.1 == 0 {
+        return Err(INVALID_ARG);
+    }
+
+    let read = |buffer: *const u16, offset: u32| unsafe { buffer.add(offset as usize).read_unaligned() };
+    let mut result = Vec::new();
+    let mut copied = 0;
+    let mut replaced = false;
+    let mut index = 0;
+    while needle.1 <= source.1 - index {
+        if (0..needle.1).all(|offset| read(source.0, index + offset) == read(needle.0, offset)) {
+            let extra = (index - copied).checked_add(replacement.1).ok_or(INVALID_ARG)?;
+            if result.len() + extra as usize > u32::MAX as usize {
+                return Err(INVALID_ARG);
+            }
+            result.try_reserve(extra as usize).map_err(|_| OUT_OF_MEMORY)?;
+            result.extend((copied..index).map(|offset| read(source.0, offset)));
+            result.extend((0..replacement.1).map(|offset| read(replacement.0, offset)));
+            index += needle.1;
+            copied = index;
+            replaced = true;
+        } else {
+            index += 1;
+        }
+    }
+    if !replaced {
+        return Ok(None);
+    }
+    let trailing = (source.1 - copied) as usize;
+    if result.len() + trailing > u32::MAX as usize {
+        return Err(INVALID_ARG);
+    }
+    result.try_reserve(trailing + 1).map_err(|_| OUT_OF_MEMORY)?;
+    result.extend((copied..source.1).map(|offset| read(source.0, offset)));
+    Ok(Some(result))
+}
+
+pub unsafe extern "win64" fn WindowsReplaceString(
+    string: usize, needle: usize, replacement: usize, output: *mut usize,
+) -> i32 {
+    if output.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    let parts = |string| {
+        let mut length = 0;
+        let data = unsafe { WindowsGetStringRawBuffer(string, &mut length) };
+        (data, length)
+    };
+    match unsafe { replace_hstring_units(parts(string), parts(needle), parts(replacement)) } {
+        Ok(None) => unsafe { WindowsDuplicateString(string, output) },
+        Ok(Some(text)) if text.is_empty() => {
+            unsafe { output.write_unaligned(0) };
+            0
+        }
+        Ok(Some(mut text)) => {
+            let length = text.len() as u32;
+            text.push(0);
+            unsafe { output.write_unaligned(owned_hstring(text.into_boxed_slice(), length)) };
+            0
+        }
+        Err(status) => status,
+    }
+}
+
+pub unsafe extern "win64" fn WindowsIsStringEmpty(string: usize) -> i32 {
+    i32::from(unsafe { WindowsGetStringLen(string) } == 0)
 }
 
 pub unsafe extern "win64" fn WindowsGetStringRawBuffer(
@@ -1145,6 +1629,24 @@ pub unsafe extern "win64" fn WindowsGetStringRawBuffer(
         unsafe { length.write_unaligned(size) };
     }
     data
+}
+
+pub unsafe extern "win64" fn WindowsGetStringLen(string: usize) -> u32 {
+    let mut length = 0;
+    unsafe { WindowsGetStringRawBuffer(string, &mut length) };
+    length
+}
+
+pub unsafe extern "win64" fn WindowsStringHasEmbeddedNull(string: usize, output: *mut i32) -> i32 {
+    if output.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    let mut length = 0;
+    let data = unsafe { WindowsGetStringRawBuffer(string, &mut length) };
+    let embedded = (0..length as usize)
+        .any(|index| unsafe { data.add(index).read_unaligned() } == 0);
+    unsafe { output.write_unaligned(i32::from(embedded)) };
+    0
 }
 
 #[cfg(target_os = "linux")]
@@ -1185,10 +1687,6 @@ pub unsafe extern "win64" fn RoActivateInstance(class_id: usize, instance: *mut 
     0x8004_0154u32 as i32 // REGDB_E_CLASSNOTREG
 }
 
-pub extern "win64" fn SetRestrictedErrorInfo(_err: usize) -> i32 {
-    0
-}
-
 pub extern "win64" fn RoInitialize(init_type: u32) -> i32 {
     let model = match init_type {
         0 => 2, // RO_INIT_SINGLETHREADED
@@ -1200,16 +1698,6 @@ pub extern "win64" fn RoInitialize(init_type: u32) -> i32 {
 
 pub extern "win64" fn RoUninitialize() {
     CoUninitialize();
-}
-
-pub unsafe extern "win64" fn RoGetMatchingRestrictedErrorInfo(
-    _hr: i32,
-    pp_restricted: *mut usize,
-) -> i32 {
-    if !pp_restricted.is_null() {
-        pp_restricted.write(0);
-    }
-    0x8000_4005u32 as i32
 }
 
 pub extern "win64" fn DelayLoadFailureHook(_dll_name: *const u8, _proc_name: *const u8) -> usize {

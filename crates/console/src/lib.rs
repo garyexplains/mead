@@ -60,13 +60,18 @@ fn write_output(
 }
 
 pub fn write_console_bytes(stderr: bool, bytes: &[u8]) -> std::io::Result<usize> {
-    write_console_stream(stderr, bytes, None)
+    write_console_stream(stderr, bytes, None, None)
 }
 
 pub fn write_console_bytes_with_mode(
     stderr: bool, bytes: &[u8], mode: u32,
 ) -> std::io::Result<usize> {
-    write_console_stream(stderr, bytes, Some(mode))
+    write_console_stream(stderr, bytes, Some(mode), None)
+}
+
+/// Write host terminal operations using the given fill attributes.
+pub fn write_console_operations(stderr: bool, bytes: &[u8], attributes: u16) -> std::io::Result<usize> {
+    write_console_stream(stderr, bytes, None, Some(attributes))
 }
 
 fn literal_console_controls(bytes: &[u8], mode: u32) -> std::borrow::Cow<'_, [u8]> {
@@ -98,7 +103,7 @@ fn literal_console_controls(bytes: &[u8], mode: u32) -> std::borrow::Cow<'_, [u8
 }
 
 fn write_console_stream(
-    stderr: bool, bytes: &[u8], mode: Option<u32>,
+    stderr: bool, bytes: &[u8], mode: Option<u32>, attributes_override: Option<u16>,
 ) -> std::io::Result<usize> {
     use std::io::IsTerminal;
 
@@ -109,7 +114,7 @@ fn write_console_stream(
         } else {
             bytes.into()
         };
-        write_output(output, &data, attributes.filter(|_| terminal))
+        write_output(output, &data, attributes_override.or(*attributes).filter(|_| terminal))
     };
     if stderr {
         let stream = std::io::stderr();

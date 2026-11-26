@@ -109,6 +109,140 @@ unsafe fn make(runtime: &Runtime, path: Option<String>, output: u32) -> u32 {
     }
 }
 
+unsafe fn object_method(runtime: &Arc<Runtime>, slot: usize, args: &[u32]) -> std::io::Result<u32> {
+    let table = unsafe { (args[0] as *const u32).read_unaligned() } as *const u32;
+    let method = unsafe { table.add(slot).read_unaligned() };
+    runtime.call_guest(method, args)
+}
+
+unsafe fn data_object_pidl(runtime: &Arc<Runtime>, object: u32, format: u32, medium: u32) -> std::io::Result<Option<Vec<u8>>> {
+    let shell_id_list = mead_winapi::ole::shell_id_list_format();
+    for kind in [shell_id_list, 15].into_iter().filter(|&kind| kind != 0) {
+        unsafe {
+            // FORMATETC: null target device, DVASPECT_CONTENT, lindex=-1, TYMED_HGLOBAL.
+            (format as *mut [u32; 5]).write([u32::from(kind), 0, 1, u32::MAX, 1]);
+            (medium as *mut [u32; 3]).write([0; 3]);
+        }
+        let status = unsafe { object_method(runtime, 3, &[object, format, medium]) }?;
+        if (status as i32) < 0 {
+            continue;
+        }
+        let storage = unsafe { (medium as *const [u32; 3]).read() };
+        let path = if storage[0] == 1 {
+            let allocations = runtime.allocations.lock().unwrap();
+            allocations.get(&storage[1]).and_then(|item| {
+                let bytes = unsafe { std::slice::from_raw_parts(storage[1] as *const u8, item.requested) };
+                if kind == shell_id_list {
+                    mead_winapi::ole::shell_id_list_pidl(bytes)
+                } else {
+                    let path = shell::drop_file_paths(bytes, true, 1)?.pop()?;
+                    make_pidl_bytes(&path)
+                }
+            })
+        } else {
+            None
+        };
+        unsafe { super::release_storage_medium_value(&runtime.allocations, storage, |method, object| {
+            runtime.call_guest(method, &[object]).map(|_| ())
+        }) }?;
+        if path.is_some() {
+            return Ok(path);
+        }
+    }
+    Ok(None)
+}
+
+fn make_pidl_bytes(path: &str) -> Option<Vec<u8>> {
+    if path.is_empty() {
+        return None;
+    }
+    let units = shell::filesystem_item_units(&path.encode_utf16().collect::<Vec<_>>())?;
+    Some(units.into_iter().flat_map(u16::to_le_bytes).collect())
+}
+
+pub(super) unsafe fn id_list_from_object(runtime: &Arc<Runtime>, object: u32, output: u32) -> std::io::Result<u32> {
+    const PERSIST_IDLIST: u128 = 0xd537684fc0000d8e11d329bd1079acfc;
+    const PERSIST_FOLDER: u128 = 0x4fea97976000be9511d1175c1ac3d9f0;
+    const FOLDER_VIEW: u128 = 0xceb4fa725d327e914519ccc9cde725b0;
+    const SHELL_ITEM: u128 = 0xfe7bc361e2a155bc42eee71843826d1e;
+    const DATA_OBJECT: u128 = 0x46000000000000c0000000000000010e;
+    if output == 0 {
+        return Ok(INVALID);
+    }
+    unsafe { write_output(output, 0) };
+    if object == 0 {
+        return Ok(NO_INTERFACE);
+    }
+    let scratch = ExecutableMapping::allocate_x86(64, 0)?;
+    let iid_address = scratch.base() as u32;
+    let result_address = iid_address + 16;
+    let format = iid_address + 24;
+    let medium = iid_address + 44;
+    for iid in [PERSIST_IDLIST, PERSIST_FOLDER, DATA_OBJECT, FOLDER_VIEW, SHELL_ITEM] {
+        unsafe {
+            (iid_address as *mut u128).write_unaligned(iid);
+            write_output(result_address, 0);
+        }
+        let status = unsafe { object_method(runtime, 0, &[object, iid_address, result_address]) }?;
+        let mut target = unsafe { (result_address as *const u32).read() };
+        if (status as i32) < 0 || target == 0 {
+            continue;
+        }
+        if iid == FOLDER_VIEW {
+            unsafe {
+                (iid_address as *mut u128).write_unaligned(PERSIST_FOLDER);
+                write_output(result_address, 0);
+            }
+            let result = unsafe { object_method(runtime, 5, &[target, iid_address, result_address]) };
+            unsafe { object_method(runtime, 2, &[target]) }?;
+            target = unsafe { (result_address as *const u32).read() };
+            if (result? as i32) < 0 || target == 0 {
+                continue;
+            }
+        }
+
+        let item = if iid == DATA_OBJECT {
+            let result = unsafe { data_object_pidl(runtime, target, format, medium) };
+            unsafe { object_method(runtime, 2, &[target]) }?;
+            result?
+        } else {
+            unsafe { write_output(result_address, 0) };
+            let result = if iid == SHELL_ITEM {
+                unsafe { object_method(runtime, 5, &[target, 0x8005_8000, result_address]) }
+            } else {
+                unsafe { object_method(runtime, 5, &[target, result_address]) }
+            };
+            unsafe { object_method(runtime, 2, &[target]) }?;
+            let status = result?;
+            if (status as i32) < 0 {
+                continue;
+            }
+            let result = unsafe { (result_address as *const u32).read() };
+            if result == 0 {
+                continue;
+            }
+            if iid != SHELL_ITEM {
+                unsafe { write_output(output, result) };
+                return Ok(status);
+            }
+            let path = unsafe { mead_rt::wide_to_string(result as *const u16) };
+            runtime.allocations.lock().unwrap().remove(&result);
+            path.as_deref().and_then(make_pidl_bytes)
+        };
+        let Some(item) = item else { continue };
+        let address = low_allocate(&runtime.allocations, item.len());
+        if address == 0 {
+            return Ok(OUT_OF_MEMORY);
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(item.as_ptr(), address as *mut u8, item.len());
+            write_output(output, address);
+        }
+        return Ok(0);
+    }
+    Ok(NO_INTERFACE)
+}
+
 pub(super) unsafe fn desktop(runtime: &Runtime, output: u32) -> u32 {
     unsafe { make(runtime, None, output) }
 }

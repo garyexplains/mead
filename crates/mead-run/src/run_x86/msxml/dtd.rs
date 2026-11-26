@@ -73,17 +73,37 @@ pub(super) fn element_models(doctype: &str) -> HashMap<&str, &str> {
     elements
 }
 
+fn mixed_content_names(declaration: &str) -> Option<Vec<&str>> {
+    let body = declaration.strip_prefix('(')?;
+    let (body, repeated) = if let Some(body) = body.strip_suffix(")*") {
+        (body, true)
+    } else {
+        (body.strip_suffix(')')?, false)
+    };
+    let mut parts = body.split('|').map(str::trim);
+    if parts.next()? != "#PCDATA" {
+        return None;
+    }
+    let mut names = Vec::new();
+    for name in parts {
+        if !repeated || !is_xml_name(name) || names.contains(&name) {
+            return None;
+        }
+        names.push(name);
+    }
+    Some(names)
+}
+
 pub(super) fn supports_element_model(declaration: &str) -> bool {
-    matches!(declaration, "ANY" | "EMPTY" | "(#PCDATA)")
+    matches!(declaration, "ANY" | "EMPTY")
+        || mixed_content_names(declaration).is_some()
         || content_model::ContentModel::parse(declaration).is_some()
 }
 
 pub(super) fn element_content_error(
     declaration: &str, children: &[&super::Node],
 ) -> Option<u32> {
-    if declaration.trim_start_matches('(').trim_start().starts_with("#PCDATA") {
-        let names = declaration.trim_end_matches('*').trim_end_matches(')').split('|').skip(1);
-        let allowed: Vec<_> = names.map(str::trim).collect();
+    if let Some(allowed) = mixed_content_names(declaration) {
         return children.iter().any(|child| child.kind == 1 && !allowed.contains(&child.name.as_str()))
             .then_some(0xc00c_e014);
     }

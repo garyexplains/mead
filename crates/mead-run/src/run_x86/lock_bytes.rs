@@ -908,7 +908,7 @@ fn pe32_stream_copy_to_runs_destination_write_through_guest_gate() {
     let xml_offset = 3; // Context and APC imports precede the COM gates.
     let lock_bytes_offset = xml_offset + xml_args.len();
     let count = lock_bytes_offset + STREAM_ARGS.len() + ARGS.len();
-    let total = count + super::shell_folder::ARGS.len() + super::shell_folder::ENUM_ARGS.len() + super::shell_data::ARGS.len();
+    let total = count + super::shell_folder::ARGS.len() + super::shell_folder::ENUM_ARGS.len() + super::shell_data::ARGS.len() + super::error_info::ARGS.len();
     let runtime = Arc::new(Runtime {
         _image: Mutex::new(ExecutableMapping::allocate_x86(1, 0).unwrap()),
         _command_line: Mutex::new(ExecutableMapping::allocate_x86(1, 0).unwrap()),
@@ -942,12 +942,42 @@ fn pe32_stream_copy_to_runs_destination_write_through_guest_gate() {
         lock_bytes: Default::default(),
         shell_links: Default::default(),
         allocations: Default::default(),
+        hstring_buffers: Default::default(),
+        error_contexts: Default::default(),
         crt: Default::default(),
         suspended: Default::default(),
         folders: Default::default(),
         error: Default::default(),
         trace: false,
     });
+    super::error_info::verify_pe32_reference_transfer(&runtime);
+    let workspace = low_allocate(&runtime.allocations, 64);
+    let items = workspace + 16;
+    let out = workspace + 20;
+    let path = r"C:\Docs\report.txt";
+    let item = mead_winapi::shell32::filesystem_item_units(&path.encode_utf16().collect::<Vec<_>>()).unwrap();
+    let pidl = low_allocate(&runtime.allocations, item.len() * 2);
+    unsafe {
+        (workspace as *mut u128).write_unaligned(0x46000000000000c0000000000000010e);
+        ptr::copy_nonoverlapping(item.as_ptr(), pidl as *mut u16, item.len());
+        (items as *mut u32).write(pidl);
+        assert_eq!(super::shell_data::selection(&runtime, 1, items, workspace, out), 0);
+        let data = (out as *const u32).read();
+        assert_ne!(data, 0);
+        (out as *mut [u32; 2]).write([0, 0xfeed_beef]);
+        assert_eq!(super::shell_folder::id_list_from_object(&runtime, data, out).unwrap(), 0);
+        let [result, guard] = (out as *const [u32; 2]).read();
+        assert_eq!(guard, 0xfeed_beef);
+        assert_eq!(mead_winapi::shell32::item_path(result as *const u16).as_deref(), Some(path));
+        super::shell_data::remove_drop_files_format(&runtime, data);
+        assert_eq!(super::shell_folder::id_list_from_object(&runtime, data, out).unwrap(), 0);
+        let result = (out as *const u32).read();
+        assert_eq!(mead_winapi::shell32::item_path(result as *const u16).as_deref(), Some(path));
+        let table = (data as *const u32).read();
+        let release = ((table + 8) as *const u32).read();
+        assert_eq!(runtime.call_guest(release, &[data]).unwrap(), 0);
+    }
+
     let continue_gate = runtime.gates.import(0);
     assert_eq!(runtime.call_guest(continue_gate, &[0, 0]).unwrap(), 0xc000_0005);
     let context = low_allocate(&runtime.allocations, 1024);

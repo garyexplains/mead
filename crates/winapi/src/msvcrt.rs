@@ -49,16 +49,42 @@ pub unsafe extern "win64" fn __getmainargs(
     argc: *mut i32,
     argv: *mut *mut *mut std::ffi::c_char,
     env: *mut *mut *mut std::ffi::c_char,
-    _expand_wildcards: i32,
-    _startup_info: *mut i32,
+    expand_wildcards: i32,
+    startup_info: *mut i32,
 ) -> i32 {
     if argc.is_null() || argv.is_null() || env.is_null() {
         return 22;
     }
+    crate::ucrt::configure_narrow_argv(if expand_wildcards == 0 { 1 } else { 2 });
     unsafe {
         argc.write(crate::ucrt::p_argc().read());
         argv.write(crate::ucrt::p_argv().read());
         env.write(crate::ucrt::get_initial_narrow_environment());
+    }
+    if !startup_info.is_null() {
+        crate::ucrt::set_new_mode(unsafe { startup_info.read_unaligned() });
+    }
+    0
+}
+
+pub unsafe extern "win64" fn __wgetmainargs(
+    argc: *mut i32,
+    argv: *mut *mut *mut u16,
+    env: *mut *mut *mut u16,
+    expand_wildcards: i32,
+    startup_info: *mut i32,
+) -> i32 {
+    if argc.is_null() || argv.is_null() || env.is_null() {
+        return 22;
+    }
+    crate::ucrt::configure_wide_argv(if expand_wildcards == 0 { 1 } else { 2 });
+    unsafe {
+        argc.write(crate::ucrt::p_argc().read());
+        argv.write(crate::ucrt::p_wargv().read());
+        env.write(crate::ucrt::get_initial_wide_environment());
+    }
+    if !startup_info.is_null() {
+        crate::ucrt::set_new_mode(unsafe { startup_info.read_unaligned() });
     }
     0
 }
@@ -86,50 +112,6 @@ pub extern "win64" fn __set_app_type(app_type: i32) {
 
 pub extern "win64" fn __setusermatherr(_handler: usize) {
     rt::log(format_args!("__setusermatherr(handler=0x{_handler:X})"));
-}
-
-/// The heart of CRT startup: hand over `argc`/`argv`/`envp` in CRT shapes.
-///
-/// Safety contract with the guest: `argv` is a NUL-terminated array of
-/// NUL-terminated UTF-16 pointers (C convention), stable for process lifetime.
-pub unsafe extern "win64" fn __wgetmainargs(
-    argc_out: *mut i32,
-    argv_out: *mut *mut *mut u16,
-    env_out: *mut *mut *mut u16,
-    _do_wildcard: i32,
-    _start_info: *mut i32,
-) -> i32 {
-    let args = rt::guest_args();
-    let arena = rt::arena();
-
-    let strings: Vec<*mut u16> = args
-        .iter()
-        .map(|a| arena.alloc_utf16(&a.encode_utf16().collect::<Vec<_>>()))
-        .collect();
-    let mut argv: Vec<*mut u16> = strings;
-    argv.push(std::ptr::null_mut());
-    let argv_ptr = arena.alloc_usize_array(argv.len()) as *mut *mut u16;
-    unsafe {
-        for (i, value) in argv.iter().enumerate() {
-            argv_ptr.add(i).write(*value);
-        }
-    }
-    // envp: one NUL slot -> empty environment
-    let env_ptr = arena.alloc_usize_array(1) as *mut *mut u16;
-    unsafe {
-        env_ptr.write(std::ptr::null_mut());
-    }
-
-    unsafe {
-        argc_out.write(args.len() as i32);
-        argv_out.write(argv_ptr);
-        env_out.write(env_ptr);
-    }
-    rt::log(format_args!(
-        "msvcrt!__wgetmainargs -> argc={} argv={args:?}",
-        args.len()
-    ));
-    0
 }
 
 pub extern "win64" fn _amsg_exit(code: i32) {
@@ -451,8 +433,48 @@ pub extern "win64" fn setvbuf(_file: usize, _buffer: *mut u8, _mode: i32, _size:
     0
 }
 
-pub extern "win64" fn _lock(_index: i32) {}
-pub extern "win64" fn _unlock(_index: i32) {}
+pub(crate) const LOCALE_LOCK: i32 = 19;
+
+// Critical-section ownership is keyed by address. These distinct static
+// bytes supply stable keys without allocating guest-visible structures.
+static CRT_LOCK_KEYS: [u8; 48] = [0; 48];
+
+fn crt_lock_key(index: i32) -> Option<*mut u8> {
+    CRT_LOCK_KEYS.get(index as usize).map(|key| std::ptr::from_ref(key).cast_mut())
+}
+
+pub extern "win64" fn _lock(index: i32) {
+    if let Some(key) = crt_lock_key(index) {
+        crate::kernel32::EnterCriticalSection(key);
+    }
+}
+
+pub extern "win64" fn _unlock(index: i32) {
+    if let Some(key) = crt_lock_key(index) {
+        crate::kernel32::LeaveCriticalSection(key);
+    }
+}
+
+#[test]
+fn crt_numbered_locks_are_recursive_and_independent() {
+    const INDEX: i32 = 47;
+    _lock(INDEX);
+    _lock(INDEX);
+    _unlock(INDEX);
+    std::thread::spawn(|| {
+        let key = crt_lock_key(INDEX).unwrap();
+        let other = crt_lock_key(INDEX - 1).unwrap();
+        assert_eq!(crate::kernel32::TryEnterCriticalSection(key), 0);
+        assert_eq!(crate::kernel32::TryEnterCriticalSection(other), 1);
+        crate::kernel32::LeaveCriticalSection(other);
+    }).join().unwrap();
+    _unlock(INDEX);
+    std::thread::spawn(|| {
+        let key = crt_lock_key(INDEX).unwrap();
+        assert_eq!(crate::kernel32::TryEnterCriticalSection(key), 1);
+        crate::kernel32::LeaveCriticalSection(key);
+    }).join().unwrap();
+}
 
 static ONEXIT: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 

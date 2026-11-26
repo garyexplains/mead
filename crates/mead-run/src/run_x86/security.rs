@@ -11,8 +11,91 @@ pub unsafe fn dispatch(
     allocations: &Mutex<Allocations>,
 ) -> Option<(u32, u32)> {
     Some(match name {
+        "ConvertSidToStringSidA" | "ConvertSidToStringSidW" | "ConvertStringSidToSidA" | "ConvertStringSidToSidW" => {
+            let result = (|| {
+                if a[0] == 0 || a[1] == 0 {
+                    return Err(87);
+                }
+                let bytes = unsafe {
+                    mead_winapi::advapi32::sid_conversion_data(
+                        a[0] as *const u8, name.starts_with("ConvertSidTo"), name.ends_with('W'),
+                    )
+                }.ok_or(1337u32)?;
+                let address = low_allocate(allocations, bytes.len());
+                if address == 0 {
+                    return Err(8);
+                }
+                unsafe {
+                    ptr::copy_nonoverlapping(bytes.as_ptr(), address as *mut u8, bytes.len());
+                    (a[1] as *mut u32).write_unaligned(address);
+                }
+                Ok(())
+            })();
+            if let Err(error) = result {
+                mead_rt::set_guest_last_error(error);
+            }
+            (2, u32::from(result.is_ok()))
+        }
         "ConvertStringSecurityDescriptorToSecurityDescriptorW" => {
             (4, unsafe { convert_descriptor(a, allocations) }.into())
+        }
+        "GetSecurityDescriptorOwner" | "GetSecurityDescriptorGroup"
+        | "GetSecurityDescriptorDacl" | "GetSecurityDescriptorSacl" => {
+            let index = match name {
+                "GetSecurityDescriptorOwner" => 0,
+                "GetSecurityDescriptorGroup" => 1,
+                "GetSecurityDescriptorSacl" => 2,
+                _ => 3,
+            };
+            let acl = index >= 2;
+            let count = if acl { 4 } else { 3 };
+            if a[1..count].contains(&0) {
+                mead_rt::set_guest_last_error(87);
+                return Some((count as u32, 0));
+            }
+            let mut present = 0u8;
+            let mut component = 0u32;
+            let mut defaulted = 0u8;
+            let status = unsafe {
+                mead_winapi::ntdll::get_security_descriptor_component(
+                    a[0] as *const u8, &mut present, (&mut component as *mut u32).cast(),
+                    &mut defaulted, index, true,
+                )
+            };
+            if status != 0 {
+                mead_rt::set_guest_last_error(1338);
+                return Some((count as u32, 0));
+            }
+            unsafe {
+                if acl {
+                    (a[1] as *mut u32).write_unaligned(u32::from(present));
+                }
+                (a[count - 2] as *mut u32).write_unaligned(component);
+                (a[count - 1] as *mut u32).write_unaligned(u32::from(defaulted));
+            }
+            (count as u32, 1)
+        }
+        "IsValidSecurityDescriptor" => (1, u32::from(unsafe {
+            mead_winapi::ntdll::length_security_descriptor(a[0] as *const u8, true)
+        }.is_some())),
+        "GetSecurityDescriptorControl" => {
+            if a[1] == 0 || a[2] == 0 {
+                mead_rt::set_guest_last_error(87);
+                return Some((3, 0));
+            }
+            let mut revision = 0;
+            let status = unsafe {
+                mead_winapi::ntdll::RtlGetControlSecurityDescriptor(
+                    a[0] as *const u8, a[1] as *mut u16, &mut revision,
+                )
+            };
+            if status != 0 {
+                mead_rt::set_guest_last_error(1338);
+                (3, 0)
+            } else {
+                unsafe { (a[2] as *mut u32).write_unaligned(revision) };
+                (3, 1)
+            }
         }
         "InitializeSecurityDescriptor" => {
             if a[0] == 0 || a[1] != 1 {
@@ -26,6 +109,24 @@ pub unsafe fn dispatch(
                 }
                 (2, 1)
             }
+        }
+        "SetSecurityDescriptorOwner" | "SetSecurityDescriptorGroup" | "SetSecurityDescriptorSacl" => {
+            let index = match name {
+                "SetSecurityDescriptorOwner" => 0,
+                "SetSecurityDescriptorGroup" => 1,
+                _ => 2,
+            };
+            let count = if index == 2 { 4 } else { 3 };
+            let status = unsafe {
+                mead_winapi::ntdll::set_security_descriptor_component(
+                    a[0] as *mut u8, index != 2 || a[1] != 0, a[count - 2] as usize,
+                    a[count - 1] != 0, index, true,
+                )
+            };
+            if status != 0 {
+                mead_rt::set_guest_last_error(mead_winapi::ntdll::RtlNtStatusToDosError(status));
+            }
+            (count as u32, u32::from(status == 0))
         }
         "SetSecurityDescriptorDacl" => {
             let descriptor = a[0] as *mut u8;
@@ -72,45 +173,6 @@ pub unsafe fn dispatch(
         "OpenThreadToken" => {
             mead_rt::set_guest_last_error(1008); // ERROR_NO_TOKEN
             (4, 0)
-        }
-        "CreateWellKnownSid" => {
-            const SIMPLE_SIDS: &[(u32, &str)] = &[
-                (0, "S-1-0-0"),
-                (1, "WD"),
-                (2, "S-1-2-0"),
-                (3, "S-1-3-0"),
-                (4, "S-1-3-1"),
-                (9, "S-1-5-2"),
-                (11, "S-1-5-4"),
-                (13, "S-1-5-6"),
-                (15, "S-1-5-7"),
-                (17, "AU"),
-                (22, "SY"),
-                (23, "LS"),
-                (24, "NS"),
-                (26, "BA"),
-                (27, "BU"),
-                (28, "S-1-5-32-546"),
-            ];
-            let result = SIMPLE_SIDS
-                .iter()
-                .find(|(kind, _)| *kind == a[0])
-                .and_then(|(_, name)| sid_string(name));
-            if let Some(sid) = result.filter(|_| a[1] == 0 && a[3] != 0) {
-                let size = a[3] as *mut u32;
-                let capacity = unsafe { size.read_unaligned() };
-                unsafe { size.write_unaligned(sid.len() as u32) };
-                if a[2] == 0 || (capacity as usize) < sid.len() {
-                    mead_rt::set_guest_last_error(122);
-                    (4, 0)
-                } else {
-                    unsafe { ptr::copy_nonoverlapping(sid.as_ptr(), a[2] as *mut u8, sid.len()) };
-                    (4, 1)
-                }
-            } else {
-                mead_rt::set_guest_last_error(87);
-                (4, 0)
-            }
         }
         "SetEntriesInAclW" => (4, unsafe { set_entries(a, allocations) }),
         "SetNamedSecurityInfoW" => {
@@ -329,8 +391,8 @@ unsafe fn set_named_security(a: &[u32]) -> u32 {
     const PROTECTED_DACL: u32 = 0x8000_0000;
     const UNPROTECTED_DACL: u32 = 0x2000_0000;
     const OWNER: u32 = 1;
-    let system = sid_string("SY").unwrap();
-    let admins = sid_string("BA").unwrap();
+    let system = mead_winapi::advapi32::parse_sid_text("SY").unwrap();
+    let admins = mead_winapi::advapi32::parse_sid_text("BA").unwrap();
     if a[0] == 0
         || a[1] != 1
         || a[2] & !(OWNER | DACL | PROTECTED_DACL | UNPROTECTED_DACL) != 0
@@ -381,8 +443,8 @@ unsafe fn set_named_security(a: &[u32]) -> u32 {
     };
     // System and administrator map to the Linux owner. Guest read/execute
     // grants can retain existing group/other bits, but never broaden them.
-    let everyone = sid_string("WD").unwrap();
-    let users = sid_string("BU").unwrap();
+    let everyone = mead_winapi::advapi32::parse_sid_text("WD").unwrap();
+    let users = mead_winapi::advapi32::parse_sid_text("BU").unwrap();
     let mut public_mode = 0;
     let count = u16::from_le_bytes([acl[4], acl[5]]);
     let mut rest = &acl[8..];
@@ -469,7 +531,7 @@ fn descriptor(text: &str) -> Option<Vec<u8>> {
             &[("OI", 1), ("CI", 2), ("NP", 4), ("IO", 8), ("ID", 16)],
         )? as u8;
         let rights = access_mask(rights)?;
-        let principal = sid_string(principal)?;
+        let principal = mead_winapi::advapi32::parse_sid_text(principal)?;
         let length = (8 + principal.len()) as u16;
         result.extend([kind, flags]);
         result.extend(length.to_le_bytes());
@@ -520,34 +582,6 @@ fn access_mask(text: &str) -> Option<u32> {
                 ],
             )?,
     )
-}
-
-fn sid_string(principal: &str) -> Option<Vec<u8>> {
-    let principal = match principal {
-        "SY" => "S-1-5-18",
-        "BA" => "S-1-5-32-544",
-        "BU" => "S-1-5-32-545",
-        "WD" => "S-1-1-0",
-        "AU" => "S-1-5-11",
-        "LS" => "S-1-5-19",
-        "NS" => "S-1-5-20",
-        principal => principal,
-    };
-    let mut components = principal.strip_prefix("S-1-")?.split('-');
-    let authority: u64 = components.next()?.parse().ok()?;
-    if authority >= (1u64 << 48) {
-        return None;
-    }
-    let subs: Vec<u32> = components.map(str::parse).collect::<Result<_, _>>().ok()?;
-    if subs.len() > 15 {
-        return None;
-    }
-    let mut result = vec![1, subs.len() as u8];
-    result.extend(&authority.to_be_bytes()[2..]);
-    for sub in subs {
-        result.extend(sub.to_le_bytes());
-    }
-    Some(result)
 }
 
 unsafe fn convert_descriptor(a: &[u32], allocations: &Mutex<Allocations>) -> bool {

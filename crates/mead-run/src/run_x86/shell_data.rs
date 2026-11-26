@@ -335,3 +335,11 @@ unsafe fn get(
     }
     0
 }
+
+
+#[cfg(test)]
+pub(super) fn remove_drop_files_format(runtime: &Runtime, object: u32) {
+    let mut objects = runtime.shell_data.lock().unwrap();
+    let Kind::Data(formats) = &mut objects.get_mut(&object).unwrap().kind else { panic!("expected data object"); };
+    assert!(formats.remove(&15).is_some());
+}

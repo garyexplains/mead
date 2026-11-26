@@ -620,12 +620,15 @@ fn run_guest_thread(entry_va: u64, image_base: u64, tls: Option<GuestTls>) -> u3
     let entry: extern "system" fn() -> u32 = unsafe { std::mem::transmute(entry_va as usize) };
     let code = entry();
 
-    if let Some(tls) = tls {
+    if let Some(tls) = &tls {
         for &callback_va in tls.callback_vas.iter().rev() {
             let callback: extern "system" fn(*mut c_void, u32, *mut c_void) =
                 unsafe { std::mem::transmute(callback_va) };
             callback(image_base as *mut c_void, 0, std::ptr::null_mut()); // DLL_PROCESS_DETACH
         }
+    }
+    mead_winapi::ole::clear_thread_error_info();
+    if tls.is_some() {
         // The static block/vector remain valid until host thread teardown.
         mead_winapi::kernel32::clear_guest_static_tls();
     }

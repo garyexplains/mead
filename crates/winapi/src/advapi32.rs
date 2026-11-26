@@ -1201,8 +1201,160 @@ mod security_info_tests {
     }
 }
 
-#[cfg(target_os = "linux")]
 pub(crate) mod security_descriptor;
+pub extern "win64" fn GetSidLengthRequired(count: u8) -> u32 {
+    crate::ntdll::RtlLengthRequiredSid(u32::from(count))
+}
+
+pub unsafe extern "win64" fn InitializeSid(sid: *mut u8, authority: *const u8, count: u8) -> i32 {
+    let status = unsafe { crate::ntdll::RtlInitializeSid(sid, authority, count) };
+    if status != 0 {
+        mead_rt::set_guest_last_error(crate::ntdll::RtlNtStatusToDosError(status));
+    }
+    i32::from(status == 0)
+}
+
+pub unsafe extern "win64" fn EqualPrefixSid(left: *const u8, right: *const u8) -> i32 {
+    i32::from(unsafe { crate::ntdll::RtlEqualPrefixSid(left, right) })
+}
+
+pub unsafe extern "win64" fn SetAclInformation(
+    acl: *mut u8, input: *const u32, size: u32, class: u32,
+) -> i32 {
+    let status = unsafe { crate::ntdll::RtlSetInformationAcl(acl, input, size, class) };
+    if status != 0 {
+        mead_rt::set_guest_last_error(crate::ntdll::RtlNtStatusToDosError(status));
+    }
+    i32::from(status == 0)
+}
+
+pub unsafe extern "win64" fn DeleteAce(acl: *mut u8, index: u32) -> i32 {
+    let status = unsafe { crate::ntdll::RtlDeleteAce(acl, index) };
+    if status != 0 {
+        mead_rt::set_guest_last_error(crate::ntdll::RtlNtStatusToDosError(status));
+    }
+    i32::from(status == 0)
+}
+
+pub unsafe fn find_first_free_ace(acl: *const u8, output: *mut u8, x86: bool) -> i32 {
+    if output.is_null() {
+        mead_rt::set_guest_last_error(87);
+        return 0;
+    }
+    let result = unsafe { crate::ntdll::rtl_first_free_ace(acl, output, x86) };
+    if result == 0 {
+        mead_rt::set_guest_last_error(1336);
+    }
+    i32::from(result)
+}
+
+pub unsafe extern "win64" fn FindFirstFreeAce(acl: *const u8, output: *mut u8) -> i32 {
+    unsafe { find_first_free_ace(acl, output, false) }
+}
+
+fn ace_win32_result(status: i32) -> i32 {
+    if status != 0 {
+        mead_rt::set_guest_last_error(crate::ntdll::RtlNtStatusToDosError(status));
+    }
+    i32::from(status == 0)
+}
+
+pub unsafe extern "win64" fn AddAccessAllowedAce(
+    acl: *mut u8, revision: u32, mask: u32, sid: *const u8,
+) -> i32 {
+    ace_win32_result(unsafe { crate::ntdll::RtlAddAccessAllowedAce(acl, revision, mask, sid) })
+}
+
+pub unsafe extern "win64" fn AddAccessAllowedAceEx(
+    acl: *mut u8, revision: u32, flags: u32, mask: u32, sid: *const u8,
+) -> i32 {
+    ace_win32_result(unsafe { crate::ntdll::RtlAddAccessAllowedAceEx(acl, revision, flags, mask, sid) })
+}
+
+pub unsafe extern "win64" fn AddAccessDeniedAce(
+    acl: *mut u8, revision: u32, mask: u32, sid: *const u8,
+) -> i32 {
+    ace_win32_result(unsafe { crate::ntdll::RtlAddAccessDeniedAce(acl, revision, mask, sid) })
+}
+
+pub unsafe extern "win64" fn AddAccessDeniedAceEx(
+    acl: *mut u8, revision: u32, flags: u32, mask: u32, sid: *const u8,
+) -> i32 {
+    ace_win32_result(unsafe { crate::ntdll::RtlAddAccessDeniedAceEx(acl, revision, flags, mask, sid) })
+}
+
+pub unsafe extern "win64" fn AddAccessAllowedObjectAce(
+    acl: *mut u8, revision: u32, flags: u32, mask: u32,
+    object: *const u8, inherited: *const u8, sid: *const u8,
+) -> i32 {
+    if flags & !0x1f != 0 {
+        mead_rt::set_guest_last_error(1004); // ERROR_INVALID_FLAGS
+        return 0;
+    }
+    ace_win32_result(unsafe { crate::ntdll::RtlAddAccessAllowedObjectAce(acl, revision, flags, mask, object, inherited, sid) })
+}
+
+pub unsafe extern "win64" fn AddAccessDeniedObjectAce(
+    acl: *mut u8, revision: u32, flags: u32, mask: u32,
+    object: *const u8, inherited: *const u8, sid: *const u8,
+) -> i32 {
+    if flags & !0x1f != 0 {
+        mead_rt::set_guest_last_error(1004); // ERROR_INVALID_FLAGS
+        return 0;
+    }
+    ace_win32_result(unsafe { crate::ntdll::RtlAddAccessDeniedObjectAce(acl, revision, flags, mask, object, inherited, sid) })
+}
+
+pub unsafe extern "win64" fn AddAuditAccessObjectAce(
+    acl: *mut u8, revision: u32, flags: u32, mask: u32,
+    object: *const u8, inherited: *const u8, sid: *const u8, success: i32, failure: i32,
+) -> i32 {
+    if flags & !0xdf != 0 {
+        mead_rt::set_guest_last_error(1004); // ERROR_INVALID_FLAGS
+        return 0;
+    }
+    ace_win32_result(unsafe {
+        crate::ntdll::RtlAddAuditAccessObjectAce(
+            acl, revision, flags, mask, object, inherited, sid,
+            u8::from(success != 0), u8::from(failure != 0),
+        )
+    })
+}
+
+pub unsafe extern "win64" fn AddAuditAccessAceEx(
+    acl: *mut u8, revision: u32, flags: u32, mask: u32, sid: *const u8,
+    success: i32, failure: i32,
+) -> i32 {
+    ace_win32_result(unsafe {
+        crate::ntdll::RtlAddAuditAccessAceEx(
+            acl, revision, flags, mask, sid, u8::from(success != 0), u8::from(failure != 0),
+        )
+    })
+}
+
+pub unsafe extern "win64" fn AddAuditAccessAce(
+    acl: *mut u8, revision: u32, mask: u32, sid: *const u8, success: i32, failure: i32,
+) -> i32 {
+    unsafe { AddAuditAccessAceEx(acl, revision, 0, mask, sid, success, failure) }
+}
+
+pub unsafe extern "win64" fn AddAce(
+    acl: *mut u8, revision: u32, index: u32, list: *const u8, length: u32,
+) -> i32 {
+    match unsafe { crate::ntdll::RtlAddAce(acl, revision, index, list, length) } as u32 {
+        0 => 1,
+        status => {
+            mead_rt::set_guest_last_error(if status == 0xc000_0099 { 122 } else { 87 });
+            0
+        }
+    }
+}
+
+pub use security_descriptor::{
+    AddMandatoryAce,
+    CreateWellKnownSid, EqualDomainSid, GetWindowsAccountDomainSid, IsWellKnownSid, parse_sid_text, sid_conversion_data, CopySid, GetAce, GetAclInformation, GetLengthSid, GetSecurityDescriptorRMControl, IsValidAcl,
+    IsValidSid, SetSecurityDescriptorRMControl,
+};
 #[cfg(target_os = "linux")]
 pub use security_descriptor::{
     LookupAccountNameA, LookupAccountNameW,

@@ -3,10 +3,16 @@
 
 use mead_rt as rt;
 
+const RECENT_FOLDER: &str = r"C:\Users\Default\AppData\Roaming\Microsoft\Windows\Recent";
+#[cfg(target_os = "linux")]
+pub(crate) mod recent;
+
 #[cfg(target_os = "linux")]
 pub(crate) mod item_id;
 #[cfg(target_os = "linux")]
-pub use item_id::{filesystem_pidl_from_path, ILFindLastID, ILGetNext, ILRemoveLastID, ILFindChild, ILGetSize, ILIsEqual, ILIsParent, serialized_pidl_size, valid_serialized_pidl, filesystem_item_units, item_path, SHGetPathFromIDListA, SHGetPathFromIDListEx};
+pub use crate::ole::file_dialog::filesystem_display_name_text;
+#[cfg(target_os = "linux")]
+pub use item_id::{append_id_bytes, folder_location_units, filesystem_pidl_from_path, ILFindLastID, ILGetNext, ILRemoveLastID, ILFindChild, ILGetSize, ILIsEqual, ILIsParent, serialized_pidl_size, valid_serialized_pidl, filesystem_item_units, item_path, SHGetPathFromIDListA, SHGetPathFromIDListEx};
 #[cfg(target_os = "linux")]
 pub(crate) mod folder;
 #[cfg(target_os = "linux")]
@@ -97,16 +103,16 @@ pub extern "win64" fn DragAcceptFiles(hwnd: usize, accept: i32) {
     crate::user32::SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
 }
 
-#[cfg(target_os = "linux")]
 pub unsafe extern "win64" fn SHGetFolderPathA(
     window: usize, folder: i32, token: usize, kind: u32, output: *mut u8,
 ) -> i32 {
-    let mut wide = [0u16; 260];
-    if !output.is_null() {
-        unsafe { output.write(0) };
+    if output.is_null() {
+        return 0x8007_0057u32 as i32;
     }
+    let mut wide = [0u16; 260];
+    unsafe { output.write(0) };
     let status = unsafe { SHGetFolderPathW(window, folder, token, kind, wide.as_mut_ptr()) };
-    if status >= 0 && !output.is_null() {
+    if status >= 0 {
         let length = wide.iter().position(|&unit| unit == 0).unwrap_or(wide.len());
         let path = String::from_utf16_lossy(&wide[..length]);
         if path.len() >= wide.len() {
@@ -200,6 +206,7 @@ pub unsafe extern "win64" fn SHGetFolderPathW(
     }
     let path = match folder & 0xff {
         0x02 => r"C:\Users\Default\AppData\Roaming\Microsoft\Windows\Start Menu\Programs",
+        0x08 => RECENT_FOLDER,
         0x0b => r"C:\Users\Default\AppData\Roaming\Microsoft\Windows\Start Menu",
         0x10 => r"C:\Users\Default\Desktop",
         0x16 => r"C:\ProgramData\Microsoft\Windows\Start Menu",
@@ -225,6 +232,134 @@ pub unsafe extern "win64" fn SHGetFolderPathW(
     0
 }
 
+pub unsafe extern "win64" fn SHGetFolderPathAndSubDirW(
+    window: usize, folder: i32, token: usize, kind: u32, subdir: *const u16, output: *mut u16,
+) -> i32 {
+    const INVALID: i32 = 0x8007_0057u32 as i32;
+    const CREATE: i32 = 0x8000;
+    const DONT_VERIFY: i32 = 0x4000;
+    if output.is_null() {
+        return INVALID;
+    }
+    unsafe { output.write_unaligned(0) };
+    let subdir = unsafe { rt::wide_to_string(subdir) }.unwrap_or_default();
+    if subdir.is_empty() {
+        return unsafe { SHGetFolderPathW(window, folder, token, kind, output) };
+    }
+    if subdir.starts_with(['\\', '/']) || subdir.contains(':') {
+        return INVALID;
+    }
+    let mut base = [0u16; 260];
+    let status = unsafe { SHGetFolderPathW(window, folder & !CREATE, token, kind, base.as_mut_ptr()) };
+    if status < 0 {
+        return status;
+    }
+    let mut path = unsafe { rt::wide_to_string(base.as_ptr()) }.unwrap_or_default();
+    for component in subdir.split(['\\', '/']) {
+        match component {
+            ".." => return INVALID,
+            "" | "." => {}
+            _ => {
+                path.push('\\');
+                path.push_str(component);
+            }
+        }
+    }
+    let units: Vec<u16> = path.encode_utf16().chain([0]).collect();
+    if units.len() > base.len() {
+        return 0x8007_00ceu32 as i32; // ERROR_FILENAME_EXCED_RANGE
+    }
+    if folder & DONT_VERIFY == 0 {
+        let result = if folder & CREATE != 0 {
+            crate::storage::writable_host_path(&path).and_then(std::fs::create_dir_all)
+        } else {
+            crate::storage::host_path(&path).and_then(|path| {
+                if std::fs::metadata(path)?.is_dir() { Ok(()) }
+                else { Err(std::io::Error::from(std::io::ErrorKind::NotADirectory)) }
+            })
+        };
+        if let Err(error) = result {
+            let code = if error.kind() == std::io::ErrorKind::NotFound { 3 }
+                else { crate::storage::file_error(&error) };
+            return (0x8007_0000 | code) as i32;
+        }
+    }
+    unsafe { std::ptr::copy_nonoverlapping(units.as_ptr(), output, units.len()) };
+    0
+}
+
+pub unsafe extern "win64" fn SHGetFolderPathAndSubDirA(
+    window: usize, folder: i32, token: usize, kind: u32, subdir: *const u8, output: *mut u8,
+) -> i32 {
+    if output.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    unsafe { output.write(0) };
+    if subdir.is_null() {
+        return unsafe { SHGetFolderPathA(window, folder, token, kind, output) };
+    }
+    let mut wide_subdir = [0u16; 260];
+    if unsafe { crate::kernel32::MultiByteToWideChar(0, 0, subdir, -1, wide_subdir.as_mut_ptr(), 260) } == 0 {
+        return (0x8007_0000 | rt::guest_last_error()) as i32;
+    }
+    let mut wide = [0u16; 260];
+    let status = unsafe { SHGetFolderPathAndSubDirW(window, folder, token, kind, wide_subdir.as_ptr(), wide.as_mut_ptr()) };
+    if status < 0 {
+        return status;
+    }
+    if unsafe {
+        crate::kernel32::WideCharToMultiByte(0, 0, wide.as_ptr(), -1, output, 260, std::ptr::null(), std::ptr::null_mut())
+    } == 0 {
+        unsafe { output.write(0) };
+        return (0x8007_0000 | rt::guest_last_error()) as i32;
+    }
+    status
+}
+
+#[test]
+fn folder_path_and_subdirectory_validates_relative_paths() {
+    let subdir: Vec<u16> = "Mead/Data".encode_utf16().chain([0]).collect();
+    let mut wide = [0u16; 260];
+    let mut ansi = [0u8; 260];
+    unsafe {
+        assert_eq!(SHGetFolderPathAndSubDirW(0, 0x401c, 0, 0, subdir.as_ptr(), wide.as_mut_ptr()), 0);
+        assert_eq!(SHGetFolderPathAndSubDirA(0, 0x401c, 0, 0, b"Mead/Data\0".as_ptr(), ansi.as_mut_ptr()), 0);
+        let path = rt::wide_to_string(wide.as_ptr()).unwrap();
+        assert!(path.ends_with(r"Local\Mead\Data"));
+        assert_eq!(std::ffi::CStr::from_ptr(ansi.as_ptr().cast()).to_str().unwrap(), path);
+        assert_eq!(SHGetFolderPathAndSubDirA(0, 0x401c, 0, 0, b"../Data\0".as_ptr(), ansi.as_mut_ptr()), 0x8007_0057u32 as i32);
+        assert_eq!(ansi[0], 0);
+    }
+}
+
+pub unsafe extern "win64" fn SHGetSpecialFolderPathW(
+    window: usize, output: *mut u16, folder: i32, create: i32,
+) -> i32 {
+    let folder = folder | if create != 0 { 0x8000 } else { 0 };
+    i32::from(unsafe { SHGetFolderPathW(window, folder, 0, 0, output) } >= 0)
+}
+
+pub unsafe extern "win64" fn SHGetSpecialFolderPathA(
+    window: usize, output: *mut u8, folder: i32, create: i32,
+) -> i32 {
+    let folder = folder | if create != 0 { 0x8000 } else { 0 };
+    i32::from(unsafe { SHGetFolderPathA(window, folder, 0, 0, output) } >= 0)
+}
+
+#[test]
+fn recent_special_folder_accepts_ansi_and_unicode_paths() {
+    let mut wide = [0u16; 260];
+    let mut ansi = [0u8; 260];
+    unsafe {
+        assert_eq!(SHGetSpecialFolderPathW(0, wide.as_mut_ptr(), 8, 0), 1);
+        assert_eq!(SHGetSpecialFolderPathA(0, ansi.as_mut_ptr(), 8, 0), 1);
+        assert_eq!(mead_rt::wide_to_string(wide.as_ptr()).as_deref(), Some(RECENT_FOLDER));
+        assert_eq!(std::ffi::CStr::from_ptr(ansi.as_ptr().cast()).to_str().unwrap(), RECENT_FOLDER);
+        assert_eq!(SHGetSpecialFolderPathW(0, wide.as_mut_ptr(), 0, 0), 0);
+        assert_eq!(SHGetSpecialFolderPathA(0, std::ptr::null_mut(), 8, 0), 0);
+    }
+}
+
 pub fn known_folder_path(id: [u8; 16], flags: u32, token: usize) -> Result<&'static str, u32> {
     if token != 0 && token != usize::MAX {
         return Err(0x8007_0057);
@@ -234,6 +369,7 @@ pub fn known_folder_path(id: [u8; 16], flags: u32, token: usize) -> Result<&'sta
         id[8], id[9], id[10], id[11], id[12], id[13], id[14], id[15],
     ]);
     let path = match id {
+        0xae50c081_ebd2_438a_8655_8a092e34987a => RECENT_FOLDER,
         0x5cd7aee2_2219_4a67_b85d_6c9ce15660cb => r"C:\Users\Default\AppData\Local\Programs",
         0xbcbd3057_ca5c_4622_b42d_bc56db0ae516 => r"C:\Users\Default\AppData\Local\Programs\Common",
         0xf1b32785_6fba_4fcf_9d55_7b8e7f157091 => r"C:\Users\Default\AppData\Local",
@@ -527,7 +663,7 @@ fn drop_file(block: &[u8], index: u32) -> DropFile<'_> {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn drop_file_paths(block: &[u8], only_one: bool, limit: usize) -> Option<Vec<String>> {
+pub fn drop_file_paths(block: &[u8], only_one: bool, limit: usize) -> Option<Vec<String>> {
     let mut paths = Vec::new();
     let count = scan_drop_files(block, |entry| {
         if paths.len() < limit {
@@ -641,7 +777,19 @@ fn drop_file_query_handles_both_encodings_and_truncation() {
     }
 }
 
-pub extern "win64" fn SHAddToRecentDocs(_flags: u32, _pv: *const u8) {}
+pub unsafe extern "win64" fn SHAddToRecentDocs(flags: u32, value: *const u8) {
+    #[cfg(target_os = "linux")]
+    unsafe { recent::add(flags, value) };
+    #[cfg(windows)]
+    {
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            #[link_name = "SHAddToRecentDocs"]
+            fn native_add_to_recent_docs(flags: u32, value: *const u8);
+        }
+        unsafe { native_add_to_recent_docs(flags, value) };
+    }
+}
 
 pub unsafe extern "win64" fn ShellExecuteExW(info: *mut u8) -> i32 {
     if info.is_null() || unsafe { info.cast::<u32>().read_unaligned() } < 112 {

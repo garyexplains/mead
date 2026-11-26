@@ -13,32 +13,20 @@ use mead_rt as rt;
 struct StartupState {
     argc: usize,
     argv_slot: usize,
-    env: usize,
+    wargv_slot: usize,
 }
 
 static STARTUP: OnceLock<StartupState> = OnceLock::new();
+static ARGV_CONFIGURATION: Mutex<Option<bool>> = Mutex::new(None);
 
 fn startup() -> &'static StartupState {
     STARTUP.get_or_init(|| {
         let arena = rt::arena();
         let args = rt::guest_args();
-        let strings = args
-            .iter()
-            .map(|arg| alloc_c_string(arg.as_bytes()))
-            .collect::<Vec<_>>();
-        let argv = arena.alloc_usize_array(strings.len() + 1);
-        unsafe {
-            for (index, ptr) in strings.iter().enumerate() {
-                argv.add(index).write(*ptr);
-            }
-            argv.add(strings.len()).write(0);
-        }
-        let argv_slot = arena.alloc_usize(argv as usize) as usize;
-        let env = arena.alloc_usize_array(1) as usize; // one null pointer
         StartupState {
             argc: arena.alloc_i32(args.len() as i32) as usize,
-            argv_slot,
-            env,
+            argv_slot: arena.alloc_usize(argument_vector(&args, false)) as usize,
+            wargv_slot: arena.alloc_usize(argument_vector(&args, true)) as usize,
         }
     })
 }
@@ -51,6 +39,54 @@ fn alloc_c_string(bytes: &[u8]) -> usize {
     }
     ptr as usize
 }
+
+fn alloc_wide_string(units: &[u16]) -> usize {
+    let ptr = rt::arena().alloc_bytes_aligned((units.len() + 1) * 2, 2).cast::<u16>();
+    unsafe {
+        ptr.copy_from_nonoverlapping(units.as_ptr(), units.len());
+        ptr.add(units.len()).write(0);
+    }
+    ptr as usize
+}
+
+fn pointer_vector(strings: &[usize]) -> usize {
+    let array = rt::arena().alloc_usize_array(strings.len() + 1);
+    unsafe {
+        array.copy_from_nonoverlapping(strings.as_ptr(), strings.len());
+        array.add(strings.len()).write(0);
+    }
+    array as usize
+}
+
+fn argument_vector(args: &[String], wide: bool) -> usize {
+    let strings: Vec<_> = args.iter().map(|arg| {
+        if wide {
+            alloc_wide_string(&arg.encode_utf16().collect::<Vec<_>>())
+        } else {
+            alloc_c_string(arg.as_bytes())
+        }
+    }).collect();
+    pointer_vector(&strings)
+}
+
+/// Host launch arguments, optionally expanded using the guest filesystem.
+pub fn configured_arguments(expand: bool) -> Vec<String> {
+    let args = rt::guest_args();
+    if !expand {
+        return args;
+    }
+    let mut expanded = Vec::with_capacity(args.len());
+    for (index, arg) in args.into_iter().enumerate() {
+        let matches = if index == 0 { Vec::new() } else { crate::storage::expand_argument_pattern(&arg) };
+        if matches.is_empty() {
+            expanded.push(arg);
+        } else {
+            expanded.extend(matches);
+        }
+    }
+    expanded
+}
+
 pub extern "win64" fn p_argc() -> *mut i32 {
     startup().argc as *mut i32
 }
@@ -58,6 +94,10 @@ pub extern "win64" fn p_argc() -> *mut i32 {
 /// Return the address of the guest `__argv` pointer global.
 pub extern "win64" fn p_argv() -> *mut *mut *mut c_char {
     startup().argv_slot as *mut *mut *mut c_char
+}
+
+pub extern "win64" fn p_wargv() -> *mut *mut *mut u16 {
+    startup().wargv_slot as *mut *mut *mut u16
 }
 
 pub unsafe extern "win64" fn getenv(name: *const c_char) -> *mut c_char {
@@ -155,29 +195,88 @@ pub extern "win64" fn get_narrow_winmain_command_line() -> *const c_char {
     *address as *const c_char
 }
 
-/// Return the initial empty environment array (`envp[0] == NULL`).
+fn environment_vector(block: &[u16], wide: bool) -> usize {
+    let strings = block.split(|&unit| unit == 0)
+        .take_while(|entry| !entry.is_empty())
+        .map(|entry| {
+            if wide {
+                alloc_wide_string(entry)
+            } else {
+                alloc_c_string(String::from_utf16_lossy(entry).as_bytes())
+            }
+        })
+        .collect::<Vec<_>>();
+    pointer_vector(&strings)
+}
+
+fn initial_environment(wide: bool) -> usize {
+    static NARROW: OnceLock<usize> = OnceLock::new();
+    static WIDE: OnceLock<usize> = OnceLock::new();
+    let slot = if wide { &WIDE } else { &NARROW };
+    *slot.get_or_init(|| environment_vector(&crate::storage::guest_environment_block(), wide))
+}
+
 pub extern "win64" fn get_initial_narrow_environment() -> *mut *mut c_char {
-    startup().env as *mut *mut c_char
+    initial_environment(false) as *mut *mut c_char
 }
 
-/// Initialize the narrow environment. It is already materialized by
-/// `get_initial_narrow_environment`; return zero (`errno_t` success).
+pub extern "win64" fn get_initial_wide_environment() -> *mut *mut u16 {
+    initial_environment(true) as *mut *mut u16
+}
+
 pub extern "win64" fn initialize_narrow_environment() -> i32 {
-    let _ = startup();
+    let _ = get_initial_narrow_environment();
     0
 }
 
-/// Select CRT argv parsing mode. Mead currently uses the already-parsed host
-/// command line and always reports success.
-pub extern "win64" fn configure_narrow_argv(_mode: i32) -> i32 {
+#[test]
+fn startup_environment_vector_preserves_unicode_and_terminators() {
+    let block: Vec<_> = "A=é\0=C:=C:\\work\0\0".encode_utf16().collect();
+    let narrow = environment_vector(&block, false) as *const *const c_char;
+    let wide = environment_vector(&block, true) as *const *const u16;
+    unsafe {
+        for (index, value) in ["A=é", "=C:=C:\\work"].into_iter().enumerate() {
+            assert_eq!(std::ffi::CStr::from_ptr(narrow.add(index).read()).to_bytes(), value.as_bytes());
+            assert_eq!(rt::wide_to_string(wide.add(index).read()).as_deref(), Some(value));
+        }
+        assert!(narrow.add(2).read().is_null());
+        assert!(wide.add(2).read().is_null());
+    }
+}
+
+fn configure_argv(mode: i32) -> i32 {
+    match mode {
+        0 => return 0,
+        1 | 2 => {}
+        _ => return 22,
+    }
+    let mut configured = ARGV_CONFIGURATION.lock().unwrap();
+    let expand = mode == 2;
+    if *configured != Some(expand) {
+        let state = startup();
+        if expand || configured.is_some() {
+            let args = configured_arguments(expand);
+            unsafe {
+                (state.argv_slot as *mut usize).write(argument_vector(&args, false));
+                (state.wargv_slot as *mut usize).write(argument_vector(&args, true));
+                (state.argc as *mut i32).write(args.len() as i32);
+            }
+        }
+        *configured = Some(expand);
+    }
     0
 }
 
-pub extern "win64" fn configure_wide_argv(_mode: i32) -> i32 {
-    0
+pub extern "win64" fn configure_narrow_argv(mode: i32) -> i32 {
+    configure_argv(mode)
+}
+
+pub extern "win64" fn configure_wide_argv(mode: i32) -> i32 {
+    configure_argv(mode)
 }
 
 pub extern "win64" fn initialize_wide_environment() -> i32 {
+    let _ = get_initial_wide_environment();
     0
 }
 
@@ -197,21 +296,186 @@ pub extern "win64" fn get_wide_winmain_command_line() -> *const u16 {
     addr as *const u16
 }
 
-pub extern "win64" fn invalid_parameter_noinfo() {}
+static INVALID_PARAMETER_HANDLER: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static THREAD_INVALID_PARAMETER_HANDLER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub extern "win64" fn get_invalid_parameter_handler() -> usize {
+    INVALID_PARAMETER_HANDLER.load(Ordering::Relaxed)
+}
+
+pub extern "win64" fn set_invalid_parameter_handler(handler: usize) -> usize {
+    INVALID_PARAMETER_HANDLER.swap(handler, Ordering::Relaxed)
+}
+
+pub extern "win64" fn get_thread_local_invalid_parameter_handler() -> usize {
+    THREAD_INVALID_PARAMETER_HANDLER.with(std::cell::Cell::get)
+}
+
+pub extern "win64" fn set_thread_local_invalid_parameter_handler(handler: usize) -> usize {
+    THREAD_INVALID_PARAMETER_HANDLER.with(|slot| slot.replace(handler))
+}
+
+pub extern "win64" fn invalid_parameter(
+    expression: *const u16, function: *const u16, file: *const u16, line: u32, reserved: usize,
+) {
+    let local = get_thread_local_invalid_parameter_handler();
+    let handler = if local == 0 { get_invalid_parameter_handler() } else { local };
+    if handler != 0 {
+        let callback: unsafe extern "win64" fn(*const u16, *const u16, *const u16, u32, usize) =
+            unsafe { std::mem::transmute(handler) };
+        unsafe { callback(expression, function, file, line, reserved) };
+    }
+}
+
+pub extern "win64" fn invalid_parameter_noinfo() {
+    invalid_parameter(std::ptr::null(), std::ptr::null(), std::ptr::null(), 0, 0);
+}
+
+pub const STATUS_INVALID_CRUNTIME_PARAMETER: u32 = 0xc000_0417;
+
+pub extern "win64" fn invalid_parameter_noinfo_noreturn() -> ! {
+    invalid_parameter_noinfo();
+    terminate_invalid_parameter()
+}
+
+pub extern "win64" fn invoke_watson(
+    _expression: *const u16, _function: *const u16, _file: *const u16, _line: u32, _reserved: usize,
+) -> ! {
+    terminate_invalid_parameter()
+}
+
+fn terminate_invalid_parameter() -> ! {
+    rt::set_guest_exit_code(i64::from(STATUS_INVALID_CRUNTIME_PARAMETER));
+    std::process::exit(STATUS_INVALID_CRUNTIME_PARAMETER as i32)
+}
+
+#[test]
+fn invalid_parameter_noreturn_calls_handler_before_termination() {
+    const CHILD: &str = "MEAD_TEST_INVALID_PARAMETER_NORETURN";
+    if std::env::var_os(CHILD).is_some() {
+        extern "win64" fn handler(_: *const u16, _: *const u16, _: *const u16, _: u32, _: usize) {
+            eprintln!("invalid parameter callback");
+        }
+        set_thread_local_invalid_parameter_handler(handler as *const () as usize);
+        invalid_parameter_noinfo_noreturn();
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "ucrt::invalid_parameter_noreturn_calls_handler_before_termination", "--nocapture"])
+        .env(CHILD, "1")
+        .output().unwrap();
+    let expected = STATUS_INVALID_CRUNTIME_PARAMETER as i32;
+    let expected = if cfg!(unix) { expected & 0xff } else { expected };
+    assert_eq!(output.status.code(), Some(expected));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("invalid parameter callback"));
+}
+
+#[test]
+fn invalid_parameter_callback_receives_guest_diagnostics() {
+    thread_local! {
+        static SEEN: std::cell::Cell<Option<(u32, usize)>> = const { std::cell::Cell::new(None) };
+    }
+    extern "win64" fn handler(_: *const u16, _: *const u16, _: *const u16, line: u32, reserved: usize) {
+        SEEN.with(|seen| seen.set(Some((line, reserved))));
+    }
+    let address = handler as *const () as usize;
+    assert_eq!(set_thread_local_invalid_parameter_handler(address), 0);
+    assert_eq!(get_thread_local_invalid_parameter_handler(), address);
+    invalid_parameter(std::ptr::null(), std::ptr::null(), std::ptr::null(), 8, 42);
+    assert_eq!(SEEN.with(std::cell::Cell::get), Some((8, 42)));
+    invalid_parameter_noinfo();
+    assert_eq!(SEEN.with(std::cell::Cell::get), Some((0, 0)));
+    assert_eq!(set_thread_local_invalid_parameter_handler(0), address);
+}
+
+thread_local! {
+    static CURRENT_EXCEPTION: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CURRENT_EXCEPTION_CONTEXT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 pub extern "win64" fn current_exception() -> usize {
-    static SLOT: OnceLock<usize> = OnceLock::new();
-    *SLOT.get_or_init(|| rt::arena().alloc_usize(0) as usize)
+    CURRENT_EXCEPTION.with(|slot| slot.as_ptr() as usize)
 }
 
 pub extern "win64" fn current_exception_context() -> usize {
-    static SLOT: OnceLock<usize> = OnceLock::new();
-    *SLOT.get_or_init(|| rt::arena().alloc_usize(0) as usize)
+    CURRENT_EXCEPTION_CONTEXT.with(|slot| slot.as_ptr() as usize)
 }
 
-pub extern "win64" fn std_exception_copy(_src: *const u8, _dst: *mut u8) {}
+#[test]
+fn current_exception_slots_are_independent_per_thread() {
+    let record = current_exception() as *mut usize;
+    let context = current_exception_context() as *mut usize;
+    assert_ne!(record, context);
+    unsafe {
+        record.write(123);
+        context.write(456);
+    }
+    std::thread::spawn(|| unsafe {
+        assert_eq!((current_exception() as *const usize).read(), 0);
+        assert_eq!((current_exception_context() as *const usize).read(), 0);
+        (current_exception() as *mut usize).write(789);
+    }).join().unwrap();
+    assert_eq!(current_exception(), record as usize);
+    assert_eq!(current_exception_context(), context as usize);
+    unsafe {
+        assert_eq!(record.replace(0), 123);
+        assert_eq!(context.replace(0), 456);
+    }
+}
 
-pub extern "win64" fn std_exception_destroy(_ptr: *mut u8) {}
+#[repr(C)]
+pub struct ExceptionData {
+    message: *mut c_char,
+    owned: u8,
+}
+
+pub unsafe extern "win64" fn std_exception_copy(src: *const ExceptionData, dst: *mut ExceptionData) {
+    if src.is_null() || dst.is_null() || std::ptr::eq(src, dst) {
+        return;
+    }
+    let ExceptionData { mut message, owned } = unsafe { src.read_unaligned() };
+    let copy = owned != 0 && !message.is_null();
+    if copy {
+        let bytes = unsafe { std::ffi::CStr::from_ptr(message) }.to_bytes_with_nul();
+        message = crate::msvcrt::malloc(bytes.len()).cast();
+        if !message.is_null() {
+            unsafe { message.cast::<u8>().copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
+        }
+    }
+    unsafe { dst.write_unaligned(ExceptionData { message, owned: u8::from(copy) }) };
+}
+
+pub unsafe extern "win64" fn std_exception_destroy(data: *mut ExceptionData) {
+    if data.is_null() {
+        return;
+    }
+    let ExceptionData { message, owned } = unsafe { data.read_unaligned() };
+    if owned != 0 && !message.is_null() {
+        crate::msvcrt::free(message.cast());
+    }
+    unsafe { data.write_unaligned(ExceptionData { message: std::ptr::null_mut(), owned: 0 }) };
+}
+
+#[test]
+fn exception_copy_preserves_borrowed_and_duplicates_owned_messages() {
+    let mut source = ExceptionData { message: c"failure".as_ptr().cast_mut(), owned: 0 };
+    let mut dest = std::mem::MaybeUninit::<ExceptionData>::uninit();
+    unsafe {
+        std_exception_copy(&source, dest.as_mut_ptr());
+        assert_eq!((*dest.as_ptr()).message, source.message);
+        assert_eq!((*dest.as_ptr()).owned, 0);
+        source.owned = 1;
+        std_exception_copy(&source, dest.as_mut_ptr());
+        assert_ne!((*dest.as_ptr()).message, source.message);
+        assert_eq!(std::ffi::CStr::from_ptr((*dest.as_ptr()).message), c"failure");
+        assert_eq!((*dest.as_ptr()).owned, 1);
+        std_exception_destroy(dest.as_mut_ptr());
+        assert!((*dest.as_ptr()).message.is_null());
+        assert_eq!((*dest.as_ptr()).owned, 0);
+    }
+}
+
 
 pub unsafe extern "win64" fn stdio_common_vswprintf(
     _options: u64,
@@ -408,7 +672,105 @@ pub extern "win64" fn pclose(_stream: usize) -> i32 {
 }
 
 pub extern "win64" fn getch() -> i32 {
-    -1
+    #[cfg(target_os = "linux")]
+    {
+        use std::{collections::VecDeque, io::Read, sync::Mutex};
+        use crate::kernel32::ConsoleTerminalMode;
+
+        static PENDING: Mutex<VecDeque<u8>> = Mutex::new(VecDeque::new());
+
+        let mut stdin = std::io::stdin().lock();
+        let mut pending = PENDING.lock().unwrap();
+        if let Some(byte) = pending.pop_front() {
+            return i32::from(byte);
+        }
+        let Ok(_raw) = ConsoleTerminalMode::apply(libc::STDIN_FILENO, 0) else {
+            return -1;
+        };
+        let mut byte = [0];
+        if stdin.read_exact(&mut byte).is_err() {
+            return -1;
+        }
+        match byte[0] {
+            b'\n' => 13,
+            127 => 8,
+            27 => {
+                if let Ok(_timeout) = ConsoleTerminalMode::with_timeout(libc::STDIN_FILENO, 0, 1) {
+                    if stdin.read_exact(&mut byte).is_ok() {
+                        pending.push_back(byte[0]);
+                        if matches!(byte[0], b'[' | b'O') {
+                            while pending.len() < 16 && stdin.read_exact(&mut byte).is_ok() {
+                                pending.push_back(byte[0]);
+                                if (0x40..=0x7e).contains(&byte[0]) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some((prefix, scan)) = console_key(pending.make_contiguous()) {
+                    pending.clear();
+                    pending.push_back(scan);
+                    i32::from(prefix)
+                } else {
+                    27
+                }
+            }
+            byte => i32::from(byte),
+        }
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "msvcrt")]
+        unsafe extern "C" {
+            #[link_name = "_getch"]
+            fn native_getch() -> i32;
+        }
+        unsafe { native_getch() }
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        -1
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn console_key(sequence: &[u8]) -> Option<(u8, u8)> {
+    Some(match sequence {
+        b"[A" | b"OA" => (224, 72),
+        b"[B" | b"OB" => (224, 80),
+        b"[C" | b"OC" => (224, 77),
+        b"[D" | b"OD" => (224, 75),
+        b"[H" | b"OH" | b"[1~" | b"[7~" => (224, 71),
+        b"[F" | b"OF" | b"[4~" | b"[8~" => (224, 79),
+        b"[2~" => (224, 82),
+        b"[3~" => (224, 83),
+        b"[5~" => (224, 73),
+        b"[6~" => (224, 81),
+        b"OP" | b"[11~" => (0, 59),
+        b"OQ" | b"[12~" => (0, 60),
+        b"OR" | b"[13~" => (0, 61),
+        b"OS" | b"[14~" => (0, 62),
+        b"[15~" => (0, 63),
+        b"[17~" => (0, 64),
+        b"[18~" => (0, 65),
+        b"[19~" => (0, 66),
+        b"[20~" => (0, 67),
+        b"[21~" => (0, 68),
+        b"[23~" => (0, 133),
+        b"[24~" => (0, 134),
+        _ => return None,
+    })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn console_key_decodes_navigation_and_function_scan_codes() {
+    assert_eq!(console_key(b"[A"), Some((224, 72)));
+    assert_eq!(console_key(b"OD"), Some((224, 75)));
+    assert_eq!(console_key(b"[24~"), Some((0, 134)));
+    assert_eq!(console_key(b""), None);
+    assert_eq!(console_key(b"[1;2A"), None);
 }
 
 pub extern "win64" fn local_unwind(_frame: usize, _target: usize) {}
@@ -752,9 +1114,13 @@ pub extern "win64" fn lc_codepage_func() -> u32 {
     0 // CP_ACP
 }
 
-/// Locale data in Mead is immutable, so no lock is needed to read it.
-pub extern "win64" fn lock_locales() {}
-pub extern "win64" fn unlock_locales() {}
+pub extern "win64" fn lock_locales() {
+    crate::msvcrt::_lock(crate::msvcrt::LOCALE_LOCK);
+}
+
+pub extern "win64" fn unlock_locales() {
+    crate::msvcrt::_unlock(crate::msvcrt::LOCALE_LOCK);
+}
 
 #[cfg(test)]
 mod locale_tests {

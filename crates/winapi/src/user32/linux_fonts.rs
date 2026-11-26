@@ -131,21 +131,63 @@ pub unsafe extern "win64" fn EnumFontFamiliesExW(
     if callback == 0 || filter.is_null() {
         return 0;
     }
-    let filter_units: Vec<u16> = (0..32)
-        .map(|i| unsafe { filter.add(28 + i * 2).cast::<u16>().read_unaligned() })
-        .take_while(|&unit| unit != 0)
-        .collect();
-    let family = String::from_utf16_lossy(&filter_units);
-    let requested_charset = unsafe { filter.add(23).read() };
+    unsafe {
+        enumerate_fonts(filter, true, |entry, metric| {
+            super::call_guest_win64(callback, entry.as_ptr() as usize, metric.as_ptr() as usize, 4, user) as i32
+        })
+    }
+}
+
+/// Enumerate from a guest LOGFONTW (extended) or a legacy family-name pointer.
+/// The pointers in the callback records are valid only during the callback.
+///
+/// # Safety
+///
+/// A non-null filter must point to a readable LOGFONTW or NUL-terminated UTF-16
+/// family name, according to `extended`.
+pub unsafe fn enumerate_fonts(
+    filter: *const u8,
+    extended: bool,
+    visit: impl FnMut(&[u8; 348], &[u8; 100]) -> i32,
+) -> i32 {
+    unsafe { enumerate_catalog(fonts(), filter, extended, visit) }
+}
+
+unsafe fn enumerate_catalog(
+    catalog: &[Font],
+    filter: *const u8,
+    extended: bool,
+    mut visit: impl FnMut(&[u8; 348], &[u8; 100]) -> i32,
+) -> i32 {
+    let (family, requested_charset) = if filter.is_null() {
+        if extended {
+            return 0;
+        }
+        (String::new(), 1)
+    } else {
+        let (name, charset) = if extended {
+            unsafe { (filter.add(28), filter.add(23).read()) }
+        } else {
+            (filter, 1)
+        };
+        let units: Vec<u16> = (0..if extended { 32 } else { 31 })
+            .map(|index| unsafe { name.add(index * 2).cast::<u16>().read_unaligned() })
+            .take_while(|&unit| unit != 0)
+            .collect();
+        if !extended && units.is_empty() {
+            return 1;
+        }
+        (String::from_utf16_lossy(&units), charset)
+    };
     if std::env::var_os("MEAD_TRACE_FONTS").is_some() {
         mead_rt::log(format_args!(
             "EnumFontFamiliesExW({family:?}, charset={requested_charset}) found {} font files",
-            fonts().len()
+            catalog.len()
         ));
     }
     let mut result = 1;
     let mut seen = std::collections::HashSet::new();
-    for font in fonts() {
+    for font in catalog {
         let data = &font.metadata;
         if !family.is_empty() && !family.eq_ignore_ascii_case(&data.family) {
             continue;
@@ -193,15 +235,7 @@ pub unsafe extern "win64" fn EnumFontFamiliesExW(
         };
         metric[60..64].copy_from_slice(&flags.to_le_bytes());
         metric[76..80].copy_from_slice(&1u32.to_le_bytes()); // Basic Latin
-        result = unsafe {
-            super::call_guest_win64(
-                callback,
-                entry.as_ptr() as usize,
-                metric.as_ptr() as usize,
-                4,
-                user,
-            )
-        } as i32; // TRUETYPE_FONTTYPE
+        result = visit(&entry, &metric);
         if result == 0 {
             break;
         }
@@ -266,4 +300,44 @@ pub(crate) fn sfnt_data(bytes: &[u8], table: u32) -> Option<&[u8]> {
     let offset = u32::from_be_bytes(entry[8..12].try_into().ok()?) as usize;
     let size = u32::from_be_bytes(entry[12..16].try_into().ok()?) as usize;
     bytes.get(offset..offset.checked_add(size)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_font_enumeration_filters_families_and_obeys_callbacks() {
+        let font = |family: &str, bold| Font {
+            metadata: InstalledFont {
+                family: family.into(),
+                full_name: family.into(),
+                style: String::new(),
+                bold,
+                italic: false,
+            },
+            filename: String::new(),
+            path: PathBuf::new(),
+        };
+        let catalog = [font("Alpha", false), font("Alpha", true), font("Beta", false)];
+        let mut calls = 0;
+        let result = unsafe {
+            enumerate_catalog(&catalog, std::ptr::null(), false, |_, _| {
+                calls += 1;
+                42
+            })
+        };
+        assert_eq!((result, calls), (42, 2));
+
+        let name: Vec<_> = "aLPHA".encode_utf16().chain([0]).collect();
+        calls = 0;
+        let result = unsafe {
+            enumerate_catalog(&catalog, name.as_ptr().cast(), false, |entry, _| {
+                assert_eq!(&entry[28..40], b"A\0l\0p\0h\0a\0\0\0");
+                calls += 1;
+                i32::from(calls < 2)
+            })
+        };
+        assert_eq!((result, calls), (0, 2));
+    }
 }

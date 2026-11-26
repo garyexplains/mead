@@ -538,6 +538,8 @@ unsafe extern "system" {
     fn host_lp_to_dp(hdc: usize, points: *mut i32, count: i32) -> i32;
     #[link_name = "GetTextFaceW"]
     fn host_get_text_face_w(hdc: usize, count: i32, name: *mut u16) -> i32;
+    #[link_name = "EnumFontsW"]
+    fn host_enum_fonts_w(hdc: usize, face_name: *const u16, proc: usize, lparam: isize) -> i32;
 }
 
 #[cfg(windows)]
@@ -680,6 +682,8 @@ pub use linux_buffered_paint::{BeginBufferedAnimation, EndBufferedAnimation, Buf
 pub(crate) mod linux_gdi;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux_fonts;
+#[cfg(target_os = "linux")]
+pub use linux_fonts::enumerate_fonts;
 #[cfg(target_os = "linux")]
 pub use linux_ui::{DeleteMenu, GetMenuItemID, GetMenuState, RemoveMenu};
 #[cfg(target_os = "linux")]
@@ -6470,7 +6474,12 @@ unsafe fn pick_file(ofn: *mut u8, save: bool) -> i32 {
     if path.is_empty() || path.encode_utf16().count() >= capacity {
         return 0;
     }
-    unsafe { populate_openfilename_path(ofn, &path) }
+    let result = unsafe { populate_openfilename_path(ofn, &path) };
+    const OFN_DONTADDTORECENT: u32 = 0x0200_0000;
+    if result != 0 && flags & OFN_DONTADDTORECENT == 0 {
+        crate::shell32::recent::record_selected(&path, save);
+    }
+    result
 }
 
 #[cfg(target_os = "linux")]
@@ -7478,13 +7487,35 @@ pub unsafe extern "win64" fn GetTextFaceW(_hdc: usize, count: i32, name: *mut u1
     face.len() as i32
 }
 
-pub extern "win64" fn EnumFontsW(
-    _hdc: usize,
-    _face_name: *const u16,
-    _proc: usize,
-    _lparam: isize,
+pub unsafe extern "win64" fn EnumFontsW(
+    hdc: usize,
+    face_name: *const u16,
+    proc: usize,
+    lparam: isize,
 ) -> i32 {
-    1
+    if proc == 0 {
+        return 0;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = hdc;
+        unsafe {
+            enumerate_fonts(face_name.cast(), false, |entry, metric| {
+                call_guest_win64(proc, entry.as_ptr() as usize, metric.as_ptr() as usize, 4, lparam as usize) as i32
+            })
+        }
+    }
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_enum_fonts_w(hdc, face_name, proc, lparam) };
+        refresh_guest_tls_after_host_call();
+        result
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = (hdc, face_name, lparam);
+        0
+    }
 }
 
 pub extern "win64" fn CreateDCW(

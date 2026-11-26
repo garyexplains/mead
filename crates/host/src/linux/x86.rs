@@ -27,6 +27,10 @@ pub struct Registers {
 }
 
 impl Registers {
+    pub fn frame_pointer(&self) -> u32 {
+        self.bp
+    }
+
     /// General-purpose state available at a PE32 import gate.
     pub fn exception_context(&self, ip: u32, sp: u32) -> [u32; 179] {
         let mut context = [0; 179];

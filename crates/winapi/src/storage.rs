@@ -2299,6 +2299,43 @@ fn find_directory(pattern: &str) -> std::io::Result<(std::path::PathBuf, String)
     Ok((directory.to_owned(), wanted))
 }
 
+pub(crate) fn expand_argument_pattern(pattern: &str) -> Vec<String> {
+    let prefix_len = pattern.rfind(['/', '\\']).map_or_else(
+        || if pattern.as_bytes().get(1) == Some(&b':') { 2 } else { 0 },
+        |index| index + 1,
+    );
+    let (prefix, name) = pattern.split_at(prefix_len);
+    if !name.contains(['*', '?']) {
+        return Vec::new();
+    }
+    let Ok((directory, wanted)) = find_directory(pattern) else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return Vec::new();
+    };
+    let mut matches: Vec<_> = entries.flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| wildcard_matches(&wanted, name))
+        .map(|name| format!("{prefix}{name}"))
+        .collect();
+    matches.sort_by_cached_key(|name| name.to_lowercase());
+    matches
+}
+
+#[test]
+fn crt_argument_patterns_preserve_prefix_and_sort_matches() {
+    let directory = std::env::temp_dir().join(format!("mead-argv-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    for name in ["zeta.txt", "Alpha.TXT", "skip.ini"] {
+        std::fs::write(directory.join(name), []).unwrap();
+    }
+    let path = directory.to_string_lossy();
+    let actual = expand_argument_pattern(&format!("{path}/*.txt"));
+    std::fs::remove_dir_all(&directory).unwrap();
+    assert_eq!(actual, [format!("{path}/Alpha.TXT"), format!("{path}/zeta.txt")]);
+}
+
 #[cfg(target_os = "linux")]
 pub extern "win64" fn FindFirstChangeNotificationW(
     _path: *const u16,
@@ -3061,8 +3098,25 @@ pub unsafe extern "win64" fn PathFileExistsW(path: *const u16) -> i32 {
     i32::from(host_path(&p).is_ok_and(|path| path.exists()))
 }
 
+pub unsafe extern "win64" fn PathFileExistsA(path: *const u8) -> i32 {
+    unsafe { ansi_path(path).map_or(0, |wide| PathFileExistsW(wide.as_ptr())) }
+}
+
+pub unsafe extern "win64" fn PathIsDirectoryW(path: *const u16) -> i32 {
+    let Some(path) = (unsafe { rt::wide_to_string(path) }) else { return 0 };
+    if host_path(&path).is_ok_and(|path| path.is_dir()) { 0x10 } else { 0 }
+}
+
+pub unsafe extern "win64" fn PathIsDirectoryA(path: *const u8) -> i32 {
+    unsafe { ansi_path(path).map_or(0, |wide| PathIsDirectoryW(wide.as_ptr())) }
+}
+
+pub unsafe extern "win64" fn PathIsFileSpecA(path: *const u8) -> i32 {
+    unsafe { ansi_path(path).map_or(0, |wide| PathIsFileSpecW(wide.as_ptr())) }
+}
+
 pub unsafe extern "win64" fn PathIsFileSpecW(path: *const u16) -> i32 {
-    let p = rt::wide_to_string(path).unwrap_or_default();
+    let Some(p) = (unsafe { rt::wide_to_string(path) }) else { return 0 };
     (!p.contains('\\') && !p.contains('/') && !p.contains(':')) as i32
 }
 
@@ -3168,26 +3222,787 @@ pub unsafe extern "win64" fn PathMatchSpecW(path: *const u16, mask: *const u16) 
     i32::from(path_matches_spec(&read(path), &read(mask)))
 }
 
+pub unsafe extern "win64" fn PathMatchSpecA(path: *const u8, mask: *const u8) -> i32 {
+    let (Some(path), Some(mask)) = (unsafe { ansi_path(path) }, unsafe { ansi_path(mask) }) else {
+        return 0;
+    };
+    unsafe { PathMatchSpecW(path.as_ptr(), mask.as_ptr()) }
+}
+
+/// Offset immediately past a DOS drive root or classic UNC server/share prefix.
+fn path_skip_root_offset(read: impl Fn(usize) -> u16) -> Option<usize> {
+    const BACKSLASH: u16 = b'\\' as u16;
+    let first = read(0);
+    if first == 0 {
+        return None;
+    }
+    let second = read(1);
+    if first == BACKSLASH && second == BACKSLASH {
+        let mut index = 2;
+        for _ in 0..2 {
+            loop {
+                let unit = read(index);
+                if unit == 0 {
+                    return None;
+                }
+                index += 1;
+                if unit == BACKSLASH {
+                    break;
+                }
+            }
+        }
+        return Some(index);
+    }
+    (second == u16::from(b':') && read(2) == BACKSLASH).then_some(3)
+}
+
+pub unsafe extern "win64" fn PathSkipRootA(path: *const u8) -> *const u8 {
+    if path.is_null() {
+        return path;
+    }
+    path_skip_root_offset(|index| u16::from(unsafe { path.add(index).read() }))
+        .map_or(std::ptr::null(), |offset| unsafe { path.add(offset) })
+}
+
+pub unsafe extern "win64" fn PathSkipRootW(path: *const u16) -> *const u16 {
+    if path.is_null() {
+        return path;
+    }
+    path_skip_root_offset(|index| unsafe { path.add(index).read_unaligned() })
+        .map_or(std::ptr::null(), |offset| unsafe { path.add(offset) })
+}
+
+#[test]
+fn path_skip_root_returns_pointer_into_original_buffer() {
+    for (path, expected) in [
+        (r"C:\", Some(3usize)),
+        (r"c:\data", Some(3)),
+        (r"\\server\share\file", Some(15)),
+        (r"\\server\share", None),
+        (r"C:relative", None),
+        (r"\rooted", None),
+        ("", None),
+    ] {
+        let ansi: Vec<_> = path.bytes().chain([0]).collect();
+        let wide: Vec<_> = path.encode_utf16().chain([0]).collect();
+        unsafe {
+            assert_eq!(PathSkipRootA(ansi.as_ptr()), expected.map_or(std::ptr::null(), |offset| ansi.as_ptr().add(offset)));
+            assert_eq!(PathSkipRootW(wide.as_ptr()), expected.map_or(std::ptr::null(), |offset| wide.as_ptr().add(offset)));
+        }
+    }
+}
+
+const PATHCCH_MAX_CCH: usize = 0x8000;
+const PATHCCH_INVALID: i32 = 0x8007_0057u32 as i32;
+
+fn pathcch_has_prefix(path: &[u16], ascii: &[u8]) -> bool {
+    path.get(..ascii.len()).is_some_and(|units| {
+        units.iter().zip(ascii).all(|(&unit, expected)| {
+            u8::try_from(unit).is_ok_and(|unit| unit.eq_ignore_ascii_case(expected))
+        })
+    })
+}
+
+fn pathcch_drive_spec(path: &[u16], at: usize) -> bool {
+    path.get(at).and_then(|&unit| u8::try_from(unit).ok()).is_some_and(|unit| unit.is_ascii_alphabetic())
+        && path.get(at + 1) == Some(&u16::from(b':'))
+}
+
+fn pathcch_root(path: &[u16]) -> Option<(usize, bool)> {
+    const SLASH: u16 = b'\\' as u16;
+    let drive = |at| pathcch_drive_spec(path, at);
+    let prefix = |ascii| pathcch_has_prefix(path, ascii);
+    let next_segment = |at: usize| {
+        path[at..].iter().position(|&unit| unit == SLASH)
+            .map_or(path.len(), |offset| at + offset + 1)
+    };
+    if prefix(b"\\\\?") {
+        if prefix(b"\\\\?\\UNC\\") {
+            return Some((next_segment(next_segment(8)), path.len() > 8));
+        }
+        if prefix(b"\\\\?\\") && drive(4) {
+            return Some((6 + usize::from(path.get(6) == Some(&SLASH)), false));
+        }
+        if prefix(b"\\\\?\\Volume{") && path.get(47) == Some(&u16::from(b'}')) {
+            let valid = path[11..47].iter().enumerate().all(|(index, &unit)| {
+                if matches!(index, 8 | 13 | 18 | 23) {
+                    unit == u16::from(b'-')
+                } else {
+                    u8::try_from(unit).is_ok_and(|byte| byte.is_ascii_hexdigit())
+                }
+            });
+            if valid {
+                return Some((48 + usize::from(path.get(48) == Some(&SLASH)), false));
+            }
+        }
+        return None;
+    }
+    if path.starts_with(&[SLASH, SLASH]) {
+        let server_end = next_segment(2);
+        let root = if path.get(server_end) == Some(&SLASH) { server_end }
+            else { next_segment(server_end) };
+        return Some((root, path.len() > 2));
+    }
+    if path.first() == Some(&SLASH) {
+        return Some((1, false));
+    }
+    drive(0).then(|| (2 + usize::from(path.get(2) == Some(&SLASH)), false))
+}
+
+unsafe fn bounded_path(path: *const u16, capacity: usize) -> Option<Vec<u16>> {
+    if path.is_null() || capacity == 0 || capacity > PATHCCH_MAX_CCH {
+        return None;
+    }
+    let mut units = Vec::new();
+    for index in 0..capacity {
+        let unit = unsafe { path.add(index).read_unaligned() };
+        if unit == 0 {
+            return Some(units);
+        }
+        units.push(unit);
+    }
+    None
+}
+
+pub unsafe fn pathcch_skip_root(path: *const u16) -> Option<*const u16> {
+    let units = unsafe { bounded_path(path, PATHCCH_MAX_CCH) }?;
+    let (offset, _) = pathcch_root(&units)?;
+    Some(unsafe { path.add(offset) })
+}
+
+pub unsafe extern "win64" fn PathIsUNCA(path: *const u8) -> i32 {
+    i32::from(!path.is_null() && unsafe { path.read() == 0x5c && path.add(1).read() == 0x5c })
+}
+
+pub unsafe extern "win64" fn PathIsUNCW(path: *const u16) -> i32 {
+    i32::from(!path.is_null() && unsafe {
+        path.read_unaligned() == 0x5c && path.add(1).read_unaligned() == 0x5c
+    })
+}
+
+fn unc_server_or_share(read: impl Fn(usize) -> u16, share: bool) -> bool {
+    const SLASH: u16 = 0x5c;
+    if read(0) != SLASH || read(1) != SLASH {
+        return false;
+    }
+    if matches!(read(2), 0 | SLASH | 0x3f) {
+        return false;
+    }
+    if read(2) == 0x2e && matches!(read(3), 0 | SLASH) {
+        return false;
+    }
+    let mut index = 2;
+    while !matches!(read(index), 0 | SLASH) {
+        index += 1;
+    }
+    if !share {
+        return read(index) == 0;
+    }
+    if read(index) == 0 || matches!(read(index + 1), 0 | SLASH) {
+        return false;
+    }
+    index += 1;
+    while !matches!(read(index), 0 | SLASH) {
+        index += 1;
+    }
+    read(index) == 0
+}
+
+pub unsafe extern "win64" fn PathIsUNCServerA(path: *const u8) -> i32 {
+    i32::from(!path.is_null() && unc_server_or_share(
+        |index| u16::from(unsafe { path.add(index).read() }), false,
+    ))
+}
+
+pub unsafe extern "win64" fn PathIsUNCServerW(path: *const u16) -> i32 {
+    i32::from(!path.is_null() && unc_server_or_share(
+        |index| unsafe { path.add(index).read_unaligned() }, false,
+    ))
+}
+
+pub unsafe extern "win64" fn PathIsUNCServerShareA(path: *const u8) -> i32 {
+    i32::from(!path.is_null() && unc_server_or_share(
+        |index| u16::from(unsafe { path.add(index).read() }), true,
+    ))
+}
+
+pub unsafe extern "win64" fn PathIsUNCServerShareW(path: *const u16) -> i32 {
+    i32::from(!path.is_null() && unc_server_or_share(
+        |index| unsafe { path.add(index).read_unaligned() }, true,
+    ))
+}
+
+pub unsafe fn unc_server_pointer(path: *const u16) -> Option<*const u16> {
+    const EXTENDED_UNC: [u8; 6] = [b'?', 0x5c, b'U', b'N', b'C', 0x5c];
+    if unsafe { PathIsUNCW(path) } == 0 {
+        return None;
+    }
+    if unsafe { path.add(2).read_unaligned() } != u16::from(b'?') {
+        return Some(unsafe { path.add(2) });
+    }
+    EXTENDED_UNC.iter().enumerate().all(|(index, expected)| {
+        let unit = unsafe { path.add(index + 2).read_unaligned() };
+        u8::try_from(unit).is_ok_and(|byte| byte.eq_ignore_ascii_case(expected))
+    }).then(|| unsafe { path.add(8) })
+}
+
+pub unsafe extern "win64" fn PathIsUNCEx(path: *const u16, server: *mut *const u16) -> i32 {
+    let result = unsafe { unc_server_pointer(path) };
+    if !server.is_null() {
+        unsafe { server.write_unaligned(result.unwrap_or(std::ptr::null())) };
+    }
+    i32::from(result.is_some())
+}
+
+#[test]
+fn unc_path_predicates_distinguish_extended_drive_and_server_prefixes() {
+    for (path, server, share) in [
+        (r"\\server", 1, 0),
+        (r"\\server\share", 0, 1),
+        (r"\\server\share\", 0, 0),
+        (r"\\server\share\file", 0, 0),
+        (r"\\server\", 0, 0),
+        (r"\\", 0, 0),
+        (r"\\.\pipe", 0, 0),
+    ] {
+        let ansi: Vec<_> = path.bytes().chain([0]).collect();
+        let wide: Vec<_> = path.encode_utf16().chain([0]).collect();
+        unsafe {
+            assert_eq!(PathIsUNCServerA(ansi.as_ptr()), server);
+            assert_eq!(PathIsUNCServerW(wide.as_ptr()), server);
+            assert_eq!(PathIsUNCServerShareA(ansi.as_ptr()), share);
+            assert_eq!(PathIsUNCServerShareW(wide.as_ptr()), share);
+        }
+    }
+    let classic = [0x5c, 0x5c, u16::from(b's'), 0];
+    let extended = [0x5c, 0x5c, 63, 0x5c, 117, 110, 99, 0x5c, 115, 0];
+    let drive = [0x5c, 0x5c, 63, 0x5c, 67, 58, 0x5c, 0];
+    let mut server = std::ptr::null();
+    unsafe {
+        assert_eq!(PathIsUNCA([0x5c, 0x5c, b's', 0].as_ptr()), 1);
+        assert_eq!(PathIsUNCW(drive.as_ptr()), 1);
+        assert_eq!(PathIsUNCEx(classic.as_ptr(), &mut server), 1);
+        assert_eq!(server, classic.as_ptr().add(2));
+        assert_eq!(PathIsUNCEx(extended.as_ptr(), &mut server), 1);
+        assert_eq!(server, extended.as_ptr().add(8));
+        assert_eq!(PathIsUNCEx(drive.as_ptr(), &mut server), 0);
+        assert!(server.is_null());
+        assert_eq!(PathIsUNCEx(std::ptr::null(), &mut server), 0);
+    }
+}
+
+pub unsafe extern "win64" fn PathCchIsRoot(path: *const u16) -> i32 {
+    const SLASH: u16 = 0x5c;
+    let Some(units) = (unsafe { bounded_path(path, PATHCCH_MAX_CCH) }) else { return 0 };
+    let Some((offset, _)) = pathcch_root(&units) else { return 0 };
+    let unc_start = if pathcch_has_prefix(&units, b"\\\\?\\UNC\\") {
+        Some(8)
+    } else if units.starts_with(&[SLASH, SLASH]) && units.get(2) != Some(&u16::from(b'?')) {
+        Some(2)
+    } else {
+        None
+    };
+    if let Some(start) = unc_start {
+        let tail = &units[start..];
+        return i32::from(tail.is_empty()
+            || (tail.last() != Some(&SLASH) && tail.iter().filter(|&&unit| unit == SLASH).count() <= 1));
+    }
+    i32::from(offset == units.len() && units.last() == Some(&SLASH))
+}
+
+pub unsafe extern "win64" fn PathIsRootW(path: *const u16) -> i32 {
+    unsafe { PathCchIsRoot(path) }
+}
+
+pub unsafe extern "win64" fn PathIsRootA(path: *const u8) -> i32 {
+    if path.is_null() {
+        return 0;
+    }
+    let mut wide = [0u16; 260];
+    let length = unsafe { crate::kernel32::MultiByteToWideChar(0, 0, path, -1, wide.as_mut_ptr(), wide.len() as i32) };
+    if length == 0 {
+        return 0;
+    }
+    unsafe { PathCchIsRoot(wide.as_ptr()) }
+}
+
+pub unsafe extern "win64" fn PathCchSkipRoot(path: *const u16, output: *mut *const u16) -> i32 {
+    if output.is_null() {
+        return PATHCCH_INVALID;
+    }
+    let root = unsafe { pathcch_skip_root(path) };
+    unsafe { output.write_unaligned(root.unwrap_or(std::ptr::null())) };
+    if root.is_some() { 0 } else { PATHCCH_INVALID }
+}
+
+unsafe fn add_or_remove_path_backslash(path: *mut u16, capacity: usize, add: bool) -> Result<(i32, usize), i32> {
+    const SLASH: u16 = 0x5c;
+    const INSUFFICIENT_BUFFER: i32 = 0x8007_007au32 as i32;
+    if path.is_null() {
+        return Err(PATHCCH_INVALID);
+    }
+    let Some(units) = (unsafe { bounded_path(path, capacity) }) else {
+        return Err(if add && capacity <= PATHCCH_MAX_CCH { INSUFFICIENT_BUFFER } else { PATHCCH_INVALID });
+    };
+    let length = units.len();
+    if add {
+        if length == 0 || units.last() == Some(&SLASH) {
+            return Ok((1, length));
+        }
+        if length + 1 >= capacity {
+            return Err(INSUFFICIENT_BUFFER);
+        }
+        unsafe {
+            path.add(length).write_unaligned(SLASH);
+            path.add(length + 1).write_unaligned(0);
+        }
+        return Ok((0, length + 1));
+    }
+    if units.last() != Some(&SLASH) {
+        return Ok((1, length));
+    }
+    let end = length - 1;
+    if pathcch_root(&units).is_some_and(|(offset, unc)| offset == length && !unc) {
+        return Ok((1, end));
+    }
+    unsafe { path.add(end).write_unaligned(0) };
+    Ok((0, end))
+}
+
+unsafe fn path_backslash_ex(
+    path: *mut u16, capacity: usize, end: *mut *mut u16, remaining: *mut usize, add: bool,
+) -> i32 {
+    let result = if !add && (end.is_null() || remaining.is_null()) {
+        Err(PATHCCH_INVALID)
+    } else {
+        unsafe { add_or_remove_path_backslash(path, capacity, add) }
+    };
+    if !end.is_null() {
+        let value = result.map_or(std::ptr::null_mut(), |(_, offset)| unsafe { path.add(offset) });
+        unsafe { end.write_unaligned(value) };
+    }
+    if !remaining.is_null() {
+        unsafe { remaining.write_unaligned(result.map_or(0, |(_, offset)| capacity - offset)) };
+    }
+    result.map_or_else(|error| error, |(status, _)| status)
+}
+
+const LEGACY_MAX_PATH: usize = 260;
+
+pub unsafe extern "win64" fn PathAddBackslashW(path: *mut u16) -> *mut u16 {
+    unsafe { add_or_remove_path_backslash(path, LEGACY_MAX_PATH, true) }
+        .map_or(std::ptr::null_mut(), |(_, offset)| unsafe { path.add(offset) })
+}
+
+pub unsafe extern "win64" fn PathAddBackslashA(path: *mut u8) -> *mut u8 {
+    if path.is_null() {
+        return path;
+    }
+    let bytes = unsafe { std::ffi::CStr::from_ptr(path.cast()) }.to_bytes();
+    let length = bytes.len();
+    let add = bytes.last().is_some_and(|&byte| byte != 0x5c);
+    let end = length + usize::from(add);
+    if end >= LEGACY_MAX_PATH {
+        return std::ptr::null_mut();
+    }
+    if add {
+        unsafe {
+            path.add(length).write(0x5c);
+            path.add(end).write(0);
+        }
+    }
+    unsafe { path.add(end) }
+}
+
+pub unsafe extern "win64" fn PathRemoveBackslashW(path: *mut u16) -> *mut u16 {
+    let Some(units) = (unsafe { bounded_path(path, LEGACY_MAX_PATH) }) else {
+        return std::ptr::null_mut();
+    };
+    let last = unsafe { path.add(units.len().saturating_sub(1)) };
+    if units.last() == Some(&0x5c) && unsafe { PathIsRootW(path) } == 0 {
+        unsafe { last.write_unaligned(0) };
+    }
+    last
+}
+
+pub unsafe extern "win64" fn PathRemoveBackslashA(path: *mut u8) -> *mut u8 {
+    if path.is_null() {
+        return path;
+    }
+    let bytes = unsafe { std::ffi::CStr::from_ptr(path.cast()) }.to_bytes();
+    let offset = std::str::from_utf8(bytes).ok()
+        .and_then(|text| text.char_indices().next_back().map(|(index, _)| index))
+        .unwrap_or_else(|| bytes.len().saturating_sub(1));
+    let last = unsafe { path.add(offset) };
+    if bytes.last() == Some(&0x5c) && unsafe { PathIsRootA(path) } == 0 {
+        unsafe { last.write(0) };
+    }
+    last
+}
+
+#[test]
+fn legacy_backslash_helpers_return_the_expected_buffer_position() {
+    let mut narrow = [0u8; 260];
+    let mut wide = [0u16; 260];
+    narrow[..4].copy_from_slice(&[67, 58, 92, 65]);
+    wide[..4].copy_from_slice(&[67, 58, 92, 65]);
+    unsafe {
+        assert_eq!(PathAddBackslashA(narrow.as_mut_ptr()), narrow.as_mut_ptr().add(5));
+        assert_eq!(PathAddBackslashW(wide.as_mut_ptr()), wide.as_mut_ptr().add(5));
+        assert_eq!(PathRemoveBackslashA(narrow.as_mut_ptr()), narrow.as_mut_ptr().add(4));
+        assert_eq!(PathRemoveBackslashW(wide.as_mut_ptr()), wide.as_mut_ptr().add(4));
+        assert_eq!((narrow[4], wide[4]), (0, 0));
+        assert_eq!(PathRemoveBackslashW(wide.as_mut_ptr()), wide.as_mut_ptr().add(3));
+        narrow[3] = 0;
+        wide[3] = 0;
+        assert_eq!(PathRemoveBackslashA(narrow.as_mut_ptr()), narrow.as_mut_ptr().add(2));
+        assert_eq!(PathRemoveBackslashW(wide.as_mut_ptr()), wide.as_mut_ptr().add(2));
+        assert_eq!((narrow[2], wide[2]), (92, 92));
+    }
+}
+
+pub unsafe extern "win64" fn PathCchAddBackslash(path: *mut u16, capacity: usize) -> i32 {
+    unsafe { add_or_remove_path_backslash(path, capacity, true) }.map_or_else(|err| err, |(status, _)| status)
+}
+
+pub unsafe extern "win64" fn PathCchRemoveBackslash(path: *mut u16, capacity: usize) -> i32 {
+    unsafe { add_or_remove_path_backslash(path, capacity, false) }.map_or_else(|err| err, |(status, _)| status)
+}
+
+pub unsafe extern "win64" fn PathCchAddBackslashEx(
+    path: *mut u16, capacity: usize, end: *mut *mut u16, remaining: *mut usize,
+) -> i32 {
+    unsafe { path_backslash_ex(path, capacity, end, remaining, true) }
+}
+
+pub unsafe extern "win64" fn PathCchRemoveBackslashEx(
+    path: *mut u16, capacity: usize, end: *mut *mut u16, remaining: *mut usize,
+) -> i32 {
+    unsafe { path_backslash_ex(path, capacity, end, remaining, false) }
+}
+
+#[test]
+fn pathcch_backslash_helpers_report_capacity_and_preserve_drive_root() {
+    let mut path = [67, 58, 0x5c, 65, 0, 0, 0, 0];
+    let mut end = std::ptr::null_mut();
+    let mut remaining = 0;
+    unsafe {
+        assert_eq!(PathCchAddBackslashEx(path.as_mut_ptr(), 5, &mut end, &mut remaining), 0x8007_007au32 as i32);
+        assert!(end.is_null());
+        assert_eq!(remaining, 0);
+        assert_eq!(PathCchAddBackslashEx(path.as_mut_ptr(), 8, &mut end, &mut remaining), 0);
+        assert_eq!(end, path.as_mut_ptr().add(5));
+        assert_eq!(remaining, 3);
+        assert_eq!(PathCchRemoveBackslashEx(path.as_mut_ptr(), 8, &mut end, &mut remaining), 0);
+        assert_eq!(end, path.as_mut_ptr().add(4));
+        assert_eq!(remaining, 4);
+        path[3] = 0;
+        assert_eq!(PathCchRemoveBackslash(path.as_mut_ptr(), 8), 1);
+        assert_eq!(&path[..4], &[67, 58, 0x5c, 0]);
+    }
+}
+
+fn pathcch_extension_offset(path: &[u16]) -> usize {
+    for (offset, &unit) in path.iter().enumerate().rev() {
+        match unit {
+            0x2e => return offset, // dot
+            0x5c | 0x20 => break, // backslash or space
+            _ => {}
+        }
+    }
+    path.len()
+}
+
+pub unsafe fn pathcch_find_extension(path: *const u16, capacity: usize) -> Option<*const u16> {
+    let units = unsafe { bounded_path(path, capacity) }?;
+    Some(unsafe { path.add(pathcch_extension_offset(&units)) })
+}
+
+pub unsafe extern "win64" fn PathCchFindExtension(path: *const u16, capacity: usize, output: *mut *const u16) -> i32 {
+    if output.is_null() {
+        return PATHCCH_INVALID;
+    }
+    let extension = unsafe { pathcch_find_extension(path, capacity) };
+    unsafe { output.write_unaligned(extension.unwrap_or(std::ptr::null())) };
+    if extension.is_some() { 0 } else { PATHCCH_INVALID }
+}
+
+unsafe fn pathcch_set_extension(path: *mut u16, capacity: usize, suffix: *const u16, replace: bool) -> i32 {
+    const DOT: u16 = 0x2e;
+    let Some(extension) = (unsafe { bounded_path(suffix, PATHCCH_MAX_CCH) }) else { return PATHCCH_INVALID };
+    if extension.iter().enumerate().any(|(index, &unit)| {
+        matches!(unit, 0x20 | 0x5c) || (unit == DOT && index != 0)
+    }) {
+        return PATHCCH_INVALID;
+    }
+    let Some(units) = (unsafe { bounded_path(path, capacity) }) else { return PATHCCH_INVALID };
+    let offset = pathcch_extension_offset(&units);
+    if !replace && offset != units.len() {
+        return 1;
+    }
+    let dot = usize::from(extension.first() != Some(&DOT));
+    if offset + dot + extension.len() + 1 > capacity {
+        return 0x8007_007au32 as i32;
+    }
+    let mut output = unsafe { path.add(offset) };
+    if !extension.is_empty() && extension != [DOT] {
+        if dot != 0 {
+            unsafe { output.write_unaligned(DOT) };
+            output = unsafe { output.add(1) };
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(extension.as_ptr().cast::<u8>(), output.cast::<u8>(), extension.len() * 2);
+            output = output.add(extension.len());
+        }
+    }
+    unsafe { output.write_unaligned(0) };
+    0
+}
+
+pub unsafe extern "win64" fn PathCchAddExtension(path: *mut u16, capacity: usize, extension: *const u16) -> i32 {
+    unsafe { pathcch_set_extension(path, capacity, extension, false) }
+}
+
+pub unsafe extern "win64" fn PathCchRenameExtension(path: *mut u16, capacity: usize, extension: *const u16) -> i32 {
+    unsafe { pathcch_set_extension(path, capacity, extension, true) }
+}
+
+pub unsafe extern "win64" fn PathCchRemoveExtension(path: *mut u16, capacity: usize) -> i32 {
+    let Some(units) = (unsafe { bounded_path(path, capacity) }) else { return PATHCCH_INVALID };
+    let offset = pathcch_extension_offset(&units);
+    if offset == units.len() {
+        return 1;
+    }
+    unsafe { path.add(offset).cast::<u8>().write_bytes(0, (units.len() - offset) * 2) };
+    0
+}
+
+#[test]
+fn pathcch_extension_apis_respect_capacity_and_preserve_the_directory() {
+    let mut path = [0u16; 32];
+    let original = [67, 58, 92, 65, 46, 66, 92, 67];
+    path[..original.len()].copy_from_slice(&original);
+    let txt = [116u16, 120, 116, 0];
+    let mut end = std::ptr::null();
+    unsafe {
+        assert_eq!(PathCchFindExtension(path.as_ptr(), 32, &mut end), 0);
+        assert_eq!(end, path.as_ptr().add(original.len()));
+        assert_eq!(PathCchAddExtension(path.as_mut_ptr(), 32, txt.as_ptr()), 0);
+        assert_eq!(PathCchFindExtension(path.as_ptr(), 32, &mut end), 0);
+        assert_eq!(end, path.as_ptr().add(original.len()));
+        assert_eq!(rt::wide_to_string(end).as_deref(), Some(".txt"));
+        assert_eq!(PathCchRenameExtension(path.as_mut_ptr(), 14, [65, 66, 67, 68, 69, 0].as_ptr()), 0x8007_007au32 as i32);
+        assert_eq!(rt::wide_to_string(end).as_deref(), Some(".txt"));
+        assert_eq!(PathCchRemoveExtension(path.as_mut_ptr(), 32), 0);
+        assert_eq!(&path[..original.len()], &original);
+        assert_eq!(PathCchRemoveExtension(path.as_mut_ptr(), 32), 1);
+    }
+}
+
+pub unsafe extern "win64" fn PathCchStripPrefix(path: *mut u16, capacity: usize) -> i32 {
+    let Some(units) = (unsafe { bounded_path(path, capacity) }) else { return PATHCCH_INVALID };
+    let (source, destination) = if pathcch_has_prefix(&units, b"\\\\?\\UNC\\") {
+        (8, 2)
+    } else if pathcch_has_prefix(&units, b"\\\\?\\") && pathcch_drive_spec(&units, 4) {
+        (4, 0)
+    } else {
+        return 1;
+    };
+    unsafe {
+        std::ptr::copy(path.add(source).cast::<u8>(), path.add(destination).cast::<u8>(),
+            (units.len() - source + 1) * 2);
+    }
+    0
+}
+
+pub unsafe extern "win64" fn PathCchRemoveFileSpec(path: *mut u16, capacity: usize) -> i32 {
+    const SLASH: u16 = 0x5c;
+    let Some(units) = (unsafe { bounded_path(path, capacity) }) else { return PATHCCH_INVALID };
+    let (mut root, unc) = pathcch_root(&units).unwrap_or((0, false));
+    if unc && units.get(root - 1) == Some(&SLASH) {
+        root -= 1;
+    }
+    let mut end = units[root..].iter().rposition(|&unit| unit == SLASH)
+        .map_or(root, |offset| root + offset);
+    if end > root && units[end - 1] == SLASH && units.get(end + 1) != Some(&u16::from(b'?')) {
+        end -= 1;
+    }
+    if end == units.len() {
+        return 1;
+    }
+    unsafe { path.add(end).write_unaligned(0) };
+    0
+}
+
+pub unsafe extern "win64" fn PathCchStripToRoot(path: *mut u16, capacity: usize) -> i32 {
+    let Some(units) = (unsafe { bounded_path(path, capacity) }) else { return PATHCCH_INVALID };
+    let Some((mut offset, unc)) = pathcch_root(&units) else {
+        unsafe { path.write_unaligned(0) };
+        return PATHCCH_INVALID;
+    };
+    if unc && units.get(offset - 1) == Some(&u16::from(b'\\')) {
+        offset -= 1;
+    }
+    if offset == units.len() {
+        return 1;
+    }
+    unsafe { path.add(offset).write_unaligned(0) };
+    0
+}
+
+#[test]
+fn pathcch_strip_prefix_and_remove_file_spec_keep_the_root() {
+    for (path, stripped, root) in [
+        (r"\\?\C:\file", r"C:\file", r"C:\"),
+        (r"\\?\UNC\host\share\file", r"\\host\share\file", r"\\host\share"),
+    ] {
+        let mut units: Vec<_> = path.encode_utf16().chain([0]).collect();
+        unsafe {
+            assert_eq!(PathCchStripPrefix(units.as_mut_ptr(), units.len()), 0);
+            assert_eq!(rt::wide_to_string(units.as_ptr()).as_deref(), Some(stripped));
+            assert_eq!(PathCchStripPrefix(units.as_mut_ptr(), units.len()), 1);
+            assert_eq!(PathCchRemoveFileSpec(units.as_mut_ptr(), units.len()), 0);
+            assert_eq!(rt::wide_to_string(units.as_ptr()).as_deref(), Some(root));
+            assert_eq!(PathCchRemoveFileSpec(units.as_mut_ptr(), units.len()), 1);
+        }
+    }
+}
+
+#[test]
+fn pathcch_roots_handle_extended_drive_unc_and_volume_paths() {
+    for (path, root) in [
+        (r"C:\", 1),
+        (r"C:", 0),
+        (r"\", 1),
+        (r"\file", 0),
+        (r"\\", 1),
+        (r"\\server\share", 1),
+        (r"\\server\share\", 0),
+        (r"\\?\unc\server", 1),
+        (r"\\?\C:\", 1),
+        (r"relative", 0),
+    ] {
+        let wide: Vec<_> = path.encode_utf16().chain([0]).collect();
+        let ansi: Vec<_> = path.bytes().chain([0]).collect();
+        unsafe {
+            assert_eq!(PathCchIsRoot(wide.as_ptr()), root, "{path}");
+            assert_eq!(PathIsRootW(wide.as_ptr()), root, "{path}");
+            assert_eq!(PathIsRootA(ansi.as_ptr()), root, "{path}");
+        }
+    }
+    for (path, expected) in [
+        (r"\\?\C:\folder", r"\\?\C:\"),
+        (r"\\?\UNC\server\share\file", r"\\?\UNC\server\share"),
+        (r"\\?\Volume{e51a1864-6f2d-4019-b73d-f4e60e600c26}\file", r"\\?\Volume{e51a1864-6f2d-4019-b73d-f4e60e600c26}\"),
+        (r"\file", r"\"),
+    ] {
+        let mut units: Vec<u16> = path.encode_utf16().chain([0]).collect();
+        let mut result = std::ptr::null();
+        unsafe {
+            assert_eq!(PathCchSkipRoot(units.as_ptr(), &mut result), 0);
+            assert_eq!(rt::wide_to_string(result).as_deref(), Some(path.rsplit('\\').next().unwrap()));
+            assert_eq!(PathCchStripToRoot(units.as_mut_ptr(), units.len()), 0);
+            assert_eq!(rt::wide_to_string(units.as_ptr()).as_deref(), Some(expected));
+            assert_eq!(PathCchStripToRoot(units.as_mut_ptr(), units.len()), 1);
+        }
+    }
+}
+
+fn path_filename_offset(read: impl Fn(usize) -> u16) -> usize {
+    let is_slash = |unit| matches!(unit, 0x5c | 0x2f);
+    let mut name = 0;
+    for index in 0.. {
+        let unit = read(index);
+        if unit == 0 {
+            break;
+        }
+        if is_slash(unit) || unit == u16::from(b':') {
+            let next = read(index + 1);
+            if next != 0 && !is_slash(next) {
+                name = index + 1;
+            }
+        }
+    }
+    name
+}
+
 pub unsafe extern "win64" fn PathFindFileNameW(path: *const u16) -> *const u16 {
     if path.is_null() {
         return path;
     }
-    let is_slash = |unit| unit == u16::from(b'\\') || unit == u16::from(b'/');
-    let mut file_name = path;
-    let mut cursor = path;
-    loop {
-        let unit = unsafe { cursor.read_unaligned() };
-        if unit == 0 {
-            return file_name;
-        }
-        let next = unsafe { cursor.add(1) };
-        if is_slash(unit) || unit == u16::from(b':') {
-            let unit = unsafe { next.read_unaligned() };
-            if unit != 0 && !is_slash(unit) {
-                file_name = next;
-            }
-        }
-        cursor = next;
+    let offset = path_filename_offset(|index| unsafe { path.add(index).read_unaligned() });
+    unsafe { path.add(offset) }
+}
+
+pub unsafe extern "win64" fn PathFindFileNameA(path: *const u8) -> *const u8 {
+    if path.is_null() {
+        return path;
+    }
+    let offset = path_filename_offset(|index| u16::from(unsafe { path.add(index).read() }));
+    unsafe { path.add(offset) }
+}
+
+pub unsafe extern "win64" fn PathStripPathW(path: *mut u16) {
+    let name = unsafe { PathFindFileNameW(path) };
+    if name != path {
+        let length = unsafe { crate::kernel32::lstrlenW(name) } as usize;
+        unsafe { std::ptr::copy(name.cast::<u8>(), path.cast::<u8>(), (length + 1) * 2) };
+    }
+}
+
+pub unsafe extern "win64" fn PathStripPathA(path: *mut u8) {
+    let name = unsafe { PathFindFileNameA(path) };
+    if name != path {
+        let length = unsafe { std::ffi::CStr::from_ptr(name.cast()) }.to_bytes_with_nul().len();
+        unsafe { std::ptr::copy(name, path, length) };
+    }
+}
+
+pub unsafe extern "win64" fn PathStripToRootW(path: *mut u16) -> i32 {
+    i32::from(unsafe { PathCchStripToRoot(path, PATHCCH_MAX_CCH) } >= 0)
+}
+
+pub unsafe extern "win64" fn PathStripToRootA(path: *mut u8) -> i32 {
+    if path.is_null() {
+        return 0;
+    }
+    let mut wide = [0u16; LEGACY_MAX_PATH];
+    let length = unsafe { crate::kernel32::MultiByteToWideChar(0, 0, path, -1, wide.as_mut_ptr(), wide.len() as i32) };
+    if length == 0 {
+        return 0;
+    }
+    unsafe { path.write(0) };
+    let units = &wide[..length as usize - 1];
+    let extended = units.starts_with(&[0x5c, 0x5c, 0x3f, 0x5c]);
+    if extended || unsafe { PathStripToRootW(wide.as_mut_ptr()) } == 0 {
+        return 0;
+    }
+    i32::from(unsafe {
+        crate::kernel32::WideCharToMultiByte(
+            0, 0, wide.as_ptr(), -1, path, LEGACY_MAX_PATH as i32, std::ptr::null(), std::ptr::null_mut(),
+        )
+    } != 0)
+}
+
+#[test]
+fn legacy_path_strip_preserves_root_or_filename() {
+    let bytes = [67u8, 58, 92, 100, 105, 114, 92, 102, 105, 108, 101, 0];
+    let wide: Vec<u16> = bytes.iter().map(|&byte| u16::from(byte)).collect();
+    let mut narrow = bytes;
+    let mut units = wide.clone();
+    unsafe {
+        assert_eq!(PathFindFileNameA(narrow.as_ptr()), narrow.as_ptr().add(7));
+        assert_eq!(PathFindFileNameW(units.as_ptr()), units.as_ptr().add(7));
+        PathStripPathA(narrow.as_mut_ptr());
+        PathStripPathW(units.as_mut_ptr());
+        assert_eq!(&narrow[..5], b"file\0");
+        assert_eq!(rt::wide_to_string(units.as_ptr()).as_deref(), Some("file"));
+        narrow = bytes;
+        units = wide;
+        assert_eq!(PathStripToRootA(narrow.as_mut_ptr()), 1);
+        assert_eq!(PathStripToRootW(units.as_mut_ptr()), 1);
+        assert_eq!(&narrow[..4], &[67, 58, 92, 0]);
+        assert_eq!(&units[..4], &[67, 58, 92, 0]);
     }
 }
 
@@ -5918,10 +6733,34 @@ pub unsafe extern "win64" fn PathIsNetworkPathW(path: *const u16) -> i32 {
     }
 }
 
-#[cfg(target_os = "linux")]
 pub unsafe extern "win64" fn PathIsRelativeW(path: *const u16) -> i32 {
-    let Some(path) = (unsafe { rt::wide_to_string(path) }) else { return 1 };
-    i32::from(!path.starts_with('\\') && path.as_bytes().get(1) != Some(&b':'))
+    if path.is_null() {
+        return 1;
+    }
+    let first = unsafe { path.read_unaligned() };
+    i32::from(first == 0 || (first != 0x5c && unsafe { path.add(1).read_unaligned() } != 0x3a))
+}
+
+pub unsafe extern "win64" fn PathIsRelativeA(path: *const u8) -> i32 {
+    unsafe { ansi_path(path).map_or(1, |wide| PathIsRelativeW(wide.as_ptr())) }
+}
+
+#[test]
+fn shlwapi_basic_path_predicates_support_ansi_and_unicode() {
+    let directory = std::env::temp_dir();
+    let text = std::ffi::CString::new(directory.to_string_lossy().as_bytes()).unwrap();
+    let wide: Vec<_> = directory.to_string_lossy().encode_utf16().chain([0]).collect();
+    unsafe {
+        assert_ne!(PathIsDirectoryA(text.as_ptr().cast()), 0);
+        assert_ne!(PathIsDirectoryW(wide.as_ptr()), 0);
+        assert_ne!(PathFileExistsA(text.as_ptr().cast()), 0);
+        assert_eq!(PathIsFileSpecA(std::ptr::null()), 0);
+        assert_eq!(PathIsFileSpecW(std::ptr::null()), 0);
+        assert_eq!(PathIsRelativeA(c"file.txt".as_ptr().cast()), 1);
+        assert_eq!(PathIsRelativeA(c"C:relative".as_ptr().cast()), 0);
+        assert_eq!(PathIsRelativeW([0xe9, 0x3a, 0].as_ptr()), 0);
+        assert_eq!(PathMatchSpecA(c"Report.TXT".as_ptr().cast(), c"*.txt".as_ptr().cast()), 1);
+    }
 }
 
 #[cfg(target_os = "linux")]

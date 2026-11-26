@@ -15,6 +15,8 @@ const COMMODE: u32 = 24;
 #[derive(Default)]
 pub(super) struct State {
     globals: u32,
+    invalid_parameter_handler: u32,
+    expand_arguments: bool,
     initial_env: [u32; 2],
     app_type: u32,
     new_mode: u32,
@@ -28,6 +30,8 @@ pub(super) struct State {
 
 struct ThreadState {
     errno: u32,
+    invalid_parameter_handler: u32,
+    exception_slots: u32,
     locale: u32,
     control: Option<u32>,
 }
@@ -37,6 +41,8 @@ impl Default for ThreadState {
         // Windows masks floating-point exceptions and uses round-to-nearest.
         Self {
             errno: 0,
+            invalid_parameter_handler: 0,
+            exception_slots: 0,
             locale: 2,
             control: None,
         }
@@ -49,6 +55,26 @@ pub(super) fn is_crt(name: &str) -> bool {
 }
 
 pub(super) const EXPORTS: &[&str] = &[
+    "_invalid_parameter",
+    "_get_invalid_parameter_handler",
+    "_set_invalid_parameter_handler",
+    "_get_thread_local_invalid_parameter_handler",
+    "_set_thread_local_invalid_parameter_handler",
+    "_invalid_parameter_noinfo",
+    "_invalid_parameter_noinfo_noreturn",
+    "_invoke_watson",
+    "_getch",
+    "_lock",
+    "_unlock",
+    "_lock_locales",
+    "_unlock_locales",
+    "___lc_codepage_func",
+    "__current_exception",
+    "__current_exception_context",
+    "__std_exception_copy",
+    "__std_exception_destroy",
+    "_o___std_exception_copy",
+    "_o___std_exception_destroy",
     "_initterm_e",
     "_initterm",
     "_set_app_type",
@@ -250,10 +276,24 @@ impl State {
         if get(cell) == 0 {
             set(
                 cell,
-                vector(runtime, mead_rt::guest_args().into_iter(), wide)?,
+                vector(runtime, mead_winapi::ucrt::configured_arguments(self.expand_arguments).into_iter(), wide)?,
             );
         }
         Ok(cell)
+    }
+
+    fn configure_argv(&mut self, runtime: &Runtime, expand: bool) -> io::Result<()> {
+        if self.expand_arguments != expand {
+            let globals = self.globals(runtime)?;
+            let args = mead_winapi::ucrt::configured_arguments(expand);
+            let narrow = vector(runtime, args.iter().cloned(), false)?;
+            let wide = vector(runtime, args.iter().cloned(), true)?;
+            set(globals + ARGV, narrow);
+            set(globals + WARGV, wide);
+            set(globals + ARGC, args.len() as u32);
+            self.expand_arguments = expand;
+        }
+        Ok(())
     }
 
     fn environment(&mut self, runtime: &Runtime, wide: bool) -> io::Result<u32> {
@@ -273,6 +313,18 @@ impl State {
 
     fn thread(&mut self) -> &mut ThreadState {
         self.threads.entry(k::GetCurrentThreadId()).or_default()
+    }
+
+    fn exception_slot(&mut self, runtime: &Runtime, context: bool) -> u32 {
+        let thread = self.thread();
+        if thread.exception_slots == 0 {
+            thread.exception_slots = low_allocate(&runtime.allocations, 8);
+        }
+        if thread.exception_slots == 0 {
+            0
+        } else {
+            thread.exception_slots + u32::from(context) * 4
+        }
     }
 
     fn errno(&mut self, runtime: &Runtime) -> u32 {
@@ -431,8 +483,85 @@ pub(super) fn dispatch_descriptor64(runtime: &Runtime, name: &str, args: &[u32])
     result as u64
 }
 
+fn invalid_parameter(runtime: &Arc<Runtime>, args: &[u32]) -> io::Result<()> {
+    let handler = {
+        let mut crt = runtime.crt.lock().unwrap();
+        let local = crt.thread().invalid_parameter_handler;
+        if local == 0 { crt.invalid_parameter_handler } else { local }
+    };
+    if handler != 0 {
+        runtime.call_guest(handler, args)?;
+    }
+    Ok(())
+}
+
 pub(super) fn dispatch(runtime: &Arc<Runtime>, name: &str, a: &[u32]) -> io::Result<Option<u32>> {
     let value = match name {
+        "__std_exception_copy" | "_o___std_exception_copy" => {
+            let (source, dest) = (a[0], a[1]);
+            if source != 0 && dest != 0 && source != dest {
+                let mut message = get(source);
+                let owned = message != 0 && unsafe { *((source + 4) as *const u8) != 0 };
+                if owned {
+                    let bytes = unsafe { CStr::from_ptr(message as *const i8) }.to_bytes_with_nul();
+                    message = low_allocate(&runtime.allocations, bytes.len());
+                    if message != 0 {
+                        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), message as *mut u8, bytes.len()) };
+                    }
+                }
+                set(dest, message);
+                unsafe { *((dest + 4) as *mut u8) = u8::from(owned) };
+            }
+            0
+        }
+        "__std_exception_destroy" | "_o___std_exception_destroy" => {
+            if a[0] != 0 {
+                let message = get(a[0]);
+                if message != 0 && unsafe { *((a[0] + 4) as *const u8) != 0 } {
+                    runtime.allocations.lock().unwrap().remove(&message);
+                }
+                set(a[0], 0);
+                unsafe { *((a[0] + 4) as *mut u8) = 0 };
+            }
+            0
+        }
+        "__current_exception" | "__current_exception_context" => runtime
+            .crt
+            .lock()
+            .unwrap()
+            .exception_slot(runtime, name == "__current_exception_context"),
+        "_get_invalid_parameter_handler" => runtime.crt.lock().unwrap().invalid_parameter_handler,
+        "_set_invalid_parameter_handler" => {
+            std::mem::replace(&mut runtime.crt.lock().unwrap().invalid_parameter_handler, a[0])
+        }
+        "_get_thread_local_invalid_parameter_handler" => {
+            runtime.crt.lock().unwrap().thread().invalid_parameter_handler
+        }
+        "_set_thread_local_invalid_parameter_handler" => {
+            std::mem::replace(&mut runtime.crt.lock().unwrap().thread().invalid_parameter_handler, a[0])
+        }
+        "_invalid_parameter" | "_invalid_parameter_noinfo" => {
+            invalid_parameter(runtime, if name == "_invalid_parameter" { &a[..5] } else { &[0; 5] })?;
+            0
+        }
+        "_lock" => {
+            mead_winapi::msvcrt::_lock(a[0] as i32);
+            0
+        }
+        "_unlock" => {
+            mead_winapi::msvcrt::_unlock(a[0] as i32);
+            0
+        }
+        "_lock_locales" => {
+            mead_winapi::ucrt::lock_locales();
+            0
+        }
+        "_unlock_locales" => {
+            mead_winapi::ucrt::unlock_locales();
+            0
+        }
+        "___lc_codepage_func" => mead_winapi::ucrt::lc_codepage_func(),
+        "_getch" => mead_winapi::ucrt::getch() as u32,
         "_initterm_e" | "_initterm" => {
             runtime.run_crt_initializers(a[0], a[1], name == "_initterm_e")?
         }
@@ -479,11 +608,7 @@ pub(super) fn dispatch(runtime: &Arc<Runtime>, name: &str, a: &[u32]) -> io::Res
                 EINVAL
             } else {
                 if a[0] != 0 {
-                    runtime
-                        .crt
-                        .lock()
-                        .unwrap()
-                        .argv(runtime, name == "_configure_wide_argv")?;
+                    runtime.crt.lock().unwrap().configure_argv(runtime, a[0] == 2)?;
                 }
                 0
             }
@@ -516,9 +641,13 @@ pub(super) fn dispatch(runtime: &Arc<Runtime>, name: &str, a: &[u32]) -> io::Res
         "__getmainargs" | "__wgetmainargs" if a[..3].iter().all(|&pointer| pointer != 0) => {
             let wide = name == "__wgetmainargs";
             let mut crt = runtime.crt.lock().unwrap();
+            crt.configure_argv(runtime, a[3] != 0)?;
             set(a[0], get(crt.globals(runtime)? + ARGC));
             set(a[1], get(crt.argv(runtime, wide)?));
             set(a[2], get(crt.environment(runtime, wide)?));
+            if a[4] != 0 && get(a[4]) <= 1 {
+                crt.new_mode = get(a[4]);
+            }
             0
         }
         "__getmainargs" | "__wgetmainargs" => EINVAL,
@@ -542,6 +671,7 @@ pub(super) fn dispatch(runtime: &Arc<Runtime>, name: &str, a: &[u32]) -> io::Res
             0
         }
         "_set_fmode" | "_get_fmode" => {
+            invalid_parameter(runtime, &[0; 5])?;
             let errno = runtime.crt.lock().unwrap().errno(runtime);
             if errno != 0 {
                 set(errno, EINVAL);
@@ -780,6 +910,11 @@ pub(super) fn exit_status(
             Some(argument)
         }
         "_exit" | "_Exit" => Some(argument),
+        "_invalid_parameter_noinfo_noreturn" => {
+            invalid_parameter(runtime, &[0; 5])?;
+            Some(mead_winapi::ucrt::STATUS_INVALID_CRUNTIME_PARAMETER)
+        }
+        "_invoke_watson" => Some(mead_winapi::ucrt::STATUS_INVALID_CRUNTIME_PARAMETER),
         "abort" => Some(3),
         "terminate" => {
             let handler = runtime.crt.lock().unwrap().terminate_handler;

@@ -246,7 +246,7 @@ pub unsafe extern "win64" fn RtlUnicodeToMultiByteSize(
 }
 
 const STATUS_SOME_NOT_MAPPED: NtStatus = 0x107;
-const STATUS_CONVERSION_BUFFER_TOO_SMALL: NtStatus = 0xc000_0023u32 as i32;
+const STATUS_BUFFER_TOO_SMALL: NtStatus = 0xc000_0023u32 as i32;
 
 unsafe fn convert_utf8(
     dst: *mut u16, limit: usize, written: *mut u32, src: *const u8, bytes: u32,
@@ -260,7 +260,7 @@ unsafe fn convert_utf8(
     let mut status = STATUS_SUCCESS;
     for value in characters {
         if used == limit {
-            status = STATUS_CONVERSION_BUFFER_TOO_SMALL;
+            status = STATUS_BUFFER_TOO_SMALL;
             break;
         }
         if value.is_none() {
@@ -276,7 +276,7 @@ unsafe fn convert_utf8(
             used += 1;
         }
         if units.len() > available {
-            status = STATUS_CONVERSION_BUFFER_TOO_SMALL;
+            status = STATUS_BUFFER_TOO_SMALL;
             break;
         }
     }
@@ -298,7 +298,7 @@ unsafe fn convert_utf16(
         let mut buffer = [0; 4];
         let encoded = value.unwrap_or(char::REPLACEMENT_CHARACTER).encode_utf8(&mut buffer);
         if encoded.len() > limit - used {
-            status = STATUS_CONVERSION_BUFFER_TOO_SMALL;
+            status = STATUS_BUFFER_TOO_SMALL;
             break;
         }
         if !dst.is_null() {
@@ -1638,12 +1638,21 @@ pub extern "win64" fn RtlNtStatusToDosError(status: NtStatus) -> u32 {
         0x8000_0005 => 234, // STATUS_BUFFER_OVERFLOW
         0x8000_0006 => 18,  // STATUS_NO_MORE_FILES
         0xc000_0001 => 31,  // STATUS_UNSUCCESSFUL
+        0xc000_0003 => 87, // STATUS_INVALID_INFO_CLASS
         0xc000_0004 => 24, // STATUS_INFO_LENGTH_MISMATCH
         0xc000_0008 => 6,   // STATUS_INVALID_HANDLE
         0xc000_000d => 87,  // STATUS_INVALID_PARAMETER
         0xc000_000f => 2, // STATUS_NO_SUCH_FILE
         0xc000_0011 => 38,  // STATUS_END_OF_FILE
         0xc000_0022 => 5,   // STATUS_ACCESS_DENIED
+        0xc000_0023 => 122, // STATUS_BUFFER_TOO_SMALL
+        0xc000_0058 => 1305, // STATUS_UNKNOWN_REVISION
+        0xc000_0059 => 1306, // STATUS_REVISION_MISMATCH
+        0xc000_0078 => 1337, // STATUS_INVALID_SID
+        0xc000_0099 => 1344, // STATUS_ALLOTTED_SPACE_EXCEEDED
+        0xc000_0077 => 1336, // STATUS_INVALID_ACL
+        0xc000_0079 => 1338, // STATUS_INVALID_SECURITY_DESCR
+        0xc000_00e7 => 1361, // STATUS_BAD_DESCRIPTOR_FORMAT
         0xc000_0034 => 2,   // STATUS_OBJECT_NAME_NOT_FOUND
         0xc000_009a => 1450, // STATUS_INSUFFICIENT_RESOURCES
         0xc000_00b0 => 233, // STATUS_PIPE_DISCONNECTED
@@ -2819,6 +2828,750 @@ pub unsafe extern "win64" fn RtlFillMemory(destination: *mut u8, size: usize, va
 
 pub unsafe extern "win64" fn RtlZeroMemory(destination: *mut u8, size: usize) {
     unsafe { RtlFillMemory(destination, size, 0) };
+}
+
+const STATUS_UNKNOWN_REVISION: NtStatus = 0xc000_0058u32 as i32;
+
+pub unsafe fn create_security_descriptor(base: *mut u8, revision: u32, x86: bool) -> NtStatus {
+    if revision != 1 {
+        return STATUS_UNKNOWN_REVISION;
+    }
+    if base.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    unsafe {
+        base.write_bytes(0, if x86 { 20 } else { 40 });
+        base.write(1);
+    }
+    STATUS_SUCCESS
+}
+
+pub unsafe extern "win64" fn RtlCreateSecurityDescriptor(base: *mut u8, revision: u32) -> NtStatus {
+    unsafe { create_security_descriptor(base, revision, false) }
+}
+
+pub unsafe fn length_security_descriptor(base: *const u8, x86: bool) -> Option<u32> {
+    unsafe { crate::advapi32::security_descriptor::descriptor_length(base, x86) }
+}
+
+pub unsafe extern "win64" fn RtlLengthSecurityDescriptor(base: *const u8) -> u32 {
+    unsafe { length_security_descriptor(base, false) }.unwrap_or(0)
+}
+
+pub unsafe extern "win64" fn RtlValidRelativeSecurityDescriptor(
+    base: *const u8, size: u32, required: u32,
+) -> u8 {
+    u8::from(unsafe { crate::advapi32::security_descriptor::valid_relative_descriptor(base, size, required) })
+}
+
+pub unsafe extern "win64" fn RtlValidSecurityDescriptor(base: *const u8) -> u8 {
+    u8::from(unsafe { length_security_descriptor(base, false) }.is_some())
+}
+
+pub unsafe extern "win64" fn RtlGetControlSecurityDescriptor(
+    base: *const u8, control: *mut u16, revision: *mut u32,
+) -> NtStatus {
+    if base.is_null() || control.is_null() || revision.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let version = unsafe { base.read() };
+    unsafe { revision.write_unaligned(u32::from(version)) };
+    if version != 1 {
+        return STATUS_UNKNOWN_REVISION;
+    }
+    unsafe { control.write_unaligned(base.add(2).cast::<u16>().read_unaligned()) };
+    STATUS_SUCCESS
+}
+
+pub unsafe extern "win64" fn RtlSetControlSecurityDescriptor(
+    base: *mut u8, mask: u16, bits: u16,
+) -> NtStatus {
+    const IMMUTABLE: u16 = 0xc03f;
+    if base.is_null() || (mask | bits) & IMMUTABLE != 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if unsafe { base.read() } != 1 {
+        return STATUS_UNKNOWN_REVISION;
+    }
+    let control = unsafe { base.add(2).cast::<u16>() };
+    let previous = unsafe { control.read_unaligned() };
+    unsafe { control.write_unaligned((previous & !mask) | (bits & mask)) };
+    STATUS_SUCCESS
+}
+
+pub unsafe fn get_security_descriptor_component(
+    base: *const u8, present: *mut u8, component: *mut u8, defaulted: *mut u8,
+    index: usize, x86: bool,
+) -> NtStatus {
+    if base.is_null() || component.is_null() || defaulted.is_null() || (index >= 2 && present.is_null()) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if unsafe { base.read() } != 1 {
+        return STATUS_UNKNOWN_REVISION;
+    }
+    let Some((value, is_present, is_defaulted)) =
+        (unsafe { crate::advapi32::security_descriptor::descriptor_component(base, index, x86) })
+    else {
+        return 0xc000_0079u32 as i32; // STATUS_INVALID_SECURITY_DESCR
+    };
+    unsafe {
+        if x86 {
+            component.cast::<u32>().write_unaligned(value as u32);
+        } else {
+            component.cast::<usize>().write_unaligned(value);
+        }
+        if !present.is_null() {
+            present.write(u8::from(is_present));
+        }
+        defaulted.write(u8::from(is_defaulted));
+    }
+    STATUS_SUCCESS
+}
+
+pub unsafe extern "win64" fn RtlGetOwnerSecurityDescriptor(
+    base: *const u8, component: *mut u8, defaulted: *mut u8,
+) -> NtStatus {
+    unsafe { get_security_descriptor_component(base, std::ptr::null_mut(), component, defaulted, 0, false) }
+}
+
+pub unsafe extern "win64" fn RtlGetGroupSecurityDescriptor(
+    base: *const u8, component: *mut u8, defaulted: *mut u8,
+) -> NtStatus {
+    unsafe { get_security_descriptor_component(base, std::ptr::null_mut(), component, defaulted, 1, false) }
+}
+
+pub unsafe extern "win64" fn RtlGetSaclSecurityDescriptor(
+    base: *const u8, present: *mut u8, component: *mut u8, defaulted: *mut u8,
+) -> NtStatus {
+    unsafe { get_security_descriptor_component(base, present, component, defaulted, 2, false) }
+}
+
+pub unsafe extern "win64" fn RtlGetDaclSecurityDescriptor(
+    base: *const u8, present: *mut u8, component: *mut u8, defaulted: *mut u8,
+) -> NtStatus {
+    unsafe { get_security_descriptor_component(base, present, component, defaulted, 3, false) }
+}
+
+pub unsafe fn set_security_descriptor_component(
+    base: *mut u8, present: bool, component: usize, defaulted: bool, index: usize, x86: bool,
+) -> NtStatus {
+    const SELF_RELATIVE: u16 = 0x8000;
+    if base.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if unsafe { base.read() } != 1 {
+        return STATUS_UNKNOWN_REVISION;
+    }
+    let control = unsafe { base.add(2).cast::<u16>() };
+    let mut flags = unsafe { control.read_unaligned() };
+    if flags & SELF_RELATIVE != 0 {
+        return 0xc000_0079u32 as i32; // STATUS_INVALID_SECURITY_DESCR
+    }
+    let (present_flag, defaulted_flag) = match index {
+        0 => (0, 0x01),
+        1 => (0, 0x02),
+        2 => (0x10, 0x20),
+        3 => (0x04, 0x08),
+        _ => return STATUS_INVALID_PARAMETER,
+    };
+    if present_flag != 0 && !present {
+        unsafe { control.write_unaligned(flags & !present_flag) };
+        return STATUS_SUCCESS;
+    }
+    flags = (flags & !defaulted_flag) | present_flag;
+    if defaulted {
+        flags |= defaulted_flag;
+    }
+    unsafe {
+        if x86 {
+            base.add(4 + index * 4).cast::<u32>().write_unaligned(component as u32);
+        } else {
+            base.add(8 + index * 8).cast::<usize>().write_unaligned(component);
+        }
+        control.write_unaligned(flags);
+    }
+    STATUS_SUCCESS
+}
+
+pub unsafe extern "win64" fn RtlSetOwnerSecurityDescriptor(
+    base: *mut u8, component: usize, defaulted: u8,
+) -> NtStatus {
+    unsafe { set_security_descriptor_component(base, true, component, defaulted != 0, 0, false) }
+}
+
+pub unsafe extern "win64" fn RtlSetGroupSecurityDescriptor(
+    base: *mut u8, component: usize, defaulted: u8,
+) -> NtStatus {
+    unsafe { set_security_descriptor_component(base, true, component, defaulted != 0, 1, false) }
+}
+
+pub unsafe extern "win64" fn RtlSetSaclSecurityDescriptor(
+    base: *mut u8, present: u8, component: usize, defaulted: u8,
+) -> NtStatus {
+    unsafe { set_security_descriptor_component(base, present != 0, component, defaulted != 0, 2, false) }
+}
+
+pub unsafe extern "win64" fn RtlSetDaclSecurityDescriptor(
+    base: *mut u8, present: u8, component: usize, defaulted: u8,
+) -> NtStatus {
+    unsafe { set_security_descriptor_component(base, present != 0, component, defaulted != 0, 3, false) }
+}
+
+pub unsafe fn copy_security_descriptor32(
+    source: *const u8, output: *mut u8, allocate: impl Fn(usize) -> usize, free: impl Fn(usize),
+) -> NtStatus {
+    unsafe { crate::advapi32::security_descriptor::copy_security_descriptor(source, output, true, allocate, free) }
+}
+
+pub unsafe extern "win64" fn RtlCopySecurityDescriptor(source: *const u8, output: *mut u8) -> NtStatus {
+    let heap = crate::kernel32::GetProcessHeap();
+    unsafe {
+        crate::advapi32::security_descriptor::copy_security_descriptor(
+            source, output, false,
+            |size| crate::kernel32::HeapAlloc(heap, 0, size),
+            |address| { crate::kernel32::HeapFree(heap, 0, address); },
+        )
+    }
+}
+
+pub unsafe fn make_self_relative_sd32(
+    base: *const u8, output: *mut u8, size: *mut u32, absolute_only: bool,
+) -> NtStatus {
+    unsafe { crate::advapi32::security_descriptor::make_self_relative(base, output, size, true, absolute_only) }
+}
+
+pub unsafe extern "win64" fn RtlMakeSelfRelativeSD(
+    base: *const u8, output: *mut u8, size: *mut u32,
+) -> NtStatus {
+    unsafe { crate::advapi32::security_descriptor::make_self_relative(base, output, size, false, false) }
+}
+
+pub unsafe extern "win64" fn RtlAbsoluteToSelfRelativeSD(
+    base: *const u8, output: *mut u8, size: *mut u32,
+) -> NtStatus {
+    unsafe { crate::advapi32::security_descriptor::make_self_relative(base, output, size, false, true) }
+}
+
+pub unsafe fn self_relative_to_absolute_sd32(base: *const u8, args: &[u32; 10]) -> NtStatus {
+    let outputs = [0, 6, 8, 4, 2].map(|index| (args[index] as *mut u8, args[index + 1] as *mut u32));
+    unsafe { crate::advapi32::security_descriptor::self_relative_to_absolute(base, outputs, true) }
+}
+
+pub unsafe extern "win64" fn RtlSelfRelativeToAbsoluteSD(
+    base: *const u8, absolute: *mut u8, absolute_size: *mut u32,
+    dacl: *mut u8, dacl_size: *mut u32, sacl: *mut u8, sacl_size: *mut u32,
+    owner: *mut u8, owner_size: *mut u32, group: *mut u8, group_size: *mut u32,
+) -> NtStatus {
+    let outputs = [
+        (absolute, absolute_size), (owner, owner_size), (group, group_size),
+        (sacl, sacl_size), (dacl, dacl_size),
+    ];
+    unsafe { crate::advapi32::security_descriptor::self_relative_to_absolute(base, outputs, false) }
+}
+
+pub unsafe extern "win64" fn RtlSetInformationAcl(
+    acl: *mut u8, input: *const u32, size: u32, class: u32,
+) -> NtStatus {
+    if acl.is_null() || input.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let current = unsafe { acl.read() };
+    if !(2..=4).contains(&current) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if class != 1 {
+        return 0xc000_0003u32 as i32; // STATUS_INVALID_INFO_CLASS
+    }
+    if size < 4 {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    let revision = unsafe { input.read_unaligned() };
+    if revision <= u32::from(current) || revision > 4 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    unsafe { acl.write(revision as u8) };
+    STATUS_SUCCESS
+}
+
+pub unsafe extern "win64" fn RtlMapGenericMask(mask: *mut u32, mapping: *const [u32; 4]) {
+    let mut access = unsafe { mask.read_unaligned() };
+    let mapping = unsafe { mapping.read_unaligned() };
+    for (index, rights) in mapping.into_iter().enumerate() {
+        if access & (0x8000_0000 >> index) != 0 {
+            access |= rights;
+        }
+    }
+    unsafe { mask.write_unaligned(access & 0x0fff_ffff) };
+}
+
+pub extern "win64" fn RtlAreAllAccessesGranted(granted: u32, desired: u32) -> u8 {
+    u8::from(granted & desired == desired)
+}
+
+pub extern "win64" fn RtlAreAnyAccessesGranted(granted: u32, desired: u32) -> u8 {
+    u8::from(granted & desired != 0)
+}
+
+pub unsafe extern "win64" fn RtlQueryInformationAcl(
+    acl: *const u8, output: *mut u8, size: u32, class: u32,
+) -> NtStatus {
+    match unsafe { crate::advapi32::security_descriptor::query_acl_information(acl, output, size, class) } {
+        Ok(()) => STATUS_SUCCESS,
+        Err(1336) => 0xc000_0077u32 as i32, // STATUS_INVALID_ACL
+        Err(_) => STATUS_INVALID_PARAMETER,
+    }
+}
+
+pub unsafe extern "win64" fn RtlCreateAcl(acl: *mut u8, size: u32, revision: u32) -> NtStatus {
+    if acl.is_null() || size > u16::MAX as u32 || !(2..=4).contains(&revision) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if size < 8 {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    let [low, high] = (size as u16).to_le_bytes();
+    unsafe { acl.cast::<[u8; 8]>().write_unaligned([revision as u8, 0, low, high, 0, 0, 0, 0]) };
+    STATUS_SUCCESS
+}
+
+pub unsafe extern "win64" fn RtlValidAcl(acl: *const u8) -> u8 {
+    unsafe { crate::advapi32::security_descriptor::IsValidAcl(acl) as u8 }
+}
+
+pub unsafe fn rtl_first_free_ace(acl: *const u8, output: *mut u8, x86: bool) -> u8 {
+    if output.is_null() {
+        return 0;
+    }
+    let extent = unsafe { crate::advapi32::security_descriptor::acl_extent(acl, usize::MAX) };
+    let first_free = extent.map_or(0, |(_, used, _)| unsafe { acl.add(used) } as usize);
+    unsafe {
+        if x86 {
+            output.cast::<u32>().write_unaligned(first_free as u32);
+        } else {
+            output.cast::<usize>().write_unaligned(first_free);
+        }
+    }
+    u8::from(extent.is_some())
+}
+
+pub unsafe extern "win64" fn RtlFirstFreeAce(acl: *const u8, output: *mut u8) -> u8 {
+    unsafe { rtl_first_free_ace(acl, output, false) }
+}
+
+unsafe fn add_access_ace(
+    acl: *mut u8, revision: u32, flags: u32, mask: u32, sid: *const u8, kind: u8,
+) -> NtStatus {
+    unsafe { add_access_ace_record(acl, revision, flags, mask, sid, kind, None) }
+}
+
+unsafe fn add_access_ace_record(
+    acl: *mut u8, revision: u32, flags: u32, mask: u32, sid: *const u8, kind: u8,
+    objects: Option<[*const u8; 2]>,
+) -> NtStatus {
+    if (objects.is_some() && revision != 4) || !matches!(revision, 2 | 4) {
+        return 0xc000_0059u32 as i32; // STATUS_REVISION_MISMATCH
+    }
+    let allowed_flags = if matches!(kind, 2 | 7) { 0xdf } else { 0x1f };
+    if flags & !allowed_flags != 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let length = unsafe { crate::advapi32::security_descriptor::GetLengthSid(sid) } as usize;
+    if length == 0 {
+        return 0xc000_0078u32 as i32; // STATUS_INVALID_SID
+    }
+    if unsafe { RtlValidAcl(acl) } == 0 {
+        return 0xc000_0077u32 as i32; // STATUS_INVALID_ACL
+    }
+    // Header, mask, object flags, up to two GUIDs, and the maximum-size SID.
+    let mut record = [0u8; 112];
+    let mut sid_offset = 8;
+    if let Some(objects) = objects {
+        let mut object_flags = 0u32;
+        sid_offset += 4;
+        for (index, object) in objects.into_iter().enumerate() {
+            if !object.is_null() {
+                object_flags |= 1 << index;
+                unsafe { std::ptr::copy_nonoverlapping(object, record.as_mut_ptr().add(sid_offset), 16) };
+                sid_offset += 16;
+            }
+        }
+        record[8..12].copy_from_slice(&object_flags.to_le_bytes());
+    }
+    let size = length + sid_offset;
+    record[..4].copy_from_slice(&[kind, flags as u8, size as u8, 0]);
+    record[4..8].copy_from_slice(&mask.to_le_bytes());
+    unsafe {
+        std::ptr::copy_nonoverlapping(sid, record.as_mut_ptr().add(sid_offset), length);
+        RtlAddAce(acl, revision, u32::MAX, record.as_ptr(), size as u32)
+    }
+}
+
+pub unsafe extern "win64" fn RtlAddAccessAllowedObjectAce(
+    acl: *mut u8, revision: u32, flags: u32, mask: u32,
+    object: *const u8, inherited: *const u8, sid: *const u8,
+) -> NtStatus {
+    unsafe { add_access_ace_record(acl, revision, flags, mask, sid, 5, Some([object, inherited])) }
+}
+
+pub unsafe extern "win64" fn RtlAddAccessDeniedObjectAce(
+    acl: *mut u8, revision: u32, flags: u32, mask: u32,
+    object: *const u8, inherited: *const u8, sid: *const u8,
+) -> NtStatus {
+    unsafe { add_access_ace_record(acl, revision, flags, mask, sid, 6, Some([object, inherited])) }
+}
+
+pub unsafe extern "win64" fn RtlAddAccessAllowedAce(
+    acl: *mut u8, revision: u32, mask: u32, sid: *const u8,
+) -> NtStatus {
+    unsafe { add_access_ace(acl, revision, 0, mask, sid, 0) }
+}
+
+pub unsafe extern "win64" fn RtlAddAccessAllowedAceEx(
+    acl: *mut u8, revision: u32, flags: u32, mask: u32, sid: *const u8,
+) -> NtStatus {
+    unsafe { add_access_ace(acl, revision, flags, mask, sid, 0) }
+}
+
+pub unsafe extern "win64" fn RtlAddAccessDeniedAce(
+    acl: *mut u8, revision: u32, mask: u32, sid: *const u8,
+) -> NtStatus {
+    unsafe { add_access_ace(acl, revision, 0, mask, sid, 1) }
+}
+
+pub unsafe extern "win64" fn RtlAddAccessDeniedAceEx(
+    acl: *mut u8, revision: u32, flags: u32, mask: u32, sid: *const u8,
+) -> NtStatus {
+    unsafe { add_access_ace(acl, revision, flags, mask, sid, 1) }
+}
+
+pub unsafe extern "win64" fn RtlAddAuditAccessObjectAce(
+    acl: *mut u8, revision: u32, flags: u32, mask: u32,
+    object: *const u8, inherited: *const u8, sid: *const u8, success: u8, failure: u8,
+) -> NtStatus {
+    let flags = flags | (u32::from(success != 0) << 6) | (u32::from(failure != 0) << 7);
+    unsafe { add_access_ace_record(acl, revision, flags, mask, sid, 7, Some([object, inherited])) }
+}
+
+pub unsafe extern "win64" fn RtlAddAuditAccessAceEx(
+    acl: *mut u8, revision: u32, flags: u32, mask: u32, sid: *const u8,
+    success: u8, failure: u8,
+) -> NtStatus {
+    let flags = flags | (u32::from(success != 0) << 6) | (u32::from(failure != 0) << 7);
+    unsafe { add_access_ace(acl, revision, flags, mask, sid, 2) }
+}
+
+pub unsafe extern "win64" fn RtlAddAuditAccessAce(
+    acl: *mut u8, revision: u32, mask: u32, sid: *const u8, success: u8, failure: u8,
+) -> NtStatus {
+    unsafe { RtlAddAuditAccessAceEx(acl, revision, 0, mask, sid, success, failure) }
+}
+
+pub unsafe extern "win64" fn RtlAddAce(
+    acl: *mut u8, revision: u32, index: u32, list: *const u8, length: u32,
+) -> NtStatus {
+    use crate::advapi32::security_descriptor::{acl_ace, acl_extent};
+    let Some((count, used, capacity)) = (unsafe { acl_extent(acl, usize::MAX) }) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    if !(2..=4).contains(&revision) || (length != 0 && list.is_null()) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let length = length as usize;
+    if length > capacity - used {
+        return 0xc000_0099u32 as i32; // STATUS_ALLOTTED_SPACE_EXCEEDED
+    }
+    if length == 0 {
+        return STATUS_SUCCESS;
+    }
+    let mut offset = 0;
+    let mut added = 0;
+    while offset < length {
+        if length - offset < 4 {
+            return STATUS_INVALID_PARAMETER;
+        }
+        let header = unsafe { list.add(offset).cast::<[u8; 4]>().read_unaligned() };
+        let bytes = usize::from(u16::from_le_bytes([header[2], header[3]]));
+        if bytes < 4 || bytes % 4 != 0 || bytes > length - offset
+            || (matches!(header[0], 5..=8 | 11..=12 | 15..=16) && revision < 4)
+        {
+            return STATUS_INVALID_PARAMETER;
+        }
+        added += 1;
+        offset += bytes;
+    }
+    let position = if index >= u32::from(count) {
+        used
+    } else {
+        let Ok(ace) = (unsafe { acl_ace(acl, index) }) else { return STATUS_INVALID_PARAMETER };
+        unsafe { ace.offset_from(acl) as usize }
+    };
+    let entries = unsafe { std::slice::from_raw_parts(list, length) }.to_vec();
+    unsafe {
+        let target = acl.add(position);
+        std::ptr::copy(target, target.add(length), used - position);
+        std::ptr::copy_nonoverlapping(entries.as_ptr(), target, length);
+        acl.add(4).cast::<u16>().write_unaligned(count + added);
+        acl.write(acl.read().max(revision as u8));
+    }
+    STATUS_SUCCESS
+}
+
+pub unsafe extern "win64" fn RtlDeleteAce(acl: *mut u8, index: u32) -> NtStatus {
+    use crate::advapi32::security_descriptor::{acl_ace, acl_extent};
+    let Some((count, used, _)) = (unsafe { acl_extent(acl, usize::MAX) }) else {
+        return 0xc000_0077u32 as i32; // STATUS_INVALID_ACL
+    };
+    let Ok(ace) = (unsafe { acl_ace(acl, index) }) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let length = usize::from(unsafe { ace.add(2).cast::<u16>().read_unaligned() });
+    let after = unsafe { ace.add(length) };
+    let trailing = unsafe { acl.add(used).offset_from(after) } as usize;
+    unsafe {
+        std::ptr::copy(after, ace.cast_mut(), trailing);
+        acl.add(4).cast::<u16>().write_unaligned(count - 1);
+    }
+    STATUS_SUCCESS
+}
+
+pub unsafe fn rtl_get_ace(acl: *const u8, index: u32, output: *mut u8, x86: bool) -> NtStatus {
+    if output.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let ace = match unsafe { crate::advapi32::security_descriptor::acl_ace(acl, index) } {
+        Ok(ace) => ace as usize,
+        Err(1336) => return 0xc000_0077u32 as i32, // STATUS_INVALID_ACL
+        Err(_) => return STATUS_INVALID_PARAMETER,
+    };
+    unsafe {
+        if x86 {
+            output.cast::<u32>().write_unaligned(ace as u32);
+        } else {
+            output.cast::<usize>().write_unaligned(ace);
+        }
+    }
+    STATUS_SUCCESS
+}
+
+pub unsafe extern "win64" fn RtlGetAce(acl: *const u8, index: u32, output: *mut u8) -> NtStatus {
+    unsafe { rtl_get_ace(acl, index, output, false) }
+}
+
+pub unsafe fn convert_sid_to_unicode(
+    dst: *mut u8, sid: *const u8, x86: bool, allocate: Option<impl FnOnce(usize) -> usize>,
+) -> NtStatus {
+    if dst.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let Some(text) = (unsafe { crate::advapi32::security_descriptor::sid_text(sid) }) else {
+        return 0xc000_0078u32 as i32; // STATUS_INVALID_SID
+    };
+    let units: Vec<_> = text.encode_utf16().chain([0]).collect();
+    let total = (units.len() * 2) as u16;
+    unsafe { dst.cast::<u16>().write_unaligned(total - 2) };
+    let buffer = if let Some(allocate) = allocate {
+        let address = allocate(usize::from(total));
+        unsafe {
+            dst.add(2).cast::<u16>().write_unaligned(total);
+            if x86 {
+                dst.add(4).cast::<u32>().write_unaligned(address as u32);
+            } else {
+                dst.add(8).cast::<usize>().write_unaligned(address);
+            }
+        }
+        if address == 0 {
+            return 0xc000_0017u32 as i32; // STATUS_NO_MEMORY
+        }
+        address as *mut u8
+    } else {
+        if (unsafe { dst.add(2).cast::<u16>().read_unaligned() }) < total {
+            return 0x8000_0005u32 as i32; // STATUS_BUFFER_OVERFLOW
+        }
+        unsafe { ansi_buffer(dst, x86) }
+    };
+    if buffer.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(units.as_ptr().cast::<u8>(), buffer, usize::from(total)) };
+    STATUS_SUCCESS
+}
+
+pub unsafe extern "win64" fn RtlConvertSidToUnicodeString(
+    dst: *mut u8, sid: *const u8, allocate: u8,
+) -> NtStatus {
+    unsafe {
+        convert_sid_to_unicode(dst, sid, false, (allocate != 0).then_some(|size| {
+            crate::kernel32::HeapAlloc(crate::kernel32::GetProcessHeap(), 0, size)
+        }))
+    }
+}
+
+pub unsafe fn allocate_initialized_sid(
+    authority: *const u8, count: u8, subauthorities: &[u32; 8], allocate: impl FnOnce(usize) -> usize,
+) -> Result<usize, NtStatus> {
+    if count > 8 {
+        return Err(0xc000_0078u32 as i32); // STATUS_INVALID_SID
+    }
+    if authority.is_null() {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    let address = allocate(8 + 4 * usize::from(count));
+    if address == 0 {
+        return Err(0xc000_0017u32 as i32); // STATUS_NO_MEMORY
+    }
+    let sid = address as *mut u8;
+    unsafe {
+        sid.cast::<[u8; 2]>().write_unaligned([1, count]);
+        std::ptr::copy(authority, sid.add(2), 6);
+        std::ptr::copy_nonoverlapping(
+            subauthorities.as_ptr().cast::<u8>(), sid.add(8), 4 * usize::from(count),
+        );
+    }
+    Ok(address)
+}
+
+pub unsafe extern "win64" fn RtlAllocateAndInitializeSid(
+    authority: *const u8, count: u8, first: u32, second: u32, third: u32, fourth: u32,
+    fifth: u32, sixth: u32, seventh: u32, eighth: u32, output: *mut usize,
+) -> NtStatus {
+    if output.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let subauthorities = [first, second, third, fourth, fifth, sixth, seventh, eighth];
+    match unsafe {
+        allocate_initialized_sid(authority, count, &subauthorities, |size| {
+            crate::kernel32::HeapAlloc(crate::kernel32::GetProcessHeap(), 0, size)
+        })
+    } {
+        Ok(address) => {
+            unsafe { output.write_unaligned(address) };
+            STATUS_SUCCESS
+        }
+        Err(status) => status,
+    }
+}
+
+pub extern "win64" fn RtlFreeSid(sid: usize) -> usize {
+    if sid != 0 {
+        crate::kernel32::HeapFree(crate::kernel32::GetProcessHeap(), 0, sid);
+    }
+    0
+}
+
+pub extern "win64" fn RtlLengthRequiredSid(count: u32) -> u32 {
+    count.wrapping_mul(4).wrapping_add(8)
+}
+
+pub unsafe extern "win64" fn RtlLengthSid(sid: *const u8) -> u32 {
+    unsafe { RtlLengthRequiredSid(u32::from(sid.add(1).read())) }
+}
+
+pub unsafe extern "win64" fn RtlValidSid(sid: *const u8) -> u8 {
+    unsafe { crate::advapi32::security_descriptor::IsValidSid(sid) as u8 }
+}
+
+pub unsafe extern "win64" fn RtlEqualSid(left: *const u8, right: *const u8) -> u8 {
+    unsafe { crate::advapi32::security_descriptor::EqualSid(left, right) as u8 }
+}
+
+pub unsafe extern "win64" fn RtlEqualPrefixSid(left: *const u8, right: *const u8) -> u8 {
+    let length = unsafe { crate::advapi32::security_descriptor::GetLengthSid(left) };
+    if length == 0 || length != unsafe { crate::advapi32::security_descriptor::GetLengthSid(right) } {
+        return 0;
+    }
+    let prefix = length.saturating_sub(4).max(8) as usize;
+    unsafe { u8::from(std::slice::from_raw_parts(left, prefix) == std::slice::from_raw_parts(right, prefix)) }
+}
+
+pub unsafe extern "win64" fn RtlCopySid(size: u32, destination: *mut u8, source: *const u8) -> NtStatus {
+    if source.is_null() || destination.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let length = unsafe { RtlLengthSid(source) };
+    if size < length {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    unsafe { std::ptr::copy(source, destination, length as usize) };
+    STATUS_SUCCESS
+}
+
+pub unsafe extern "win64" fn RtlInitializeSid(sid: *mut u8, authority: *const u8, count: u8) -> NtStatus {
+    if sid.is_null() || count > 15 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    unsafe {
+        sid.write(1);
+        sid.add(1).write(count);
+        if !authority.is_null() {
+            std::ptr::copy(authority, sid.add(2), 6);
+        }
+        sid.add(8).write_bytes(0, usize::from(count) * 4);
+    }
+    STATUS_SUCCESS
+}
+
+pub unsafe extern "win64" fn RtlIdentifierAuthoritySid(sid: *mut u8) -> *mut u8 {
+    unsafe { sid.add(2) }
+}
+
+pub unsafe extern "win64" fn RtlSubAuthorityCountSid(sid: *mut u8) -> *mut u8 {
+    unsafe { sid.add(1) }
+}
+
+pub unsafe extern "win64" fn RtlSubAuthoritySid(sid: *mut u8, index: u32) -> *mut u32 {
+    unsafe { sid.add(8 + index as usize * 4).cast() }
+}
+
+pub unsafe extern "win64" fn RtlCopyLuid(destination: *mut u64, source: *const u64) {
+    unsafe { destination.write_unaligned(source.read_unaligned()) };
+}
+
+pub unsafe extern "win64" fn RtlEqualLuid(left: *const u64, right: *const u64) -> u8 {
+    u8::from(unsafe { left.read_unaligned() == right.read_unaligned() })
+}
+
+pub unsafe extern "win64" fn RtlCopyLuidAndAttributesArray(
+    count: u32, source: *const [u32; 3], destination: *mut [u32; 3],
+) {
+    if count != 0 {
+        // Each entry has two LUID words and one attributes word on both ABIs.
+        unsafe { std::ptr::copy(source.cast::<u8>(), destination.cast::<u8>(), count as usize * 12) };
+    }
+}
+
+pub unsafe extern "win64" fn RtlUniform(seed: *mut u32) -> u32 {
+    let previous = unsafe { seed.read_unaligned() };
+    let value = ((u64::from(previous) * 0x7fff_ffed + 0x7fff_ffc3) % 0x7fff_ffff) as u32;
+    unsafe { seed.write_unaligned(value) };
+    value
+}
+
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0; 256];
+    let mut index = 0;
+    while index < table.len() {
+        let mut value = index as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            value = (value >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(value & 1));
+            bit += 1;
+        }
+        table[index] = value;
+        index += 1;
+    }
+    table
+};
+
+pub unsafe extern "win64" fn RtlComputeCrc32(initial: u32, data: *const u8, length: u32) -> u32 {
+    if length == 0 {
+        return initial;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(data, length as usize) };
+    let mut crc = !initial;
+    for &byte in bytes {
+        crc = (crc >> 8) ^ CRC32_TABLE[usize::from(crc as u8 ^ byte)];
+    }
+    !crc
 }
 
 pub unsafe extern "win64" fn RtlCompareMemory(left: *const u8, right: *const u8, size: usize) -> usize {

@@ -239,6 +239,7 @@ pub fn run(image_path: &Path, guest_args: &[String]) -> i32 {
                 let entry: extern "win64" fn() -> u32 = unsafe { std::mem::transmute(entry_va as usize) };
                 let code = entry();
                 notify_linux_exe_tls(0);
+                mead_winapi::ole::clear_thread_error_info();
                 code
             })
             .expect("spawn Linux guest thread")

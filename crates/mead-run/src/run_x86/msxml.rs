@@ -4309,10 +4309,12 @@ pub(super) fn verify_document_nodes(runtime: &Arc<Runtime>) {
         ("<!DOCTYPE root [<!ELEMENT root EMPTY>]><root>text</root>", 0xc00c_e018),
         ("<!DOCTYPE root [<!ELEMENT root ANY>]><root><child/></root>", 0xc00c_e00d),
         ("<!DOCTYPE root [<!ELEMENT root EMPTY>]><root extra='1'/>", 0xc00c_e015),
+        ("<!DOCTYPE root [<!ELEMENT root ( #PCDATA | b | i )*><!ELEMENT b EMPTY><!ELEMENT i EMPTY>]><root>text <b/> and <i/></root>", 0),
+        ("<!DOCTYPE root [<!ELEMENT root (#PCDATA|b)*><!ELEMENT i EMPTY>]><root><i/></root>", 0xc00c_e014),
     ] {
         write_wide(typed_xml, markup);
         assert_eq!(invoke(typed_document, 65, &[typed_xml, output]), 0);
-        assert_eq!(invoke(typed_document, 79, &[output]), 1);
+        assert_eq!(invoke(typed_document, 79, &[output]), u32::from(expected != 0));
         let error = read(output);
         assert_eq!(invoke(error, 7, &[output]), 0);
         assert_eq!(read(output), expected);

@@ -1242,14 +1242,18 @@ static CONSOLE_WIDE_INPUT: std::sync::Mutex<std::collections::VecDeque<u16>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
 
 #[cfg(target_os = "linux")]
-struct ConsoleTerminalMode {
+pub(crate) struct ConsoleTerminalMode {
     fd: i32,
     previous: libc::termios,
 }
 
 #[cfg(target_os = "linux")]
 impl ConsoleTerminalMode {
-    fn apply(fd: i32, mode: u32) -> std::io::Result<Self> {
+    pub(crate) fn apply(fd: i32, mode: u32) -> std::io::Result<Self> {
+        Self::with_timeout(fd, mode, 0)
+    }
+
+    pub(crate) fn with_timeout(fd: i32, mode: u32, timeout: u8) -> std::io::Result<Self> {
         let mut previous = std::mem::MaybeUninit::uninit();
         if unsafe { libc::tcgetattr(fd, previous.as_mut_ptr()) } < 0 {
             return Err(std::io::Error::last_os_error());
@@ -1263,8 +1267,8 @@ impl ConsoleTerminalMode {
             }
         }
         if mode & 2 == 0 {
-            configured.c_cc[libc::VMIN] = 1;
-            configured.c_cc[libc::VTIME] = 0;
+            configured.c_cc[libc::VMIN] = u8::from(timeout == 0);
+            configured.c_cc[libc::VTIME] = timeout;
         }
         if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &configured) } < 0 {
             return Err(std::io::Error::last_os_error());
@@ -1377,9 +1381,11 @@ fn mead_module(name: &str) -> bool {
         "kernel32"
             | "user32"
             | "ntdll"
+            | "pathcch"
             | "shcore"
             | "shlwapi"
             | "ole32"
+            | "combase"
             | "oleaut32"
             | "propsys"
             | "uxtheme"
@@ -1417,6 +1423,7 @@ fn mead_module(name: &str) -> bool {
         "kernel32"
             | "user32"
             | "ntdll"
+            | "pathcch"
             | "shcore"
             | "ole32"
             | "oleaut32"
@@ -6061,6 +6068,7 @@ pub unsafe extern "win64" fn CreateThread(
             unsafe { start_fn(parameter) }
         };
 
+        crate::ole::clear_thread_error_info();
         #[cfg(target_os = "linux")]
         CURRENT_THREAD_OBJECT.with(|slot| {
             if let Some(object) = slot.borrow().as_ref() {
@@ -8074,14 +8082,141 @@ fn console_cursor_rejects_invalid_handle_and_outside_coordinates() {
     assert_eq!(console_cursor_coordinates(0xffff, 80, 25), None);
 }
 
-pub extern "win64" fn ScrollConsoleScreenBufferW(
-    _handle: usize,
-    _scroll_rect: *const u8,
-    _clip_rect: *const u8,
-    _dest_origin: u32,
-    _fill: *const u8,
+#[cfg(target_os = "linux")]
+fn terminal_scroll(
+    width: u16,
+    height: u16,
+    source: [i16; 4],
+    clip: Option<[i16; 4]>,
+    destination: u32,
+    fill: u16,
+) -> Result<String, u32> {
+    use std::fmt::Write;
+
+    let [left, top, right, bottom] = source.map(i32::from);
+    if left > right || top > bottom || clip.is_some_and(|[l, t, r, b]| l > r || t > b) {
+        return Err(87);
+    }
+    let x = i32::from(destination as i16);
+    let y = i32::from((destination >> 16) as i16);
+    if x == left && y == top {
+        return Ok(String::new());
+    }
+
+    // A terminal exposes row scrolling, but has no operation for copying
+    // arbitrary cells. Only use scrolling margins when every row they affect
+    // belongs to the clipped source/destination.
+    let width = i32::from(width);
+    let height = i32::from(height);
+    let shift = y - top;
+    let rows = bottom - top + 1;
+    let first = top.min(y).max(0);
+    let last = bottom.max(bottom + shift).min(height - 1);
+    if left != 0 || right != width - 1 || x != 0 || top < 0 || bottom >= height
+        || shift.abs() > rows
+        || clip.is_some_and(|[l, t, r, b]| {
+            l > 0 || i32::from(t) > first || i32::from(r) < width - 1 || i32::from(b) < last
+        })
+        || !(fill == 0 || (32..=126).contains(&fill))
+    {
+        return Err(50);
+    }
+
+    let direction = if shift < 0 { 'S' } else { 'T' };
+    let count = shift.abs();
+    let mut sequence = String::from("\x1b7");
+    if count < last - first + 1 {
+        write!(sequence, "\x1b[{};{}r\x1b[{count}{direction}", first + 1, last + 1).unwrap();
+        sequence.push_str("\x1b[r");
+    }
+    let blank_start = if shift < 0 { last + 1 - count } else { first };
+    let fill = char::from_u32(u32::from(fill.max(32))).unwrap();
+    let line: String = std::iter::repeat_n(fill, width as usize).collect();
+    for row in blank_start..blank_start + count {
+        write!(sequence, "\x1b[{};1H{line}", row + 1).unwrap();
+    }
+    sequence.push_str("\x1b8");
+    Ok(sequence)
+}
+
+pub unsafe extern "win64" fn ScrollConsoleScreenBufferW(
+    handle: usize,
+    scroll_rect: *const [i16; 4],
+    clip_rect: *const [i16; 4],
+    dest_origin: u32,
+    fill: *const [u16; 2],
 ) -> i32 {
-    1
+    if scroll_rect.is_null() || fill.is_null() {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Some(fd) = console_output_fd(handle) else {
+            rt::set_guest_last_error(6);
+            return 0;
+        };
+        let (width, height) = console_dimensions(fd);
+        let source = unsafe { scroll_rect.read_unaligned() };
+        let clip = (!clip_rect.is_null()).then(|| unsafe { clip_rect.read_unaligned() });
+        let [character, attributes] = unsafe { fill.read_unaligned() };
+        let sequence = match terminal_scroll(width, height, source, clip, dest_origin, character) {
+            Ok(sequence) => sequence,
+            Err(error) => {
+                rt::set_guest_last_error(error);
+                return 0;
+            }
+        };
+        if mead_console::write_console_operations(fd == 2, sequence.as_bytes(), attributes).is_err() {
+            rt::set_guest_last_error(31);
+            return 0;
+        }
+        1
+    }
+    #[cfg(windows)]
+    {
+        let Some(handle) = native_console_output(handle) else {
+            rt::set_guest_last_error(6);
+            return 0;
+        };
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            #[link_name = "ScrollConsoleScreenBufferW"]
+            fn native_scroll(
+                handle: *mut core::ffi::c_void,
+                source: *const [i16; 4],
+                clip: *const [i16; 4],
+                origin: u32,
+                fill: *const [u16; 2],
+            ) -> i32;
+        }
+        let result = unsafe { native_scroll(handle, scroll_rect, clip_rect, dest_origin, fill) };
+        if result == 0 {
+            rt::set_guest_last_error(std::io::Error::last_os_error().raw_os_error().unwrap_or(31) as u32);
+        }
+        result
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn console_scroll_preserves_rows_outside_terminal_operation() {
+    assert_eq!(
+        terminal_scroll(4, 6, [0, 2, 3, 4], None, 1 << 16, u16::from(b'.')).unwrap(),
+        "\x1b7\x1b[2;5r\x1b[1S\x1b[r\x1b[5;1H....\x1b8",
+    );
+    assert_eq!(
+        terminal_scroll(4, 6, [0, 0, 3, 5], None, 0xffff_0000, 0).unwrap(),
+        "\x1b7\x1b[1;6r\x1b[1S\x1b[r\x1b[6;1H    \x1b8",
+    );
+    assert_eq!(
+        terminal_scroll(4, 6, [0, 1, 3, 2], None, 2 << 16, u16::from(b'.')).unwrap(),
+        "\x1b7\x1b[2;4r\x1b[1T\x1b[r\x1b[2;1H....\x1b8",
+    );
+    assert_eq!(
+        terminal_scroll(4, 6, [0, 2, 3, 4], Some([0, 2, 3, 4]), 1 << 16, 0),
+        Err(50),
+    );
 }
 
 pub unsafe extern "win64" fn FillConsoleOutputCharacterW(
@@ -8975,6 +9110,33 @@ pub extern "win64" fn RtlUnwindEx(
     _history_table: usize,
 ) {
     rt::log(format_args!("RtlUnwindEx called"));
+}
+
+/// Terminate without calling guest exception handlers or running guest cleanup.
+pub unsafe extern "win64" fn RaiseFailFastException(
+    record: *const u8, context: *const u8, flags: u32,
+) -> ! {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            #[link_name = "RaiseFailFastException"]
+            fn native_fail_fast(record: *const u8, context: *const u8, flags: u32) -> !;
+        }
+        unsafe { native_fail_fast(record, context, flags) }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (context, flags);
+        let status = if record.is_null() {
+            0xc000_0602
+        } else {
+            unsafe { record.cast::<u32>().read_unaligned() }
+        };
+        rt::log(format_args!("RaiseFailFastException(status={status:#010x})"));
+        rt::set_guest_exit_code(i64::from(status));
+        std::process::exit(status as i32);
+    }
 }
 
 /// Raise a software exception with the original Win64 caller context.

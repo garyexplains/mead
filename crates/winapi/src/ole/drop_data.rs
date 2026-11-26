@@ -43,7 +43,7 @@ const DROP_FORMAT: Format = Format {
     medium: 1,
 };
 
-fn shell_id_list_format() -> u16 {
+pub fn shell_id_list_format() -> u16 {
     let name: Vec<_> = "Shell IDList Array".encode_utf16().chain([0]).collect();
     (unsafe { crate::user32::RegisterClipboardFormatW(name.as_ptr()) }) as u16
 }
@@ -186,7 +186,7 @@ unsafe fn with_global_data<T>(
     value
 }
 
-fn shell_id_list_paths(block: &[u8], only_one: bool, limit: usize) -> Option<Vec<String>> {
+fn cida_items(block: &[u8], only_one: bool, limit: usize) -> Option<(&[u8], Vec<&[u8]>)> {
     let word = |offset: usize| {
         Some(u32::from_le_bytes(block.get(offset..offset + 4)?.try_into().ok()?) as usize)
     };
@@ -204,23 +204,65 @@ fn shell_id_list_paths(block: &[u8], only_one: bool, limit: usize) -> Option<Vec
         loop {
             let size = u16::from_le_bytes(rest.get(..2)?.try_into().ok()?) as usize;
             match size {
-                0 => return Some(item),
+                0 => return item.get(..item.len() - rest.len() + 2),
                 1 => return None,
                 _ => rest = rest.get(size..)?,
             }
         }
     };
     let parent = read_item(word(4)?)?;
-    (0..count.min(limit)).map(|index| {
-        let child = read_item(word(8 + index * 4)?)?;
-        let path = unsafe { crate::shell32::item_id::item_path(child.as_ptr().cast()) }?;
-        if path.starts_with(['\\', '/']) || path.as_bytes().get(1) == Some(&b':') || parent.starts_with(&[0, 0]) {
-            return Some(path);
+    let children = (0..count.min(limit))
+        .map(|index| read_item(word(8 + index * 4)?))
+        .collect::<Option<Vec<_>>>()?;
+    Some((parent, children))
+}
+
+fn cida_filesystem_path(parent: &[u8], child: &[u8]) -> Option<String> {
+    let path = unsafe { crate::shell32::item_id::item_path(child.as_ptr().cast()) }?;
+    if path.starts_with(['\\', '/']) || path.as_bytes().get(1) == Some(&b':') || parent == [0, 0] {
+        return Some(path);
+    }
+    let parent = unsafe { crate::shell32::item_id::item_path(parent.as_ptr().cast()) }?;
+    let separator = if parent.starts_with('/') { '/' } else { '\\' };
+    Some(format!("{}{separator}{path}", parent.trim_end_matches(['/', '\\'])))
+}
+
+fn shell_id_list_paths(block: &[u8], only_one: bool, limit: usize) -> Option<Vec<String>> {
+    let (parent, children) = cida_items(block, only_one, limit)?;
+    children.into_iter().map(|child| cida_filesystem_path(parent, child)).collect()
+}
+
+pub fn shell_id_list_pidl(block: &[u8]) -> Option<Vec<u8>> {
+    let (parent, children) = cida_items(block, true, 1)?;
+    let child = children[0];
+    if let Some(path) = cida_filesystem_path(parent, child) {
+        let units = crate::shell32::filesystem_item_units(&path.encode_utf16().collect::<Vec<_>>())?;
+        return Some(units.into_iter().flat_map(u16::to_le_bytes).collect());
+    }
+    Some(parent[..parent.len() - 2].iter().copied().chain(child.iter().copied()).collect())
+}
+
+pub(super) unsafe fn data_object_pidl(object: usize) -> Option<Vec<u8>> {
+    let format = shell_id_list_format();
+    if format == 0 {
+        return None;
+    }
+    unsafe { with_global_data(object, &Format { format, ..DROP_FORMAT }, |handle| {
+        let size = crate::kernel32::GlobalSize(handle);
+        if size == 0 {
+            return None;
         }
-        let parent = unsafe { crate::shell32::item_id::item_path(parent.as_ptr().cast()) }?;
-        let separator = if parent.starts_with('/') { '/' } else { '\\' };
-        Some(format!("{}{separator}{path}", parent.trim_end_matches(['/', '\\'])))
-    }).collect()
+        shell_id_list_pidl(std::slice::from_raw_parts(handle as *const u8, size))
+    }) }
+}
+
+#[test]
+fn cida_preserves_opaque_parent_and_child_item_bytes() {
+    let mut block: Vec<u8> = [1u32, 12, 17].into_iter().flat_map(u32::to_le_bytes).collect();
+    block.extend([3, 0, 0xa5, 0, 0, 4, 0, 0x55, 0xf0, 0, 0]);
+    assert_eq!(shell_id_list_pidl(&block).unwrap(), [3, 0, 0xa5, 4, 0, 0x55, 0xf0, 0, 0]);
+    assert!(shell_id_list_paths(&block, true, 1).is_none());
+    assert!(shell_id_list_pidl(&block[..block.len() - 1]).is_none());
 }
 
 pub(super) unsafe fn first_file_path(object: usize, only_one: bool, allow_hdrop: bool) -> Option<String> {

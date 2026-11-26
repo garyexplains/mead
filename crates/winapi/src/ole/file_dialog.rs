@@ -254,6 +254,17 @@ pub unsafe extern "win64" fn SHGetIDListFromObject(object: usize, out: *mut usiz
         }
         let target = super::bind_context::GuestObject(target);
         if iid == super::drop_data::DATA_OBJECT {
+            if let Some(bytes) = unsafe { super::drop_data::data_object_pidl(target.0) } {
+                let item = super::CoTaskMemAlloc(bytes.len()) as *mut u8;
+                if item.is_null() {
+                    return 0x8007_000e_u32 as i32;
+                }
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), item, bytes.len());
+                    out.write_unaligned(item as usize);
+                }
+                return 0;
+            }
             let Some(path) = (unsafe { super::drop_data::first_file_path(target.0, true, true) }) else {
                 continue;
             };
@@ -656,6 +667,15 @@ unsafe fn show_dialog(this: usize, closed: &dyn Fn() -> bool) -> i32 {
             return if status < 0 { status } else { CANCELLED };
         }
     }
+    let (options, save) = {
+        let dialog = unsafe { self::dialog(this) };
+        (dialog.options, dialog.save)
+    };
+    if !pick_folders && options & FOS_DONTADDTORECENT == 0 {
+        for path in results.iter() {
+            crate::shell32::recent::record_selected(path, save);
+        }
+    }
     if let Ok(path) = crate::storage::host_path(&results[0]) {
         let folder = if pick_folders { Some(path.as_path()) } else { path.parent() };
         if let Some(folder) = folder.and_then(|path| crate::user32::dialog_guest_path(path, false)) {
@@ -1052,18 +1072,23 @@ pub(crate) unsafe fn filesystem_display_name(path: &str, form: u32, out: *mut us
         return INVALID;
     }
     unsafe { out.write_unaligned(0) };
+    match filesystem_display_name_text(path, form) {
+        Ok(text) => unsafe { write_text(&text, out) },
+        Err(status) => status,
+    }
+}
+
+pub fn filesystem_display_name_text(path: &str, form: u32) -> Result<std::borrow::Cow<'_, str>, i32> {
+    use std::borrow::Cow;
     let trimmed = path.trim_end_matches(['\\', '/']);
     let name = trimmed.rsplit(['\\', '/']).next().filter(|name| !name.is_empty()).unwrap_or(path);
-    if form == 0x8006_8000 { // SIGDN_URL
-        return unsafe { write_text(&crate::storage::url_from_path(path).0, out) };
-    }
-    let text = match form {
+    match form {
         // Normal display and parent-relative forms use the final component.
-        0 | 0x8001_8001 | 0x8003_1001 | 0x8007_c001 | 0x8008_0001 | 0x8009_4001 => name,
-        0x8005_8000 | 0x8002_8000 | 0x8004_c000 => path,
-        _ => return NOT_IMPLEMENTED,
-    };
-    unsafe { write_text(text, out) }
+        0 | 0x8001_8001 | 0x8003_1001 | 0x8007_c001 | 0x8008_0001 | 0x8009_4001 => Ok(Cow::Borrowed(name)),
+        0x8005_8000 | 0x8002_8000 | 0x8004_c000 => Ok(Cow::Borrowed(path)),
+        0x8006_8000 => Ok(Cow::Owned(crate::storage::url_from_path(path).0)),
+        _ => Err(NOT_IMPLEMENTED),
+    }
 }
 
 unsafe extern "win64" fn get_result(this: usize, out: *mut usize) -> i32 {
