@@ -2139,6 +2139,8 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "SetDIBits" => Some(fn_addr!(user32::SetDIBits)),
         "GetDIBits" => Some(fn_addr!(user32::GetDIBits)),
         "CreateCompatibleBitmap" => Some(fn_addr!(user32::CreateCompatibleBitmap)),
+        #[cfg(target_os = "linux")]
+        "StretchBlt" => Some(fn_addr!(user32::StretchBlt)),
         "BitBlt" => Some(fn_addr!(user32::BitBlt)),
         "GetTextMetricsW" => Some(fn_addr!(user32::GetTextMetricsW)),
         "GetTextExtentPoint32W" => Some(fn_addr!(user32::GetTextExtentPoint32W)),

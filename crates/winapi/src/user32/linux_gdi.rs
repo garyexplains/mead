@@ -2047,13 +2047,46 @@ pub(super) fn bit_blt(
     let gdi = gdi().lock().unwrap();
     let dest = gdi.dcs.get(&dest)?;
     let src = gdi.dcs.get(&src)?;
-    let Object::Bitmap(bitmap) = gdi.objects.get(&src.bitmap)? else {
-        return None;
-    };
-    bitmap.refresh_packed_pixels();
-    if rop != 0x00cc_0020 || width < 0 || height < 0 {
+    if width < 0 || height < 0 {
         return None;
     }
+    let code = (rop >> 16) as u8;
+    let Some(pattern) = raster_pattern(&gdi, dest, code) else {
+        return Some(());
+    };
+    let captured;
+    let (bitmap, x, y, width, height, src_x, src_y) = if src.hwnd == 0 {
+        let Object::Bitmap(bitmap) = gdi.objects.get(&src.bitmap)? else {
+            return None;
+        };
+        (bitmap, x, y, width, height, src_x, src_y)
+    } else {
+        let window = windows.iter().find(|window| window.hwnd == src.hwnd)?;
+        let surface = window.paint.surface.as_ref()?;
+        let [left, top, right, bottom] = dest.clip;
+        let columns = blit_span(x, src_x, width, left, right, surface.size.0);
+        let rows = blit_span(y, src_y, height, top, bottom, surface.size.1);
+        if columns.is_empty() || rows.is_empty() {
+            return Some(());
+        }
+        let width = (columns.end - columns.start) as i32;
+        let height = (rows.end - rows.start) as i32;
+        captured = Bitmap::new(width, -height)?;
+        // Snapshot before touching the destination, which can be the same window.
+        let source_x = (i64::from(src_x) + columns.start) as usize;
+        for (index, row) in rows.clone().enumerate() {
+            let source_y = (i64::from(src_y) + row) as usize;
+            let start = source_y * surface.size.0 as usize + source_x;
+            for (dest, source) in captured.row(index).iter().zip(&surface.pixels[start..start + width as usize]) {
+                unsafe { dest.get().write(*source) };
+            }
+        }
+        (
+            &captured, (i64::from(x) + columns.start) as i32, (i64::from(y) + rows.start) as i32,
+            width, height, 0, 0,
+        )
+    };
+    bitmap.refresh_packed_pixels();
     if dest.hwnd == 0 {
         let Object::Bitmap(target) = gdi.objects.get(&dest.bitmap)? else {
             return None;
@@ -2072,9 +2105,20 @@ pub(super) fn bit_blt(
             let source_start = (i64::from(src_x) + columns.start) as usize;
             let target_start = (i64::from(x) + columns.start) as usize;
             let count = (columns.end - columns.start) as usize;
-            // ptr::copy also preserves overlapping scan lines in the same bitmap.
-            unsafe {
-                std::ptr::copy(input[source_start].get(), output[target_start].get(), count);
+            if code == 0xcc {
+                // ptr::copy preserves horizontal overlap within the same scan line.
+                unsafe { std::ptr::copy(input[source_start].get(), output[target_start].get(), count) };
+                return;
+            }
+            let apply = |column: usize| {
+                let source = input[source_start + column].get();
+                let target = output[target_start + column].get();
+                unsafe { target.write(raster_pixel(code, source.read(), target.read(), pattern)) };
+            };
+            if dest.bitmap == src.bitmap && x > src_x {
+                (0..count).rev().for_each(apply);
+            } else {
+                (0..count).for_each(apply);
             }
         };
         if columns.is_empty() {
@@ -2107,9 +2151,8 @@ pub(super) fn bit_blt(
         let surface_start = (i64::from(y) + row) as usize * surface.size.0 as usize;
         for col in columns.clone() {
             let pixel = bitmap_row[(i64::from(src_x) + col) as usize].get();
-            // The guest finishes its writes before blitting the bitmap, as with GDI.
-            surface.pixels[surface_start + (i64::from(x) + col) as usize] =
-                unsafe { pixel.read() } & 0x00ff_ffff;
+            let target = &mut surface.pixels[surface_start + (i64::from(x) + col) as usize];
+            *target = raster_pixel(code, unsafe { pixel.read() }, *target, pattern) & 0x00ff_ffff;
         }
     }
     surface.drawn = true;
@@ -2781,6 +2824,83 @@ mod bitmap_tests {
     }
 
     #[test]
+    fn bit_blt_raster_operation_preserves_overlapping_source_pixels() {
+        let dc = CreateCompatibleDC(0);
+        let source = [1u32, 2, 4, 8];
+        let bitmap = unsafe { CreateBitmap(4, 1, 1, 32, source.as_ptr().cast()) };
+        assert_eq!(SelectObject(dc, bitmap), DEFAULT_BITMAP);
+        assert_eq!(BitBlt(dc, 1, 0, 3, 1, dc, 0, 0, 0x0066_0046), 1); // SRCINVERT
+        let mut output = [0u32; 4];
+        assert_eq!(unsafe { GetBitmapBits(bitmap, 16, output.as_mut_ptr().cast()) }, 16);
+        assert_eq!(output, [1, 3, 6, 12]);
+        assert_eq!(DeleteDC(dc), 1);
+        assert_eq!(DeleteObject(bitmap), 1);
+    }
+
+    #[test]
+    fn stretch_blt_mirrors_and_applies_raster_operation() {
+        let src = CreateCompatibleDC(0);
+        let dst = CreateCompatibleDC(0);
+        let source_pixels = [0xff00u32, 0x00ff];
+        let source = unsafe { CreateBitmap(2, 1, 1, 32, source_pixels.as_ptr().cast()) };
+        let dest = unsafe { CreateBitmap(4, 1, 1, 32, std::ptr::null()) };
+        assert_eq!(SelectObject(src, source), DEFAULT_BITMAP);
+        assert_eq!(SelectObject(dst, dest), DEFAULT_BITMAP);
+        assert_eq!(StretchBlt(dst, 3, 0, -4, 1, src, 0, 0, 2, 1, 0x0066_0046), 1);
+        assert_eq!(bitmap_image(dest).unwrap().pixels, [0xff0000ff, 0xff0000ff, 0xff00ff00, 0xff00ff00]);
+        assert_eq!(bitmap_image(source).unwrap().pixels, [0xff00ff00, 0xff0000ff]);
+        assert_eq!(DeleteDC(src), 1);
+        assert_eq!(DeleteDC(dst), 1);
+        assert_eq!(DeleteObject(source), 1);
+        assert_eq!(DeleteObject(dest), 1);
+    }
+
+    #[test]
+    fn stretch_dibits_combines_source_destination_and_brush_bits() {
+        let dc = CreateCompatibleDC(0);
+        let initial = [0x8888_8888u32; 2];
+        let bitmap = unsafe { CreateBitmap(2, 1, 1, 32, initial.as_ptr().cast()) };
+        assert_eq!(SelectObject(dc, bitmap), DEFAULT_BITMAP);
+        let brush = create_brush(0x0034_5678);
+        let old_brush = SelectObject(dc, brush);
+        let header = [40u32, 1, (-1i32) as u32, 0x0020_0001, 0, 4, 0, 0, 0, 0];
+        let source = [0xfedc_ba98u32];
+        let draw = |rop| unsafe {
+            StretchDIBits(dc, 0, 0, 2, 1, 0, 0, 1, 1, source.as_ptr().cast(),
+                header.as_ptr().cast(), 0, rop)
+        };
+        assert_eq!(draw(0x0066_0046), 1); // SRCINVERT
+        assert_eq!(bitmap_image(bitmap).unwrap().pixels, [0x7654_3210; 2]);
+        assert_eq!(draw(0x00c0_00ca), 1); // MERGECOPY
+        let mut bits = [0u32; 2];
+        assert_eq!(unsafe { GetBitmapBits(bitmap, 8, bits.as_mut_ptr().cast()) }, 8);
+        assert_eq!(bits, [0x0058_1210; 2]);
+        assert_eq!(SelectObject(dc, old_brush), brush);
+        assert_eq!(DeleteObject(brush), 1);
+        assert_eq!(DeleteDC(dc), 1);
+        assert_eq!(DeleteObject(bitmap), 1);
+    }
+
+    #[test]
+    fn stretch_dibits_mirrors_when_extent_signs_differ() {
+        let dc = CreateCompatibleDC(0);
+        let bitmap = unsafe { CreateBitmap(2, 2, 1, 32, std::ptr::null()) };
+        assert_eq!(SelectObject(dc, bitmap), DEFAULT_BITMAP);
+        let header = [40u32, 2, (-2i32) as u32, 0x0020_0001, 0, 16, 0, 0, 0, 0];
+        let source = [1u32, 2, 3, 4];
+        let draw = |source_x, source_width| unsafe {
+            StretchDIBits(dc, 1, 1, -2, -2, source_x, 0, source_width, 2,
+                source.as_ptr().cast(), header.as_ptr().cast(), 0, 0x00cc_0020)
+        };
+        assert_eq!(draw(0, 2), 2);
+        assert_eq!(bitmap_image(bitmap).unwrap().pixels, [4, 3, 2, 1].map(|p| p | 0xff00_0000));
+        assert_eq!(draw(1, -2), 2);
+        assert_eq!(bitmap_image(bitmap).unwrap().pixels, [3, 4, 1, 2].map(|p| p | 0xff00_0000));
+        assert_eq!(DeleteDC(dc), 1);
+        assert_eq!(DeleteObject(bitmap), 1);
+    }
+
+    #[test]
     fn stretch_dibits_scales_a_bottom_up_source_rectangle() {
         let dc = CreateCompatibleDC(0);
         let bitmap = unsafe { CreateBitmap(2, 2, 1, 32, std::ptr::null()) };
@@ -3014,6 +3134,27 @@ mod bitmap_tests {
             window_longs: Default::default(),
             properties: Default::default(),
         });
+    }
+
+    #[test]
+    fn bit_blt_reads_a_window_surface_into_a_memory_dc() {
+        let hwnd = usize::MAX - 81;
+        add_test_window(hwnd);
+        let source = GetDC(hwnd);
+        let dest = CreateCompatibleDC(0);
+        let bitmap = unsafe { CreateBitmap(2, 2, 1, 32, std::ptr::null()) };
+        assert_eq!(SelectObject(dest, bitmap), DEFAULT_BITMAP);
+        assert_eq!(SetPixel(source, 0, 0, 0xff), 0xff);
+        assert_eq!(SetPixel(source, 1, 0, 0xff00), 0xff00);
+        assert_eq!(BitBlt(dest, 0, 0, 2, 1, source, -1, 0, 0x00cc_0020), 1);
+        assert_eq!(GetPixel(dest, 0, 0), 0);
+        assert_eq!(GetPixel(dest, 1, 0), 0xff);
+        assert_eq!(BitBlt(source, 1, 0, 1, 1, source, 0, 0, 0x00cc_0020), 1);
+        assert_eq!(GetPixel(source, 1, 0), 0xff);
+        assert_eq!(ReleaseDC(hwnd, source), 1);
+        assert_eq!(DeleteDC(dest), 1);
+        assert_eq!(DeleteObject(bitmap), 1);
+        WINDOWS.lock().unwrap().retain(|window| window.hwnd != hwnd);
     }
 
     #[test]
@@ -3380,10 +3521,16 @@ pub unsafe extern "win64" fn StretchDIBits(
     source_x: i32, source_y: i32, source_width: i32, source_height: i32,
     bits: *const u8, info: *const u8, usage: u32, rop: u32,
 ) -> i32 {
-    const SRCCOPY: u32 = 0x00cc_0020;
-    if rop != SRCCOPY || width <= 0 || height <= 0 || source_width <= 0 || source_height <= 0
-        || source_x < 0 || source_y < 0 || info.is_null() || bits.is_null()
-    {
+    if info.is_null() || bits.is_null() {
+        return 0;
+    }
+    let flip_x = (width < 0) != (source_width < 0);
+    let flip_y = (height < 0) != (source_height < 0);
+    let Some((x, width)) = normalize_stretch_axis(x, width) else { return 0 };
+    let Some((y, height)) = normalize_stretch_axis(y, height) else { return 0 };
+    let Some((source_x, source_width)) = normalize_stretch_axis(source_x, source_width) else { return 0 };
+    let Some((source_y, source_height)) = normalize_stretch_axis(source_y, source_height) else { return 0 };
+    if source_x < 0 || source_y < 0 {
         return 0;
     }
     let read = |offset| unsafe { info.add(offset).cast::<u32>().read_unaligned() };
@@ -3409,10 +3556,11 @@ pub unsafe extern "win64" fn StretchDIBits(
     }
     let lines = unsafe { SetDIBits(dc, bitmap, 0, bitmap_height as u32, bits, info, usage) };
     let result = if lines != 0 {
+        let top = if signed_height > 0 { bitmap_height - source_y - source_height } else { source_y };
         let source_dc = create_compatible_dc(dc);
         let copied = if source_dc != 0 && select_object(source_dc, bitmap).is_some_and(|old| old != 0) {
-            let top = if signed_height > 0 { bitmap_height - source_y - source_height } else { source_y };
-            StretchBlt(dc, x, y, width, height, source_dc, source_x, top, source_width, source_height, rop)
+            stretch_raster(dc, [x, y, width, height], source_dc,
+                [source_x, top, source_width, source_height], [flip_x, flip_y], rop)
         } else {
             0
         };
@@ -3423,6 +3571,16 @@ pub unsafe extern "win64" fn StretchDIBits(
     };
     delete_object(bitmap);
     result
+}
+
+fn normalize_stretch_axis(origin: i32, extent: i32) -> Option<(i32, i32)> {
+    let size = extent.checked_abs()?;
+    if size == 0 {
+        return None;
+    }
+    let origin = if extent < 0 { origin.checked_add(extent + 1)? } else { origin };
+    origin.checked_add(size)?;
+    Some((origin, size))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3439,13 +3597,25 @@ pub extern "win64" fn StretchBlt(
     sh: i32,
     rop: u32,
 ) -> i32 {
-    if rop != 0x00cc_0020 {
-        return 0;
-    }
-    if (width, height) == (sw, sh) {
+    let flip = [(width < 0) != (sw < 0), (height < 0) != (sh < 0)];
+    let Some((x, width)) = normalize_stretch_axis(x, width) else { return 0 };
+    let Some((y, height)) = normalize_stretch_axis(y, height) else { return 0 };
+    let Some((sx, sw)) = normalize_stretch_axis(sx, sw) else { return 0 };
+    let Some((sy, sh)) = normalize_stretch_axis(sy, sh) else { return 0 };
+    stretch_raster(dest, [x, y, width, height], src, [sx, sy, sw, sh], flip, rop)
+}
+
+fn stretch_raster(
+    dest: usize, [x, y, width, height]: [i32; 4],
+    src: usize, [sx, sy, sw, sh]: [i32; 4], flip: [bool; 2], rop: u32,
+) -> i32 {
+    const SRCCOPY: u32 = 0x00cc_0020;
+    if rop == SRCCOPY && (width, height) == (sw, sh) && flip == [false; 2] {
         return i32::from(bit_blt(dest, x, y, width, height, src, sx, sy, rop).is_some());
     }
-    GdiAlphaBlend(dest, x, y, width, height, src, sx, sy, sw, sh, 0x00ff0000)
+    let code = (rop >> 16) as u8;
+    stretch_pixels(dest, [x, y, width, height], src, [sx, sy, sw, sh], flip, Some(code),
+        |source, old, brush| raster_pixel(code, source, old, brush))
 }
 
 pub extern "win64" fn GdiAlphaBlend(
@@ -3466,32 +3636,7 @@ pub extern "win64" fn GdiAlphaBlend(
     {
         return 0;
     }
-    let mut windows = WINDOWS.lock().unwrap();
-    let gdi = gdi().lock().unwrap();
-    let (Some(dest), Some(src)) = (gdi.dcs.get(&dest), gdi.dcs.get(&src)) else {
-        return 0;
-    };
-    let Some(Object::Bitmap(source)) = gdi.objects.get(&src.bitmap) else {
-        return 0;
-    };
-    source.refresh_packed_pixels();
-    if sx < 0
-        || sy < 0
-        || sx.saturating_add(sw) > source.width as i32
-        || sy.saturating_add(sh) > source.height as i32
-        || (dest.hwnd == 0 && src.bitmap == dest.bitmap)
-    {
-        return 0;
-    }
-
-    let blend_pixel = |column: i32, row: i32, old: u32| {
-        let source_x = i64::from(sx) + i64::from(column) * i64::from(sw) / i64::from(width);
-        let source_y = i64::from(sy) + i64::from(row) * i64::from(sh) / i64::from(height);
-        let pixel = unsafe {
-            source.row(source_y as usize)[source_x as usize]
-                .get()
-                .read()
-        };
+    stretch_pixels(dest, [x, y, width, height], src, [sx, sy, sw, sh], [false; 2], None, |pixel, old, _| {
         let opacity = u32::from(opacity);
         let effective = if alpha == 1 {
             ((pixel >> 24) * opacity + 127) / 255
@@ -3504,6 +3649,70 @@ pub extern "win64" fn GdiAlphaBlend(
             ((foreground * opacity + background * (255 - effective) + 127) / 255).min(255) << shift
         };
         channel(0) | channel(8) | channel(16)
+    })
+}
+
+fn raster_pattern(gdi: &Gdi, dc: &Dc, code: u8) -> Option<u32> {
+    if code & 15 == code >> 4 {
+        return Some(0);
+    }
+    match gdi.objects.get(&dc.brush) {
+        Some(Object::Brush(Some(color))) => Some(*color),
+        _ => None,
+    }
+}
+
+fn raster_pixel(code: u8, source: u32, dest: u32, pattern: u32) -> u32 {
+    let apply = |table: u8| {
+        let mut result = 0;
+        for (index, bits) in [!source & !dest, !source & dest, source & !dest, source & dest]
+            .into_iter().enumerate()
+        {
+            if table & (1 << index) != 0 {
+                result |= bits;
+            }
+        }
+        result
+    };
+    (!pattern & apply(code & 15)) | (pattern & apply(code >> 4))
+}
+
+fn stretch_pixels(
+    dest: usize, [x, y, width, height]: [i32; 4],
+    src: usize, [sx, sy, sw, sh]: [i32; 4],
+    [flip_x, flip_y]: [bool; 2], raster: Option<u8>, combine: impl Fn(u32, u32, u32) -> u32,
+) -> i32 {
+    let mut windows = WINDOWS.lock().unwrap();
+    let gdi = gdi().lock().unwrap();
+    let (Some(dest), Some(src)) = (gdi.dcs.get(&dest), gdi.dcs.get(&src)) else {
+        return 0;
+    };
+    let Some(Object::Bitmap(source)) = gdi.objects.get(&src.bitmap) else {
+        return 0;
+    };
+    if sx < 0
+        || sy < 0
+        || sx.saturating_add(sw) > source.width as i32
+        || sy.saturating_add(sh) > source.height as i32
+        || (dest.hwnd == 0 && src.bitmap == dest.bitmap)
+    {
+        return 0;
+    }
+    let pattern = match raster {
+        Some(code) => {
+            let Some(pattern) = raster_pattern(&gdi, dest, code) else { return 1 };
+            pattern
+        }
+        None => 0,
+    };
+    source.refresh_packed_pixels();
+    let blend_pixel = |column: i32, row: i32, old: u32| {
+        let column = (i64::from(column) * i64::from(sw) / i64::from(width)) as i32;
+        let row = (i64::from(row) * i64::from(sh) / i64::from(height)) as i32;
+        let source_x = sx + if flip_x { sw - 1 - column } else { column };
+        let source_y = sy + if flip_y { sh - 1 - row } else { row };
+        let pixel = unsafe { source.row(source_y as usize)[source_x as usize].get().read() };
+        combine(pixel, old, pattern)
     };
 
     let bounds = [x, y, x.saturating_add(width), y.saturating_add(height)];

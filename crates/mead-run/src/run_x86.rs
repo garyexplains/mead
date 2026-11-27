@@ -121,6 +121,8 @@ const DYNAMIC: &[(&str, &str)] = &[
     ("gdi32.dll", "EnumFontFamiliesExW"),
     ("gdi32.dll", "GetObjectA"),
     ("gdi32.dll", "CreateDIBitmap"),
+    ("gdi32.dll", "BitBlt"),
+    ("gdi32.dll", "StretchBlt"),
     ("gdi32.dll", "StretchDIBits"),
     ("gdi32.dll", "SetDIBitsToDevice"),
     ("gdi32.dll", "SetDIBits"),
