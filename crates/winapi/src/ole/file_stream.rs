@@ -21,6 +21,7 @@ enum Backing {
     File { file: File, name: String },
     Memory(Mutex<MemoryStream>),
     Global(Mutex<GlobalMemory>),
+    Compound(super::compound::CompoundStream),
 }
 
 pub struct MemoryStream {
@@ -150,6 +151,7 @@ impl Backing {
         match self {
             Self::File { file, .. } => Ok(file.metadata()?.len()),
             Self::Memory(data) => Ok(data.lock().unwrap().size()),
+            Self::Compound(stream) => stream.len(),
             Self::Global(data) => Ok(data.lock().unwrap().length as u64),
         }
     }
@@ -173,6 +175,7 @@ impl Backing {
                 Ok(count)
             }
             Self::Memory(data) => Ok(data.lock().unwrap().read_at(bytes, offset)),
+            Self::Compound(stream) => stream.read_at(bytes, offset),
         }
     }
 
@@ -198,6 +201,7 @@ impl Backing {
                 Ok(bytes.len())
             }
             Self::Memory(data) => data.lock().unwrap().write_at(bytes, offset),
+            Self::Compound(stream) => stream.write_at(bytes, offset),
         }
     }
 
@@ -209,6 +213,7 @@ impl Backing {
                 .unwrap()
                 .resize(usize::try_from(size).map_err(io::Error::other)?),
             Self::Memory(data) => data.lock().unwrap().set_len(size),
+            Self::Compound(stream) => stream.set_len(size),
         }
     }
 
@@ -217,6 +222,7 @@ impl Backing {
             Self::File { file, .. } => file.sync_all(),
             Self::Memory(data) => data.lock().unwrap().sync(),
             Self::Global(_) => Ok(()),
+            Self::Compound(stream) => stream.sync(),
         }
     }
 }
@@ -243,6 +249,10 @@ fn object(backing: Arc<Backing>, position: u64, mode: u32) -> *const Stream {
         position: Mutex::new(position),
         mode,
     }))
+}
+
+pub(super) fn compound_stream(stream: super::compound::CompoundStream, mode: u32) -> usize {
+    object(Arc::new(Backing::Compound(stream)), 0, mode) as usize
 }
 
 fn supports(iid: u128) -> bool {

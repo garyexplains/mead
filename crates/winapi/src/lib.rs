@@ -3,6 +3,8 @@
 #![allow(clippy::missing_safety_doc)] // guest-ABI stubs; safety model is documented in lib.rs
 
 #[cfg(target_os = "linux")]
+mod avrt;
+#[cfg(target_os = "linux")]
 mod bcrypt;
 #[cfg(target_os = "linux")]
 mod wintrust;
@@ -16,6 +18,8 @@ mod winspool;
 mod netapi32;
 #[cfg(target_os = "linux")]
 mod mfplat;
+#[cfg(target_os = "linux")]
+mod dsound;
 #[cfg(target_os = "linux")]
 mod dxva2;
 pub mod wtsapi32;
@@ -167,7 +171,17 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         #[cfg(target_os = "linux")]
         "PlaySoundW" => Some(fn_addr!(winmm::PlaySoundW)),
         #[cfg(target_os = "linux")]
+        "AvSetMmThreadCharacteristicsA" => Some(fn_addr!(avrt::AvSetMmThreadCharacteristicsA)),
+        #[cfg(target_os = "linux")]
+        "AvSetMmThreadCharacteristicsW" => Some(fn_addr!(avrt::AvSetMmThreadCharacteristicsW)),
+        #[cfg(target_os = "linux")]
+        "AvSetMmThreadPriority" => Some(fn_addr!(avrt::AvSetMmThreadPriority)),
+        #[cfg(target_os = "linux")]
+        "AvRevertMmThreadCharacteristics" => Some(fn_addr!(avrt::AvRevertMmThreadCharacteristics)),
+        #[cfg(target_os = "linux")]
         "Direct3DCreate9" => Some(fn_addr!(d3d9::Direct3DCreate9)),
+        #[cfg(target_os = "linux")]
+        "DirectSoundCreate" => Some(fn_addr!(dsound::DirectSoundCreate)),
         #[cfg(target_os = "linux")]
         "Direct3DCreate9Ex" => Some(fn_addr!(d3d9::Direct3DCreate9Ex)),
         #[cfg(target_os = "linux")]
@@ -401,11 +415,17 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         #[cfg(target_os = "linux")]
         "MFCreateAlignedMemoryBuffer" => Some(fn_addr!(mfplat::MFCreateAlignedMemoryBuffer)),
         #[cfg(target_os = "linux")]
+        "MFCreateMediaType" => Some(fn_addr!(mfplat::MFCreateMediaType)),
+        #[cfg(target_os = "linux")]
+        "MFCreateSample" => Some(fn_addr!(mfplat::MFCreateSample)),
+        #[cfg(target_os = "linux")]
         "NetApiBufferAllocate" => Some(fn_addr!(netapi32::NetApiBufferAllocate)),
         #[cfg(target_os = "linux")]
         "NetApiBufferFree" => Some(fn_addr!(netapi32::NetApiBufferFree)),
         #[cfg(target_os = "linux")]
         "NetApiBufferSize" => Some(fn_addr!(netapi32::NetApiBufferSize)),
+        #[cfg(target_os = "linux")]
+        "NetShareEnum" => Some(fn_addr!(netapi32::NetShareEnum)),
         #[cfg(target_os = "linux")]
         "DnsWriteQuestionToBuffer_W" => Some(fn_addr!(dnsapi::DnsWriteQuestionToBuffer_W)),
         #[cfg(target_os = "linux")]
@@ -876,6 +896,8 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         #[cfg(target_os = "linux")]
         "GetWindowDpiAwarenessContext" => Some(fn_addr!(user32::GetWindowDpiAwarenessContext)),
         #[cfg(target_os = "linux")]
+        "EnableNonClientDpiScaling" => Some(fn_addr!(user32::EnableNonClientDpiScaling)),
+        #[cfg(target_os = "linux")]
         "AreDpiAwarenessContextsEqual" => Some(fn_addr!(user32::AreDpiAwarenessContextsEqual)),
         #[cfg(target_os = "linux")]
         "GetScaleFactorForMonitor" => Some(fn_addr!(user32::GetScaleFactorForMonitor)),
@@ -1101,6 +1123,30 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         #[cfg(target_os = "linux")]
         "IsTouchWindow" => Some(fn_addr!(user32::IsTouchWindow)),
         #[cfg(target_os = "linux")]
+        "RegisterDeviceNotificationW" => Some(fn_addr!(user32::linux_device_notifications::RegisterDeviceNotificationW)),
+        #[cfg(target_os = "linux")]
+        "UnregisterDeviceNotification" => Some(fn_addr!(user32::linux_device_notifications::UnregisterDeviceNotification)),
+        #[cfg(target_os = "linux")]
+        "EnableMouseInPointer" => Some(fn_addr!(user32::linux_pointer::EnableMouseInPointer)),
+        #[cfg(target_os = "linux")]
+        "IsMouseInPointerEnabled" => Some(fn_addr!(user32::linux_pointer::IsMouseInPointerEnabled)),
+        #[cfg(target_os = "linux")]
+        "GetPointerType" => Some(fn_addr!(user32::linux_pointer::GetPointerType)),
+        #[cfg(target_os = "linux")]
+        "GetPointerInfo" => Some(fn_addr!(user32::linux_pointer::GetPointerInfo)),
+        #[cfg(target_os = "linux")]
+        "GetPointerPenInfo" => Some(fn_addr!(user32::linux_pointer::GetPointerPenInfo)),
+        #[cfg(target_os = "linux")]
+        "GetPointerPenInfoHistory" => Some(fn_addr!(user32::linux_pointer::GetPointerPenInfoHistory)),
+        #[cfg(target_os = "linux")]
+        "GetPointerFrameTouchInfo" => Some(fn_addr!(user32::linux_pointer::GetPointerFrameTouchInfo)),
+        #[cfg(target_os = "linux")]
+        "GetPointerFrameTouchInfoHistory" => Some(fn_addr!(user32::linux_pointer::GetPointerFrameTouchInfoHistory)),
+        #[cfg(target_os = "linux")]
+        "GetPointerDeviceRects" => Some(fn_addr!(user32::linux_pointer::GetPointerDeviceRects)),
+        #[cfg(target_os = "linux")]
+        "SkipPointerFrameMessages" => Some(fn_addr!(user32::linux_pointer::SkipPointerFrameMessages)),
+        #[cfg(target_os = "linux")]
         "RegisterTouchWindow" => Some(fn_addr!(user32::RegisterTouchWindow)),
         #[cfg(target_os = "linux")]
         "UnregisterTouchWindow" => Some(fn_addr!(user32::UnregisterTouchWindow)),
@@ -1169,6 +1215,10 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         #[cfg(target_os = "linux")]
         "SetLayeredWindowAttributes" => Some(fn_addr!(user32::SetLayeredWindowAttributes)),
         #[cfg(target_os = "linux")]
+        "UpdateLayeredWindow" => Some(fn_addr!(user32::linux_layered::UpdateLayeredWindow)),
+        #[cfg(target_os = "linux")]
+        "UpdateLayeredWindowIndirect" => Some(fn_addr!(user32::linux_layered::UpdateLayeredWindowIndirect)),
+        #[cfg(target_os = "linux")]
         "GetLayeredWindowAttributes" => Some(fn_addr!(user32::GetLayeredWindowAttributes)),
         #[cfg(target_os = "linux")]
         "AdjustWindowRect" => Some(fn_addr!(user32::AdjustWindowRect)),
@@ -1185,7 +1235,31 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         #[cfg(target_os = "linux")]
         "IsThemeActive" | "IsAppThemed" => Some(fn_addr!(user32::IsThemeActive)),
         #[cfg(target_os = "linux")]
-        "GetThemeColor" => Some(fn_addr!(user32::GetThemeColor)),
+        "GetThemeColor" => Some(fn_addr!(user32::linux_theme::GetThemeColor)),
+        #[cfg(target_os = "linux")]
+        "DrawThemeBackground" => Some(fn_addr!(user32::linux_theme::DrawThemeBackground)),
+        #[cfg(target_os = "linux")]
+        "DrawThemeBackgroundEx" => Some(fn_addr!(user32::linux_theme::DrawThemeBackgroundEx)),
+        #[cfg(target_os = "linux")]
+        "DrawThemeTextEx" => Some(fn_addr!(user32::linux_theme::DrawThemeTextEx)),
+        #[cfg(target_os = "linux")]
+        "GetThemeBackgroundRegion" => Some(fn_addr!(user32::linux_theme::GetThemeBackgroundRegion)),
+        #[cfg(target_os = "linux")]
+        "GetThemeBool" => Some(fn_addr!(user32::linux_theme::GetThemeBool)),
+        #[cfg(target_os = "linux")]
+        "GetThemeEnumValue" => Some(fn_addr!(user32::linux_theme::GetThemeEnumValue)),
+        #[cfg(target_os = "linux")]
+        "GetThemeInt" => Some(fn_addr!(user32::linux_theme::GetThemeInt)),
+        #[cfg(target_os = "linux")]
+        "GetThemeMargins" => Some(fn_addr!(user32::linux_theme::GetThemeMargins)),
+        #[cfg(target_os = "linux")]
+        "GetThemePartSize" => Some(fn_addr!(user32::linux_theme::GetThemePartSize)),
+        #[cfg(target_os = "linux")]
+        "GetThemePropertyOrigin" => Some(fn_addr!(user32::linux_theme::GetThemePropertyOrigin)),
+        #[cfg(target_os = "linux")]
+        "GetThemeTransitionDuration" => Some(fn_addr!(user32::linux_theme::GetThemeTransitionDuration)),
+        #[cfg(target_os = "linux")]
+        "IsThemeBackgroundPartiallyTransparent" => Some(fn_addr!(user32::linux_theme::IsThemeBackgroundPartiallyTransparent)),
         #[cfg(target_os = "linux")]
         "OpenThemeData" => Some(fn_addr!(user32::OpenThemeData)),
         #[cfg(target_os = "linux")]
@@ -1214,6 +1288,8 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "EnableThemeDialogTexture" => Some(fn_addr!(user32::EnableThemeDialogTexture)),
         #[cfg(target_os = "linux")]
         "SetWindowTheme" => Some(fn_addr!(user32::SetWindowTheme)),
+        #[cfg(target_os = "linux")]
+        "SetWindowThemeAttribute" => Some(fn_addr!(user32::SetWindowThemeAttribute)),
         #[cfg(target_os = "linux")]
         "DwmGetColorizationColor" => Some(fn_addr!(user32::DwmGetColorizationColor)),
         #[cfg(target_os = "linux")]
@@ -2439,7 +2515,29 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         #[cfg(target_os = "linux")]
         "SetDIBColorTable" => Some(fn_addr!(user32::SetDIBColorTable)),
         #[cfg(target_os = "linux")]
+        "GetEnhMetaFileW" => Some(fn_addr!(user32::linux_metafile::GetEnhMetaFileW)),
+        #[cfg(target_os = "linux")]
+        "PlayEnhMetaFile" => Some(fn_addr!(user32::linux_metafile::PlayEnhMetaFile)),
+        #[cfg(target_os = "linux")]
+        "CreateEnhMetaFileW" => Some(fn_addr!(user32::linux_metafile::CreateEnhMetaFileW)),
+        #[cfg(target_os = "linux")]
+        "CloseEnhMetaFile" => Some(fn_addr!(user32::linux_metafile::CloseEnhMetaFile)),
+        #[cfg(target_os = "linux")]
+        "SetWinMetaFileBits" => Some(fn_addr!(user32::linux_metafile::SetWinMetaFileBits)),
+        #[cfg(target_os = "linux")]
+        "SetEnhMetaFileBits" => Some(fn_addr!(user32::linux_metafile::SetEnhMetaFileBits)),
+        #[cfg(target_os = "linux")]
+        "GetEnhMetaFileHeader" => Some(fn_addr!(user32::linux_metafile::GetEnhMetaFileHeader)),
+        #[cfg(target_os = "linux")]
+        "GetEnhMetaFileBits" => Some(fn_addr!(user32::linux_metafile::GetEnhMetaFileBits)),
+        #[cfg(target_os = "linux")]
+        "DeleteEnhMetaFile" => Some(fn_addr!(user32::linux_metafile::DeleteEnhMetaFile)),
+        #[cfg(target_os = "linux")]
         "GetObjectType" => Some(fn_addr!(user32::GetObjectType)),
+        #[cfg(target_os = "linux")]
+        "SetLayout" => Some(fn_addr!(user32::linux_gdi::SetLayout)),
+        #[cfg(target_os = "linux")]
+        "GetLayout" => Some(fn_addr!(user32::linux_gdi::GetLayout)),
         #[cfg(target_os = "linux")]
         "GetCurrentObject" => Some(fn_addr!(user32::GetCurrentObject)),
         #[cfg(target_os = "linux")]
@@ -2467,6 +2565,8 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "EnableWindow" => Some(fn_addr!(user32::EnableWindow)),
         "IsWindowEnabled" => Some(fn_addr!(user32::IsWindowEnabled)),
         "SetFocus" => Some(fn_addr!(user32::SetFocus)),
+        #[cfg(target_os = "linux")]
+        "AttachThreadInput" => Some(fn_addr!(user32::linux_input_groups::AttachThreadInput)),
         "GetFocus" => Some(fn_addr!(user32::GetFocus)),
         "CreateMenu" => Some(fn_addr!(user32::CreateMenu)),
         "CreatePopupMenu" => Some(fn_addr!(user32::CreatePopupMenu)),
@@ -2780,7 +2880,11 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         #[cfg(target_os = "linux")]
         "DwmSetWindowAttribute" => Some(fn_addr!(user32::DwmSetWindowAttribute)),
         #[cfg(target_os = "linux")]
+        "DwmDefWindowProc" => Some(fn_addr!(user32::DwmDefWindowProc)),
+        #[cfg(target_os = "linux")]
         "DwmEnableBlurBehindWindow" => Some(fn_addr!(user32::DwmEnableBlurBehindWindow)),
+        #[cfg(target_os = "linux")]
+        "DwmExtendFrameIntoClientArea" => Some(fn_addr!(user32::DwmExtendFrameIntoClientArea)),
         #[cfg(target_os = "linux")]
         "SetDisplayAutoRotationPreferences" => Some(fn_addr!(user32::SetDisplayAutoRotationPreferences)),
         #[cfg(target_os = "linux")]
@@ -2788,6 +2892,10 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         #[cfg(target_os = "linux")]
         "FlashWindowEx" => Some(fn_addr!(user32::FlashWindowEx)),
         "SetForegroundWindow" => Some(fn_addr!(user32::SetForegroundWindow)),
+        #[cfg(target_os = "linux")]
+        "RegisterHotKey" => Some(fn_addr!(user32::linux_hotkeys::RegisterHotKey)),
+        #[cfg(target_os = "linux")]
+        "UnregisterHotKey" => Some(fn_addr!(user32::linux_hotkeys::UnregisterHotKey)),
         "GetActiveWindow" => Some(fn_addr!(user32::GetActiveWindow)),
         #[cfg(target_os = "linux")]
         "GetWindowThreadProcessId" => Some(fn_addr!(user32::GetWindowThreadProcessId)),
@@ -3534,6 +3642,12 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "CoInitializeSecurity" => Some(fn_addr!(ole::CoInitializeSecurity)),
         #[cfg(target_os = "linux")]
         "CoGetClassObject" => Some(fn_addr!(ole::CoGetClassObject)),
+        #[cfg(target_os = "linux")]
+        "CoLoadLibrary" => Some(fn_addr!(ole::libraries::CoLoadLibrary)),
+        #[cfg(target_os = "linux")]
+        "CoFreeLibrary" => Some(fn_addr!(ole::libraries::CoFreeLibrary)),
+        #[cfg(target_os = "linux")]
+        "CoFreeUnusedLibraries" => Some(fn_addr!(ole::libraries::CoFreeUnusedLibraries)),
         "CoCreateInstance" => Some(fn_addr!(ole::CoCreateInstance)),
         #[cfg(target_os = "linux")]
         "CreateBindCtx" => Some(fn_addr!(ole::CreateBindCtx)),
@@ -3550,6 +3664,10 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         #[cfg(target_os = "linux")]
         "GetHGlobalFromStream" => Some(fn_addr!(ole::file_stream::GetHGlobalFromStream)),
         #[cfg(target_os = "linux")]
+        "StgCreateDocfileOnILockBytes" => Some(fn_addr!(ole::compound::StgCreateDocfileOnILockBytes)),
+        #[cfg(target_os = "linux")]
+        "StgOpenStorageOnILockBytes" => Some(fn_addr!(ole::compound::StgOpenStorageOnILockBytes)),
+        #[cfg(target_os = "linux")]
         "CreateILockBytesOnHGlobal" => Some(fn_addr!(ole::file_stream::CreateILockBytesOnHGlobal)),
         #[cfg(target_os = "linux")]
         "GetHGlobalFromILockBytes" => Some(fn_addr!(ole::file_stream::GetHGlobalFromILockBytes)),
@@ -3562,6 +3680,8 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         #[cfg(target_os = "linux")]
         "CoGetMalloc" => Some(fn_addr!(shell32::item_id::CoGetMalloc)),
         "CoTaskMemAlloc" => Some(fn_addr!(ole::CoTaskMemAlloc)),
+        #[cfg(target_os = "linux")]
+        "OleCreatePictureIndirect" => Some(fn_addr!(ole::picture::OleCreatePictureIndirect)),
         "CoCreateFreeThreadedMarshaler" => Some(fn_addr!(ole::CoCreateFreeThreadedMarshaler)),
         "CoWaitForMultipleHandles" => Some(fn_addr!(ole::CoWaitForMultipleHandles)),
         "SysAllocString" => Some(fn_addr!(ole::automation::SysAllocString)),
@@ -3891,6 +4011,8 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         // --- shell32 -------------------------------------------------------
         "CommandLineToArgvW" => Some(fn_addr!(shell32::CommandLineToArgvW)),
         "ShellExecuteW" => Some(fn_addr!(shell32::ShellExecuteW)),
+        #[cfg(target_os = "linux")]
+        "SHMultiFileProperties" => Some(fn_addr!(shell32::file_properties::SHMultiFileProperties)),
         "ShellExecuteExW" => Some(fn_addr!(shell32::ShellExecuteExW)),
         "DragAcceptFiles" => Some(fn_addr!(shell32::DragAcceptFiles)),
         #[cfg(target_os = "linux")]
@@ -4068,6 +4190,14 @@ pub fn resolve_ordinal(dll: &str, ordinal: u16) -> Option<usize> {
     let lower = dll.to_ascii_lowercase();
     let stem = lower.strip_suffix(".dll").unwrap_or(&lower);
     match (stem, ordinal) {
+        #[cfg(target_os = "linux")]
+        ("oleaut32", 419) => Some(fn_addr!(ole::picture::OleCreatePictureIndirect)),
+        #[cfg(target_os = "linux")]
+        ("shell32", 716) => Some(fn_addr!(shell32::file_properties::SHMultiFileProperties)),
+        #[cfg(target_os = "linux")]
+        ("dsound", 1) => Some(fn_addr!(dsound::DirectSoundCreate)),
+        #[cfg(target_os = "linux")]
+        ("uxtheme", 47) => Some(fn_addr!(user32::linux_theme::DrawThemeBackgroundEx)),
         #[cfg(target_os = "linux")]
         ("winspool" | "winspool.drv", 203) => Some(fn_addr!(winspool::GetDefaultPrinterW)),
         #[cfg(target_os = "linux")]

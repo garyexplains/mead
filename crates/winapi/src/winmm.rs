@@ -41,6 +41,6 @@ mod timers;
 pub use timers::{timeKillEvent, timeSetEvent};
 
 #[cfg(target_os = "linux")]
-mod playsound;
+pub(crate) mod playsound;
 #[cfg(target_os = "linux")]
 pub use playsound::PlaySoundW;

@@ -22,10 +22,10 @@ const RESOURCE: u32 = 0x40004;
 const SYSTEM: u32 = 0x200000;
 
 #[repr(C)]
-struct SampleSpec {
-    format: i32,
-    rate: u32,
-    channels: u8,
+pub(crate) struct SampleSpec {
+    pub format: i32,
+    pub rate: u32,
+    pub channels: u8,
 }
 
 struct Wave {
@@ -193,36 +193,12 @@ impl Drop for Playback {
 }
 
 fn play(wave: Wave, flags: u32, playback: Playback, ready: Option<mpsc::SyncSender<bool>>) -> bool {
-    let Some(pulse) = Pulse::get() else {
+    let Some((stream, chunk)) = open_pcm(&wave.spec, wave.frame_bytes, c"WinMM sound") else {
         return false;
     };
-    let chunk = (wave.spec.rate as usize / 50).max(1) * wave.frame_bytes;
-    let attr = BufferAttr {
-        max_length: (chunk * 5) as u32,
-        target_length: (chunk * 3) as u32,
-        prebuffer: u32::MAX,
-        min_request: chunk as u32,
-        fragment_size: u32::MAX,
-    };
-    let null = std::ptr::null();
+    let Stream(pulse, pointer) = &stream;
+    let pointer = *pointer;
     let mut error = 0;
-    let pointer = unsafe {
-        (pulse.open)(
-            null,
-            c"Mead".as_ptr(),
-            1,
-            null,
-            c"WinMM sound".as_ptr(),
-            &wave.spec,
-            std::ptr::null(),
-            &attr,
-            &mut error,
-        )
-    };
-    if pointer.is_null() {
-        return false;
-    }
-    let _stream = Stream(pulse, pointer);
     if playback.stopped() {
         return false;
     }
@@ -243,6 +219,64 @@ fn play(wave: Wave, flags: u32, playback: Playback, ready: Option<mpsc::SyncSend
             return unsafe { (pulse.drain)(pointer, &mut error) } >= 0;
         }
     }
+}
+
+fn open_pcm(
+    spec: &SampleSpec,
+    frame_bytes: usize,
+    name: &std::ffi::CStr,
+) -> Option<(Stream<'static>, usize)> {
+    let pulse = Pulse::get()?;
+    let chunk = (spec.rate as usize / 50).max(1) * frame_bytes;
+    let attr = BufferAttr {
+        max_length: (chunk * 5) as u32,
+        target_length: (chunk * 3) as u32,
+        prebuffer: u32::MAX,
+        min_request: chunk as u32,
+        fragment_size: u32::MAX,
+    };
+    let null = std::ptr::null();
+    let mut error = 0;
+    let pointer = unsafe {
+        (pulse.open)(
+            null,
+            c"Mead".as_ptr(),
+            1,
+            null,
+            name.as_ptr(),
+            spec,
+            std::ptr::null(),
+            &attr,
+            &mut error,
+        )
+    };
+    (!pointer.is_null()).then(|| (Stream(pulse, pointer), chunk))
+}
+
+pub(crate) fn stream_pcm(
+    spec: &SampleSpec,
+    frame_bytes: usize,
+    ready: mpsc::SyncSender<bool>,
+    mut read: impl FnMut(usize) -> Option<Vec<u8>>,
+    stopped: impl Fn() -> bool,
+) {
+    let Some((stream, chunk)) = open_pcm(spec, frame_bytes, c"DirectSound") else {
+        return;
+    };
+    if ready.send(true).is_err() {
+        return;
+    }
+    let mut error = 0;
+    while !stopped() {
+        let Some(bytes) = read(chunk) else {
+            unsafe { (stream.0.drain)(stream.1, &mut error) };
+            return;
+        };
+        if unsafe { (stream.0.write)(stream.1, bytes.as_ptr(), bytes.len(), &mut error) } < 0 {
+            return;
+        }
+    }
+    unsafe { (stream.0.flush)(stream.1, &mut error) };
 }
 
 fn file_wave(name: &str) -> Option<Wave> {

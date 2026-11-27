@@ -31,10 +31,15 @@ const TEXT: u32 = 0x202020;
 pub(super) struct WindowUi {
     pub(super) clipboard_listener: bool,
     pub(super) layered_alpha: Option<u8>,
+    pub(super) layered_image: Option<super::linux_layered::LayeredImage>,
     pub(super) touch_registration: Option<u32>,
     pub(super) shape: Option<Option<[i32; 4]>>,
     pub(super) theme: (Option<String>, Option<String>),
     pub(super) theme_texture: u32,
+    pub(super) suppress_caption: bool,
+    pub(super) dwm_margins: [i32; 4],
+    pub(super) dwm_blur: Option<Vec<[i32; 4]>>,
+    pub(super) nonclient_dpi: Option<u32>,
     pub(super) scroll: HashMap<i32, super::linux_scroll::ScrollInfo>,
     pub(super) flat_scroll: Option<[i32; 12]>,
     pub(super) menu: usize,
@@ -839,6 +844,9 @@ pub(super) fn resize(hwnd: usize, size: (u32, u32)) {
         return;
     }
     window.ui.size = size;
+    if window.ui.dwm_margins != [0; 4] {
+        super::apply_dwm_blur(window);
+    }
     window.bounds[2] = window.bounds[0].saturating_add(size.0 as i32);
     window.bounds[3] = window.bounds[1].saturating_add(size.1 as i32);
     window.ui.host_resize_pending = true;
@@ -1447,6 +1455,12 @@ pub(super) fn present_dirty() {
             windows[index].ui.dirty = true;
             continue;
         }
+        if let Some(image) = &windows[index].ui.layered_image {
+            if let Some(xid) = linux_x11::window_xid(root) {
+                linux_x11::present_rgb(linux_x11::HostWindow { xid }, image.width, image.height, &image.pixels);
+            }
+            continue;
+        }
         let caret = super::linux_caret::overlay(&windows, root);
         let nested = windows
             .iter()
@@ -1612,7 +1626,7 @@ impl WindowUi {
         if self.menu == 0 {
             0
         } else {
-            MENU_HEIGHT
+            ((i64::from(MENU_HEIGHT) * i64::from(self.nonclient_dpi.unwrap_or(96)) + 48) / 96) as i32
         }
     }
 

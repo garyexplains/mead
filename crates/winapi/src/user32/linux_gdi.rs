@@ -416,6 +416,7 @@ impl PrinterDc {
 #[derive(Clone)]
 struct Dc {
     hwnd: usize,
+    layout: u32,
     printer: Option<PrinterDc>,
     owned: bool,
     clip: Rect,
@@ -455,6 +456,7 @@ impl Dc {
     fn new(hwnd: usize, clip: Rect, paint: bool) -> Self {
         Self {
             hwnd,
+            layout: 0,
             printer: None,
             owned: hwnd == 0,
             clip,
@@ -490,7 +492,22 @@ impl Dc {
         [a * x + c * y + tx, b * x + d * y + ty]
     }
 
-    fn configure_canvas(&self, canvas: &Canvas<'_>) {
+    fn rtl(&self) -> bool {
+        self.layout & 1 != 0
+    }
+
+    fn layout_x(&self, x: i32, extent: i32, surface_width: i32) -> i32 {
+        if self.rtl() {
+            surface_width.saturating_sub(x).saturating_sub(extent)
+        } else {
+            x
+        }
+    }
+
+    fn configure_canvas(&self, canvas: &Canvas<'_>, width: u32) {
+        if self.rtl() {
+            canvas.transform([-1.0, 0.0, 0.0, 1.0, width as f32, 0.0]);
+        }
         let [x, y] = self.logical_offset();
         canvas.translate(x, y);
         if self.world_transform != IDENTITY_TRANSFORM {
@@ -834,7 +851,40 @@ const OBJ_BITMAP: u32 = 7;
 const OBJ_REGION: u32 = 8;
 const OBJ_MEMDC: u32 = 10;
 
+pub extern "win64" fn GetLayout(handle: usize) -> u32 {
+    gdi().lock().unwrap().dcs.get(&handle).map_or(u32::MAX, |dc| dc.layout)
+}
+
+pub extern "win64" fn SetLayout(handle: usize, layout: u32) -> u32 {
+    if layout & !9 != 0 {
+        super::rt::set_guest_last_error(87);
+        return u32::MAX;
+    }
+    let mut gdi = gdi().lock().unwrap();
+    let Some(dc) = gdi.dcs.get_mut(&handle) else {
+        super::rt::set_guest_last_error(6);
+        return u32::MAX;
+    };
+    std::mem::replace(&mut dc.layout, layout)
+}
+
+fn layout_width(dc: &Dc, gdi: &Gdi, windows: &[Window]) -> Option<i32> {
+    if dc.hwnd == 0 {
+        let Object::Bitmap(bitmap) = gdi.objects.get(&dc.bitmap)? else { return None };
+        Some(bitmap.width as i32)
+    } else {
+        let window = windows.iter().find(|window| window.hwnd == dc.hwnd)?;
+        Some(window.paint.surface.as_ref().map_or(window.ui.size.0, |surface| surface.size.0) as i32)
+    }
+}
+
 pub extern "win64" fn GetObjectType(handle: usize) -> u32 {
+    if super::linux_metafile::is_recording(handle) {
+        return 12; // OBJ_ENHMETADC
+    }
+    if super::linux_metafile::contains(handle) {
+        return 13; // OBJ_ENHMETAFILE
+    }
     let gdi = gdi().lock().unwrap();
     if let Some(dc) = gdi.dcs.get(&handle) {
         return if dc.hwnd == 0 && dc.printer.is_none() { OBJ_MEMDC } else { OBJ_DC };
@@ -1544,6 +1594,7 @@ fn access_dc_pixel(hdc: usize, x: i32, y: i32, color: Option<u32>) -> Option<u32
     let [offset_x, offset_y] = dc.logical_offset();
     let [x, y] = dc.world_point([x, y]).map(|value| value.round() as i32);
     let x = x.checked_add(offset_x)?;
+    let x = if dc.rtl() { dc.layout_x(x, 1, layout_width(dc, &gdi, &windows)?) } else { x };
     let y = y.checked_add(offset_y)?;
     let contains = |[left, top, right, bottom]: Rect| {
         (left..right).contains(&x) && (top..bottom).contains(&y)
@@ -1831,6 +1882,22 @@ pub(super) fn load_bitmap(image: super::linux_toolbar_bitmap::Image) -> usize {
         dib_compression: None,
     };
     create_object(Object::Bitmap(bitmap))
+}
+
+pub(super) fn dc_bitmap_image(dc: usize) -> Option<super::linux_toolbar_bitmap::Image> {
+    let handle = gdi().lock().unwrap().dcs.get(&dc)?.bitmap;
+    bitmap_image(handle)
+}
+
+pub(crate) fn picture_bitmap_size(handle: usize) -> Option<(u32, u32)> {
+    let gdi = gdi().lock().unwrap();
+    let Object::Bitmap(bitmap) = gdi.objects.get(&handle)? else { return None };
+    Some((bitmap.width, bitmap.height))
+}
+
+pub(crate) fn picture_bitmap_pixels(handle: usize) -> Option<(u32, u32, Vec<u32>)> {
+    let image = bitmap_image(handle)?;
+    Some((image.width as u32, image.height as u32, image.pixels))
 }
 
 pub(super) fn bitmap_image(handle: usize) -> Option<super::linux_toolbar_bitmap::Image> {
@@ -2331,11 +2398,26 @@ pub(super) fn bit_blt(
 ) -> Option<()> {
     let mut windows = WINDOWS.lock().unwrap();
     let gdi = gdi().lock().unwrap();
+    let dest_handle = dest;
+    let src_handle = src;
     let dest = gdi.dcs.get(&dest)?;
     let src = gdi.dcs.get(&src)?;
     if width < 0 || height < 0 {
         return None;
     }
+    if width == 0 || height == 0 {
+        return Some(());
+    }
+    if dest.rtl() != src.rtl() && dest.layout & 8 == 0 && rop & 0x8000_0000 == 0 {
+        let code = (rop >> 16) as u8;
+        drop(gdi);
+        drop(windows);
+        return (stretch_pixels(dest_handle, [x, y, width, height], src_handle,
+            [src_x, src_y, width, height], [false; 2], Some(code),
+            |source, old, brush| raster_pixel(code, source, old, brush)) != 0).then_some(());
+    }
+    let x = if dest.rtl() { dest.layout_x(x, width, layout_width(dest, &gdi, &windows)?) } else { x };
+    let src_x = if src.rtl() { src.layout_x(src_x, width, layout_width(src, &gdi, &windows)?) } else { src_x };
     let code = (rop >> 16) as u8;
     let Some(pattern) = raster_pattern(&gdi, dest, code) else {
         return Some(());
@@ -2525,7 +2607,7 @@ fn with_canvas<T>(
             };
             let canvas = Canvas::new(pixels, bitmap.width, bitmap.height)?;
             canvas.clip_rectangles(&dc.visible_rectangles(clip));
-            dc.configure_canvas(&canvas);
+            dc.configure_canvas(&canvas, bitmap.width);
             return draw(&canvas, dc, &gdi);
         }
 
@@ -2541,7 +2623,7 @@ fn with_canvas<T>(
         }
         let canvas = Canvas::new(&mut pixels, bitmap.width, bitmap.height)?;
         canvas.clip_rectangles(&dc.visible_rectangles(clip));
-        dc.configure_canvas(&canvas);
+        dc.configure_canvas(&canvas, bitmap.width);
         let result = draw(&canvas, dc, &gdi);
         drop(canvas);
         if drawing && result.is_some() {
@@ -2560,7 +2642,7 @@ fn with_canvas<T>(
     let surface = window.paint.surface.as_mut()?;
     let canvas = Canvas::new(&mut surface.pixels, surface.size.0, surface.size.1)?;
     canvas.clip_rectangles(&dc.visible_rectangles(dc.clip));
-    dc.configure_canvas(&canvas);
+    dc.configure_canvas(&canvas, surface.size.0);
     let result = draw(&canvas, dc, &gdi);
     drop(canvas);
     if drawing && result.is_some() {
@@ -2890,13 +2972,13 @@ pub(super) unsafe fn ext_text_out(
         };
         let color = to_rgb(dc.text_color);
         if advances.is_null() || options & 0x2000 != 0 {
-            canvas.text_at(x, y, &text, color);
+            layout_text_at(canvas, dc, x, y, &text, color);
         } else {
             let mut x = x;
             let mut offset = 0;
             for ch in text.chars() {
                 let mut glyph = [0; 4];
-                canvas.text_at(x, y, ch.encode_utf8(&mut glyph), color);
+                layout_text_at(canvas, dc, x, y, ch.encode_utf8(&mut glyph), color);
                 for _ in 0..ch.len_utf16() {
                     if offset < count as usize {
                         x = x.saturating_add(unsafe { advances.add(offset).read_unaligned() });
@@ -2910,6 +2992,18 @@ pub(super) unsafe fn ext_text_out(
     .is_some()
 }
 
+fn layout_text_at(canvas: &Canvas<'_>, dc: &Dc, x: i32, y: i32, text: &str, color: u32) {
+    if dc.rtl() {
+        canvas.save();
+        let right = x.saturating_add(canvas.text_width(text));
+        canvas.transform([-1.0, 0.0, 0.0, 1.0, right as f32, 0.0]);
+        canvas.text_at(0, y, text, color);
+        canvas.restore();
+    } else {
+        canvas.text_at(x, y, text, color);
+    }
+}
+
 fn paint_text(canvas: &Canvas<'_>, dc: &Dc, text: &str, x: i32, y: i32, width: i32, height: i32) {
     if dc.bk_mode == 2 {
         canvas.fill(
@@ -2917,7 +3011,7 @@ fn paint_text(canvas: &Canvas<'_>, dc: &Dc, text: &str, x: i32, y: i32, width: i
             to_rgb(dc.bk_color),
         );
     }
-    canvas.text_at(x, y, text, to_rgb(dc.text_color));
+    layout_text_at(canvas, dc, x, y, text, to_rgb(dc.text_color));
 }
 
 pub(super) unsafe fn text_out(hdc: usize, x: i32, y: i32, text: *const u16, count: i32) -> bool {
@@ -3705,6 +3799,7 @@ mod bitmap_tests {
     fn add_test_window(hwnd: usize) {
         WINDOWS.lock().unwrap().push(Window {
             owner_thread: crate::kernel32::GetCurrentThreadId(),
+            dpi_context: -1,
             message_activity: super::super::MESSAGE_ACTIVITY.with(std::sync::Arc::clone),
             owner_window: 0,
             control_class: 0,
@@ -4527,6 +4622,12 @@ pub unsafe extern "win64" fn StretchDIBits(
     source_x: i32, source_y: i32, source_width: i32, source_height: i32,
     bits: *const u8, info: *const u8, usage: u32, rop: u32,
 ) -> i32 {
+    if let Some(lines) = unsafe {
+        super::linux_metafile::record_dib(dc, [x, y, width, height],
+            [source_x, source_y, source_width, source_height], bits, info, usage, rop)
+    } {
+        return lines;
+    }
     if info.is_null() || bits.is_null() {
         return 0;
     }
@@ -4696,6 +4797,19 @@ fn stretch_pixels(
     let Some(Object::Bitmap(source)) = gdi.objects.get(&src.bitmap) else {
         return 0;
     };
+    let mut x = x;
+    let mut sx = sx;
+    let mut flip_x = flip_x;
+    if dest.rtl() {
+        let Some(width_in_pixels) = layout_width(dest, &gdi, &windows) else { return 0 };
+        x = dest.layout_x(x, width, width_in_pixels);
+    }
+    if src.rtl() {
+        sx = src.layout_x(sx, sw, source.width as i32);
+    }
+    if dest.layout & 8 == 0 {
+        flip_x ^= dest.rtl() != src.rtl();
+    }
     if sx < 0
         || sy < 0
         || sx.saturating_add(sw) > source.width as i32
@@ -4816,4 +4930,27 @@ pub(super) fn draw_image_list_entry(
         Some(())
     })
     .is_some()
+}
+
+#[test]
+fn rtl_layout_reflects_bitmap_position_and_respects_orientation_flag() {
+    let source = create_compatible_dc(0);
+    let dest = create_compatible_dc(0);
+    let input = image_list_bitmap(2, 1, &[0xffff_0000, 0xff00_00ff]).unwrap();
+    let output = image_list_bitmap(4, 1, &[0xff00_0000; 4]).unwrap();
+    assert_ne!(select_object(source, input), Some(0));
+    assert_ne!(select_object(dest, output), Some(0));
+    assert_eq!(SetLayout(dest, 1), 0);
+    assert_eq!(GetLayout(dest), 1);
+    assert!(bit_blt(dest, 0, 0, 2, 1, source, 0, 0, 0x00cc_0020).is_some());
+    assert_eq!(&bitmap_image(output).unwrap().pixels[2..], &[0xff00_00ff, 0xffff_0000]);
+    assert_eq!(SetLayout(dest, 9), 1);
+    assert!(bit_blt(dest, 0, 0, 2, 1, source, 0, 0, 0x00cc_0020).is_some());
+    assert_eq!(&bitmap_image(output).unwrap().pixels[2..], &[0xffff_0000, 0xff00_00ff]);
+    assert_eq!(SetPixelV(dest, 0, 0, 0x0000_ff00), 1);
+    assert_eq!(bitmap_image(output).unwrap().pixels[3] & 0x00ff_ffff, 0x0000_ff00);
+    assert!(delete_dc(source));
+    assert!(delete_dc(dest));
+    release_image_list_bitmap(input);
+    release_image_list_bitmap(output);
 }

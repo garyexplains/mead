@@ -475,3 +475,9 @@ fn transform_info_returns_owned_name_and_type_arrays() {
     crate::ole::CoTaskMemFree(name as *mut u8);
     crate::ole::CoTaskMemFree(input as *mut u8);
 }
+
+mod media_type;
+pub use media_type::MFCreateMediaType;
+
+mod sample;
+pub use sample::MFCreateSample;

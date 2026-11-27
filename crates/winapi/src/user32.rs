@@ -721,6 +721,8 @@ pub use linux_buffered_paint::{BeginBufferedAnimation, EndBufferedAnimation, Buf
 #[cfg(target_os = "linux")]
 pub(crate) mod linux_gdi;
 #[cfg(target_os = "linux")]
+pub(crate) mod linux_metafile;
+#[cfg(target_os = "linux")]
 pub(crate) mod linux_color_profile;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux_power_notifications;
@@ -804,6 +806,8 @@ struct Window {
     hwnd: usize,
     #[cfg(target_os = "linux")]
     owner_thread: u32,
+    #[cfg(target_os = "linux")]
+    dpi_context: isize,
     #[cfg(target_os = "linux")]
     message_activity: std::sync::Arc<std::sync::atomic::AtomicU64>,
     #[cfg(target_os = "linux")]
@@ -889,6 +893,8 @@ struct QueuedMessage {
     time: u32,
     #[cfg(target_os = "linux")]
     point: [i32; 2],
+    #[cfg(target_os = "linux")]
+    pointer: Option<linux_pointer::Sample>,
 }
 
 /// The current guest thread's message queue (`GetMessageW` /
@@ -1032,6 +1038,8 @@ fn post_queued(hwnd: usize, message: u32, wp: usize, lp: isize) {
             time: message_ticks(),
             #[cfg(target_os = "linux")]
             point: pointer_position(),
+            #[cfg(target_os = "linux")]
+            pointer: None,
         });
 }
 
@@ -1121,6 +1129,7 @@ fn drain_host_events() {
     crate::winsock::pump();
     linux_timers::pump();
     linux_power_notifications::pump();
+    linux_device_notifications::pump();
     linux_buffered_paint::pump_animations();
     use linux_edit::PointerAction;
     use mead_host::linux_x11::{HostEvent, HostEventKind};
@@ -1194,6 +1203,7 @@ fn drain_host_events() {
             HostEventKind::Resize { width, height } => linux_ui::resize(hwnd, (width, height)),
             HostEventKind::CloseRequested => post_queued(hwnd, WM_CLOSE, 0, 0),
             HostEventKind::Focus(active) => {
+                linux_hotkeys::reset_keys();
                 post_queued(hwnd, 0x0086, usize::from(active), 0); // WM_NCACTIVATE
                 post_queued(hwnd, 0x0006, usize::from(active), 0); // WM_ACTIVATE
                 let target = linux_edit::key_target(hwnd);
@@ -1209,6 +1219,9 @@ fn drain_host_events() {
             }
 
             HostEventKind::KeyDown { text, shift, control, alt } => {
+                if linux_hotkeys::press(button_or_vk, modifiers) {
+                    continue;
+                }
                 if button_or_vk != 0x1b || !linux_ui::dismiss_menu(hwnd) {
                     let (message, bits) = host_key_message(button_or_vk, alt, false);
                     let data = (text.map_or(0, |ch| ch as usize) << 32)
@@ -1218,6 +1231,7 @@ fn drain_host_events() {
                 }
             }
             HostEventKind::KeyUp { alt } => {
+                linux_hotkeys::release(button_or_vk);
                 let (message, bits) = host_key_message(button_or_vk, alt, true);
                 post_queued(linux_edit::key_target(hwnd), message, button_or_vk as usize, bits as u32 as i32 as isize);
             }
@@ -1291,6 +1305,7 @@ unsafe fn fill_message_buffer(
         if message.is_null() {
             return;
         }
+        linux_pointer::receive(queued);
         LAST_MESSAGE_TIME.set(queued.time);
         LAST_MESSAGE_POS.set(pack_mouse_lparam(queued.point[0], queued.point[1]) as u32);
         message.cast::<usize>().write_unaligned(queued.hwnd);
@@ -1330,7 +1345,7 @@ mod message_time_tests {
 
     #[test]
     fn retrieval_reports_the_message_timestamp_on_its_thread() {
-        let queued = QueuedMessage { seen: 0, thread: 0, hwnd: 0, message: 1, wp: 0, lp: 0, time: 0xfedc_ba98, point: [-20, 30] };
+        let queued = QueuedMessage { seen: 0, thread: 0, hwnd: 0, message: 1, wp: 0, lp: 0, time: 0xfedc_ba98, point: [-20, 30], pointer: None };
         let mut buffer = [0u8; 48];
         unsafe { fill_message_buffer(buffer.as_mut_ptr(), queued) };
         assert_eq!(u32::from_le_bytes(buffer[32..36].try_into().unwrap()), queued.time);
@@ -1748,6 +1763,7 @@ pub unsafe extern "win64" fn CreateWindowExW(
     #[cfg(target_os = "linux")]
     let interactive = {
         imm::register_thread();
+        linux_input_groups::register_queue();
         linux_desktop::interactive()
     };
     #[cfg(target_os = "linux")]
@@ -1859,6 +1875,8 @@ pub unsafe extern "win64" fn CreateWindowExW(
         #[cfg(target_os = "linux")]
         owner_thread: crate::kernel32::GetCurrentThreadId(),
         #[cfg(target_os = "linux")]
+        dpi_context: GetThreadDpiAwarenessContext(),
+        #[cfg(target_os = "linux")]
         message_activity: MESSAGE_ACTIVITY.with(std::sync::Arc::clone),
         #[cfg(target_os = "linux")]
         owner_window: if style & WS_CHILD == 0 && parent != HWND_MESSAGE { parent } else { 0 },
@@ -1883,7 +1901,13 @@ pub unsafe extern "win64" fn CreateWindowExW(
         text: title.encode_utf16().collect(),
         destroying: false,
         #[cfg(target_os = "linux")]
-        ui: linux_ui::WindowUi::for_class(class.atom),
+        ui: {
+            let mut ui = linux_ui::WindowUi::for_class(class.atom);
+            if style & WS_CHILD == 0 && GetThreadDpiAwarenessContext() == -4 {
+                ui.nonclient_dpi = Some(GetDpiForWindow(window));
+            }
+            ui
+        },
         #[cfg(target_os = "linux")]
         paint: {
             let mut paint = linux_gdi::PaintState::default();
@@ -1961,6 +1985,8 @@ pub unsafe extern "win64" fn CreateWindowExW(
 
     #[cfg(not(windows))]
     if class.window_proc != 0 {
+        #[cfg(target_os = "linux")]
+        let previous_nccreate = NONCLIENT_CREATION.replace(window);
         let _ = unsafe {
             call_guest_win64(
                 class.window_proc,
@@ -1970,6 +1996,8 @@ pub unsafe extern "win64" fn CreateWindowExW(
                 create_struct,
             )
         };
+        #[cfg(target_os = "linux")]
+        NONCLIENT_CREATION.set(previous_nccreate);
         let mut client = [x, y, x.saturating_add(width), y.saturating_add(height)];
         if let Some(procedure) = wndproc_for(window) {
             let _ = unsafe {
@@ -1994,7 +2022,7 @@ pub unsafe extern "win64" fn CreateWindowExW(
             return 0;
         };
         let caption = String::from_utf16_lossy(&entry.text);
-        let title_for_host = if caption.is_empty() { "mead guest" } else { &caption };
+        let title_for_host = if entry.ui.suppress_caption { "" } else if caption.is_empty() { "mead guest" } else { &caption };
         let host_w = if width == i32::MIN {
             1024
         } else {
@@ -2012,6 +2040,9 @@ pub unsafe extern "win64" fn CreateWindowExW(
             entry.ui.dirty = true;
             linux_gdi::invalidate(entry, None, true);
             mead_host::linux_x11::register_guest_window(window, host_window);
+            if entry.ui.dwm_margins != [0; 4] {
+                apply_dwm_blur(entry);
+            }
             if let Some(cursor) = CURRENT_CURSOR.get() {
                 linux_cursor::apply(&[window], cursor);
             }
@@ -2067,6 +2098,10 @@ pub extern "win64" fn DestroyWindow(window: usize) -> i32 {
             entry.destroying = true;
         }
 
+        #[cfg(target_os = "linux")]
+        linux_hotkeys::forget(window);
+        #[cfg(target_os = "linux")]
+        linux_device_notifications::forget(window);
         #[cfg(target_os = "linux")]
         linux_win_events::notify(0x8001, window, 0, 0); // EVENT_OBJECT_DESTROY
 
@@ -2547,7 +2582,7 @@ pub unsafe extern "win64" fn SetWindowTextW(window: usize, text: *const u16) -> 
         if entry.parent.is_some() {
             linux_ui::invalidate(&mut windows, window);
         } else if let Some(xid) = mead_host::linux_x11::window_xid(window) {
-            mead_host::linux_x11::set_title(mead_host::linux_x11::HostWindow { xid }, &caption);
+            mead_host::linux_x11::set_title(mead_host::linux_x11::HostWindow { xid }, if entry.ui.suppress_caption { "" } else { &caption });
         }
         1
     }
@@ -2713,8 +2748,15 @@ pub extern "win64" fn SetWindowLongPtrW(_window: usize, _index: i32, _value: isi
                 }
                 -20 => {
                     let previous = window.window_longs.insert(-20, _value).unwrap_or(0);
-                    if _value & WS_EX_LAYERED == 0 && window.ui.layered_alpha.take().is_some() {
-                        mead_host::linux_x11::set_guest_window_opacity(_window, 255);
+                    if _value & WS_EX_LAYERED == 0 {
+                        let alpha = window.ui.layered_alpha.take();
+                        if window.ui.layered_image.take().is_some() {
+                            mead_host::linux_x11::set_guest_window_shape(_window, window.ui.shape);
+                            window.ui.dirty = true;
+                        }
+                        if previous & WS_EX_LAYERED != 0 || alpha.is_some() {
+                            mead_host::linux_x11::set_guest_window_opacity(_window, 255);
+                        }
                     }
                     previous
                 }
@@ -3857,7 +3899,7 @@ pub extern "win64" fn SetParent(window: usize, parent: usize) -> usize {
         let [left, top, right, bottom] = entry.bounds;
         let width = right.saturating_sub(left).max(1) as u32;
         let height = bottom.saturating_sub(top).max(1) as u32;
-        let title = String::from_utf16_lossy(&entry.text);
+        let title = if entry.ui.suppress_caption { String::new() } else { String::from_utf16_lossy(&entry.text) };
         if let Some(host) = linux_x11::create_window(&title, width, height, entry.style & 0x1000_0000 != 0) {
             linux_x11::register_guest_window(window, host);
             if let Some(alpha) = entry.ui.layered_alpha {
@@ -3867,6 +3909,9 @@ pub extern "win64" fn SetParent(window: usize, parent: usize) -> usize {
                 linux_x11::set_guest_window_shape(window, entry.ui.shape);
             }
             entry.ui.size = (width, height);
+            if entry.ui.dwm_margins != [0; 4] || entry.ui.dwm_blur.is_some() {
+                apply_dwm_blur(entry);
+            }
         }
     }
 
@@ -4078,6 +4123,10 @@ pub extern "win64" fn SetFocus(_window: usize) -> usize {
     }
     #[cfg(target_os = "linux")]
     {
+        if _window != 0 && !window_shares_input(_window) {
+            rt::set_guest_last_error(87);
+            return 0;
+        }
         let previous = linux_edit::set_focus(_window);
         if previous != _window && linux_edit::focus() == _window {
             if wndproc_for(previous).is_some() {
@@ -4096,6 +4145,13 @@ pub extern "win64" fn SetFocus(_window: usize) -> usize {
     _window
 }
 
+#[cfg(target_os = "linux")]
+fn window_shares_input(window: usize) -> bool {
+    let owner = WINDOWS.lock().unwrap().iter()
+        .find(|entry| entry.hwnd == window && !entry.destroying).map(|entry| entry.owner_thread);
+    owner.is_some_and(|owner| linux_input_groups::connected(crate::kernel32::GetCurrentThreadId(), owner))
+}
+
 /// `GetFocus` — retrieve the handle to the window that has the keyboard focus.
 pub extern "win64" fn GetFocus() -> usize {
     #[cfg(windows)]
@@ -4106,7 +4162,8 @@ pub extern "win64" fn GetFocus() -> usize {
     }
     #[cfg(target_os = "linux")]
     {
-        linux_edit::focus()
+        let window = linux_edit::focus();
+        if window_shares_input(window) { window } else { 0 }
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     0
@@ -4244,6 +4301,7 @@ fn queued_message(hwnd: usize, min: u32, max: u32, remove: bool) -> Option<Queue
         lp: 0,
         time: message_ticks(),
         point: pointer_position(),
+        pointer: None,
     })
 }
 
@@ -4262,6 +4320,7 @@ pub extern "win64" fn PostThreadMessageW(thread: u32, message: u32, wp: usize, l
         lp,
         time: message_ticks(),
         point: pointer_position(),
+        pointer: None,
     });
     1
 }
@@ -4345,6 +4404,7 @@ pub unsafe extern "win64" fn PeekMessageW(
     }
     #[cfg(target_os = "linux")]
     {
+        linux_input_groups::register_queue();
         note_message_activity();
         drain_host_events();
         let mask = _remove >> 16;
@@ -4354,6 +4414,9 @@ pub unsafe extern "win64" fn PeekMessageW(
         message_queue_status(if mask == 0 { 0xffff } else { mask }, true);
         let popped = queued_message(_window, _min, _max, _remove & 1 != 0);
         if let Some(queued) = popped {
+            if _remove & 1 != 0 {
+                linux_keyboard::dequeue(queued.message, queued.wp, queued.lp as usize);
+            }
             unsafe {
                 fill_message_buffer(message, queued);
             }
@@ -4385,6 +4448,7 @@ pub unsafe extern "win64" fn GetMessageW(
     }
     #[cfg(target_os = "linux")]
     {
+        linux_input_groups::register_queue();
         if message.is_null() {
             rt::set_guest_last_error(87); // ERROR_INVALID_PARAMETER
             return -1;
@@ -4397,6 +4461,7 @@ pub unsafe extern "win64" fn GetMessageW(
             let popped = queued_message(_window, _min, _max, true);
             if let Some(queued) = popped {
                 unsafe {
+                    linux_keyboard::dequeue(queued.message, queued.wp, queued.lp as usize);
                     fill_message_buffer(message, queued);
                 }
                 return if queued.message == WM_QUIT { 0 } else { 1 };
@@ -4466,7 +4531,7 @@ pub unsafe extern "win64" fn TranslateMessage(_message: *const u8) -> i32 {
                 queue.push_front(QueuedMessage { seen: 0, thread: crate::kernel32::GetCurrentThreadId(), hwnd, message: linux_edit::WM_CHAR,
                     wp: unit as usize, lp: lp as u32 as i32 as isize,
                     time: unsafe { _message.add(0x20).cast::<u32>().read_unaligned() },
-                    point: unsafe { _message.add(0x24).cast::<[i32; 2]>().read_unaligned() } });
+                    point: unsafe { _message.add(0x24).cast::<[i32; 2]>().read_unaligned() }, pointer: None });
             }
         }
         return 1;
@@ -4687,6 +4752,14 @@ pub unsafe extern "win64" fn SendMessageTimeoutW(
 }
 
 #[cfg(target_os = "linux")]
+pub extern "win64" fn DwmDefWindowProc(
+    _window: usize, _message: u32, _wparam: usize, _lparam: isize, _result: *mut isize,
+) -> i32 {
+    // X11 window-manager decorations handle their own hit testing.
+    0
+}
+
+#[cfg(target_os = "linux")]
 pub unsafe extern "win64" fn DwmSetWindowAttribute(
     hwnd: usize, attribute: u32, value: *const u8, size: u32,
 ) -> i32 {
@@ -4700,6 +4773,72 @@ pub unsafe extern "win64" fn DwmSetWindowAttribute(
     let dark = unsafe { value.cast::<i32>().read_unaligned() } != 0;
     mead_host::linux_x11::set_guest_window_dark_frame(hwnd, dark);
     0
+}
+
+#[cfg(target_os = "linux")]
+fn frame_blur(margins: [i32; 4], size: (u32, u32)) -> Option<Vec<[i32; 4]>> {
+    if margins == [0; 4] {
+        return None;
+    }
+    if margins.iter().any(|&margin| margin < 0) {
+        return Some(Vec::new()); // Whole-window compositor hint.
+    }
+    let [width, height] = [size.0, size.1].map(|value| value.min(i32::MAX as u32) as i32);
+    let [left, right, top, bottom] = margins;
+    let left = left.min(width);
+    let right = width.saturating_sub(right).max(left);
+    let top = top.min(height);
+    let bottom = height.saturating_sub(bottom).max(top);
+    let regions = [[0, 0, width, top], [0, bottom, width, height],
+                   [0, top, left, bottom], [right, top, width, bottom]];
+    let regions: Vec<_> = regions.into_iter().filter(|r| r[0] < r[2] && r[1] < r[3]).collect();
+    (!regions.is_empty()).then_some(regions)
+}
+
+#[cfg(target_os = "linux")]
+fn apply_dwm_blur(window: &Window) -> bool {
+    let regions = match (&window.ui.dwm_blur, frame_blur(window.ui.dwm_margins, window.ui.size)) {
+        (Some(explicit), _) if explicit.is_empty() => Some(Vec::new()),
+        (_, Some(frame)) if frame.is_empty() => Some(frame),
+        (Some(explicit), Some(mut frame)) => {
+            frame.extend_from_slice(explicit);
+            Some(frame)
+        }
+        (Some(explicit), None) => Some(explicit.clone()),
+        (None, frame) => frame,
+    };
+    mead_host::linux_x11::set_guest_window_blur(window.hwnd, regions.as_deref())
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn DwmExtendFrameIntoClientArea(hwnd: usize, margins: *const [i32; 4]) -> i32 {
+    if margins.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    let mut windows = WINDOWS.lock().unwrap();
+    let Some(window) = windows.iter_mut().find(|window| window.hwnd == hwnd && !window.destroying) else {
+        return 0x8007_0578u32 as i32;
+    };
+    if window.parent.is_some() {
+        return 0x8007_0032u32 as i32;
+    }
+    let original = std::mem::replace(&mut window.ui.dwm_margins, unsafe { margins.read_unaligned() });
+    if mead_host::linux_x11::window_xid(hwnd).is_none() || apply_dwm_blur(window) {
+        return 0;
+    }
+    window.ui.dwm_margins = original;
+    0x8007_0032u32 as i32
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn frame_blur_margins_follow_size_and_support_whole_window() {
+    assert_eq!(frame_blur([0; 4], (80, 40)), None);
+    assert_eq!(frame_blur([-1; 4], (80, 40)), Some(Vec::new()));
+    assert_eq!(frame_blur([2, 3, 4, 5], (80, 40)), Some(vec![
+        [0, 0, 80, 4], [0, 35, 80, 40], [0, 4, 2, 35], [77, 4, 80, 35],
+    ]));
+    assert_eq!(frame_blur([0, 0, 0, 50], (20, 10)), Some(vec![[0, 0, 20, 10]]));
 }
 
 #[cfg(target_os = "linux")]
@@ -4731,9 +4870,15 @@ pub unsafe extern "win64" fn DwmEnableBlurBehindWindow(hwnd: usize, blur: *const
     } else {
         enabled.then(Vec::new)
     };
-    if mead_host::linux_x11::set_guest_window_blur(hwnd, region.as_deref()) {
+    let mut windows = WINDOWS.lock().unwrap();
+    let Some(window) = windows.iter_mut().find(|window| window.hwnd == hwnd && !window.destroying) else {
+        return 0x8007_0578u32 as i32;
+    };
+    let previous = std::mem::replace(&mut window.ui.dwm_blur, region);
+    if apply_dwm_blur(window) {
         0
     } else {
+        window.ui.dwm_blur = previous;
         0x8007_0032u32 as i32
     }
 }
@@ -4853,7 +4998,7 @@ pub extern "win64" fn GetActiveWindow() -> usize {
         let foreground = GetForegroundWindow();
         let owner = crate::kernel32::GetCurrentThreadId();
         return WINDOWS.lock().unwrap().iter()
-            .find(|window| window.hwnd == foreground && window.owner_thread == owner && !window.destroying)
+            .find(|window| window.hwnd == foreground && linux_input_groups::connected(owner, window.owner_thread) && !window.destroying)
             .map_or(0, |window| window.hwnd);
     }
     #[cfg(not(any(target_os = "linux", windows)))]
@@ -5610,6 +5755,9 @@ fn post_pointer(root: usize, message: u32, x: i32, y: i32, state: u32, timestamp
         WM_MBUTTONDOWN => buttons |= 16,
         WM_MBUTTONUP => buttons &= !16,
         _ => {}
+    }
+    if linux_pointer::post(target, message, buttons) {
+        return;
     }
     let mut message = message;
     if let Some(timestamp) = timestamp {
@@ -9114,6 +9262,7 @@ static PROCESS_DPI_CONTEXT: std::sync::atomic::AtomicIsize =
 #[cfg(target_os = "linux")]
 thread_local! {
     static THREAD_DPI_CONTEXT: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    static NONCLIENT_CREATION: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(target_os = "linux")]
@@ -9187,7 +9336,42 @@ pub unsafe extern "win64" fn AdjustWindowRectExForDpi(rect: *mut u8, style: u32,
 
 #[cfg(target_os = "linux")]
 pub extern "win64" fn GetWindowDpiAwarenessContext(hwnd: usize) -> isize {
-    if IsWindow(hwnd) != 0 { -1 } else { 0 }
+    WINDOWS.lock().unwrap().iter()
+        .find(|entry| entry.hwnd == hwnd && !entry.destroying)
+        .map_or(0, |entry| entry.dpi_context)
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn EnableNonClientDpiScaling(hwnd: usize) -> i32 {
+    let mut windows = WINDOWS.lock().unwrap();
+    let Some(entry) = windows.iter_mut().find(|entry| entry.hwnd == hwnd && !entry.destroying) else {
+        rt::set_guest_last_error(1400);
+        return 0;
+    };
+    if NONCLIENT_CREATION.get() != hwnd || entry.parent.is_some() || !matches!(entry.dpi_context, -3 | -4) {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    entry.ui.nonclient_dpi = Some(GetDpiForWindow(hwnd));
+    1
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn nonclient_dpi_scaling_requires_monitor_aware_creation() {
+    let class: Vec<u16> = "STATIC".encode_utf16().chain([0]).collect();
+    let original = SetThreadDpiAwarenessContext(-3);
+    let window = unsafe {
+        CreateWindowExW(0, class.as_ptr(), std::ptr::null(), 0, 0, 0, 16, 16, 0, 0, 0, 0)
+    };
+    SetThreadDpiAwarenessContext(original);
+    assert_ne!(window, 0);
+    assert_eq!(GetWindowDpiAwarenessContext(window), -3);
+    assert_eq!(EnableNonClientDpiScaling(window), 0);
+    let previous = NONCLIENT_CREATION.replace(window);
+    assert_eq!(EnableNonClientDpiScaling(window), 1);
+    NONCLIENT_CREATION.set(previous);
+    assert_eq!(DestroyWindow(window), 1);
 }
 
 #[cfg(target_os = "linux")]
@@ -9266,6 +9450,19 @@ pub extern "win64" fn GetWindowRgn(hwnd: usize, region: usize) -> i32 {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) mod linux_layered;
+#[cfg(target_os = "linux")]
+pub(crate) mod linux_hotkeys;
+#[cfg(target_os = "linux")]
+pub(crate) mod linux_pointer;
+#[cfg(target_os = "linux")]
+pub(crate) mod linux_input_groups;
+#[cfg(target_os = "linux")]
+pub(crate) mod linux_theme;
+#[cfg(target_os = "linux")]
+pub(crate) mod linux_device_notifications;
+
+#[cfg(target_os = "linux")]
 const WS_EX_LAYERED: isize = 0x0008_0000;
 
 #[cfg(target_os = "linux")]
@@ -9324,13 +9521,20 @@ const NO_THEME_PROPERTY: u32 = 0x8007_0490; // E_PROP_ID_UNSUPPORTED
 
 #[cfg(target_os = "linux")]
 pub extern "win64" fn OpenThemeData(_window: usize, class_list: *const u16) -> usize {
-    rt::set_guest_last_error(if class_list.is_null() { 0x8000_4003 } else { NO_THEME_PROPERTY });
+    let Some(class_list) = (unsafe { rt::wide_to_string(class_list) }) else {
+        rt::set_guest_last_error(0x8000_4003);
+        return 0;
+    };
+    if let Some(theme) = linux_theme::open(&class_list) {
+        return theme;
+    }
+    rt::set_guest_last_error(NO_THEME_PROPERTY);
     0
 }
 
 #[cfg(target_os = "linux")]
-pub extern "win64" fn CloseThemeData(_theme: usize) -> i32 {
-    0x8007_0006u32 as i32 // E_HANDLE
+pub extern "win64" fn CloseThemeData(theme: usize) -> i32 {
+    linux_theme::close(theme)
 }
 
 #[cfg(target_os = "linux")]
@@ -9381,14 +9585,6 @@ fn theme_system_font_uses_nonclient_metrics_without_a_theme() {
     }
     assert_eq!(OpenThemeData(0, [65, 0].as_ptr()), 0);
     assert_eq!(rt::guest_last_error(), NO_THEME_PROPERTY);
-}
-
-#[cfg(target_os = "linux")]
-pub extern "win64" fn GetThemeColor(
-    _theme: usize, _part: i32, _state: i32, _property: i32, _color: *mut u32,
-) -> i32 {
-    // No theme handles can be opened until a visual style is loaded.
-    0x8007_0006u32 as i32 // E_HANDLE
 }
 
 #[cfg(target_os = "linux")]
@@ -9559,6 +9755,58 @@ pub unsafe extern "win64" fn SetWindowTheme(window: usize, app: *const u16, ids:
     entry.ui.theme = (unsafe { rt::wide_to_string(app) }, unsafe { rt::wide_to_string(ids) });
     linux_ui::invalidate(&mut windows, window);
     0
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn SetWindowThemeAttribute(
+    window: usize, attribute: u32, options: *const [u32; 2], size: u32,
+) -> i32 {
+    if attribute != 1 || options.is_null() || size != 8 {
+        return 0x8007_0057u32 as i32;
+    }
+    let [flags, mask] = unsafe { options.read_unaligned() };
+    if mask & !0x0f != 0 {
+        return 0x8007_0057u32 as i32;
+    }
+    if mask & 0x0e != 0 {
+        return 0x8007_0032u32 as i32; // Window-manager icon and menu policies are independent.
+    }
+    let mut windows = WINDOWS.lock().unwrap();
+    let Some(entry) = windows.iter_mut().find(|entry| entry.hwnd == window && !entry.destroying) else {
+        return 0x8007_0578u32 as i32;
+    };
+    if mask & 1 != 0 {
+        entry.ui.suppress_caption = flags & 1 != 0;
+        if let Some(xid) = mead_host::linux_x11::window_xid(window) {
+            let title = if entry.ui.suppress_caption { String::new() } else { String::from_utf16_lossy(&entry.text) };
+            mead_host::linux_x11::set_title(mead_host::linux_x11::HostWindow { xid }, &title);
+        }
+    }
+    0
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn nonclient_theme_caption_mask_preserves_guest_title() {
+    let class: Vec<u16> = "STATIC".encode_utf16().chain([0]).collect();
+    let title: Vec<u16> = "Original".encode_utf16().chain([0]).collect();
+    let window = unsafe {
+        CreateWindowExW(0, class.as_ptr(), title.as_ptr(), 0, 0, 0, 16, 16, 0, 0, 0, 0)
+    };
+    assert_ne!(window, 0);
+    let suppressed = || {
+        WINDOWS.lock().unwrap().iter().find(|entry| entry.hwnd == window).unwrap().ui.suppress_caption
+    };
+    assert_eq!(unsafe { SetWindowThemeAttribute(window, 1, &[1, 1], 8) }, 0);
+    assert!(suppressed());
+    let mut stored = [0u16; 16];
+    assert_eq!(unsafe { GetWindowTextW(window, stored.as_mut_ptr(), 16) }, 8);
+    assert_eq!(&stored[..title.len()], title.as_slice());
+    assert_eq!(unsafe { SetWindowThemeAttribute(window, 1, &[0, 0], 8) }, 0);
+    assert!(suppressed());
+    assert_eq!(unsafe { SetWindowThemeAttribute(window, 1, &[0, 1], 8) }, 0);
+    assert!(!suppressed());
+    assert_eq!(DestroyWindow(window), 1);
 }
 
 #[cfg(target_os = "linux")]

@@ -3,6 +3,10 @@
 use mead_rt as rt;
 #[cfg(target_os = "linux")]
 pub mod site;
+#[cfg(target_os = "linux")]
+pub(crate) mod libraries;
+#[cfg(target_os = "linux")]
+pub(crate) mod compound;
 pub mod strret;
 #[cfg(target_os = "linux")]
 pub mod automation_date;
@@ -3498,3 +3502,6 @@ pub unsafe extern "win64" fn RevokeDragDrop(window: usize) -> i32 {
     unsafe { drop_target_ref(target, 2) };
     0
 }
+
+#[cfg(target_os = "linux")]
+pub(crate) mod picture;

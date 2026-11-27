@@ -322,7 +322,7 @@ pub(super) unsafe fn first_file_path(object: usize, only_one: bool, allow_hdrop:
     unsafe { file_paths(object, only_one, allow_hdrop, 1) }?.into_iter().next()
 }
 
-pub(super) unsafe fn file_paths(
+pub(crate) unsafe fn file_paths(
     object: usize, only_one: bool, allow_hdrop: bool, limit: usize,
 ) -> Option<Vec<String>> {
     let format = shell_id_list_format();

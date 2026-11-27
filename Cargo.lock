@@ -284,6 +284,7 @@ name = "mead-winapi"
 version = "0.1.0"
 dependencies = [
  "aes",
+ "cfb",
  "encoding_rs",
  "hmac",
  "libc",
@@ -294,6 +295,7 @@ dependencies = [
  "mead-rt",
  "roxmltree",
  "sha2",
+ "uuid",
 ]
 
 [[package]]

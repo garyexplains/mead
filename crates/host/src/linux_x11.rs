@@ -118,6 +118,7 @@ struct Xlib {
         unsafe extern "C" fn(display: usize, name: *const u8, only_if_exists: i32) -> usize,
     XSetWMProtocols:
         unsafe extern "C" fn(display: usize, window: usize, atoms: *const usize, count: i32) -> i32,
+    XkbSetDetectableAutoRepeat: Option<unsafe extern "C" fn(usize, i32, *mut i32) -> i32>,
     XkbLookupKeySym: unsafe extern "C" fn(usize, u8, u32, *mut u32, *mut u64) -> i32,
     XLookupKeysym: unsafe extern "C" fn(key_event: *const u8, index: i32) -> u64,
 }
@@ -185,6 +186,7 @@ fn resolve() -> Option<Xlib> {
         XNextEvent: transmute_symbol(&library, "XNextEvent")?,
         XInternAtom: transmute_symbol(&library, "XInternAtom")?,
         XSetWMProtocols: transmute_symbol(&library, "XSetWMProtocols")?,
+        XkbSetDetectableAutoRepeat: transmute_symbol(&library, "XkbSetDetectableAutoRepeat"),
         XkbLookupKeySym: transmute_symbol(&library, "XkbLookupKeySym")?,
         XLookupKeysym: transmute_symbol(&library, "XLookupKeysym")?,
     })
@@ -217,6 +219,10 @@ fn state() -> Option<&'static X11State> {
             let display = unsafe { (lib.XOpenDisplay)(std::ptr::null()) };
             if display == 0 {
                 return None;
+            }
+            if let Some(set_repeat) = lib.XkbSetDetectableAutoRepeat {
+                let mut supported = 0;
+                unsafe { set_repeat(display, 1, &mut supported) };
             }
             let screen = unsafe { (lib.XDefaultScreen)(display) };
             let root = unsafe { (lib.XRootWindow)(display, screen) };
@@ -655,6 +661,21 @@ pub fn set_guest_window_blur(hwnd: usize, region: Option<&[[i32; 4]]>) -> bool {
 
 /// Set the X11 bounding shape for a top-level guest window.
 pub fn set_guest_window_shape(hwnd: usize, shape: Option<Option<[i32; 4]>>) -> bool {
+    apply_guest_window_shape(hwnd, shape, None)
+}
+
+pub fn set_guest_window_bitmap_shape(hwnd: usize, width: u32, height: u32, mask: &[u8]) -> bool {
+    if width == 0 || height == 0 || width > u16::MAX.into() || height > u16::MAX.into()
+        || (width as usize).div_ceil(8).checked_mul(height as usize) != Some(mask.len())
+    {
+        return false;
+    }
+    apply_guest_window_shape(hwnd, None, Some((width, height, mask)))
+}
+
+fn apply_guest_window_shape(
+    hwnd: usize, shape: Option<Option<[i32; 4]>>, bitmap: Option<(u32, u32, &[u8])>,
+) -> bool {
     #[repr(C)]
     struct Rectangle {
         x: i16,
@@ -685,6 +706,20 @@ pub fn set_guest_window_shape(hwnd: usize, shape: Option<Option<[i32; 4]>>) -> b
     }
     const BOUNDING: i32 = 0;
     const SET: i32 = 0;
+    if let Some((width, height, bits)) = bitmap {
+        let pixmap = unsafe {
+            (state.lib.XCreateBitmapFromData)(state.display, state.root, bits.as_ptr(), width, height)
+        };
+        if pixmap == 0 {
+            return false;
+        }
+        unsafe {
+            (extension.mask)(state.display, xid, BOUNDING, 0, 0, pixmap, SET);
+            (state.lib.XFreePixmap)(state.display, pixmap);
+            (state.lib.XFlush)(state.display);
+        }
+        return true;
+    }
     match shape {
         None => unsafe { (extension.mask)(state.display, xid, BOUNDING, 0, 0, 0, SET) },
         Some(rect) => {
@@ -1073,7 +1108,7 @@ pub fn poll_events() -> Vec<HostEvent> {
                         param: keysym_to_virtual_key(keysym),
                         x: 0,
                         y: 0,
-                        modifiers: 0,
+                        modifiers,
                     });
                 }
                 X_FOCUS_IN | X_FOCUS_OUT => {

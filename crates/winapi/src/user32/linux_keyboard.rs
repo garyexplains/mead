@@ -8,7 +8,10 @@ thread_local! {
 }
 
 pub(super) fn dispatch<T>(message: u32, key: usize, data: isize, call: impl FnOnce() -> T) -> T {
-    if !matches!(message, 0x100 | 0x101 | super::WM_SYSKEYDOWN | super::WM_SYSKEYUP) {
+    if !matches!(
+        message,
+        0x100 | 0x101 | super::WM_SYSKEYDOWN | super::WM_SYSKEYUP
+    ) {
         return call();
     }
     let previous = CURRENT.replace(Some((key as u32, data as usize)));
@@ -31,28 +34,37 @@ pub(super) fn dequeue(message: u32, key: usize, data: usize) {
     if !matches!(message, 0x100 | 0x101 | 0x104 | 0x105) {
         return;
     }
-    let mut state = STATE.get();
-    let down = matches!(message, 0x100 | 0x104);
-    if down {
-        for (index, flag) in [
-            (0x10, super::linux_edit::KEY_SHIFT),
-            (0x11, super::linux_edit::KEY_CONTROL),
-            (0x12, super::KEY_ALT_CONTEXT),
-        ] {
-            state[index] = (state[index] & 1) | if data & flag != 0 { 0x80 } else { 0 };
+    let apply = |state: &mut [u8; 256]| {
+        let down = matches!(message, 0x100 | 0x104);
+        if down {
+            for (index, flag) in [
+                (0x10, super::linux_edit::KEY_SHIFT),
+                (0x11, super::linux_edit::KEY_CONTROL),
+                (0x12, super::KEY_ALT_CONTEXT),
+            ] {
+                state[index] = (state[index] & 1) | if data & flag != 0 { 0x80 } else { 0 };
+            }
         }
+        if let Some(value) = state.get_mut(key) {
+            *value = (*value & 1) | if down { 0x80 } else { 0 };
+        }
+    };
+    if !super::linux_input_groups::update_keys(crate::kernel32::GetCurrentThreadId(), apply) {
+        let mut state = STATE.get();
+        apply(&mut state);
+        STATE.set(state);
     }
-    if let Some(value) = state.get_mut(key) {
-        *value = (*value & 1) | if down { 0x80 } else { 0 };
-    }
-    STATE.set(state);
 }
 
 #[cfg(test)]
 #[test]
 fn dequeued_x86_keys_keep_modifier_state_until_release() {
     std::thread::spawn(|| {
-        dequeue(0x100, b'A' as usize, super::linux_edit::KEY_CONTROL | super::linux_edit::KEY_SHIFT);
+        dequeue(
+            0x100,
+            b'A' as usize,
+            super::linux_edit::KEY_CONTROL | super::linux_edit::KEY_SHIFT,
+        );
         assert!(key_state(0x11) < 0);
         assert!(key_state(0x10) < 0);
         dequeue(0x101, b'A' as usize, 0);
@@ -63,14 +75,17 @@ fn dequeued_x86_keys_keep_modifier_state_until_release() {
         assert!(key_state(0x10) < 0);
         dequeue(0x101, 0x10, 0);
         assert_eq!(key_state(0x10), 0);
-    }).join().unwrap();
+    })
+    .join()
+    .unwrap();
 }
 
 pub(super) unsafe fn get_state(state: *mut u8) -> i32 {
     if state.is_null() {
         return 0;
     }
-    let mut bytes = STATE.get();
+    let mut bytes = super::linux_input_groups::keys(crate::kernel32::GetCurrentThreadId())
+        .unwrap_or_else(|| STATE.get());
     if let Some((virtual_key, data)) = CURRENT.get() {
         if let Some(value) = bytes.get_mut(virtual_key as usize) {
             *value = (*value & 1) | if data & 0x8000_0000 == 0 { 0x80 } else { 0 };
@@ -93,7 +108,12 @@ pub(crate) unsafe extern "win64" fn SetKeyboardState(state: *const u8) -> i32 {
     if state.is_null() {
         return 0;
     }
-    STATE.set(unsafe { state.cast::<[u8; 256]>().read_unaligned() });
+    let bytes = unsafe { state.cast::<[u8; 256]>().read_unaligned() };
+    if !super::linux_input_groups::update_keys(crate::kernel32::GetCurrentThreadId(), |state| {
+        *state = bytes
+    }) {
+        STATE.set(bytes);
+    }
     1
 }
 
@@ -101,7 +121,10 @@ pub(super) unsafe fn translate(key: u32, state: *const u8, output: *mut u16, siz
     if output.is_null() || size <= 0 {
         return 0;
     }
-    if CURRENT.get().is_some_and(|(_, data)| data & 0x8000_0000 != 0) {
+    if CURRENT
+        .get()
+        .is_some_and(|(_, data)| data & 0x8000_0000 != 0)
+    {
         return 0;
     }
     let is_down = |key| !state.is_null() && (unsafe { state.add(key).read() } & 0x80 != 0);
@@ -136,7 +159,11 @@ pub(super) unsafe fn translate(key: u32, state: *const u8, output: *mut u16, siz
 }
 
 pub(crate) unsafe extern "win64" fn ToAscii(
-    key: u32, scan: u32, state: *const u8, output: *mut u16, flags: u32,
+    key: u32,
+    scan: u32,
+    state: *const u8,
+    output: *mut u16,
+    flags: u32,
 ) -> i32 {
     unsafe { ToAsciiEx(key, scan, state, output, flags, super::GetKeyboardLayout(0)) }
 }
@@ -149,7 +176,10 @@ fn keyboard_translation_wrappers_use_the_supplied_modifier_state() {
         assert_eq!(ToAscii(0x41, 0, state.as_ptr(), &mut output, 0), 1);
         assert_eq!(output, u16::from(b'a'));
         state[0x10] = 0x80;
-        assert_eq!(super::ToUnicode(0x41, 0, state.as_ptr(), &mut output, 1, 0), 1);
+        assert_eq!(
+            super::ToUnicode(0x41, 0, state.as_ptr(), &mut output, 1, 0),
+            1
+        );
         assert_eq!(output, u16::from(b'A'));
     }
 }
