@@ -120,6 +120,14 @@ const DYNAMIC: &[(&str, &str)] = &[
     ("gdi32.dll", "EnumFontFamiliesW"),
     ("gdi32.dll", "EnumFontFamiliesExW"),
     ("gdi32.dll", "GetObjectA"),
+    ("gdi32.dll", "CreateDIBitmap"),
+    ("gdi32.dll", "StretchDIBits"),
+    ("gdi32.dll", "SetDIBitsToDevice"),
+    ("gdi32.dll", "SetDIBits"),
+    ("gdi32.dll", "GetBitmapBits"),
+    ("gdi32.dll", "SetBitmapBits"),
+    ("gdi32.dll", "CreateCompatibleBitmap"),
+    ("gdi32.dll", "CreateHalftonePalette"),
     ("gdi32.dll", "CreatePalette"),
     ("gdi32.dll", "SelectPalette"),
     ("gdi32.dll", "RealizePalette"),
@@ -127,6 +135,9 @@ const DYNAMIC: &[(&str, &str)] = &[
     ("gdi32.dll", "ResizePalette"),
     ("gdi32.dll", "AnimatePalette"),
     ("gdi32.dll", "SetPaletteEntries"),
+    ("gdi32.dll", "GetPixel"),
+    ("gdi32.dll", "SetPixel"),
+    ("gdi32.dll", "SetPixelV"),
     ("gdi32.dll", "GetNearestColor"),
     ("gdi32.dll", "GetNearestPaletteIndex"),
     ("gdi32.dll", "GetDIBColorTable"),
@@ -12530,11 +12541,14 @@ unsafe fn dispatch(
             "GetObjectType" => call!(1, mead_winapi::user32::GetObjectType, 0),
             "GetCurrentObject" => call!(2, mead_winapi::user32::GetCurrentObject, 0, 1),
             "GetObjectW" => call!(3, mead_winapi::user32::GetObjectW32, 0, 1, 2),
+            "CreateDIBitmap" => call!(6, mead_winapi::user32::CreateDIBitmap32, 0, 1, 2, 3, 4, 5),
             "CreateDIBSection" => {
                 call!(6, mead_winapi::user32::CreateDIBSection32, 0, 1, 2, 3, 4, 5)
             }
             "GetDIBColorTable" => call!(4, mead_winapi::user32::GetDIBColorTable, 0, 1, 2, 3),
             "SetDIBColorTable" => call!(4, mead_winapi::user32::SetDIBColorTable, 0, 1, 2, 3),
+            "GetBitmapBits" => call!(3, mead_winapi::user32::GetBitmapBits, 0, 1, 2),
+            "SetBitmapBits" => call!(3, mead_winapi::user32::SetBitmapBits, 0, 1, 2),
             "CreateBitmap" => call!(5, mead_winapi::user32::CreateBitmap, 0, 1, 2, 3, 4),
             "CreateBrushIndirect" if a[0] != 0 => {
                 let [style, color, _hatch] = unsafe { (a[0] as *const [u32; 3]).read_unaligned() };
@@ -12606,19 +12620,23 @@ unsafe fn dispatch(
                 9,
                 10
             ),
+            "CreateHalftonePalette" => call!(1, mead_winapi::user32::CreateHalftonePalette, 0),
             "CreatePalette" => call!(1, mead_winapi::user32::CreatePalette, 0),
             "SelectPalette" => call!(3, mead_winapi::user32::SelectPalette, 0, 1, 2),
             "RealizePalette" => call!(1, mead_winapi::user32::RealizePalette, 0),
             "ResizePalette" => call!(2, mead_winapi::user32::ResizePalette, 0, 1),
             "AnimatePalette" => call!(4, mead_winapi::user32::AnimatePalette, 0, 1, 2, 3),
             "SetPaletteEntries" => call!(4, mead_winapi::user32::SetPaletteEntries, 0, 1, 2, 3),
+            "GetPixel" => call!(3, mead_winapi::user32::GetPixel, 0, 1, 2),
+            "SetPixel" => call!(4, mead_winapi::user32::SetPixel, 0, 1, 2, 3),
+            "SetPixelV" => call!(4, mead_winapi::user32::SetPixelV, 0, 1, 2, 3),
             "GetNearestColor" => call!(2, mead_winapi::user32::GetNearestColor, 0, 1),
             "GetNearestPaletteIndex" => call!(2, mead_winapi::user32::GetNearestPaletteIndex, 0, 1),
             "GetPaletteEntries" => call!(4, mead_winapi::user32::GetPaletteEntries, 0, 1, 2, 3),
             "GetStockObject" => call!(1, mead_winapi::user32::GetStockObject, 0),
             "CreateSolidBrush" => call!(1, mead_winapi::user32::CreateSolidBrush, 0),
             "CreateCompatibleBitmap" => {
-                call!(3, mead_winapi::user32::CreateCompatibleBitmap, 0, 1, 2)
+                call!(3, mead_winapi::user32::CreateCompatibleBitmap32, 0, 1, 2)
             }
             "CreateCompatibleDC" => call!(1, mead_winapi::user32::CreateCompatibleDC, 0),
             "CreateDCW" => call!(4, mead_winapi::user32::CreateDCW, 0, 1, 2, 3),
@@ -12632,6 +12650,11 @@ unsafe fn dispatch(
             "MoveToEx" => call!(4, mead_winapi::user32::MoveToEx, 0, 1, 2, 3),
             "LineTo" => call!(3, mead_winapi::user32::LineTo, 0, 1, 2),
             "BitBlt" => call!(9, mead_winapi::user32::BitBlt, 0, 1, 2, 3, 4, 5, 6, 7, 8),
+            "StretchDIBits" => call!(
+                13, mead_winapi::user32::StretchDIBits, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12
+            ),
+            "SetDIBitsToDevice" => call!(12, mead_winapi::user32::SetDIBitsToDevice, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11),
+            "SetDIBits" => call!(7, mead_winapi::user32::SetDIBits, 0, 1, 2, 3, 4, 5, 6),
             "GetDIBits" => call!(7, mead_winapi::user32::GetDIBits, 0, 1, 2, 3, 4, 5, 6),
             "ExtTextOutW" => call!(8, mead_winapi::user32::ExtTextOutW, 0, 1, 2, 3, 4, 5, 6, 7),
             _ => return None,

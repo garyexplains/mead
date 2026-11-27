@@ -933,6 +933,10 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         #[cfg(target_os = "linux")]
         "PathCanonicalizeW" => Some(fn_addr!(storage::PathCanonicalizeW)),
         #[cfg(target_os = "linux")]
+        "GetBitmapBits" => Some(fn_addr!(user32::GetBitmapBits)),
+        #[cfg(target_os = "linux")]
+        "SetBitmapBits" => Some(fn_addr!(user32::SetBitmapBits)),
+        #[cfg(target_os = "linux")]
         "CreateBitmap" => Some(fn_addr!(user32::linux_gdi::CreateBitmap)),
         #[cfg(target_os = "linux")]
         "GetUpdateRgn" => Some(fn_addr!(user32::linux_gdi::GetUpdateRgn)),
@@ -1974,6 +1978,8 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         #[cfg(target_os = "linux")]
         "SetTextAlign" => Some(fn_addr!(user32::linux_gdi::SetTextAlign)),
         #[cfg(target_os = "linux")]
+        "CreateHalftonePalette" => Some(fn_addr!(user32::CreateHalftonePalette)),
+        #[cfg(target_os = "linux")]
         "CreatePalette" => Some(fn_addr!(user32::CreatePalette)),
         #[cfg(target_os = "linux")]
         "SelectPalette" => Some(fn_addr!(user32::SelectPalette)),
@@ -1987,6 +1993,12 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "AnimatePalette" => Some(fn_addr!(user32::AnimatePalette)),
         #[cfg(target_os = "linux")]
         "SetPaletteEntries" => Some(fn_addr!(user32::SetPaletteEntries)),
+        #[cfg(target_os = "linux")]
+        "GetPixel" => Some(fn_addr!(user32::GetPixel)),
+        #[cfg(target_os = "linux")]
+        "SetPixel" => Some(fn_addr!(user32::SetPixel)),
+        #[cfg(target_os = "linux")]
+        "SetPixelV" => Some(fn_addr!(user32::SetPixelV)),
         #[cfg(target_os = "linux")]
         "GetNearestColor" => Some(fn_addr!(user32::GetNearestColor)),
         #[cfg(target_os = "linux")]
@@ -2117,6 +2129,14 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "CreateCompatibleDC" => Some(fn_addr!(user32::CreateCompatibleDC)),
         "DeleteDC" => Some(fn_addr!(user32::DeleteDC)),
         "CreateDIBSection" => Some(fn_addr!(user32::CreateDIBSection)),
+        #[cfg(target_os = "linux")]
+        "CreateDIBitmap" => Some(fn_addr!(user32::CreateDIBitmap)),
+        #[cfg(target_os = "linux")]
+        "StretchDIBits" => Some(fn_addr!(user32::StretchDIBits)),
+        #[cfg(target_os = "linux")]
+        "SetDIBitsToDevice" => Some(fn_addr!(user32::SetDIBitsToDevice)),
+        #[cfg(target_os = "linux")]
+        "SetDIBits" => Some(fn_addr!(user32::SetDIBits)),
         "GetDIBits" => Some(fn_addr!(user32::GetDIBits)),
         "CreateCompatibleBitmap" => Some(fn_addr!(user32::CreateCompatibleBitmap)),
         "BitBlt" => Some(fn_addr!(user32::BitBlt)),

@@ -338,6 +338,19 @@ impl Bitmap {
         })
     }
 
+    fn monochrome(width: i32, height: i32) -> Option<Self> {
+        let mut bitmap = Self::new(width, -height)?;
+        let stride = (width as usize).div_ceil(16) * 2;
+        let bits = mead_host::linux::ExecutableMapping::allocate(stride * height as usize, 0).ok()?;
+        bitmap.packed = Some(PackedDib {
+            bits,
+            stride,
+            depth: 1,
+            palette: vec![0, 0xffffff],
+        });
+        Some(bitmap)
+    }
+
     fn refresh_packed_pixels(&self) {
         let Some(dib) = &self.packed else { return };
         let bits = dib.bits.base() as *const u8;
@@ -559,6 +572,9 @@ fn gdi() -> &'static Mutex<Gdi> {
             0x808080, 0xff0000, 0x00ff00, 0xffff00, 0x0000ff, 0xff00ff, 0x00ffff, 0xffffff,
         ];
         objects.insert(DEFAULT_PALETTE, Object::Palette(system_colors.into_iter().map(to_rgb).collect()));
+        if let Some(bitmap) = Bitmap::monochrome(1, 1) {
+            objects.insert(DEFAULT_BITMAP, Object::Bitmap(bitmap));
+        }
         Mutex::new(Gdi {
             next_object: 0x1101_0000,
             objects,
@@ -755,7 +771,6 @@ pub extern "win64" fn GetObjectType(handle: usize) -> u32 {
         Some(Object::Font(_)) => OBJ_FONT,
         Some(Object::Bitmap(_)) => OBJ_BITMAP,
         Some(Object::Region(_)) => OBJ_REGION,
-        None if handle == DEFAULT_BITMAP => OBJ_BITMAP,
         None => 0,
     }
 }
@@ -853,7 +868,8 @@ unsafe fn bitmap_object(bitmap: &Bitmap, count: i32, output: *mut u8, x86: bool)
     }
 
     let (stride, depth, bits) = if let Some(dib) = &bitmap.packed {
-        (dib.stride as u32, u32::from(dib.depth), dib.bits.base())
+        let bits = bitmap.dib_compression.map_or(0, |_| dib.bits.base());
+        (dib.stride as u32, u32::from(dib.depth), bits)
     } else {
         let bits = bitmap.dib_compression.map_or(0, |_| UnsafeCell::raw_get(bitmap.pixels.as_ptr()) as u64);
         (bitmap.width * 4, 32, bits)
@@ -990,7 +1006,7 @@ pub(super) unsafe fn dib_color_table(
         return 0;
     };
     let Some(Object::Bitmap(Bitmap {
-        packed: Some(dib), ..
+        packed: Some(dib), dib_compression: Some(_), ..
     })) = gdi.objects.get_mut(&bitmap)
     else {
         return 0;
@@ -1092,6 +1108,29 @@ pub(super) fn create_palette(entries: Vec<u32>) -> usize {
     create_object(Object::Palette(entries))
 }
 
+pub extern "win64" fn CreateHalftonePalette(hdc: usize) -> usize {
+    let mut entries = Vec::with_capacity(256);
+    {
+        let gdi = gdi().lock().unwrap();
+        if !gdi.dcs.contains_key(&hdc) {
+            return 0;
+        }
+        let Some(Object::Palette(default)) = gdi.objects.get(&DEFAULT_PALETTE) else {
+            return 0;
+        };
+        entries.extend_from_slice(&default[..10]);
+        // The intermediate entries use a 3:3:2 RGB color cube.
+        for index in 10u32..246 {
+            let red = (index & 7) << 5;
+            let green = ((index >> 3) & 7) << 5;
+            let blue = (index >> 6) << 6;
+            entries.push(red | (green << 8) | (blue << 16));
+        }
+        entries.extend_from_slice(&default[10..]);
+    }
+    create_palette(entries)
+}
+
 pub(super) fn select_palette(hdc: usize, palette: usize) -> usize {
     let mut gdi = gdi().lock().unwrap();
     if !matches!(gdi.objects.get(&palette), Some(Object::Palette(_))) {
@@ -1161,11 +1200,16 @@ fn nearest_color_entry(entries: &[u32], color: u32) -> Option<(usize, u32)> {
 
 pub extern "win64" fn GetNearestColor(hdc: usize, color: u32) -> u32 {
     const CLR_INVALID: u32 = u32::MAX;
-    const RGB_MASK: u32 = 0x00ff_ffff;
     let gdi = gdi().lock().unwrap();
     let Some(dc) = gdi.dcs.get(&hdc) else {
         return CLR_INVALID;
     };
+    nearest_dc_color(&gdi, dc, color)
+}
+
+fn nearest_dc_color(gdi: &Gdi, dc: &Dc, color: u32) -> u32 {
+    const CLR_INVALID: u32 = u32::MAX;
+    const RGB_MASK: u32 = 0x00ff_ffff;
     let color = match color >> 24 {
         1 | 2 => {
             let Some(Object::Palette(entries)) = gdi.objects.get(&dc.palette) else {
@@ -1197,6 +1241,82 @@ pub extern "win64" fn GetNearestColor(hdc: usize, color: u32) -> u32 {
         }
     }
     color
+}
+
+pub extern "win64" fn GetPixel(hdc: usize, x: i32, y: i32) -> u32 {
+    access_dc_pixel(hdc, x, y, None).unwrap_or(u32::MAX)
+}
+
+pub extern "win64" fn SetPixel(hdc: usize, x: i32, y: i32, color: u32) -> u32 {
+    access_dc_pixel(hdc, x, y, Some(color)).unwrap_or(u32::MAX)
+}
+
+pub extern "win64" fn SetPixelV(hdc: usize, x: i32, y: i32, color: u32) -> i32 {
+    i32::from(access_dc_pixel(hdc, x, y, Some(color)).is_some())
+}
+
+fn access_dc_pixel(hdc: usize, x: i32, y: i32, color: Option<u32>) -> Option<u32> {
+    let mut windows = WINDOWS.lock().unwrap();
+    let gdi = gdi().lock().unwrap();
+    let dc = gdi.dcs.get(&hdc)?;
+    let [offset_x, offset_y] = dc.logical_offset();
+    let x = x.checked_add(offset_x)?;
+    let y = y.checked_add(offset_y)?;
+    let contains = |[left, top, right, bottom]: Rect| {
+        (left..right).contains(&x) && (top..bottom).contains(&y)
+    };
+    if x < 0 || y < 0 || !contains(dc.clip) || dc.excluded.iter().copied().any(contains) {
+        return None;
+    }
+    let color = match color {
+        Some(color) => {
+            let color = nearest_dc_color(&gdi, dc, color);
+            if color == u32::MAX {
+                return None;
+            }
+            Some(to_rgb(color))
+        }
+        None => None,
+    };
+
+    let (x, y) = (x as usize, y as usize);
+    if dc.hwnd == 0 {
+        let Object::Bitmap(bitmap) = gdi.objects.get(&dc.bitmap)? else {
+            return None;
+        };
+        if x >= bitmap.width as usize || y >= bitmap.height as usize {
+            return None;
+        }
+        if let Some(dib) = &bitmap.packed {
+            let row_index = if bitmap.top_down { y } else { bitmap.height as usize - 1 - y };
+            let row = unsafe { (dib.bits.base() as *mut u8).add(row_index * dib.stride) };
+            if let Some(color) = color {
+                unsafe { dib.write_pixel(row, x, color) };
+            }
+            return Some(to_rgb(unsafe { dib.read_pixel(row, x) }));
+        }
+        let pixel = bitmap.row(y)[x].get();
+        if let Some(color) = color {
+            unsafe { pixel.write(color) };
+        }
+        return Some(to_rgb(unsafe { pixel.read() }));
+    }
+
+    let window = windows.iter_mut().find(|window| window.hwnd == dc.hwnd)?;
+    let surface = window.paint.surface.as_mut()?;
+    if x >= surface.size.0 as usize || y >= surface.size.1 as usize {
+        return None;
+    }
+    let pixel = &mut surface.pixels[y * surface.size.0 as usize + x];
+    if let Some(color) = color {
+        *pixel = color;
+        surface.drawn = true;
+        if !dc.paint {
+            super::linux_ui::invalidate(&mut windows, dc.hwnd);
+        }
+        return Some(to_rgb(color));
+    }
+    Some(to_rgb(*pixel))
 }
 
 pub extern "win64" fn ResizePalette(palette: usize, count: u32) -> i32 {
@@ -1268,7 +1388,7 @@ pub(super) fn select_object(hdc: usize, handle: usize) -> Option<usize> {
     let mut gdi = gdi().lock().unwrap();
     let Gdi { objects, dcs, .. } = &mut *gdi;
     let object = objects.get(&handle);
-    if matches!(object, Some(Object::Bitmap(_)))
+    if handle != DEFAULT_BITMAP && matches!(object, Some(Object::Bitmap(_)))
         && dcs
             .iter()
             .any(|(&other, dc)| other != hdc && dc.bitmap == handle)
@@ -1281,7 +1401,6 @@ pub(super) fn select_object(hdc: usize, handle: usize) -> Option<usize> {
         Some(Object::Font(_)) => &mut dc.font,
         Some(Object::Pen { .. }) => &mut dc.pen,
         Some(Object::Bitmap(_)) if dc.hwnd == 0 => &mut dc.bitmap,
-        None if handle == DEFAULT_BITMAP && dc.hwnd == 0 => &mut dc.bitmap,
         _ => return Some(0),
     };
     Some(std::mem::replace(slot, handle))
@@ -1455,14 +1574,399 @@ pub(super) fn bitmap_image(handle: usize) -> Option<super::linux_toolbar_bitmap:
     })
 }
 
-pub(super) fn create_compatible_bitmap(hdc: usize, width: i32, height: i32) -> usize {
-    if !gdi().lock().unwrap().dcs.contains_key(&hdc) {
+pub(super) fn create_compatible_bitmap(hdc: usize, width: i32, height: i32, x86: bool) -> usize {
+    if width < 0 || height < 0 {
         return 0;
     }
-    if height <= 0 {
+    let (compression, depth, palette) = {
+        let gdi = gdi().lock().unwrap();
+        let Some(dc) = gdi.dcs.get(&hdc) else {
+            return 0;
+        };
+        if width == 0 || height == 0 {
+            return DEFAULT_BITMAP;
+        }
+        match gdi.objects.get(&dc.bitmap).filter(|_| dc.hwnd == 0) {
+            Some(Object::Bitmap(bitmap)) => {
+                let (depth, palette) = bitmap.packed.as_ref()
+                    .map_or((32, Vec::new()), |packed| (packed.depth, packed.palette.clone()));
+                (bitmap.dib_compression, depth, palette)
+            }
+            _ => (None, 32, Vec::new()),
+        }
+    };
+
+    let bitmap = match (compression, depth) {
+        (None, 1) => Bitmap::monochrome(width, height),
+        (None, _) => Bitmap::new(width, -height),
+        (Some(compression), depth) => {
+            let Some(mut bitmap) = Bitmap::with_pixels(width, height, x86 && depth == 32) else {
+                return 0;
+            };
+            bitmap.dib_compression = Some(compression);
+            if depth != 32 {
+                let stride = (width as usize * depth as usize).div_ceil(32) * 4;
+                let size = stride * height as usize;
+                let bits = if x86 {
+                    mead_host::linux::ExecutableMapping::allocate_x86(size, 0)
+                } else {
+                    mead_host::linux::ExecutableMapping::allocate(size, 0)
+                };
+                let Ok(bits) = bits else {
+                    return 0;
+                };
+                bitmap.packed = Some(PackedDib { bits, stride, depth, palette });
+            }
+            Some(bitmap)
+        }
+    };
+    bitmap.map_or(0, |bitmap| create_object(Object::Bitmap(bitmap)))
+}
+
+/// # Safety
+/// The header and, when CBM_INIT is set, the bitmap info and pixels must be readable.
+pub unsafe extern "win64" fn CreateDIBitmap(
+    dc: usize, header: *const u8, init: u32, bits: *const u8, info: *const u8, usage: u32,
+) -> usize {
+    unsafe { create_dibitmap(dc, header, init, bits, info, usage, false) }
+}
+
+/// # Safety
+/// The header and, when CBM_INIT is set, the bitmap info and pixels must be readable.
+pub unsafe extern "win64" fn CreateDIBitmap32(
+    dc: usize, header: *const u8, init: u32, bits: *const u8, info: *const u8, usage: u32,
+) -> usize {
+    unsafe { create_dibitmap(dc, header, init, bits, info, usage, true) }
+}
+
+unsafe fn create_dibitmap(
+    dc: usize, header: *const u8, init: u32, bits: *const u8, info: *const u8, usage: u32,
+    x86: bool,
+) -> usize {
+    const CBM_INIT: u32 = 4;
+    if header.is_null() || usage > 1 {
         return 0;
     }
-    Bitmap::new(width, -height).map_or(0, |bitmap| create_object(Object::Bitmap(bitmap)))
+    let read = |offset| unsafe { header.add(offset).cast::<u32>().read_unaligned() };
+    let (width, height) = match read(0) {
+        12 => {
+            let dimensions = read(4);
+            ((dimensions & 0xffff) as i32, (dimensions >> 16) as i32)
+        }
+        size if size >= 40 && !matches!(read(16), 4 | 5) => (read(4) as i32, read(8) as i32),
+        _ => return 0,
+    };
+    let Some(height) = height.checked_abs() else {
+        return 0;
+    };
+    if width < 0 {
+        return 0;
+    }
+    if width == 0 || height == 0 {
+        return DEFAULT_BITMAP;
+    }
+
+    let bitmap = if dc == 0 {
+        Bitmap::monochrome(width, height).map_or(0, |bitmap| create_object(Object::Bitmap(bitmap)))
+    } else {
+        create_compatible_bitmap(dc, width, height, x86)
+    };
+    if bitmap == 0 || init & CBM_INIT == 0 {
+        return bitmap;
+    }
+    if unsafe { SetDIBits(dc, bitmap, 0, height as u32, bits, info, usage) } == 0 {
+        delete_object(bitmap);
+        return 0;
+    }
+    bitmap
+}
+
+/// # Safety
+/// A non-null output points to storage for the requested bitmap bytes.
+pub unsafe extern "win64" fn GetBitmapBits(handle: usize, count: i32, output: *mut u8) -> i32 {
+    unsafe { transfer_bitmap_bits(handle, count, output, false) }
+}
+
+/// # Safety
+/// A non-null input points to readable storage for the requested bitmap bytes.
+pub unsafe extern "win64" fn SetBitmapBits(handle: usize, count: i32, input: *const u8) -> i32 {
+    unsafe { transfer_bitmap_bits(handle, count, input.cast_mut(), true) }
+}
+
+unsafe fn transfer_bitmap_bits(handle: usize, count: i32, buffer: *mut u8, write: bool) -> i32 {
+    let gdi = gdi().lock().unwrap();
+    let Some(Object::Bitmap(bitmap)) = gdi.objects.get(&handle) else {
+        return 0;
+    };
+    let depth = bitmap.packed.as_ref().map_or(32, |dib| usize::from(dib.depth));
+    let stride = (bitmap.width as usize * depth).div_ceil(16) * 2;
+    let capacity = stride * bitmap.height as usize;
+    if buffer.is_null() {
+        return if write { 0 } else { capacity as i32 };
+    }
+    let count = if !write && count < 0 { capacity } else { (count.unsigned_abs() as usize).min(capacity) };
+    for offset in (0..count).step_by(stride) {
+        let y = offset / stride;
+        let row = if let Some(dib) = &bitmap.packed {
+            let y = if bitmap.top_down { y } else { bitmap.height as usize - 1 - y };
+            unsafe { (dib.bits.base() as *mut u8).add(y * dib.stride) }
+        } else {
+            bitmap.row(y)[0].get().cast::<u8>()
+        };
+        let bytes = stride.min(count - offset);
+        let guest = unsafe { buffer.add(offset) };
+        if write {
+            // An incomplete final pixel is left unchanged.
+            let bytes = if depth >= 8 { bytes / (depth / 8) * (depth / 8) } else { bytes };
+            unsafe { std::ptr::copy(guest, row, bytes) };
+        } else {
+            unsafe { std::ptr::copy(row, guest, bytes) };
+        }
+    }
+    count as i32
+}
+
+struct DibChannel {
+    mask: u32,
+    shift: u32,
+    max: u32,
+}
+
+impl DibChannel {
+    fn new(mask: u32) -> Option<Self> {
+        if mask == 0 {
+            return None;
+        }
+        let shift = mask.trailing_zeros();
+        let max = mask >> shift;
+        if max & max.wrapping_add(1) != 0 {
+            return None;
+        }
+        Some(Self { mask, shift, max })
+    }
+
+    fn decode(&self, pixel: u32) -> u32 {
+        let value = u64::from((pixel & self.mask) >> self.shift);
+        let max = u64::from(self.max);
+        ((value * 255 + max / 2) / max) as u32
+    }
+}
+
+fn dib_rgb_channels(masks: [u32; 3], depth: u32) -> Option<[DibChannel; 3]> {
+    let [red, green, blue] = masks;
+    if (red | green | blue) & (u32::MAX >> (32 - depth)) != red | green | blue
+        || red & green != 0 || red & blue != 0 || green & blue != 0
+    {
+        return None;
+    }
+    Some([DibChannel::new(red)?, DibChannel::new(green)?, DibChannel::new(blue)?])
+}
+
+// Rows are stored in the order encoded by the bottom-up DIB.
+fn decode_dib_rle(
+    mut data: &[u8], width: usize, height: usize, depth: u32,
+) -> Option<Vec<Option<u8>>> {
+    let mut pixels = Vec::new();
+    let count = width.checked_mul(height)?;
+    pixels.try_reserve_exact(count).ok()?;
+    pixels.resize(count, None);
+    let (mut x, mut y) = (0, 0);
+    loop {
+        let ([length, value], rest) = data.split_first_chunk::<2>()?;
+        data = rest;
+        let (length, value) = (*length as usize, *value);
+        let run = match (length, value) {
+            (0, 0) => {
+                y += 1;
+                x = 0;
+                if y > height {
+                    return None;
+                }
+                continue;
+            }
+            (0, 1) => return Some(pixels),
+            (0, 2) => {
+                let ([dx, dy], rest) = data.split_first_chunk::<2>()?;
+                data = rest;
+                x += usize::from(*dx);
+                y += usize::from(*dy);
+                if x > width || y >= height {
+                    return None;
+                }
+                continue;
+            }
+            (0, count) => usize::from(count),
+            _ => length,
+        };
+        if y >= height || run > width - x {
+            return None;
+        }
+        let literal = if length == 0 {
+            let bytes = if depth == 4 { run.div_ceil(2) } else { run };
+            let padded = bytes.next_multiple_of(2);
+            let payload = data.get(..padded)?;
+            data = &data[padded..];
+            Some(payload)
+        } else {
+            None
+        };
+        for (offset, pixel) in pixels[y * width + x..y * width + x + run].iter_mut().enumerate() {
+            let byte = literal.map_or(value, |payload| payload[if depth == 4 { offset / 2 } else { offset }]);
+            *pixel = Some(if depth == 8 { byte } else if offset % 2 == 0 { byte >> 4 } else { byte & 15 });
+        }
+        x += run;
+    }
+}
+
+/// # Safety
+/// The header, any color table, and the supplied scan lines must be readable.
+pub unsafe extern "win64" fn SetDIBits(
+    hdc: usize,
+    handle: usize,
+    start: u32,
+    lines: u32,
+    bits: *const u8,
+    info: *const u8,
+    usage: u32,
+) -> i32 {
+    if info.is_null() || bits.is_null() || usage > 1 {
+        return 0;
+    }
+    let read = |offset| unsafe { info.add(offset).cast::<u32>().read_unaligned() };
+    let header_size = read(0);
+    let (width, height, format, compression, used_colors) = match header_size {
+        12 => {
+            let dimensions = read(4);
+            ((dimensions & 0xffff) as i32, (dimensions >> 16) as i32, read(8), 0, 0)
+        }
+        40.. => (read(4) as i32, read(8) as i32, read(12), read(16), read(32)),
+        _ => return 0,
+    };
+    let depth = format >> 16;
+    if width <= 0 || height == 0 || format & 0xffff != 1
+        || !matches!(depth, 1 | 4 | 8 | 16 | 24 | 32)
+    {
+        return 0;
+    }
+    let channels = match (compression, depth) {
+        (0, 16) => dib_rgb_channels([0x7c00, 0x03e0, 0x001f], depth),
+        (0, _) => None,
+        (1, 8) | (2, 4) if height > 0 => None,
+        (3, 16 | 32) if header_size == 40 || header_size >= 52 => {
+            let Some(channels) = dib_rgb_channels([read(40), read(44), read(48)], depth) else {
+                return 0;
+            };
+            Some(channels)
+        }
+        _ => return 0,
+    };
+    let source_height = height.unsigned_abs();
+    if pixel_count((width as u32, source_height)).is_none() {
+        return 0;
+    }
+    let rows = lines.min(source_height.saturating_sub(start));
+    if rows == 0 {
+        return 0;
+    }
+
+    let rle = if matches!(compression, 1 | 2) {
+        let size = read(20) as usize;
+        if size == 0 || size > isize::MAX as usize {
+            return 0;
+        }
+        let data = unsafe { std::slice::from_raw_parts(bits, size) };
+        let Some(decoded) = decode_dib_rle(data, width as usize, source_height as usize, depth) else {
+            return 0;
+        };
+        Some(decoded)
+    } else {
+        None
+    };
+
+    let gdi = gdi().lock().unwrap();
+    let Some(Object::Bitmap(bitmap)) = gdi.objects.get(&handle) else {
+        return 0;
+    };
+    if gdi.dcs.values().any(|dc| dc.bitmap == handle) {
+        return 0;
+    }
+    let mut palette = Vec::new();
+    if depth <= 8 {
+        let available = 1 << depth;
+        let count = if used_colors == 0 { available } else { used_colors.min(available) };
+        let table = unsafe { info.add(header_size as usize) };
+        if usage == 0 {
+            if header_size == 12 {
+                palette.extend((0..count as usize).map(|index| {
+                    let entry = unsafe { table.add(index * 3) };
+                    u32::from_le_bytes(unsafe {
+                        [entry.read(), entry.add(1).read(), entry.add(2).read(), 0]
+                    })
+                }));
+            } else {
+                palette.extend((0..count as usize).map(|index| unsafe {
+                    table.add(index * 4).cast::<u32>().read_unaligned() & 0xffffff
+                }));
+            }
+        } else {
+            let Some(dc) = gdi.dcs.get(&hdc) else { return 0 };
+            let Some(Object::Palette(entries)) = gdi.objects.get(&dc.palette) else { return 0 };
+            palette.extend((0..count as usize).map(|index| {
+                let index = unsafe { table.add(index * 2).cast::<u16>().read_unaligned() };
+                to_rgb(entries.get(index as usize).copied().unwrap_or(0))
+            }));
+        }
+    }
+    let stride = (width as usize * depth as usize).div_ceil(32) * 4;
+    let first = i64::from(source_height) - i64::from(start) - i64::from(rows);
+    bitmap.refresh_packed_pixels();
+    for line in 0..rows {
+        let dest_y = first + i64::from(line);
+        if dest_y >= i64::from(bitmap.height) {
+            break;
+        }
+        let source_y = if height < 0 { line } else { rows - line - 1 };
+        if let Some(decoded) = &rle {
+            let row = (start + source_y) as usize * width as usize;
+            let source = &decoded[row..row + width as usize];
+            for (pixel, index) in bitmap.row(dest_y as usize).iter().zip(source) {
+                if let Some(index) = index {
+                    let color = palette.get(*index as usize).copied().unwrap_or(0);
+                    unsafe { pixel.get().write(color) };
+                }
+            }
+            continue;
+        }
+        let source = unsafe { bits.add(source_y as usize * stride) };
+        for (x, pixel) in bitmap.row(dest_y as usize).iter().take(width as usize).enumerate() {
+            let value = if let Some([red, green, blue]) = &channels {
+                let pixel = if depth == 16 {
+                    u32::from(unsafe { source.add(x * 2).cast::<u16>().read_unaligned() })
+                } else {
+                    unsafe { source.add(x * 4).cast::<u32>().read_unaligned() }
+                };
+                (red.decode(pixel) << 16) | (green.decode(pixel) << 8) | blue.decode(pixel)
+            } else {
+                match depth {
+                    32 => unsafe { source.add(x * 4).cast::<u32>().read_unaligned() },
+                    24 => {
+                        let p = unsafe { source.add(x * 3) };
+                        u32::from_le_bytes(unsafe { [p.read(), p.add(1).read(), p.add(2).read(), 0] })
+                    }
+                    _ => {
+                        let depth = depth as usize;
+                        let offset = x * depth;
+                        let byte = unsafe { source.add(offset / 8).read() } as usize;
+                        let index = (byte >> (8 - depth - offset % 8)) & ((1 << depth) - 1);
+                        palette.get(index).copied().unwrap_or(0)
+                    }
+                }
+            };
+            unsafe { pixel.get().write(value) };
+        }
+    }
+    bitmap.commit_packed_pixels();
+    rows as i32
 }
 
 pub(super) unsafe fn get_dibits(
@@ -2069,6 +2573,52 @@ mod bitmap_tests {
     };
 
     #[test]
+    fn memory_dc_stock_bitmap_supports_pixel_io_and_reselection() {
+        let dc = CreateCompatibleDC(0);
+        let other_dc = CreateCompatibleDC(0);
+        let stock = GetCurrentObject(dc, OBJ_BITMAP);
+        assert_eq!(stock, DEFAULT_BITMAP);
+        assert_eq!(GetCurrentObject(other_dc, OBJ_BITMAP), stock);
+        let mut metadata = [u32::MAX; 8];
+        assert_eq!(unsafe { GetObjectW(stock, 32, metadata.as_mut_ptr().cast()) }, 32);
+        assert_eq!(metadata, [0, 1, 1, 2, 0x0001_0001, 0, 0, 0]);
+
+        assert_eq!(SetPixel(dc, 0, 0, 0xffffff), 0xffffff);
+        assert_eq!(GetPixel(dc, 0, 0), 0xffffff);
+        assert_eq!(SetPixel(dc, 1, 0, 0), u32::MAX);
+        let replacement = unsafe { CreateBitmap(1, 1, 1, 32, std::ptr::null()) };
+        assert_eq!(SelectObject(dc, replacement), stock);
+        assert_eq!(SelectObject(dc, stock), replacement);
+        assert_eq!(GetPixel(dc, 0, 0), 0xffffff);
+        assert_eq!(SetPixel(dc, 0, 0, 0), 0);
+        assert_eq!(DeleteObject(replacement), 1);
+        assert_eq!(DeleteDC(dc), 1);
+        assert_eq!(DeleteDC(other_dc), 1);
+    }
+
+    #[test]
+    fn pixel_apis_write_packed_bitmap_bits_and_honor_clipping() {
+        let header = [40u32, 2, 2, 0x0001_0001, 0, 8, 0, 0, 2, 0, 0, 0x00ff_ffff];
+        let mut bits = std::ptr::null_mut();
+        let bitmap = unsafe { CreateDIBSection(0, header.as_ptr().cast(), 0, &mut bits, 0, 0) };
+        assert_ne!(bitmap, 0);
+        let dc = CreateCompatibleDC(0);
+        let previous = SelectObject(dc, bitmap);
+        assert_ne!(previous, 0);
+        assert_eq!(SetPixel(dc, 1, 0, 0x00fe_ffff), 0x00ff_ffff);
+        assert_eq!(GetPixel(dc, 1, 0), 0x00ff_ffff);
+        assert_eq!(unsafe { bits.add(4).read() }, 0x40);
+        assert_eq!(GetPixel(dc, 2, 0), u32::MAX);
+        assert_ne!(ExcludeClipRect(dc, 1, 0, 2, 1), 0);
+        assert_eq!(SetPixelV(dc, 1, 0, 0), 0);
+        assert_eq!(SetPixelV(dc, 0, 0, 0x00ff_ffff), 1);
+        assert_eq!(unsafe { bits.add(4).read() }, 0xc0);
+        assert_eq!(SelectObject(dc, previous), bitmap);
+        assert_eq!(DeleteObject(bitmap), 1);
+        assert_eq!(DeleteDC(dc), 1);
+    }
+
+    #[test]
     fn nearest_color_resolves_logical_and_indexed_bitmap_palettes() {
         let dc = CreateCompatibleDC(0);
         let screen = desktop_dc([0, 0, 1, 1], true);
@@ -2087,6 +2637,25 @@ mod bitmap_tests {
         assert_eq!(DeleteObject(bitmap), 1);
         assert_eq!(DeleteDC(dc), 1);
         assert_eq!(DeleteDC(screen), 1);
+    }
+
+    #[test]
+    fn halftone_palette_has_system_endpoints_and_rgb_cube() {
+        assert_eq!(CreateHalftonePalette(0), 0);
+        let dc = CreateCompatibleDC(0);
+        let palette = CreateHalftonePalette(dc);
+        assert_ne!(palette, 0);
+        let mut colors = [u32::MAX; 256];
+        let mut system = [0u32; 20];
+        assert_eq!(palette_entries(palette, 0, 256, colors.as_mut_ptr()), 256);
+        assert_eq!(palette_entries(DEFAULT_PALETTE, 0, 20, system.as_mut_ptr()), 20);
+        assert_eq!(colors[..10], system[..10]);
+        assert_eq!(colors[246..], system[10..]);
+        assert_eq!(colors[10], 0x002040);
+        assert_eq!(colors[64], 0x400000);
+        assert_eq!(colors[245], 0xc0c0a0);
+        assert_eq!(DeleteObject(palette), 1);
+        assert_eq!(DeleteDC(dc), 1);
     }
 
     #[test]
@@ -2193,11 +2762,168 @@ mod bitmap_tests {
     }
 
     #[test]
+    fn set_dibits_to_device_places_a_band_at_its_scan_line_offset() {
+        let dc = CreateCompatibleDC(0);
+        let bitmap = unsafe { CreateBitmap(1, 4, 1, 32, std::ptr::null()) };
+        assert_eq!(SelectObject(dc, bitmap), DEFAULT_BITMAP);
+        let mut header = [40u32, 1, 4, 0x0020_0001, 0, 16, 0, 0, 0, 0];
+        let band = [0xff0000u32, 0x00ff00];
+        let draw = |header: &[u32; 10]| unsafe {
+            SetDIBitsToDevice(dc, 0, 0, 1, 4, 0, 0, 1, 2, band.as_ptr().cast(), header.as_ptr().cast(), 0)
+        };
+        assert_eq!(draw(&header), 2);
+        assert_eq!(bitmap_image(bitmap).unwrap().pixels, [0xff000000, 0xff00ff00, 0xffff0000, 0xff000000]);
+        header[2] = (-4i32) as u32;
+        assert_eq!(draw(&header), 2);
+        assert_eq!(bitmap_image(bitmap).unwrap().pixels, [0xff000000, 0xffff0000, 0xff00ff00, 0xff000000]);
+        assert_eq!(DeleteDC(dc), 1);
+        assert_eq!(DeleteObject(bitmap), 1);
+    }
+
+    #[test]
+    fn stretch_dibits_scales_a_bottom_up_source_rectangle() {
+        let dc = CreateCompatibleDC(0);
+        let bitmap = unsafe { CreateBitmap(2, 2, 1, 32, std::ptr::null()) };
+        assert_eq!(SelectObject(dc, bitmap), DEFAULT_BITMAP);
+        let header = [40u32, 1, 2, 0x0020_0001, 0, 8, 0, 0, 0, 0];
+        let source = [0x00ff0000u32, 0x000000ff];
+        let result = unsafe {
+            StretchDIBits(dc, 0, 0, 2, 2, 0, 0, 1, 1, source.as_ptr().cast(),
+                header.as_ptr().cast(), 0, 0x00cc_0020)
+        };
+        assert_eq!(result, 1);
+        assert_eq!(bitmap_image(bitmap).unwrap().pixels, [0xffff0000; 4]);
+        assert_eq!(DeleteDC(dc), 1);
+        assert_eq!(DeleteObject(bitmap), 1);
+    }
+
+    #[test]
+    fn rle4_and_rle8_decode_runs_literals_and_deltas() {
+        let rle4 = [0, 5, 0x12, 0x34, 0x50, 0, 0, 0, 5, 0x67, 0, 1];
+        assert_eq!(decode_dib_rle(&rle4, 5, 2, 4).unwrap(), [
+            Some(1), Some(2), Some(3), Some(4), Some(5),
+            Some(6), Some(7), Some(6), Some(7), Some(6),
+        ]);
+        let encoded = [1, 1, 0, 2, 1, 0, 2, 1, 0, 0, 0, 3, 1, 0, 1, 0, 0, 1];
+        let header = [40u32, 4, 2, 0x0008_0001, 1, encoded.len() as u32, 0, 0, 2, 0, 0, 0xff0000];
+        let bitmap = unsafe { CreateBitmap(4, 2, 1, 32, std::ptr::null()) };
+        assert_eq!(unsafe { SetDIBits(0, bitmap, 0, 2, encoded.as_ptr(), header.as_ptr().cast(), 0) }, 2);
+        assert_eq!(bitmap_image(bitmap).unwrap().pixels, [
+            0xffff0000, 0xff000000, 0xffff0000, 0xff000000,
+            0xffff0000, 0xff000000, 0xffff0000, 0xffff0000,
+        ]);
+        assert!(decode_dib_rle(&encoded[..encoded.len() - 1], 4, 2, 8).is_none());
+        assert!(decode_dib_rle(&[5, 1, 0, 1], 4, 1, 8).is_none());
+        assert_eq!(DeleteObject(bitmap), 1);
+    }
+
+    #[test]
+    fn create_dibitmap_reads_core_header_and_rgb_triples() {
+        let dc = desktop_dc([0, 0, 1, 1], true);
+        let mut core = [0u8; 18];
+        core[..4].copy_from_slice(&12u32.to_le_bytes());
+        core[4..12].copy_from_slice(&[2, 0, 1, 0, 1, 0, 1, 0]);
+        core[12..].copy_from_slice(&[0xff, 0, 0, 0, 0, 0xff]);
+        let row = [0x80, 0, 0, 0];
+        let bitmap = unsafe { CreateDIBitmap(dc, core.as_ptr(), 4, row.as_ptr(), core.as_ptr(), 0) };
+        assert_eq!(bitmap_image(bitmap).unwrap().pixels, [0xffff0000, 0xff0000ff]);
+        assert_eq!(DeleteObject(bitmap), 1);
+        assert_eq!(DeleteDC(dc), 1);
+    }
+
+    #[test]
+    fn create_dibitmap_uses_dc_format_and_initializes_pixels() {
+        let dc = desktop_dc([0, 0, 1, 1], true);
+        let header = [40u32, 2, 1, 0x0018_0001, 0, 8, 0, 0, 0, 0];
+        let bits = [0u8, 0, 255, 255, 0, 0, 0, 0];
+        let header = header.as_ptr().cast();
+        let bitmap = unsafe { CreateDIBitmap(dc, header, 4, bits.as_ptr(), header, 0) };
+        assert_eq!(bitmap_image(bitmap).unwrap().pixels, [0xffff0000, 0xff0000ff]);
+        assert_eq!(unsafe { CreateDIBitmap(dc, header, 4, std::ptr::null(), header, 0) }, 0);
+        let mono = unsafe { CreateDIBitmap(0, header, 0, std::ptr::null(), std::ptr::null(), 0) };
+        let mut metadata = [0u32; 8];
+        assert_eq!(unsafe { GetObjectW(mono, 32, metadata.as_mut_ptr().cast()) }, 32);
+        assert_eq!(metadata[1..5], [2, 1, 2, 0x0001_0001]);
+        assert_eq!(DeleteObject(bitmap), 1);
+        assert_eq!(DeleteObject(mono), 1);
+        assert_eq!(DeleteDC(dc), 1);
+    }
+
+    #[test]
+    fn set_dibits_decodes_rgb565_and_rejects_overlapping_masks() {
+        let bitmap = unsafe { CreateBitmap(3, 1, 1, 32, std::ptr::null()) };
+        let mut header = [40u32, 3, 1, 0x0010_0001, 3, 8, 0, 0, 0, 0, 0xf800, 0x07e0, 0x001f];
+        let row = [0xf800u16, 0x07e0, 0x001f, 0];
+        assert_eq!(unsafe { SetDIBits(0, bitmap, 0, 1, row.as_ptr().cast(), header.as_ptr().cast(), 0) }, 1);
+        assert_eq!(bitmap_image(bitmap).unwrap().pixels, [0xffff0000, 0xff00ff00, 0xff0000ff]);
+        header[11] = header[10];
+        assert_eq!(unsafe { SetDIBits(0, bitmap, 0, 1, row.as_ptr().cast(), header.as_ptr().cast(), 0) }, 0);
+        assert_eq!(DeleteObject(bitmap), 1);
+    }
+
+    #[test]
+    fn set_dibits_places_bottom_up_scan_lines_and_decodes_indexed_color() {
+        let bitmap = unsafe { CreateBitmap(2, 3, 1, 32, std::ptr::null()) };
+        let header = [40u32, 2, 3, 0x0004_0001, 0, 12, 0, 0, 2, 0, 0, 0xff0000];
+        let line = [0x10u8, 0, 0, 0];
+        assert_eq!(unsafe { SetDIBits(0, bitmap, 1, 1, line.as_ptr(), header.as_ptr().cast(), 0) }, 1);
+        assert_eq!(bitmap_image(bitmap).unwrap().pixels, [
+            0xff000000, 0xff000000, 0xffff0000, 0xff000000, 0xff000000, 0xff000000,
+        ]);
+        assert_eq!(DeleteObject(bitmap), 1);
+    }
+
+    #[test]
+    fn bitmap_bits_use_word_aligned_top_down_rows() {
+        let header = [40u32, 2, 2, 0x0001_0001, 0, 8, 0, 0, 2, 0, 0, 0x00ff_ffff];
+        let mut bits = std::ptr::null_mut();
+        let bitmap = unsafe { CreateDIBSection(0, header.as_ptr().cast(), 0, &mut bits, 0, 0) };
+        assert_ne!(bitmap, 0);
+        let input = [0x80, 0, 0x40, 0];
+        let mut output = [0xaau8; 5];
+        unsafe {
+            assert_eq!(GetBitmapBits(bitmap, 0, std::ptr::null_mut()), 4);
+            assert_eq!(SetBitmapBits(bitmap, 4, input.as_ptr()), 4);
+            assert_eq!(bits.read(), 0x40);
+            assert_eq!(bits.add(4).read(), 0x80);
+            assert_eq!(GetBitmapBits(bitmap, -1, output.as_mut_ptr()), 4);
+        }
+        assert_eq!(output, [0x80, 0, 0x40, 0, 0xaa]);
+        assert_eq!(DeleteObject(bitmap), 1);
+    }
+
+    #[test]
+    fn compatible_bitmap_inherits_memory_dc_format() {
+        let dc = CreateCompatibleDC(0);
+        let mono = create_compatible_bitmap(dc, 3, 2, false);
+        let mut metadata = [0u32; 26];
+        assert_eq!(unsafe { GetObjectW(mono, 104, metadata.as_mut_ptr().cast()) }, 32);
+        assert_eq!(metadata[1..5], [3, 2, 2, 0x0001_0001]);
+        assert_eq!(create_compatible_bitmap(dc, 0, 4, false), DEFAULT_BITMAP);
+        let header = [40u32, 1, 1, 0x0001_0001, 0, 4, 0, 0, 2, 0, 0xff, 0xff0000];
+        let mut bits = std::ptr::null_mut();
+        let dib = unsafe { CreateDIBSection(dc, header.as_ptr().cast(), 0, &mut bits, 0, 0) };
+        assert_eq!(SelectObject(dc, dib), DEFAULT_BITMAP);
+        let clone = create_compatible_bitmap(dc, 5, 2, true);
+        assert_eq!(unsafe { object32(clone, 84, metadata.as_mut_ptr().cast()) }, Some(84));
+        assert_eq!(metadata[1..5], [5, 2, 4, 0x0001_0001]);
+        assert_ne!(metadata[5], 0);
+        assert_eq!(metadata[14], 2);
+        assert_eq!(bitmap_image(clone).unwrap().pixels, [0xff00_00ff; 10]);
+        assert_eq!(DeleteDC(dc), 1);
+        for bitmap in [mono, dib, clone] {
+            assert_eq!(DeleteObject(bitmap), 1);
+        }
+    }
+
+    #[test]
     fn compatible_dc_draws_into_the_selected_bitmap() {
         use crate::user32::{CreateCompatibleBitmap, CreateSolidBrush, FillRect, GetDIBits};
 
         let dc = CreateCompatibleDC(0);
-        let bitmap = CreateCompatibleBitmap(dc, 2, 2);
+        let screen = desktop_dc([0, 0, 2, 3], true);
+        let bitmap = CreateCompatibleBitmap(screen, 2, 2);
+        assert_eq!(DeleteDC(screen), 1);
         let previous = SelectObject(dc, bitmap);
         let brush = CreateSolidBrush(0x0000ff);
         let rectangle = [0i32, 0, 1, 1];
@@ -2230,7 +2956,9 @@ mod bitmap_tests {
         use crate::user32::{CreateCompatibleBitmap, GetDIBits};
 
         let dc = CreateCompatibleDC(0);
-        let compatible = CreateCompatibleBitmap(dc, 2, 3);
+        let screen = desktop_dc([0, 0, 2, 3], true);
+        let compatible = CreateCompatibleBitmap(screen, 2, 3);
+        assert_eq!(DeleteDC(screen), 1);
         assert_ne!(compatible, 0);
         let mut info = [0_u32; 10];
         info[0] = 40;
@@ -2544,6 +3272,19 @@ pub unsafe extern "win64" fn CreateBitmap(
     } else {
         (width, height)
     };
+    if depth == 1 {
+        let Some(bitmap) = Bitmap::monochrome(width, height) else {
+            return 0;
+        };
+        if let (false, Some(dib)) = (bits.is_null(), &bitmap.packed) {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bits, dib.bits.base() as *mut u8, dib.stride * height as usize,
+                );
+            }
+        }
+        return create_object(Object::Bitmap(bitmap));
+    }
     let Some(bitmap) = Bitmap::new(width, -height) else {
         return 0;
     };
@@ -2552,18 +3293,136 @@ pub unsafe extern "win64" fn CreateBitmap(
         for y in 0..height as usize {
             let row = unsafe { bits.add(y * stride) };
             for (x, pixel) in bitmap.row(y).iter().enumerate() {
-                let color = if depth == 32 {
-                    unsafe { row.add(x * 4).cast::<u32>().read_unaligned() }
-                } else if unsafe { row.add(x / 8).read() } & (128 >> (x % 8)) != 0 {
-                    0xffffff
-                } else {
-                    0
-                };
+                let color = unsafe { row.add(x * 4).cast::<u32>().read_unaligned() };
                 unsafe { pixel.get().write(color) };
             }
         }
     }
     create_object(Object::Bitmap(bitmap))
+}
+
+/// # Safety
+/// The bitmap info and supplied band of scan lines must be readable.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "win64" fn SetDIBitsToDevice(
+    dc: usize, x: i32, y: i32, width: u32, height: u32,
+    source_x: i32, source_y: i32, start: u32, lines: u32,
+    bits: *const u8, info: *const u8, usage: u32,
+) -> i32 {
+    if width == 0 || height == 0 || lines == 0 || bits.is_null() || info.is_null() {
+        return 0;
+    }
+    let read = |offset| unsafe { info.add(offset).cast::<u32>().read_unaligned() };
+    let (bitmap_width, signed_height) = match read(0) {
+        12 => {
+            let dimensions = read(4);
+            ((dimensions & 0xffff) as i32, (dimensions >> 16) as i32)
+        }
+        40.. if matches!(read(16), 0 | 3) => (read(4) as i32, read(8) as i32),
+        _ => return 0,
+    };
+    let Some(bitmap_height) = signed_height.checked_abs() else { return 0 };
+    if bitmap_width <= 0 || bitmap_height == 0 {
+        return 0;
+    }
+    let rows = lines.min((bitmap_height as u32).saturating_sub(start));
+    if rows == 0 {
+        return 0;
+    }
+
+    let band_top = i64::from(bitmap_height) - i64::from(start) - i64::from(rows);
+    let requested_left = i64::from(source_x);
+    let requested_top = i64::from(bitmap_height) - i64::from(source_y) - i64::from(height);
+    let left = requested_left.max(0);
+    let top = requested_top.max(band_top);
+    let right = (requested_left + i64::from(width)).min(i64::from(bitmap_width));
+    let bottom = (requested_top + i64::from(height)).min(band_top + i64::from(rows));
+    if left >= right || top >= bottom {
+        return 0;
+    }
+    let origin = {
+        let gdi = gdi().lock().unwrap();
+        let Some(destination) = gdi.dcs.get(&dc) else { return 0 };
+        destination.logical_offset()
+    };
+    let Ok(dest_x) = i32::try_from(i64::from(x) + i64::from(origin[0]) + left - requested_left) else {
+        return 0;
+    };
+    let Ok(dest_y) = i32::try_from(i64::from(y) + i64::from(origin[1]) + top - requested_top) else {
+        return 0;
+    };
+    let bitmap = unsafe { CreateBitmap(bitmap_width, bitmap_height, 1, 32, std::ptr::null()) };
+    if bitmap == 0 {
+        return 0;
+    }
+    let mut copied = false;
+    if unsafe { SetDIBits(dc, bitmap, start, rows, bits, info, usage) } != 0 {
+        let source_dc = create_compatible_dc(dc);
+        if select_object(source_dc, bitmap).is_some_and(|previous| previous != 0) {
+            copied = bit_blt(dc, dest_x, dest_y, (right - left) as i32, (bottom - top) as i32,
+                source_dc, left as i32, top as i32, 0x00cc_0020).is_some();
+        }
+        delete_dc(source_dc);
+    }
+    delete_object(bitmap);
+    if !copied {
+        return 0;
+    }
+    let skipped = if signed_height > 0 { (requested_top - band_top).max(0) as u32 } else { 0 };
+    rows.saturating_sub(skipped) as i32
+}
+
+/// # Safety
+/// The input bitmap header, its color table, and the bitmap data must be readable.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "win64" fn StretchDIBits(
+    dc: usize, x: i32, y: i32, width: i32, height: i32,
+    source_x: i32, source_y: i32, source_width: i32, source_height: i32,
+    bits: *const u8, info: *const u8, usage: u32, rop: u32,
+) -> i32 {
+    const SRCCOPY: u32 = 0x00cc_0020;
+    if rop != SRCCOPY || width <= 0 || height <= 0 || source_width <= 0 || source_height <= 0
+        || source_x < 0 || source_y < 0 || info.is_null() || bits.is_null()
+    {
+        return 0;
+    }
+    let read = |offset| unsafe { info.add(offset).cast::<u32>().read_unaligned() };
+    let (bitmap_width, signed_height) = match read(0) {
+        12 => {
+            let dimensions = read(4);
+            ((dimensions & 0xffff) as i32, (dimensions >> 16) as i32)
+        }
+        40.. => (read(4) as i32, read(8) as i32),
+        _ => return 0,
+    };
+    let Some(bitmap_height) = signed_height.checked_abs() else {
+        return 0;
+    };
+    if source_x.saturating_add(source_width) > bitmap_width
+        || source_y.saturating_add(source_height) > bitmap_height
+    {
+        return 0;
+    }
+    let bitmap = unsafe { CreateBitmap(bitmap_width, bitmap_height, 1, 32, std::ptr::null()) };
+    if bitmap == 0 {
+        return 0;
+    }
+    let lines = unsafe { SetDIBits(dc, bitmap, 0, bitmap_height as u32, bits, info, usage) };
+    let result = if lines != 0 {
+        let source_dc = create_compatible_dc(dc);
+        let copied = if source_dc != 0 && select_object(source_dc, bitmap).is_some_and(|old| old != 0) {
+            let top = if signed_height > 0 { bitmap_height - source_y - source_height } else { source_y };
+            StretchBlt(dc, x, y, width, height, source_dc, source_x, top, source_width, source_height, rop)
+        } else {
+            0
+        };
+        delete_dc(source_dc);
+        if copied != 0 { source_height } else { 0 }
+    } else {
+        0
+    };
+    delete_object(bitmap);
+    result
 }
 
 #[allow(clippy::too_many_arguments)]

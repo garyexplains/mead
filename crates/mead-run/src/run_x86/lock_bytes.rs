@@ -1360,6 +1360,14 @@ fn pe32_stream_copy_to_runs_destination_write_through_guest_gate() {
         let current_object = runtime.call_guest(lookup, &[gdi, info]).unwrap();
         assert_ne!(current_object, 0);
         assert_eq!(runtime.call_guest(current_object, &[dc as u32, 7]).unwrap(), bitmap);
+        let name = b"StretchDIBits\0";
+        ptr::copy_nonoverlapping(name.as_ptr(), info as *mut u8, name.len());
+        let stretch_dibits = runtime.call_guest(lookup, &[gdi, info]).unwrap();
+        assert_ne!(stretch_dibits, 0);
+        (info as *mut [u32; 11]).write_unaligned([40, 1, 1, 0x0020_0001, 0, 4, 0, 0, 0, 0, 0xff]);
+        let args = [dc as u32, 0, 0, 2, 2, 0, 0, 1, 1, info + 40, info, 0, 0x00cc_0020];
+        assert_eq!(runtime.call_guest(stretch_dibits, &args).unwrap(), 1);
+        assert_eq!(mead_winapi::user32::GetPixel(dc, 1, 1), 0xff0000);
         assert_eq!(mead_winapi::user32::SelectObject(dc, previous), bitmap as usize);
         assert_eq!(mead_winapi::user32::DeleteDC(dc), 1);
         assert_eq!(mead_winapi::user32::DeleteObject(bitmap as usize), 1);

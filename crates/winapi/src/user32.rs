@@ -713,7 +713,7 @@ pub use linux_fonts::enumerate_fonts;
 #[cfg(target_os = "linux")]
 pub use linux_ui::{DeleteMenu, GetMenuItemID, GetMenuState, RemoveMenu};
 #[cfg(target_os = "linux")]
-pub use linux_gdi::{CreateBitmap, ExcludeClipRect, GdiAlphaBlend, GetClipBox, GetStretchBltMode, IntersectClipRect, PatBlt, RectVisible, RestoreDC, SaveDC, SetStretchBltMode, StretchBlt};
+pub use linux_gdi::{CreateBitmap, ExcludeClipRect, GdiAlphaBlend, GetClipBox, GetStretchBltMode, IntersectClipRect, PatBlt, RectVisible, RestoreDC, SaveDC, SetStretchBltMode, StretchBlt, StretchDIBits, SetDIBitsToDevice};
 
 #[cfg(target_os = "linux")]
 pub(crate) fn dc_window(dc: usize) -> Option<usize> {
@@ -4990,7 +4990,7 @@ pub unsafe extern "win64" fn GetIconInfo32(icon: usize, output: *mut [u32; 5]) -
 }
 
 #[cfg(target_os = "linux")]
-pub use linux_gdi::{AnimatePalette, GetCurrentObject, GetNearestColor, GetNearestPaletteIndex, GetObjectType, ResizePalette, SetPaletteEntries};
+pub use linux_gdi::{AnimatePalette, CreateDIBitmap, CreateDIBitmap32, CreateHalftonePalette, GetBitmapBits, GetCurrentObject, GetNearestColor, GetNearestPaletteIndex, GetObjectType, GetPixel, ResizePalette, SetBitmapBits, SetDIBits, SetPaletteEntries, SetPixel, SetPixelV};
 
 #[cfg(target_os = "linux")]
 pub unsafe extern "win64" fn GetObjectW32(handle: usize, count: i32, output: *mut u8) -> i32 {
@@ -6854,9 +6854,14 @@ pub extern "win64" fn CreateCompatibleBitmap(_hdc: usize, _width: i32, _height: 
         return bmp;
     }
     #[cfg(target_os = "linux")]
-    return linux_gdi::create_compatible_bitmap(_hdc, _width, _height);
+    return linux_gdi::create_compatible_bitmap(_hdc, _width, _height, false);
     #[cfg(not(any(windows, target_os = "linux")))]
     0x1006_0005
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn CreateCompatibleBitmap32(hdc: usize, width: i32, height: i32) -> usize {
+    linux_gdi::create_compatible_bitmap(hdc, width, height, true)
 }
 
 pub unsafe extern "win64" fn GetDIBits(
