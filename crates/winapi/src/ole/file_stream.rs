@@ -112,6 +112,7 @@ impl Drop for MemoryStream {
 }
 
 struct GlobalMemory {
+    expose_handle: bool,
     handle: usize,
     length: usize,
     delete_on_release: bool,
@@ -430,6 +431,55 @@ pub unsafe extern "win64" fn SHCreateMemStream(initial: *const u8, size: u32) ->
     object(Arc::new(Backing::Memory(Mutex::new(MemoryStream { bytes, registry: None, unavailable_registry: false }))), 0, 2) as usize
 }
 
+pub unsafe extern "win64" fn SHCreateStreamWrapper(
+    data: usize, length: u32, reserved: u32, out: *mut usize,
+) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe { out.write_unaligned(0) };
+    if reserved != 0 || (data == 0 && length != 0) {
+        return INVALID;
+    }
+    let mut backing = match global_backing(data, true) {
+        Ok(Backing::Global(backing)) => backing.into_inner().unwrap(),
+        Ok(_) => unreachable!(),
+        Err(status) => return status,
+    };
+    if length as usize > backing.length {
+        // Invalid input never transfers ownership.
+        backing.delete_on_release = false;
+        return INVALID;
+    }
+    backing.length = length as usize;
+    backing.expose_handle = false;
+    let stream = object(Arc::new(Backing::Global(Mutex::new(backing))), 0, 2);
+    unsafe { out.write_unaligned(stream as usize) };
+    0
+}
+
+#[cfg(test)]
+#[test]
+fn stream_wrapper_adopts_the_buffer_and_uses_the_requested_length() {
+    use crate::kernel32::{GlobalAlloc, heap_block_size};
+
+    let data = GlobalAlloc(0, 8);
+    assert_ne!(data, 0);
+    let mut stream = 0;
+    unsafe {
+        assert_eq!(SHCreateStreamWrapper(data, 9, 0, &mut stream), INVALID);
+        assert_eq!(heap_block_size(data), Some(8));
+        assert_eq!(SHCreateStreamWrapper(data, 4, 0, &mut stream), 0);
+        assert_eq!(IStream_Write(stream, b"test".as_ptr(), 4), 0);
+        assert_eq!((data as *const [u8; 4]).read(), *b"test");
+        let mut size = 0;
+        assert_eq!(IStream_Size(stream, &mut size), 0);
+        assert_eq!(size, 4);
+        assert_eq!(release(stream as *const Stream), 0);
+    }
+    assert_eq!(heap_block_size(data), None);
+}
+
 fn unavailable_registry_stream() -> usize {
     object(Arc::new(Backing::Memory(Mutex::new(MemoryStream::unavailable_registry()))), 0, 2) as usize
 }
@@ -601,7 +651,7 @@ fn global_backing(memory: usize, delete_on_release: bool) -> Result<Backing, i32
         let length = crate::kernel32::heap_block_size(memory).ok_or(INVALID)?;
         (memory, length)
     };
-    Ok(Backing::Global(Mutex::new(GlobalMemory { handle, length, delete_on_release })))
+    Ok(Backing::Global(Mutex::new(GlobalMemory { handle, length, delete_on_release, expose_handle: true })))
 }
 
 pub unsafe extern "win64" fn GetHGlobalFromStream(stream: *const usize, out: *mut usize) -> i32 {
@@ -616,7 +666,11 @@ pub unsafe extern "win64" fn GetHGlobalFromStream(stream: *const usize, out: *mu
     let Backing::Global(data) = &*stream.backing else {
         return INVALID;
     };
-    unsafe { out.write_unaligned(data.lock().unwrap().handle) };
+    let data = data.lock().unwrap();
+    if !data.expose_handle {
+        return INVALID;
+    }
+    unsafe { out.write_unaligned(data.handle) };
     0
 }
 
@@ -1384,6 +1438,28 @@ pub unsafe extern "win64" fn IStream_Write(stream: usize, data: *const u8, bytes
     unsafe { stream_transfer(stream, data as usize, bytes, 4) }
 }
 
+pub unsafe extern "win64" fn IStream_Copy(source: usize, dest: usize, bytes: u32) -> i32 {
+    if dest == 0 {
+        return INVALID;
+    }
+    let Some(method) = (unsafe { stream_method(source, 7) }) else { return INVALID };
+    let copy: unsafe extern "win64" fn(usize, usize, u64, *mut u64, *mut u64) -> i32 =
+        unsafe { std::mem::transmute(method) };
+    let (mut read, mut written) = (0, 0);
+    let status = unsafe { copy(source, dest, u64::from(bytes), &mut read, &mut written) };
+    shell_stream_copy_result(status, bytes, read, written)
+}
+
+pub fn shell_stream_copy_result(status: i32, bytes: u32, read: u64, written: u64) -> i32 {
+    if status < 0 {
+        status
+    } else if read == u64::from(bytes) && written == read {
+        0
+    } else {
+        0x8000_4005u32 as i32
+    }
+}
+
 pub unsafe extern "win64" fn IStream_Reset(stream: usize) -> i32 {
     let Some(method) = (unsafe { stream_method(stream, 5) }) else { return INVALID };
     unsafe { crate::user32::call_guest_win64(method, stream, 0, 0, 0) as i32 }
@@ -1399,6 +1475,38 @@ pub unsafe extern "win64" fn IStream_Size(stream: usize, output: *mut u64) -> i3
         unsafe { output.write_unaligned(stat.assume_init().size) };
     }
     status
+}
+
+pub unsafe extern "win64" fn SHIsEmptyStream(stream: usize) -> i32 {
+    let mut size = 0;
+    if unsafe { IStream_Size(stream, &mut size) } >= 0 {
+        return i32::from(size == 0);
+    }
+    let mut probe = [0; 4];
+    if unsafe { IStream_Read(stream, probe.as_mut_ptr(), 4) } < 0 {
+        return 1;
+    }
+    unsafe { IStream_Reset(stream) };
+    0
+}
+
+#[test]
+fn shell_stream_copy_checks_the_requested_byte_count() {
+    let source = unsafe { SHCreateMemStream(b"abc".as_ptr(), 3) };
+    let dest = unsafe { SHCreateMemStream(std::ptr::null(), 0) };
+    unsafe {
+        assert_eq!(SHIsEmptyStream(source), 0);
+        assert_eq!(SHIsEmptyStream(dest), 1);
+        assert_eq!(IStream_Copy(source, dest, 2), 0);
+        assert_eq!(SHIsEmptyStream(dest), 0);
+        assert_eq!(IStream_Copy(source, dest, 2) as u32, 0x8000_4005);
+        assert_eq!(IStream_Reset(dest), 0);
+        let mut data = [0; 3];
+        assert_eq!(IStream_Read(dest, data.as_mut_ptr(), 3), 0);
+        assert_eq!(&data, b"abc");
+        release(source as *const Stream);
+        release(dest as *const Stream);
+    }
 }
 
 #[test]

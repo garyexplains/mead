@@ -4,3 +4,6 @@ description = "Host OS backends: memory, threads, time, filesystem, GUI"
 publish = false
 version.workspace = true
 edition.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+mead-rt = { path = "../rt" }

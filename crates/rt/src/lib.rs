@@ -54,19 +54,83 @@ pub fn guest_image_size() -> u64 {
     GUEST_IMAGE_SIZE.load(Ordering::SeqCst) as u64
 }
 
+#[derive(Clone, Copy)]
+struct ErrorSlots {
+    win32: *mut u32,
+    nt: *mut i32,
+}
+
 thread_local! {
-    // Each guest thread executes on its own host thread.
     static GUEST_LAST_ERROR: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static GUEST_LAST_STATUS: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+    static GUEST_ERROR_SLOTS: std::cell::Cell<Option<ErrorSlots>> = const { std::cell::Cell::new(None) };
 }
 
-/// Record a guest Win32 error code (e.g. from a failing stub).
+/// Restores the previous guest thread's error slots when dropped.
+pub struct GuestErrorSlotsGuard(Option<ErrorSlots>);
+
+impl Drop for GuestErrorSlotsGuard {
+    fn drop(&mut self) {
+        GUEST_ERROR_SLOTS.set(self.0);
+    }
+}
+
+/// Use the active guest TEB as the source of truth for thread error state.
+///
+/// # Safety
+///
+/// Both slots must remain readable and writable on this thread until the
+/// guard is dropped. Nested registrations must be dropped in reverse order.
+pub unsafe fn attach_guest_error_slots(win32: *mut u32, nt: *mut i32) -> GuestErrorSlotsGuard {
+    GuestErrorSlotsGuard(GUEST_ERROR_SLOTS.replace(Some(ErrorSlots { win32, nt })))
+}
+
 pub fn set_guest_last_error(code: u32) {
-    GUEST_LAST_ERROR.set(code);
+    if let Some(slots) = GUEST_ERROR_SLOTS.get() {
+        unsafe { slots.win32.write_unaligned(code) };
+    } else {
+        GUEST_LAST_ERROR.set(code);
+    }
 }
 
-/// The stored Win32 error code (0 = success).
 pub fn guest_last_error() -> u32 {
-    GUEST_LAST_ERROR.get()
+    GUEST_ERROR_SLOTS.get().map_or_else(|| GUEST_LAST_ERROR.get(), |slots| unsafe {
+        slots.win32.read_unaligned()
+    })
+}
+
+pub fn set_guest_last_status(status: i32) {
+    if let Some(slots) = GUEST_ERROR_SLOTS.get() {
+        unsafe { slots.nt.write_unaligned(status) };
+    } else {
+        GUEST_LAST_STATUS.set(status);
+    }
+}
+
+pub fn guest_last_status() -> i32 {
+    GUEST_ERROR_SLOTS.get().map_or_else(|| GUEST_LAST_STATUS.get(), |slots| unsafe {
+        slots.nt.read_unaligned()
+    })
+}
+
+#[test]
+fn guest_error_apis_read_and_write_active_teb_slots() {
+    set_guest_last_error(5);
+    set_guest_last_status(-1);
+    let mut error = 2;
+    let mut status = 0;
+    {
+        let error_slot = &raw mut error;
+        let status_slot = &raw mut status;
+        let _guard = unsafe { attach_guest_error_slots(error_slot, status_slot) };
+        assert_eq!(guest_last_error(), 2);
+        set_guest_last_status(-2);
+        assert_eq!(unsafe { status_slot.read() }, -2);
+        unsafe { error_slot.write(6) };
+        assert_eq!(guest_last_error(), 6);
+    }
+    assert_eq!(guest_last_error(), 5);
+    assert_eq!(guest_last_status(), -1);
 }
 
 #[test]

@@ -3,7 +3,9 @@ use super::{
     FILE_EXTENSION, FILE_NAME, INVALID, ITEM_PATH, MODIFIED, NO_INTERFACE, POINTER, SIZE, UNKNOWN,
 };
 use std::{
+    path::PathBuf,
     ptr,
+    sync::Arc,
     sync::atomic::{AtomicU32, Ordering},
 };
 
@@ -12,7 +14,132 @@ pub(crate) const PROPERTY_SYSTEM_CLASS: u128 = 0x4b8f7904795db29f4f4658aeb8967f8
 const LIST: u128 = 0x0e44d36719017f814b26c39b1f9fc1d0;
 pub(super) const DESCRIPTION: u128 = 0x148828d2757dd1a145493e966f79d558;
 const ENUM_TYPE_LIST: u128 = 0xa6c92cfb4212ba9445573d84a99400f4;
-type Entry = (Key, &'static str);
+type Entry = (Key, Arc<str>, u16, Arc<str>, u32, DisplayMetadata);
+
+#[derive(Clone)]
+pub(super) struct DisplayMetadata {
+    invitation: Arc<str>,
+    column_width: u32,
+    display_type: u32,
+    hide_label: bool,
+}
+
+impl DisplayMetadata {
+    fn for_type(kind: u16) -> Self {
+        Self {
+            invitation: "".into(),
+            column_width: 20,
+            display_type: match kind {
+                2..=5 | 16..=23 => 1,
+                11 => 2,
+                64 => 3,
+                _ => 0,
+            },
+            hide_label: false,
+        }
+    }
+}
+const SYSTEM_PROPERTY: u32 = 0x8000_0000;
+const FULL_TEXT_PROPERTY: u32 = 0x40;
+const VIEWABLE_PROPERTY: u32 = 0x80;
+const QUERYABLE_PROPERTY: u32 = 0x100;
+const SCHEMA_HEADER: &[u8] = b"MEAD-PROPDESC\x02";
+const SCHEMA_FLAGS_HEADER: &[u8] = b"MEAD-PROPDESC\x01";
+const SCHEMA_REGISTRY_KEY: &str = r"HKLM\software\mead\propertyschemas";
+
+fn encode_entries(entries: &[Entry]) -> Vec<u8> {
+    let mut bytes = SCHEMA_HEADER.to_vec();
+    for (key, name, kind, label, flags, display) in entries {
+        bytes.extend(key.format);
+        bytes.extend(key.id.to_le_bytes());
+        bytes.extend(kind.to_le_bytes());
+        bytes.extend(flags.to_le_bytes());
+        bytes.extend(display.column_width.to_le_bytes());
+        bytes.extend(display.display_type.to_le_bytes());
+        bytes.push(u8::from(display.hide_label));
+        for text in [name, label, &display.invitation] {
+            bytes.extend((text.len() as u64).to_le_bytes());
+            bytes.extend(text.as_bytes());
+        }
+    }
+    bytes
+}
+
+fn decode_entries(mut bytes: &[u8]) -> Option<Vec<Entry>> {
+    fn text(bytes: &mut &[u8]) -> Option<Arc<str>> {
+        let length = u64::from_le_bytes(bytes.split_off(..8)?.try_into().ok()?);
+        let length = usize::try_from(length).ok()?;
+        Some(str::from_utf8(bytes.split_off(..length)?).ok()?.into())
+    }
+    fn number(bytes: &mut &[u8]) -> Option<u32> {
+        Some(u32::from_le_bytes(bytes.split_off(..4)?.try_into().ok()?))
+    }
+    let has_display = bytes.strip_prefix(SCHEMA_HEADER).is_some();
+    let has_flags = has_display || bytes.strip_prefix(SCHEMA_FLAGS_HEADER).is_some();
+    if has_flags {
+        bytes = &bytes[SCHEMA_HEADER.len()..];
+    }
+    let mut entries = Vec::new();
+    while !bytes.is_empty() {
+        let format = bytes.split_off(..16)?.try_into().ok()?;
+        let id = u32::from_le_bytes(bytes.split_off(..4)?.try_into().ok()?);
+        let kind = u16::from_le_bytes(bytes.split_off(..2)?.try_into().ok()?);
+        let flags = if has_flags {
+            u32::from_le_bytes(bytes.split_off(..4)?.try_into().ok()?)
+        } else {
+            0
+        };
+        let mut display = DisplayMetadata::for_type(kind);
+        if has_display {
+            display.column_width = number(&mut bytes)?;
+            display.display_type = number(&mut bytes)?;
+            display.hide_label = bytes.split_off(..1)?[0] != 0;
+        }
+        let name = text(&mut bytes)?;
+        let label = text(&mut bytes)?;
+        if has_display {
+            display.invitation = text(&mut bytes)?;
+        }
+        entries.push((Key { format, id }, name, kind, label, flags, display));
+    }
+    Some(entries)
+}
+
+fn registered_entries() -> Vec<Entry> {
+    crate::advapi32::registry_binary_values(SCHEMA_REGISTRY_KEY, false, |schemas| {
+        let mut entries: Vec<_> = schemas.values().filter_map(|bytes| decode_entries(bytes))
+            .flatten().collect();
+        entries.sort_by_key(|entry| entry.0);
+        Ok(entries)
+    }).unwrap_or_default()
+}
+
+fn schema_value_name(path: &std::path::Path) -> String {
+    use std::fmt::Write as _;
+    let bytes = path.as_os_str().as_encoded_bytes();
+    let mut name = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(name, "{byte:02x}").unwrap();
+    }
+    name
+}
+
+fn registry_hresult(error: i32) -> i32 {
+    (0x8007_0000 | error as u32) as i32
+}
+
+fn builtin_entries() -> impl Iterator<Item = Entry> {
+    CANONICAL_NAMES.iter().map(|&(key, name)| {
+        let kind = variant_type(key);
+        (key, name.into(), kind, property_label(key).into(), SYSTEM_PROPERTY | 2, DisplayMetadata::for_type(kind))
+    })
+}
+
+pub(super) fn entry_for_key(key: Key) -> Option<Entry> {
+    builtin_entries().find(|entry| entry.0 == key).or_else(|| {
+        registered_entries().into_iter().find(|entry| entry.0 == key)
+    })
+}
 
 #[repr(C)]
 struct Object<T> {
@@ -73,11 +200,10 @@ unsafe extern "win64" fn release<T>(this: *mut Object<T>) -> u32 {
     refs
 }
 
-fn entry_for_name(name: &str) -> Option<Entry> {
-    CANONICAL_NAMES
-        .iter()
-        .copied()
-        .find(|(_, canonical)| canonical.eq_ignore_ascii_case(name))
+pub(super) fn entry_for_name(name: &str) -> Option<Entry> {
+    builtin_entries().find(|entry| entry.1.eq_ignore_ascii_case(name)).or_else(|| {
+        registered_entries().into_iter().find(|entry| entry.1.eq_ignore_ascii_case(name))
+    })
 }
 
 pub unsafe extern "win64" fn PSEnumeratePropertyDescriptions(
@@ -88,11 +214,13 @@ pub unsafe extern "win64" fn PSEnumeratePropertyDescriptions(
     }
     unsafe { out.write_unaligned(0) };
     let entries = match filter {
-        // The current schema consists of system filesystem columns.
-        0 | 1 | 6 => CANONICAL_NAMES.to_vec(),
-        // The current schema has no registered third-party, viewable,
-        // queryable, or full-text properties.
-        2..=5 => Vec::new(),
+        0 => builtin_entries().chain(registered_entries()).collect(),
+        1 | 6 => builtin_entries().collect(),
+        2 => registered_entries(),
+        3..=5 => {
+            let mask = [VIEWABLE_PROPERTY, QUERYABLE_PROPERTY, FULL_TEXT_PROPERTY][(filter - 3) as usize];
+            registered_entries().into_iter().filter(|entry| entry.4 & mask != 0).collect()
+        }
         _ => return INVALID,
     };
     unsafe { publish(entries, &LIST_TABLE, LIST, iid, out) }
@@ -176,11 +304,7 @@ pub unsafe extern "win64" fn PSGetPropertyDescriptionByName(
         "Write" => "System.DateModified",
         name => name,
     };
-    let Some(entry) = CANONICAL_NAMES
-        .iter()
-        .copied()
-        .find(|(_, name)| *name == canonical)
-    else {
+    let Some(entry) = entry_for_name(canonical).filter(|entry| &*entry.1 == canonical) else {
         return ELEMENT_NOT_FOUND;
     };
     unsafe { publish(entry, &DESCRIPTION_TABLE, DESCRIPTION, iid, out) }
@@ -199,10 +323,7 @@ pub unsafe extern "win64" fn PSGetPropertyDescription(
         return INVALID;
     }
     let key = unsafe { key.cast::<Key>().read_unaligned() };
-    let Some(entry) = CANONICAL_NAMES
-        .iter()
-        .copied()
-        .find(|(entry, _)| *entry == key)
+    let Some(entry) = entry_for_key(key)
     else {
         return ELEMENT_NOT_FOUND;
     };
@@ -223,7 +344,7 @@ unsafe extern "win64" fn at(
         return POINTER;
     }
     unsafe { out.write_unaligned(0) };
-    let Some(&entry) = this.value.get(index as usize) else {
+    let Some(entry) = this.value.get(index as usize).cloned() else {
         return INVALID;
     };
     unsafe { publish(entry, &DESCRIPTION_TABLE, DESCRIPTION, iid, out) }
@@ -254,7 +375,7 @@ unsafe extern "win64" fn key(this: &Object<Entry>, out: *mut Key) -> i32 {
 }
 
 unsafe extern "win64" fn canonical_name(this: &Object<Entry>, out: *mut usize) -> i32 {
-    unsafe { write_text(out, this.value.1) }
+    unsafe { write_text(out, &this.value.1) }
 }
 
 fn variant_type(key: Key) -> u16 {
@@ -267,16 +388,15 @@ fn variant_type(key: Key) -> u16 {
 }
 
 unsafe extern "win64" fn property_type(this: &Object<Entry>, out: *mut u16) -> i32 {
-    unsafe { write(out, variant_type(this.value.0)) }
+    unsafe { write(out, this.value.2) }
 }
 
 unsafe extern "win64" fn display_name(this: &Object<Entry>, out: *mut usize) -> i32 {
-    unsafe { write_text(out, property_label(this.value.0)) }
+    unsafe { write_text(out, &this.value.3) }
 }
 
-unsafe extern "win64" fn edit_invitation(_: &Object<Entry>, out: *mut usize) -> i32 {
-    // The built-in filesystem properties have no edit prompt.
-    unsafe { write_text(out, "") }
+unsafe extern "win64" fn edit_invitation(this: &Object<Entry>, out: *mut usize) -> i32 {
+    unsafe { write_text(out, &this.value.5.invitation) }
 }
 
 unsafe extern "win64" fn enum_type_list(
@@ -324,16 +444,17 @@ fn property_label(key: Key) -> &'static str {
     }
 }
 
-unsafe extern "win64" fn type_flags(_: &Object<Entry>, mask: u32, out: *mut u32) -> i32 {
-    unsafe { write(out, mask & 0x8000_0002) } // System property and innate.
+unsafe extern "win64" fn type_flags(this: &Object<Entry>, mask: u32, out: *mut u32) -> i32 {
+    unsafe { write(out, mask & this.value.4) } // System property and innate.
 }
 
-unsafe extern "win64" fn view_flags(_: &Object<Entry>, out: *mut u32) -> i32 {
-    unsafe { write(out, 0) } // PDVF_DEFAULT
+unsafe extern "win64" fn view_flags(this: &Object<Entry>, out: *mut u32) -> i32 {
+    let flags = if this.value.5.hide_label { 0x200 } else { 0 };
+    unsafe { write(out, flags) }
 }
 
-unsafe extern "win64" fn default_column_width(_: &Object<Entry>, out: *mut u32) -> i32 {
-    unsafe { write(out, 20) } // Property schema default, in characters.
+unsafe extern "win64" fn default_column_width(this: &Object<Entry>, out: *mut u32) -> i32 {
+    unsafe { write(out, this.value.5.column_width) }
 }
 
 unsafe extern "win64" fn column_state(this: &Object<Entry>, out: *mut u32) -> i32 {
@@ -346,12 +467,7 @@ unsafe extern "win64" fn column_state(this: &Object<Entry>, out: *mut u32) -> i3
 }
 
 unsafe extern "win64" fn display_type(this: &Object<Entry>, out: *mut u32) -> i32 {
-    let display = match variant_type(this.value.0) {
-        19 | 21 => 1,
-        64 => 3,
-        _ => 0,
-    };
-    unsafe { write(out, display) }
+    unsafe { write(out, this.value.5.display_type) }
 }
 
 unsafe extern "win64" fn grouping_range(this: &Object<Entry>, out: *mut u32) -> i32 {
@@ -402,7 +518,7 @@ unsafe extern "win64" fn is_canonical(this: &Object<Entry>, value: *const u16) -
     if kind == 0 {
         return 0;
     }
-    if kind != variant_type(this.value.0) {
+    if kind != this.value.2 {
         return 1;
     }
     match kind {
@@ -432,7 +548,7 @@ unsafe extern "win64" fn coerce_to_canonical_value(this: &Object<Entry>, value: 
     if unsafe { is_canonical(this, value.cast()) } == 0 {
         return 0;
     }
-    let target = variant_type(this.value.0);
+    let target = this.value.2;
     let replacement = unsafe { canonical_data(value, kind, target) };
     super::super::PropVariantClear(value);
     let (kind, data) = match replacement {
@@ -565,7 +681,8 @@ unsafe fn format_value(key: Key, value: *const u8, flags: u32, x86: bool) -> Res
     if flags & 1 == 0 || formatted.is_empty() {
         return Ok(formatted);
     }
-    Ok(format!("{}: ", property_label(key))
+    let label = entry_for_key(key).map(|entry| entry.3).unwrap_or_default();
+    Ok(format!("{label}: ")
         .encode_utf16()
         .chain(formatted)
         .collect())
@@ -678,7 +795,7 @@ pub unsafe extern "win64" fn PSFormatForDisplayAlloc(
         return POINTER;
     }
     let key = unsafe { key.cast::<Key>().read_unaligned() };
-    if !CANONICAL_NAMES.iter().any(|(entry, _)| *entry == key) {
+    if entry_for_key(key).is_none() {
         return ELEMENT_NOT_FOUND;
     }
     unsafe { format_allocated(key, value, flags, out) }
@@ -695,7 +812,7 @@ pub unsafe fn property_display_text(
         return Err(POINTER);
     }
     let key = unsafe { key.cast::<Key>().read_unaligned() };
-    if !CANONICAL_NAMES.iter().any(|(entry, _)| *entry == key) {
+    if entry_for_key(key).is_none() {
         return Err(ELEMENT_NOT_FOUND);
     }
     unsafe { format_value(key, value, flags, x86) }
@@ -773,14 +890,172 @@ property_system_method!(system_enumerate, PSEnumeratePropertyDescriptions, filte
 property_system_method!(system_format, PSFormatForDisplay, key: *const u8, value: *const u8, flags: u32, out: *mut u16, capacity: u32);
 property_system_method!(system_format_alloc, PSFormatForDisplayAlloc, key: *const u8, value: *const u8, flags: u32, out: *mut usize);
 
-extern "win64" fn system_schema_registration(_: &Object<()>, path: *const u16) -> i32 {
-    if path.is_null() { INVALID } else { 0x8000_4001u32 as i32 }
+unsafe fn schema_path(path: *const u16) -> Result<PathBuf, i32> {
+    let path = unsafe { mead_rt::wide_to_string(path) }.ok_or(INVALID)?;
+    crate::storage::host_path(&crate::kernel32::expand_env_vars(&path)).map_err(|_| INVALID)
+}
+
+fn parse_schema(source: &str) -> Result<Vec<Entry>, i32> {
+    const NAMESPACE: &str = "http://schemas.microsoft.com/windows/2006/propertydescription";
+    let document = roxmltree::Document::parse(source).map_err(|_| INVALID)?;
+    let root = document.root_element();
+    if !root.has_tag_name((NAMESPACE, "schema")) {
+        return Err(INVALID);
+    }
+    let list = root.children().find(|node| node.has_tag_name((NAMESPACE, "propertyDescriptionList")))
+        .ok_or(INVALID)?;
+    let entries: Vec<_> = list.children().filter(roxmltree::Node::is_element).map(|node| {
+        if !node.has_tag_name((NAMESPACE, "propertyDescription")) {
+            return Err(INVALID);
+        }
+        let name = node.attribute("name").filter(|name| !name.is_empty() && name.chars().count() <= 64)
+            .ok_or(INVALID)?;
+        let format = node.attribute("formatID").ok_or(INVALID)?;
+        let mut format = super::super::parse_guid_from_wide(&format.encode_utf16().collect::<Vec<_>>())
+            .ok_or(INVALID)?;
+        format[..4].reverse();
+        format[4..6].reverse();
+        format[6..8].reverse();
+        let id = node.attribute("propID").and_then(|id| id.parse().ok()).filter(|&id| id >= 2)
+            .ok_or(INVALID)?;
+        let type_info = node.children().find(|node| node.has_tag_name((NAMESPACE, "typeInfo")));
+        let kind = match type_info.and_then(|node| node.attribute("type")).unwrap_or("Any")
+        {
+            "Any" => 0,
+            "String" => 31,
+            "Boolean" => 11,
+            "Int32" => 3,
+            "UInt32" => 19,
+            "Int64" => 20,
+            "UInt64" => 21,
+            "Double" => 5,
+            "DateTime" => 64,
+            "Buffer" => 0x1011,
+            "Blob" => 65,
+            "Guid" => 72,
+            _ => return Err(INVALID),
+        };
+        let label_info = node.children().rfind(|node| node.has_tag_name((NAMESPACE, "labelInfo")));
+        let label = label_info.and_then(|node| node.attribute("label")).unwrap_or(name);
+        let display_info = node.children().find(|node| node.has_tag_name((NAMESPACE, "displayInfo")));
+        let mut display = DisplayMetadata::for_type(kind);
+        if let Some(info) = label_info {
+            display.invitation = info.attribute("invitationText").unwrap_or("").into();
+            display.hide_label = matches!(info.attribute("hideLabel"), Some("true" | "1"));
+        }
+        if let Some(info) = display_info {
+            if let Some(width) = info.attribute("defaultColumnWidth") {
+                display.column_width = width.parse().map_err(|_| INVALID)?;
+            }
+            if let Some(kind) = info.attribute("displayType") {
+                display.display_type = match kind {
+                    "String" => 0,
+                    "Number" => 1,
+                    "Boolean" => 2,
+                    "DateTime" | "Date" => 3,
+                    "Enumerated" | "Enumeration" => 4,
+                    _ => return Err(INVALID),
+                };
+            }
+        }
+        let mut flags = 0;
+        if let Some(info) = type_info {
+            for (attribute, flag) in [
+                ("multipleValues", 1), ("isInnate", 2), ("isGroup", 4),
+                ("canGroupBy", 8), ("canStackBy", 0x10), ("isTreeProperty", 0x20),
+                ("includeInFullTextQuery", FULL_TEXT_PROPERTY),
+                ("isViewable", VIEWABLE_PROPERTY), ("isQueryable", QUERYABLE_PROPERTY),
+            ] {
+                match info.attribute(attribute) {
+                    Some("true" | "1") => flags |= flag,
+                    Some("false" | "0") | None => {}
+                    _ => return Err(INVALID),
+                }
+            }
+        }
+        let kind = if flags & 1 != 0 && kind != 0 { kind | 0x1000 } else { kind };
+        Ok((Key { format, id }, Arc::from(name), kind, Arc::from(label), flags, display))
+    }).collect::<Result<_, _>>()?;
+    if entries.is_empty() {
+        return Err(INVALID);
+    }
+    Ok(entries)
+}
+
+pub unsafe extern "win64" fn PSRegisterPropertySchema(path: *const u16) -> i32 {
+    let path = match unsafe { schema_path(path) } {
+        Ok(path) => path,
+        Err(status) => return status,
+    };
+    let path = match path.canonicalize() {
+        Ok(path) => path,
+        Err(_) => return 0x8007_0002u32 as i32,
+    };
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(_) => return INVALID,
+    };
+    let source = match bytes.as_slice() {
+        [0xff, 0xfe, rest @ ..] | [0xfe, 0xff, rest @ ..] if rest.len() % 2 == 0 => {
+            let little_endian = bytes[0] == 0xff;
+            let units: Vec<_> = rest.chunks_exact(2).map(|pair| {
+                let pair = [pair[0], pair[1]];
+                if little_endian { u16::from_le_bytes(pair) } else { u16::from_be_bytes(pair) }
+            }).collect();
+            String::from_utf16(&units).map_err(|_| INVALID)
+        }
+        _ => String::from_utf8(bytes).map_err(|_| INVALID),
+    };
+    let Ok(source) = source else {
+        return INVALID;
+    };
+    let entries = match parse_schema(source.trim_start_matches('\u{feff}')) {
+        Ok(entries) => entries,
+        Err(status) => return status,
+    };
+    let name = schema_value_name(&path);
+    crate::advapi32::registry_binary_values(SCHEMA_REGISTRY_KEY, true, |schemas| {
+        let mut occupied: Vec<_> = builtin_entries().chain(schemas.iter()
+            .filter(|(other, _)| **other != name)
+            .filter_map(|(_, bytes)| decode_entries(bytes)).flatten()).collect();
+        let mut accepted = Vec::new();
+        let mut status = 0;
+        for entry in entries {
+            if occupied.iter().any(|other| other.0 == entry.0 || other.1.eq_ignore_ascii_case(&entry.1)) {
+                status = 0x0004_01a0; // INPLACE_S_TRUNCATED
+            } else {
+                occupied.push(entry.clone());
+                accepted.push(entry);
+            }
+        }
+        schemas.insert(name, encode_entries(&accepted));
+        Ok(status)
+    }).unwrap_or_else(registry_hresult)
+}
+
+pub unsafe extern "win64" fn PSUnregisterPropertySchema(path: *const u16) -> i32 {
+    let path = match unsafe { schema_path(path) } {
+        Ok(path) => path,
+        Err(status) => return status,
+    };
+    let path = path.canonicalize().unwrap_or(path);
+    let name = schema_value_name(&path);
+    crate::advapi32::registry_binary_values(SCHEMA_REGISTRY_KEY, true, |schemas| {
+        schemas.remove(&name).map(|_| 0).ok_or(1168) // ERROR_NOT_FOUND
+    }).unwrap_or_else(|error| if error == 1168 { ELEMENT_NOT_FOUND } else { registry_hresult(error) })
+}
+
+pub extern "win64" fn PSRefreshPropertySchema() -> i32 {
+    // The Windows export is callable and performs no refresh.
+    0
 }
 
 extern "win64" fn system_refresh(_: &Object<()>) -> i32 {
-    // The built-in schema is static and needs no reload.
-    0
+    PSRefreshPropertySchema()
 }
+
+property_system_method!(system_register, PSRegisterPropertySchema, path: *const u16);
+property_system_method!(system_unregister, PSUnregisterPropertySchema, path: *const u16);
 
 static SYSTEM_TABLE: Table<12> = Table([
     query::<()> as _,
@@ -792,10 +1067,103 @@ static SYSTEM_TABLE: Table<12> = Table([
     system_enumerate as _,
     system_format as _,
     system_format_alloc as _,
-    system_schema_registration as _,
-    system_schema_registration as _,
+    system_register as _,
+    system_unregister as _,
     system_refresh as _,
 ]);
+
+#[cfg(test)]
+#[test]
+fn property_schema_registration_updates_lookups() {
+    const CHILD: &str = "MEAD_TEST_PROPERTY_SCHEMA_CHILD";
+    let run_child = |mode: &str, directory: &std::path::Path| {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "ole::property_store::descriptions::property_schema_registration_updates_lookups"])
+            .env(CHILD, mode)
+            .env("MEAD_CONFIG_DIR", directory)
+            .status().unwrap();
+        assert!(status.success());
+    };
+    let mode = std::env::var(CHILD).unwrap_or_default();
+    if mode.is_empty() {
+        let directory = std::env::temp_dir().join(format!("mead-schema-reg-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        run_child("register", &directory);
+        std::fs::remove_dir_all(directory).unwrap();
+        return;
+    }
+
+    let directory = PathBuf::from(std::env::var_os("MEAD_CONFIG_DIR").unwrap());
+    let name: Vec<_> = "Mead.Test.Count".encode_utf16().chain([0]).collect();
+    let expected = Key::new(0x67452301efcdab905678123412345678, 2);
+    if mode != "register" {
+        let mut key = Key::new(0, 0);
+        let status = unsafe { super::PSGetPropertyKeyFromName(name.as_ptr(), ptr::from_mut(&mut key).cast()) };
+        if mode == "present" {
+            assert_eq!(status, 0);
+            assert!(key == expected);
+        } else {
+            assert_eq!(status, ELEMENT_NOT_FOUND);
+        }
+        return;
+    }
+
+    let path = directory.join("test.propdesc");
+    std::fs::write(&path, r#"
+        <schema xmlns="http://schemas.microsoft.com/windows/2006/propertydescription">
+          <propertyDescriptionList>
+            <propertyDescription name="Mead.Test.Count" formatID="{12345678-1234-5678-90AB-CDEF01234567}" propID="2">
+              <typeInfo type="UInt32" isViewable="true" isQueryable="1"/>
+              <labelInfo label="Test count" invitationText="Enter a count" hideLabel="true"/>
+              <displayInfo defaultColumnWidth="32" displayType="String"/>
+            </propertyDescription>
+          </propertyDescriptionList>
+        </schema>
+    "#).unwrap();
+    let wide_path: Vec<_> = path.to_str().unwrap().encode_utf16().chain([0]).collect();
+    unsafe {
+        assert_eq!(PSRegisterPropertySchema(wide_path.as_ptr()), 0);
+        #[cfg(target_os = "linux")]
+        run_child("present", &directory);
+        let mut key = Key::new(0, 0);
+        assert_eq!(super::PSGetPropertyKeyFromName(name.as_ptr(), ptr::from_mut(&mut key).cast()), 0);
+        assert!(key == expected);
+        let mut result = 0;
+        assert_eq!(PSGetPropertyDescription(ptr::from_ref(&key).cast(), DESCRIPTION.to_le_bytes().as_ptr(), &mut result), 0);
+        let object = result as *mut Object<Entry>;
+        let mut kind = 0;
+        assert_eq!(property_type(&*object, &mut kind), 0);
+        assert_eq!(kind, 19);
+        let mut flags = 0;
+        assert_eq!(type_flags(&*object, u32::MAX, &mut flags), 0);
+        assert_eq!(flags, VIEWABLE_PROPERTY | QUERYABLE_PROPERTY);
+        let mut invitation = 0;
+        assert_eq!(edit_invitation(&*object, &mut invitation), 0);
+        assert_eq!(mead_rt::wide_to_string(invitation as *const u16).as_deref(), Some("Enter a count"));
+        crate::ole::CoTaskMemFree(invitation as *mut u8);
+        assert_eq!(default_column_width(&*object, &mut flags), 0);
+        assert_eq!(flags, 32);
+        assert_eq!(display_type(&*object, &mut flags), 0);
+        assert_eq!(flags, 0);
+        assert_eq!(view_flags(&*object, &mut flags), 0);
+        assert_eq!(flags, 0x200);
+        for (filter, expected) in [(3, 1), (4, 1), (5, 0)] {
+            let mut list = 0;
+            assert_eq!(PSEnumeratePropertyDescriptions(filter, LIST.to_le_bytes().as_ptr(), &mut list), 0);
+            let list = list as *mut Object<Vec<Entry>>;
+            assert_eq!((*list).value.len(), expected);
+            assert_eq!(release(list), 0);
+        }
+
+        assert_eq!(PSUnregisterPropertySchema(wide_path.as_ptr()), 0);
+        #[cfg(target_os = "linux")]
+        run_child("absent", &directory);
+        assert_eq!(super::PSGetPropertyKeyFromName(name.as_ptr(), ptr::from_mut(&mut key).cast()), ELEMENT_NOT_FOUND);
+        assert_eq!(&*(*object).value.3, "Test count");
+        assert_eq!(release(object), 0);
+    }
+    std::fs::remove_file(path).unwrap();
+}
 
 #[cfg(test)]
 #[test]
@@ -894,7 +1262,7 @@ mod tests {
     fn property_description_exposes_empty_edit_metadata() {
         unsafe {
             let mut address = 0;
-            assert_eq!(publish((SIZE, "System.Size"), &DESCRIPTION_TABLE, DESCRIPTION,
+            assert_eq!(publish(entry_for_key(SIZE).unwrap(), &DESCRIPTION_TABLE, DESCRIPTION,
                                ptr::from_ref(&DESCRIPTION).cast(), &mut address), 0);
             let description = address as *mut Object<Entry>;
             let invite: unsafe extern "win64" fn(&Object<Entry>, *mut usize) -> i32 =
@@ -1277,7 +1645,7 @@ mod tests {
             let object = object as *mut Object<Entry>;
             unsafe {
                 assert!((*object).value.0 == SIZE);
-                assert_eq!((*object).value.1, "System.Size");
+                assert_eq!(&*(*object).value.1, "System.Size");
                 assert_eq!(release(object), 0);
             }
         }

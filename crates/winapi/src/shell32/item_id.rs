@@ -89,6 +89,25 @@ pub unsafe fn item_path(item: *const u16) -> Option<String> {
     String::from_utf16(&units).ok()
 }
 
+pub unsafe fn child_item_path(parent: *const u16, child: *const u16) -> Option<String> {
+    let child = unsafe { item_path(child) }?;
+    if parent.is_null() || unsafe { parent.read_unaligned() } == 0
+        || child.starts_with(['/', '\\']) || child.as_bytes().get(1) == Some(&b':')
+    {
+        return Some(child);
+    }
+    let parent = unsafe { item_path(parent) }?;
+    Some(join_item_path(&parent, &child))
+}
+
+pub fn join_item_path(parent: &str, child: &str) -> String {
+    if child.starts_with(['/', '\\']) || child.as_bytes().get(1) == Some(&b':') {
+        return child.to_owned();
+    }
+    let separator = if parent.starts_with('/') { '/' } else { '\\' };
+    format!("{}{separator}{child}", parent.trim_end_matches(['/', '\\']))
+}
+
 pub unsafe extern "win64" fn SHGetNameFromIDList(
     item: *const u16,
     form: u32,

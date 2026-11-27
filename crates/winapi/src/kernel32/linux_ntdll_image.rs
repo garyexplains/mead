@@ -3,8 +3,8 @@ use mead_host::linux::ExecutableMapping;
 use std::sync::{Mutex, OnceLock};
 
 const TEXT: usize = 0x1000;
-const EXPORT: usize = 0x3000;
-const SIZE: usize = 0x5000;
+const EXPORT: usize = 0x4000;
+const SIZE: usize = 0x7000;
 const SLOT: usize = 32;
 const SHARED_DATA: u64 = 0x7ffe_0000;
 const PREFERRED_BASE: u64 = 0x0000_7ff8_1000_0000;
@@ -205,6 +205,14 @@ const EXPORT_NAMES: &[&str] = &[
     "RtlFreeOemString",
     "RtlFreeUnicodeString",
     "RtlGetSystemTimePrecise",
+    "RtlIsCurrentProcess",
+    "RtlIsCurrentThread",
+    "RtlCaptureStackBackTrace",
+    "RtlWalkFrameChain",
+    "RtlIsProcessorFeaturePresent",
+    "RtlGetCurrentProcessorNumberEx",
+    "RtlGetNtProductType",
+    "RtlGetProductInfo",
     "RtlGetVersion",
     "RtlGUIDFromString",
     "RtlStringFromGUID",
@@ -237,6 +245,14 @@ const EXPORT_NAMES: &[&str] = &[
     "RtlInitializeSRWLock",
     "RtlLeaveCriticalSection",
     "RtlMoveMemory",
+    "RtlGetCurrentPeb",
+    "RtlGetNtGlobalFlags",
+    "RtlGetLastNtStatus",
+    "RtlGetLastWin32Error",
+    "RtlSetLastWin32Error",
+    "RtlRestoreLastWin32Error",
+    "RtlSetLastWin32ErrorAndNtStatusFromNtStatus",
+    "RtlNtStatusToDosErrorNoTeb",
     "RtlNtStatusToDosError",
     "RtlQueryPerformanceCounter",
     "RtlQueryPerformanceFrequency",
@@ -259,6 +275,8 @@ const EXPORT_NAMES: &[&str] = &[
     "RtlTimeToSecondsSince1980",
     "RtlTryAcquireSRWLockExclusive",
     "RtlTryAcquireSRWLockShared",
+    "RtlIsCriticalSectionLocked",
+    "RtlIsCriticalSectionLockedByThread",
     "RtlTryEnterCriticalSection",
     "RtlWaitOnAddress",
     "RtlWakeAddressAll",
@@ -307,7 +325,13 @@ fn shared_data() -> Option<()> {
     }
     // Force the software interrupt path for both the original function and
     // copies of it, including Chromium's saved original service thunk.
-    unsafe { mapping.as_mut_ptr().add(0x308).write(1) };
+    unsafe {
+        mapping.as_mut_ptr().add(0x308).write(1);
+        for feature in 0..64 {
+            mapping.as_mut_ptr().add(0x274 + feature)
+                .write(super::RtlIsProcessorFeaturePresent(feature as u32));
+        }
+    }
     if unsafe { mprotect(mapping.as_mut_ptr().cast(), 0x1000, 1) } != 0 {
         return None;
     }
@@ -643,7 +667,13 @@ mod tests {
         };
         let address = module + rva as usize;
         assert_eq!(export(module, "RtlFindLeastSignificantBit"), Some(address));
-        for name in ["RtlInitializeBitMap", "RtlSetBits", "RtlNumberOfSetBits"] {
+        for name in [
+            "RtlInitializeBitMap",
+            "RtlSetBits",
+            "RtlNumberOfSetBits",
+            "RtlIsCriticalSectionLocked",
+            "RtlIsCriticalSectionLockedByThread",
+        ] {
             assert!(export(module, name).is_some(), "missing synthetic export {name}");
         }
         assert_eq!(export_ordinal(module, entry.ordinal), Some(address));

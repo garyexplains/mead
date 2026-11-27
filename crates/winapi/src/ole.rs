@@ -1,7 +1,57 @@
 //! COM initialization, GUID helpers, and supported object factories.
 
 use mead_rt as rt;
+#[cfg(target_os = "linux")]
+pub mod site;
+pub mod strret;
+#[cfg(target_os = "linux")]
+pub mod automation_date;
 pub(crate) mod automation;
+pub use automation::{coerce_variant_to_scalar, dispatch_parameter_index, indirect_automation_variant, scalar_variant_text};
+#[cfg(target_os = "linux")]
+pub use automation::{VarCyMulI4, VarCyMulI8, VarCyFix, VarCyInt, VarCyRound, VarCyCmp, VarCyCmpR8};
+pub use automation::{VarCyAdd, VarCyMul, VarCySub, VarCyAbs, VarCyNeg};
+pub use automation::{VarI2FromCy, VarR4FromCy, VarCyFromI2, VarCyFromR4};
+pub use automation::{
+    VarCyFromUI1,
+    VarUI1FromCy,
+    VarCyFromI1,
+    VarI1FromCy,
+    VarCyFromUI2,
+    VarUI2FromCy,
+    VarCyFromUI4,
+    VarUI4FromCy,
+    VarCyFromI8,
+    VarI8FromCy,
+    VarCyFromUI8,
+    VarUI8FromCy,
+};
+pub use automation::{
+    VarDateFromUI1,
+    VarDateFromI2,
+    VarDateFromI4,
+    VarDateFromR4,
+    VarDateFromI1,
+    VarDateFromUI2,
+    VarDateFromUI4,
+    VarDateFromI8,
+    VarDateFromUI8,
+};
+pub use automation::{
+    VarI2FromDate,
+    VarI4FromDate,
+    VarR4FromDate,
+    VarUI1FromDate,
+    VarI1FromDate,
+    VarUI2FromDate,
+    VarUI4FromDate,
+    VarI8FromDate,
+    VarUI8FromDate,
+};
+pub use automation::{VarDateFromBool, VarDateFromR8, VarR8FromDate};
+pub use automation::{currency_text, VarBoolFromCy, VarCyFromBool};
+pub use automation::{VarI4FromCy, VarR8FromCy, VarCyFromI4, VarCyFromR8, VarCyFromStr};
+pub use automation::{VarBoolFromI4, VarBoolFromR8, VarBstrCmp, VarI4FromBool, VarI4FromR8, VarR8FromBool, VarR8FromI4};
 #[cfg(target_os = "linux")]
 pub(crate) mod automation_array;
 #[cfg(target_os = "linux")]
@@ -9,19 +59,25 @@ pub(crate) mod file_dialog;
 #[cfg(target_os = "linux")]
 pub(crate) mod drop_data;
 #[cfg(target_os = "linux")]
-pub use drop_data::{ReleaseStgMedium, shell_id_list_format, shell_id_list_pidl, shell_selection_formats};
+pub use drop_data::{ReleaseStgMedium, shell_id_list_format, shell_id_list_paths, shell_id_list_pidl, shell_selection_formats};
 #[cfg(target_os = "linux")]
 pub(crate) mod file_stream;
 #[cfg(target_os = "linux")]
-pub use file_stream::{MemoryStream as RegistryStreamMemory, open_registry_stream_memory, open_shell_stream_file};
+pub use file_stream::{MemoryStream as RegistryStreamMemory, open_registry_stream_memory, open_shell_stream_file, shell_stream_copy_result};
 #[cfg(target_os = "linux")]
 pub(crate) mod property_store;
 #[cfg(target_os = "linux")]
 pub use property_store::{
+    open_array as filesystem_array_property_store,
+    dll_get_class_object as propsys_class_object, dll_can_unload_now as propsys_can_unload_now,
     canonical_property_name, PSGetNameFromPropertyKey, PSGetPropertyKeyFromName,
-    PSPropertyKeyFromString, PSStringFromPropertyKey,
+    PSPropertyKeyFromString, PSStringFromPropertyKey, PropVariantCopy, PSCreateMemoryPropertyStore,
+    PSRefreshPropertySchema, PSRegisterPropertySchema, PSUnregisterPropertySchema,
     property_display_into, property_display_text, PSEnumeratePropertyDescriptions, PSGetPropertySystem, PSFormatForDisplay, PSFormatForDisplayAlloc, PSGetPropertyDescription, PSGetPropertyDescriptionByName, PSGetPropertyDescriptionListFromString,
 };
+
+#[cfg(target_os = "linux")]
+pub use file_dialog::{filesystem_array_attributes, filesystem_property_descriptions};
 
 #[cfg(target_os = "linux")]
 pub(crate) fn resolve_propsys_export(dll: &str, name: &str) -> Option<usize> {
@@ -220,7 +276,7 @@ pub unsafe extern "win64" fn CoGetApartmentType(apartment: *mut i32, qualifier: 
 }
 
 mod threading_info;
-pub use threading_info::{CoGetCurrentLogicalThreadId, CoGetObjectContext};
+pub use threading_info::{CoGetCurrentLogicalThreadId, CoGetObjectContext, set_current_logical_thread_id};
 
 pub extern "win64" fn CoInitialize(reserved: *mut u8) -> i32 {
     CoInitializeEx(reserved, 2)
@@ -884,10 +940,16 @@ pub unsafe extern "win64" fn CoGetClassObject(
         return 0x8007_0057u32 as i32; // E_INVALIDARG
     }
     if context & 1 != 0 {
-        match unsafe { class.cast::<u128>().read_unaligned() } {
+        let original = unsafe { class.cast::<[u8; 16]>().read_unaligned() };
+        let class = activation_treat_as(original, context).unwrap_or(original);
+        match u128::from_le_bytes(class) {
             property_store::MEMORY_STORE_CLASS => return unsafe { property_store::memory_store_factory(iid, out) },
             property_store::PROPERTY_SYSTEM_CLASS => return unsafe { property_store::property_system_factory(iid, out) },
             _ => {}
+        }
+        let name = unsafe { format_guid_raw(class.as_ptr()) };
+        if let Some(status) = unsafe { file_dialog::class_factory(&name, iid, out) } {
+            return status;
         }
     }
     0x8004_0154u32 as i32 // REGDB_E_CLASSNOTREG
@@ -903,6 +965,15 @@ pub unsafe extern "win64" fn CoCreateInstance(
     _iid: *const u8,
     out: *mut u8,
 ) -> i32 {
+    #[cfg(target_os = "linux")]
+    let redirected = if _clsid.is_null() {
+        None
+    } else {
+        activation_treat_as(unsafe { _clsid.cast::<[u8; 16]>().read_unaligned() }, _context)
+    };
+    #[cfg(target_os = "linux")]
+    let _clsid = redirected.as_ref().map_or(_clsid, |guid| guid.as_ptr());
+
     #[cfg(target_os = "linux")]
     if !_clsid.is_null() && unsafe { _clsid.cast::<u128>().read_unaligned() } == property_store::MEMORY_STORE_CLASS {
         if _context & 1 == 0 {
@@ -988,7 +1059,9 @@ pub unsafe extern "win64" fn CLSIDFromProgID(prog_id: *const u16, clsid: *mut [u
     }
     let builtin = match prog_id.to_ascii_lowercase().as_str() {
         "msxml2.domdocument.6.0" => Some(0xe551329640005fa6_11d4f19288d96a05u128),
-        "msxml2.domdocument" | "msxml2.domdocument.3.0" => Some(0x21e21ff80000b989_11d3c551f5078f32u128),
+        "msxml2.domdocument.3.0" => Some(0x21e21ff80000b989_11d3c551f5078f32u128),
+        "msxml2.domdocument" => Some(0xb40b994fc0002eb3_11d39c73f6d90f11u128),
+        "microsoft.xmldom" | "microsoft.xmldom.1.0" => Some(0x603e984fc0000eb2_11d27b362933bf90u128),
         _ => None,
     };
     if let Some(id) = builtin {
@@ -999,7 +1072,108 @@ pub unsafe extern "win64" fn CLSIDFromProgID(prog_id: *const u16, clsid: *mut [u
     INVALID_CLASS_STRING
 }
 
-fn parse_com_guid(text: &str) -> Option<[u8; 16]> {
+#[cfg(target_os = "linux")]
+fn clsid_registry_name(clsid: &[u8; 16]) -> String {
+    let mut text = [0u16; 39];
+    unsafe { StringFromGUID2(clsid.as_ptr(), text.as_mut_ptr(), 39) };
+    String::from_utf16_lossy(&text[..38])
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn CoGetTreatAsClass(original: *const [u8; 16], output: *mut [u8; 16]) -> i32 {
+    if original.is_null() || output.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    let original = unsafe { original.read_unaligned() };
+    unsafe { output.write_unaligned(original) };
+    let guid = clsid_registry_name(&original);
+    for hive in [r"HKCU\Software\Classes", "HKCR", r"HKLM\Software\Classes"] {
+        let key = format!(r"{hive}\CLSID\{guid}\TreatAs");
+        if let Ok(Some(value)) = crate::advapi32::installer_registry_string(&key, "") {
+            return match parse_com_guid(&value) {
+                Some(target) => {
+                    unsafe { output.write_unaligned(target) };
+                    0
+                }
+                None => 0x8004_01f3u32 as i32, // CO_E_CLASSSTRING
+            };
+        }
+    }
+    1 // S_FALSE
+}
+
+#[cfg(target_os = "linux")]
+pub fn activation_treat_as(original: [u8; 16], context: u32) -> Option<[u8; 16]> {
+    const CLSCTX_APPCONTAINER: u32 = 0x0040_0000;
+    if context & CLSCTX_APPCONTAINER != 0 {
+        return None;
+    }
+    let mut target = original;
+    let status = unsafe { CoGetTreatAsClass(&original, &mut target) };
+    (status == 0 && target != original).then_some(target)
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn CoTreatAsClass(original: *const [u8; 16], target: *const [u8; 16]) -> i32 {
+    if original.is_null() || target.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    let original = unsafe { original.read_unaligned() };
+    let target = unsafe { target.read_unaligned() };
+    let target_name = (target != [0; 16]).then(|| clsid_registry_name(&target));
+    crate::advapi32::set_com_treat_as(
+        &clsid_registry_name(&original),
+        target_name.as_deref(),
+        target == original && target_name.is_some(),
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub fn prog_id_from_clsid(clsid: &[u8; 16]) -> Result<String, u32> {
+    let guid = clsid_registry_name(clsid);
+    for hive in [r"HKCU\Software\Classes", "HKCR", r"HKLM\Software\Classes"] {
+        let key = format!(r"{hive}\CLSID\{guid}\ProgID");
+        match crate::advapi32::installer_registry_string(&key, "") {
+            Ok(Some(value)) if !value.is_empty() => return Ok(value),
+            Ok(_) => {}
+            Err(_) => return Err(0x8004_0150), // REGDB_E_READREGDB
+        }
+    }
+    match u128::from_le_bytes(*clsid) {
+        0xe551329640005fa6_11d4f19288d96a05 => Ok("Msxml2.DOMDocument.6.0".into()),
+        0x21e21ff80000b989_11d3c551f5078f32 => Ok("Msxml2.DOMDocument.3.0".into()),
+        0xb40b994fc0002eb3_11d39c73f6d90f11 => Ok("Msxml2.DOMDocument".into()),
+        0x603e984fc0000eb2_11d27b362933bf90 => Ok("Microsoft.XMLDOM.1.0".into()),
+        _ => Err(0x8004_0154), // REGDB_E_CLASSNOTREG
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn ProgIDFromCLSID(clsid: *const [u8; 16], output: *mut *mut u16) -> i32 {
+    if output.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    unsafe { output.write_unaligned(std::ptr::null_mut()) };
+    if clsid.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    let value = match prog_id_from_clsid(&unsafe { clsid.read_unaligned() }) {
+        Ok(value) => value,
+        Err(status) => return status as i32,
+    };
+    let value: Vec<_> = value.encode_utf16().chain([0]).collect();
+    let buffer = CoTaskMemAlloc(value.len() * 2) as *mut u16;
+    if buffer.is_null() {
+        return 0x8007_000eu32 as i32;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(value.as_ptr(), buffer, value.len());
+        output.write_unaligned(buffer);
+    }
+    0
+}
+
+pub(crate) fn parse_com_guid(text: &str) -> Option<[u8; 16]> {
     let bytes = text.as_bytes();
     if bytes.len() != 38 || bytes[0] != b'{' || bytes[37] != b'}'
         || ![9, 14, 19, 24].into_iter().all(|i| bytes[i] == b'-')
@@ -1038,6 +1212,14 @@ pub unsafe extern "win64" fn CLSIDFromString(text: *const u16, guid: *mut [u8; 1
         return if status == 0 || guid.is_null() { status } else { 0x8004_01f3u32 as i32 };
     }
     unsafe { CLSIDFromProgID(text, guid) }
+}
+
+pub unsafe extern "win64" fn CoFileTimeNow(output: *mut u64) -> i32 {
+    if output.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    unsafe { crate::kernel32::GetSystemTimeAsFileTime(output) };
+    0
 }
 
 /// Generate a GUID in-process (random-ish, uniqueness over perfection).
@@ -1190,6 +1372,33 @@ fn propvariant_interface_kind(kind: u16) -> bool {
     matches!(kind, 9 | 13 | 66..=69) // IDispatch, IUnknown, IStream, IStorage
 }
 
+/// Element width for a PROPVARIANT counted payload with no embedded pointers.
+pub fn propvariant_inline_sequence_width(kind: u16) -> Option<usize> {
+    Some(match kind {
+        65 | 70 | 0x1010 | 0x1011 => 1, // BLOB, BLOB_OBJECT, I1, UI1
+        0x1002 | 0x100b | 0x1012 => 2, // I2, BOOL, UI2
+        0x1003 | 0x1004 | 0x100a | 0x1013 => 4, // I4, R4, ERROR, UI4
+        0x1005..=0x1007 | 0x1014 | 0x1015 | 0x1040 => 8, // R8, CY, DATE, I8, UI8, FILETIME
+        0x1048 => 16, // CLSID
+        _ => return None,
+    })
+}
+
+mod clipboard_variant;
+pub use clipboard_variant::{ClipboardValue, clear_clipboard_variant, is_clipboard_variant};
+
+pub fn propvariant_string_vector(kind: u16) -> bool {
+    matches!(kind, 0x1008 | 0x101e | 0x101f)
+}
+
+fn free_property_string(kind: u16, pointer: usize) {
+    if kind == 8 {
+        unsafe { automation::SysFreeString(pointer as *mut u16) };
+    } else {
+        CoTaskMemFree(pointer as *mut u8);
+    }
+}
+
 pub extern "win64" fn PropVariantClear(pvar: *mut u8) -> i32 {
     if pvar.is_null() {
         return 0x8007_0057u32 as i32;
@@ -1213,27 +1422,69 @@ pub extern "win64" fn PropVariantClear(pvar: *mut u8) -> i32 {
         }
         return 0;
     }
+    if kind == 0x100c { // VT_VECTOR | VT_VARIANT
+        let count = unsafe { pvar.add(8).cast::<u32>().read_unaligned() } as usize;
+        let entries = unsafe { pvar.add(16).cast::<*mut u8>().read_unaligned() };
+        if !entries.is_null() {
+            for index in 0..count {
+                let status = PropVariantClear(unsafe { entries.add(index * 24) });
+                if status != 0 {
+                    return status;
+                }
+            }
+            CoTaskMemFree(entries);
+        }
+        unsafe { pvar.write_bytes(0, 24) };
+        return 0;
+    }
+    if is_clipboard_variant(kind) {
+        unsafe { clear_clipboard_variant(pvar, false, |pointer| CoTaskMemFree(pointer as *mut u8)) };
+        return 0;
+    }
     if kind == 8 { // VT_BSTR
         let text = unsafe { pvar.add(8).cast::<*mut u16>().read_unaligned() };
         unsafe { automation::SysFreeString(text) };
     }
-    if matches!(kind, 31 | 72) { // VT_LPWSTR or VT_CLSID
+    if matches!(kind, 30 | 31 | 72) { // VT_LPSTR, VT_LPWSTR or VT_CLSID
         CoTaskMemFree(unsafe { pvar.add(8).cast::<*mut u8>().read_unaligned() });
     }
-    if matches!(kind, 0x1011 | 0x101f | 0x1040) {
+    let strings = propvariant_string_vector(kind);
+    let counted = strings || propvariant_inline_sequence_width(kind).is_some();
+    if counted {
         let entries = unsafe { pvar.add(16).cast::<*mut usize>().read_unaligned() };
-        if !entries.is_null() && kind == 0x101f {
+        if !entries.is_null() && strings {
             let count = unsafe { pvar.add(8).cast::<u32>().read_unaligned() };
             for index in 0..count as usize {
-                CoTaskMemFree(unsafe { entries.add(index).read_unaligned() } as *mut u8);
+                free_property_string(kind & 0xfff, unsafe { entries.add(index).read_unaligned() });
             }
         }
         CoTaskMemFree(entries.cast());
     }
-    if matches!(kind, 0..=5 | 7 | 8 | 11 | 16..=23 | 31 | 64 | 72 | 0x1011 | 0x101f | 0x1040) {
+    if counted || matches!(kind, 0..=8 | 10 | 11 | 14 | 16..=23 | 30 | 31 | 64 | 72) {
         unsafe { pvar.write_bytes(0, 24) };
     }
     0
+}
+
+/// Clear each property value without freeing the caller's array.
+pub unsafe extern "win64" fn FreePropVariantArray(count: u32, variants: *mut u8) -> i32 {
+    if variants.is_null() {
+        return 0;
+    }
+    let mut result = 0;
+    for index in 0..count as usize {
+        let entry = unsafe { variants.add(index * 24) };
+        let status = PropVariantClear(entry);
+        if status != 0 {
+            if result == 0 {
+                result = status;
+            }
+        } else if unsafe { entry.cast::<u16>().read_unaligned() } != 0 {
+            // The single-value shim leaves unsupported entries intact.
+            result = 0x8003_0057u32 as i32; // STG_E_INVALIDPARAMETER
+        }
+    }
+    result
 }
 
 #[repr(C)]
@@ -1433,6 +1684,90 @@ pub unsafe extern "win64" fn WindowsCompareStringOrdinal(left: usize, right: usi
     let order = unsafe { compare_hstring_units(left, left_len, right, right_len) };
     unsafe { result.write_unaligned(order) };
     0
+}
+
+/// Read the target ABI's HSTRING header through the debugger's callback.
+pub fn inspect_hstring(
+    handle: u64,
+    machine: u16,
+    mut read: impl FnMut(u64, &mut [u8]) -> i32,
+) -> Result<(u32, u64), i32> {
+    const INVALID: i32 = 0x8007_0057u32 as i32;
+    let header_size = match machine {
+        0x8664 => 24,
+        0x014c | 0x01c0 | 0x01c4 if handle <= u32::MAX as u64 => 20,
+        _ => return Err(INVALID),
+    };
+    if handle == 0 {
+        return Ok((0, 0));
+    }
+    let mut header = [0u8; 24];
+    let status = read(handle, &mut header[..header_size]);
+    if status != 0 {
+        return Err(status);
+    }
+    let length = u32::from_le_bytes(header[4..8].try_into().unwrap());
+    let data = u64::from_le_bytes(header[16..24].try_into().unwrap());
+    if data == 0 || data % 2 != 0 {
+        return Err(INVALID);
+    }
+    Ok((length, data))
+}
+
+#[cfg(test)]
+#[test]
+fn inspect_hstring_reads_headers_in_the_target_pointer_width() {
+    for (machine, target, buffer, width) in [
+        (0x014c, 0x1000u64, 0x2000u64, 20),
+        (0x8664, 0x1_0000_1000, 0x2_0000_2000, 24),
+    ] {
+        assert_eq!(inspect_hstring(target, machine, |address, header| {
+            assert_eq!(address, target);
+            assert_eq!(header.len(), width);
+            header[4..8].copy_from_slice(&3u32.to_le_bytes());
+            header[16..].copy_from_slice(&buffer.to_le_bytes()[..width - 16]);
+            0
+        }), Ok((3, buffer)));
+    }
+    let read_failure = 0x8007_012bu32 as i32;
+    assert_eq!(inspect_hstring(0x1000, 0x014c, |_, _| read_failure), Err(read_failure));
+}
+
+pub unsafe extern "win64" fn WindowsInspectString2(
+    handle: u64, machine: u16, callback: usize, context: usize,
+    length: *mut u32, address: *mut u64,
+) -> i32 {
+    if length.is_null() || address.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    unsafe {
+        length.write_unaligned(0);
+        address.write_unaligned(0);
+    }
+    if callback == 0 {
+        return 0x8007_0057u32 as i32;
+    }
+    match inspect_hstring(handle, machine, |target, bytes| unsafe {
+        crate::user32::call_guest_win64(
+            callback, context, target as usize, bytes.len(), bytes.as_mut_ptr() as usize,
+        ) as i32
+    }) {
+        Ok((count, buffer)) => {
+            unsafe {
+                length.write_unaligned(count);
+                address.write_unaligned(buffer);
+            }
+            0
+        }
+        Err(status) => status,
+    }
+}
+
+pub unsafe extern "win64" fn WindowsInspectString(
+    handle: usize, machine: u16, callback: usize, context: usize,
+    length: *mut u32, address: *mut usize,
+) -> i32 {
+    unsafe { WindowsInspectString2(handle as u64, machine, callback, context, length, address.cast()) }
 }
 
 pub unsafe fn compare_hstring_units(left: *const u16, left_len: u32, right: *const u16, right_len: u32) -> i32 {
@@ -2264,7 +2599,9 @@ unsafe fn init_plain_property_vector(
         return 0x8007_0057u32 as i32;
     }
     unsafe { out.write_bytes(0, 24) };
-    let bytes = count as usize * size;
+    let Some(bytes) = (count as usize).checked_mul(size) else {
+        return 0x8007_000eu32 as i32;
+    };
     if bytes != 0 && source.is_null() {
         return 0x8007_0057u32 as i32;
     }

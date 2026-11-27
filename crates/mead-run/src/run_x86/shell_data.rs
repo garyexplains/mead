@@ -107,11 +107,18 @@ pub(super) unsafe fn selection(
         };
         paths.push(path);
     }
-    make(
-        runtime,
-        Kind::Data(mead_winapi::ole::shell_selection_formats(&paths)),
-        output,
-    )
+    unsafe { selection_paths(runtime, &paths, iid, output) }
+}
+
+pub(super) unsafe fn selection_paths(runtime: &Runtime, paths: &[String], iid: u32, output: u32) -> u32 {
+    write(output, 0u32);
+    if output == 0 || iid == 0 || paths.is_empty() {
+        return INVALID;
+    }
+    if unsafe { (iid as *const u128).read_unaligned() } != DATA_OBJECT {
+        return NO_INTERFACE;
+    }
+    make(runtime, Kind::Data(mead_winapi::ole::shell_selection_formats(paths)), output)
 }
 
 fn validate(format: Format) -> u32 {
@@ -338,8 +345,8 @@ unsafe fn get(
 
 
 #[cfg(test)]
-pub(super) fn remove_drop_files_format(runtime: &Runtime, object: u32) {
+pub(super) fn remove_selection_format(runtime: &Runtime, object: u32, format: u16) {
     let mut objects = runtime.shell_data.lock().unwrap();
     let Kind::Data(formats) = &mut objects.get_mut(&object).unwrap().kind else { panic!("expected data object"); };
-    assert!(formats.remove(&15).is_some());
+    assert!(formats.remove(&format).is_some());
 }

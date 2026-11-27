@@ -3,6 +3,7 @@
 mod descriptions;
 pub(super) use descriptions::PROPERTY_SYSTEM_CLASS;
 pub use descriptions::{
+    PSRefreshPropertySchema, PSRegisterPropertySchema, PSUnregisterPropertySchema,
     property_display_into, property_display_text, PSEnumeratePropertyDescriptions, PSGetPropertySystem, PSFormatForDisplay, PSFormatForDisplayAlloc,
     PSGetPropertyDescription, PSGetPropertyDescriptionByName,
     PSGetPropertyDescriptionListFromString,
@@ -71,27 +72,20 @@ pub unsafe extern "win64" fn PSGetPropertyKeyFromName(name: *const u16, out: *mu
     let Some(name) = (unsafe { mead_rt::wide_to_string(name) }) else {
         return INVALID;
     };
-    let Some((key, _)) = CANONICAL_NAMES
-        .iter()
-        .find(|(_, entry)| entry.eq_ignore_ascii_case(&name))
-    else {
+    let Some((key, ..)) = descriptions::entry_for_name(&name) else {
         return ELEMENT_NOT_FOUND;
     };
-    unsafe { out.cast::<Key>().write_unaligned(*key) };
+    unsafe { out.cast::<Key>().write_unaligned(key) };
     0
 }
 
 /// Look up a canonical name from a readable 20-byte PROPERTYKEY.
-pub unsafe fn canonical_property_name(key: *const u8) -> Result<&'static str, i32> {
+pub unsafe fn canonical_property_name(key: *const u8) -> Result<std::sync::Arc<str>, i32> {
     if key.is_null() {
         return Err(INVALID);
     }
     let key = unsafe { key.cast::<Key>().read_unaligned() };
-    CANONICAL_NAMES
-        .iter()
-        .find(|(entry, _)| *entry == key)
-        .map(|(_, name)| *name)
-        .ok_or(ELEMENT_NOT_FOUND)
+    descriptions::entry_for_key(key).map(|entry| entry.1).ok_or(ELEMENT_NOT_FOUND)
 }
 
 pub unsafe extern "win64" fn PSGetNameFromPropertyKey(key: *const u8, out: *mut usize) -> i32 {
@@ -103,7 +97,7 @@ pub unsafe extern "win64" fn PSGetNameFromPropertyKey(key: *const u8, out: *mut 
         Ok(name) => name,
         Err(status) => return status,
     };
-    let Some(allocation) = allocate_text(name) else {
+    let Some(allocation) = allocate_text(&name) else {
         return 0x8007_000eu32 as i32;
     };
     unsafe { out.write_unaligned(allocation) };
@@ -178,13 +172,16 @@ enum Value {
     U64(u64),
     FileTime(u64),
     DateRange(u64, u64),
-    FileTimeVector(Vec<u64>),
     Guid([u8; 16]),
-    Bytes(Vec<u8>),
+    Counted(u16, u32, Vec<u8>),
+    Ansi(Option<Vec<u8>>),
     Multiple,
     Scalar(u16, u64),
+    Decimal([u8; 16]),
+    Clipboard(super::ClipboardValue),
     Wide(Vec<u16>),
     WideVector(Vec<Vec<u16>>),
+    StringVector(u16, Vec<Option<Vec<u8>>>),
     Bstr(Option<Vec<u8>>),
 }
 
@@ -265,11 +262,33 @@ pub(super) unsafe fn validate_request(
     Ok(())
 }
 
-pub(super) unsafe fn open_array(
+pub unsafe fn open_array(
     paths: &[String],
     flags: u32,
     iid: *const u8,
     out: *mut usize,
+) -> i32 {
+    unsafe { open_filtered(paths, flags, iid, out, |_| true) }
+}
+
+pub(super) unsafe fn open_for_keys(
+    path: &String, keys: *const u8, count: u32, flags: u32, iid: *const u8, out: *mut usize,
+) -> i32 {
+    if count != 0 && keys.is_null() {
+        if !out.is_null() {
+            unsafe { out.write_unaligned(0) };
+        }
+        return INVALID;
+    }
+    unsafe {
+        open_filtered(std::slice::from_ref(path), flags, iid, out, |key| {
+            (0..count as usize).any(|index| keys.cast::<Key>().add(index).read_unaligned() == key)
+        })
+    }
+}
+
+unsafe fn open_filtered(
+    paths: &[String], flags: u32, iid: *const u8, out: *mut usize, include: impl Fn(Key) -> bool,
 ) -> i32 {
     if let Err(status) = unsafe { validate_request(flags, iid, out) } {
         return status;
@@ -285,7 +304,7 @@ pub(super) unsafe fn open_array(
             Err(_) if flags & 0x40 != 0 => continue, // GPS_BESTEFFORT
             Err(status) => return status,
         };
-        for (key, value) in entries {
+        for (key, value) in entries.into_iter().filter(|(key, _)| include(*key)) {
             use std::collections::btree_map::Entry;
             match properties.entry(key) {
                 Entry::Vacant(entry) => {
@@ -377,10 +396,20 @@ fn propsys_dll_class_exports_resolve_only_for_propsys() {
 }
 
 #[repr(C)]
-struct Factory {
+pub(super) struct Factory {
     table: &'static Table<5>,
     refs: AtomicU32,
     create: unsafe fn(*const u8, *const u8, *mut usize) -> i32,
+}
+
+impl Factory {
+    pub(super) const fn new(create: unsafe fn(*const u8, *const u8, *mut usize) -> i32) -> Self {
+        Self { table: &FACTORY_TABLE, refs: AtomicU32::new(1), create }
+    }
+
+    pub(super) unsafe fn query(&'static self, iid: *const u8, out: *mut usize) -> i32 {
+        unsafe { factory_query(self, iid.cast(), out) }
+    }
 }
 
 pub(super) unsafe fn memory_store_factory(iid: *const u8, out: *mut usize) -> i32 {
@@ -404,7 +433,7 @@ pub(super) unsafe fn create_property_system_instance(
     unsafe { PSGetPropertySystem(iid, out) }
 }
 
-pub(super) unsafe extern "win64" fn dll_get_class_object(
+pub unsafe extern "win64" fn dll_get_class_object(
     class: *const u8, iid: *const u8, out: *mut usize,
 ) -> i32 {
     if class.is_null() || iid.is_null() {
@@ -426,7 +455,7 @@ pub(super) unsafe extern "win64" fn dll_get_class_object(
     }
 }
 
-pub(super) extern "win64" fn dll_can_unload_now() -> i32 {
+pub extern "win64" fn dll_can_unload_now() -> i32 {
     1 // S_FALSE. The built-in factories are part of the runtime image.
 }
 
@@ -474,16 +503,8 @@ static FACTORY_TABLE: Table<5> = Table([
     factory_create as _,
     factory_lock_server as _,
 ]);
-static MEMORY_STORE_FACTORY: Factory = Factory {
-    table: &FACTORY_TABLE,
-    refs: AtomicU32::new(1),
-    create: create_memory_store_instance,
-};
-static PROPERTY_SYSTEM_FACTORY: Factory = Factory {
-    table: &FACTORY_TABLE,
-    refs: AtomicU32::new(1),
-    create: create_property_system_instance,
-};
+static MEMORY_STORE_FACTORY: Factory = Factory::new(create_memory_store_instance);
+static PROPERTY_SYSTEM_FACTORY: Factory = Factory::new(create_property_system_instance);
 
 pub unsafe extern "win64" fn PSCreateMemoryPropertyStore(iid: *const u8, out: *mut usize) -> i32 {
     if let Err(status) = unsafe { validate_request(0, iid, out) } {
@@ -653,6 +674,22 @@ pub(super) unsafe fn snapshot_for_dialog(list: usize, source: usize, out: *mut u
     }
 }
 
+pub(super) unsafe fn read_item_property(path: &str, key: *const u8, out: *mut u8) -> i32 {
+    if out.is_null() {
+        return POINTER;
+    }
+    unsafe { out.write_bytes(0, 24) };
+    if key.is_null() {
+        return POINTER;
+    }
+    let key = unsafe { key.cast::<Key>().read_unaligned() };
+    match read_properties(path) {
+        Ok(properties) => properties.iter().find(|(entry, _)| *entry == key)
+            .map_or(ELEMENT_NOT_FOUND, |(_, value)| unsafe { encode_value(value, out) }),
+        Err(status) => status,
+    }
+}
+
 fn read_properties(path: &str) -> Result<Vec<(Key, Value)>, i32> {
     let (host, metadata) = match crate::storage::host_path(path).and_then(|host| {
         let metadata = std::fs::metadata(&host)?;
@@ -796,6 +833,14 @@ unsafe fn encode_value(value: &Value, out: *mut u8) -> i32 {
             None => return 0x8007_000eu32 as i32,
         },
         Value::Scalar(kind, value) => (*kind, *value),
+        Value::Clipboard(value) => {
+            return unsafe { value.write(out, false, |size| super::CoTaskMemAlloc(size), |p| super::CoTaskMemFree(p as *mut u8)) };
+        }
+        Value::Decimal(bytes) => {
+            // DECIMAL overlays the type header and the first eight union bytes.
+            unsafe { out.cast::<[u8; 16]>().write_unaligned(*bytes) };
+            return 0;
+        }
         Value::Bstr(value) => {
             let pointer = match value {
                 Some(bytes) => {
@@ -834,13 +879,58 @@ unsafe fn encode_value(value: &Value, out: *mut u8) -> i32 {
             }
             return status;
         }
-        Value::FileTimeVector(times) => {
-            return unsafe { write_vector(out, 64, times) };
+        Value::StringVector(base, strings) => {
+            let mut pointers = Vec::with_capacity(strings.len());
+            for string in strings {
+                let address = match string {
+                    None => 0,
+                    Some(bytes) if *base == 8 => (unsafe {
+                        super::automation::SysAllocStringByteLen(bytes.as_ptr(), bytes.len() as u32)
+                    }) as usize,
+                    Some(bytes) => {
+                        let address = super::CoTaskMemAlloc(bytes.len());
+                        if address != 0 {
+                            unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), address as *mut u8, bytes.len()) };
+                        }
+                        address
+                    }
+                };
+                if string.is_some() && address == 0 {
+                    for pointer in pointers {
+                        super::free_property_string(*base, pointer as usize);
+                    }
+                    return 0x8007_000eu32 as i32;
+                }
+                pointers.push(address as u64);
+            }
+            let status = unsafe { write_vector(out, *base, &pointers) };
+            if status < 0 {
+                for pointer in pointers {
+                    super::free_property_string(*base, pointer as usize);
+                }
+            }
+            return status;
         }
         Value::Guid(guid) => return unsafe { super::InitPropVariantFromCLSID(guid, out) },
-        Value::Bytes(bytes) => return unsafe {
-            super::InitPropVariantFromBuffer(bytes.as_ptr(), bytes.len() as u32, out)
-        },
+        Value::Counted(kind, count, bytes) => {
+            let width = super::propvariant_inline_sequence_width(*kind).unwrap();
+            return unsafe {
+                super::init_plain_property_vector(bytes.as_ptr(), *count, out, *kind, width)
+            };
+        }
+        Value::Ansi(bytes) => {
+            let pointer = if let Some(bytes) = bytes {
+                let pointer = super::CoTaskMemAlloc(bytes.len()) as *mut u8;
+                if pointer.is_null() {
+                    return 0x8007_000eu32 as i32;
+                }
+                unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), pointer, bytes.len()) };
+                pointer as u64
+            } else {
+                0
+            };
+            (30, pointer)
+        }
         Value::DateRange(low, high) => {
             return unsafe { write_vector(out, 64, &[*low, *high]) };
         }
@@ -962,11 +1052,12 @@ unsafe fn decode_value(value: *const u8) -> Result<Value, i32> {
             kind,
             u64::from(unsafe { data.cast::<u16>().read_unaligned() }),
         ),
-        3 | 4 | 19 | 22 | 23 => Value::Scalar(
+        3 | 4 | 10 | 19 | 22 | 23 => Value::Scalar(
             kind,
             u64::from(unsafe { data.cast::<u32>().read_unaligned() }),
         ),
-        5 | 7 | 20 | 21 | 64 => Value::Scalar(kind, unsafe { data.cast::<u64>().read_unaligned() }),
+        5..=7 | 20 | 21 | 64 => Value::Scalar(kind, unsafe { data.cast::<u64>().read_unaligned() }),
+        14 => Value::Decimal(unsafe { value.cast::<[u8; 16]>().read_unaligned() }),
         72 => {
             let guid = unsafe { data.cast::<*const [u8; 16]>().read_unaligned() };
             if guid.is_null() {
@@ -984,28 +1075,51 @@ unsafe fn decode_value(value: *const u8) -> Result<Value, i32> {
         31 => Value::Wide(read_wide(unsafe {
             data.cast::<*const u16>().read_unaligned()
         })),
-        0x1011 => {
-            let count = unsafe { data.cast::<u32>().read_unaligned() } as usize;
-            let bytes = unsafe { data.add(8).cast::<*const u8>().read_unaligned() };
-            if count == 0 {
-                Value::Bytes(Vec::new())
-            } else if bytes.is_null() {
-                return Err(INVALID);
-            } else {
-                Value::Bytes(unsafe { std::slice::from_raw_parts(bytes, count) }.to_vec())
-            }
+        30 => {
+            let string = unsafe { data.cast::<*const std::ffi::c_char>().read_unaligned() };
+            Value::Ansi((!string.is_null()).then(|| unsafe {
+                std::ffi::CStr::from_ptr(string).to_bytes_with_nul().to_vec()
+            }))
         }
-        0x1040 => {
+        kind if super::propvariant_inline_sequence_width(kind).is_some() => {
             let count = unsafe { data.cast::<u32>().read_unaligned() };
-            let times = unsafe { data.add(8).cast::<*const u64>().read_unaligned() };
-            if count != 0 && times.is_null() {
+            let width = super::propvariant_inline_sequence_width(kind).unwrap();
+            let size = (count as usize).checked_mul(width).ok_or(0x8007_000eu32 as i32)?;
+            let bytes = unsafe { data.add(8).cast::<*const u8>().read_unaligned() };
+            if size != 0 && bytes.is_null() {
                 return Err(INVALID);
             }
-            Value::FileTimeVector(
-                (0..count as usize)
-                    .map(|index| unsafe { times.add(index).read_unaligned() })
-                    .collect(),
-            )
+            let payload = if size == 0 {
+                Vec::new()
+            } else {
+                unsafe { std::slice::from_raw_parts(bytes, size) }.to_vec()
+            };
+            Value::Counted(kind, count, payload)
+        }
+        kind if super::is_clipboard_variant(kind) => {
+            Value::Clipboard(unsafe { super::ClipboardValue::read(value, false) }?)
+        }
+        0x1008 | 0x101e => {
+            let count = unsafe { data.cast::<u32>().read_unaligned() } as usize;
+            let strings = unsafe { data.add(8).cast::<*const *const u8>().read_unaligned() };
+            if count != 0 && strings.is_null() {
+                return Err(INVALID);
+            }
+            let mut values = Vec::new();
+            values.try_reserve_exact(count).map_err(|_| 0x8007_000eu32 as i32)?;
+            for index in 0..count {
+                let address = unsafe { strings.add(index).read_unaligned() };
+                let element = if address.is_null() {
+                    None
+                } else if kind == 0x1008 {
+                    let bytes = unsafe { super::automation::SysStringByteLen(address.cast()) } as usize;
+                    Some(unsafe { std::slice::from_raw_parts(address, bytes) }.to_vec())
+                } else {
+                    Some(unsafe { std::ffi::CStr::from_ptr(address.cast()) }.to_bytes_with_nul().to_vec())
+                };
+                values.push(element);
+            }
+            Value::StringVector(kind & 0xfff, values)
         }
         0x101f => {
             let count = unsafe { data.cast::<u32>().read_unaligned() };
@@ -1032,6 +1146,39 @@ pub unsafe extern "win64" fn PropVariantCopy(dest: *mut u8, source: *const u8) -
         return 0;
     }
     let kind = unsafe { source.cast::<u16>().read_unaligned() };
+    if kind == 0x100c { // VT_VECTOR | VT_VARIANT
+        let count = unsafe { source.add(8).cast::<u32>().read_unaligned() };
+        let entries = unsafe { source.add(16).cast::<*const u8>().read_unaligned() };
+        unsafe { dest.write_bytes(0, 24) };
+        if count != 0 && entries.is_null() {
+            return INVALID;
+        }
+        let copy = if count == 0 {
+            ptr::null_mut()
+        } else {
+            let copy = super::CoTaskMemAlloc(count as usize * 24) as *mut u8;
+            if copy.is_null() {
+                return 0x8007_000eu32 as i32;
+            }
+            for index in 0..count as usize {
+                let status = unsafe { PropVariantCopy(copy.add(index * 24), entries.add(index * 24)) };
+                if status != 0 {
+                    for completed in 0..index {
+                        super::PropVariantClear(unsafe { copy.add(completed * 24) });
+                    }
+                    super::CoTaskMemFree(copy);
+                    return status;
+                }
+            }
+            copy
+        };
+        unsafe {
+            dest.cast::<u16>().write_unaligned(kind);
+            dest.add(8).cast::<u32>().write_unaligned(count);
+            dest.add(16).cast::<*mut u8>().write_unaligned(copy);
+        }
+        return 0;
+    }
     if kind & 0x6000 == 0x2000 {
         let array = unsafe { source.add(8).cast::<*const super::automation_array::SafeArray>().read_unaligned() };
         let mut copy = ptr::null_mut();
@@ -1503,6 +1650,117 @@ mod tests {
     }
 
     #[test]
+    fn propvariant_array_clears_supported_entries_on_either_side_of_an_invalid_type() {
+        unsafe {
+            let mut values = [[0u64; 3]; 3];
+            let data = b"A\0B";
+            assert_eq!(super::super::init_plain_property_vector(
+                data.as_ptr(), 3, values[2].as_mut_ptr().cast(), 70, 1
+            ), 0);
+            let payload = values[2][2] as usize;
+            let mut copied = [0u64; 3];
+            assert_eq!(PropVariantCopy(copied.as_mut_ptr().cast(), values[2].as_ptr().cast()), 0);
+            assert_eq!(copied[0], 70);
+            assert_ne!(copied[2], payload as u64);
+            assert_eq!(std::slice::from_raw_parts(copied[2] as *const u8, data.len()), data);
+            assert_eq!(super::super::PropVariantClear(copied.as_mut_ptr().cast()), 0);
+            values[0] = [3, 99, 0];
+            values[1][0] = 0xffff;
+            assert_eq!(
+                super::super::FreePropVariantArray(3, values.as_mut_ptr().cast()),
+                0x8003_0057u32 as i32
+            );
+            assert_eq!(values[0], [0; 3]);
+            assert_eq!(values[2], [0; 3]);
+            assert_eq!(mead_rt::arena().tracked_size(payload), None);
+            assert_eq!(super::super::FreePropVariantArray(1, ptr::null_mut()), 0);
+        }
+    }
+
+    #[test]
+    fn propvariant_scalar_currency_error_and_decimal_round_trip() {
+        let cases = [
+            [6u64, (-123456i64) as u64],
+            [10, 0x8000_4005],
+            [0x0123_4567_8003_000e, 0x89ab_cdef_0123_4567],
+        ];
+        unsafe {
+            for source in cases {
+                let input = [source[0], source[1], 0];
+                let mut copied = [u64::MAX; 3];
+                assert_eq!(PropVariantCopy(copied.as_mut_ptr().cast(), input.as_ptr().cast()), 0);
+                assert_eq!(copied, input);
+                assert_eq!(super::super::PropVariantClear(copied.as_mut_ptr().cast()), 0);
+                assert_eq!(copied, [0; 3]);
+            }
+        }
+    }
+
+    #[test]
+    fn propvariant_copies_ansi_and_binary_bstr_vectors() {
+        let bytes = [0xff, 0, 0x23];
+        let string = unsafe { super::super::automation::SysAllocStringByteLen(bytes.as_ptr(), 3) };
+        assert!(!string.is_null());
+        unsafe {
+            for (kind, first, expected) in [
+                (0x1008u16, string.cast::<u8>().cast_const(), bytes.as_slice()),
+                (0x101e, c"test".as_ptr().cast(), b"test\0".as_slice()),
+            ] {
+                let entries = [first, ptr::null()];
+                let mut source = [0u8; 24];
+                let mut copy = [0u8; 24];
+                source.as_mut_ptr().cast::<u16>().write_unaligned(kind);
+                source.as_mut_ptr().add(8).cast::<u32>().write_unaligned(2);
+                source.as_mut_ptr().add(16).cast::<usize>().write_unaligned(entries.as_ptr() as usize);
+                assert_eq!(PropVariantCopy(copy.as_mut_ptr(), source.as_ptr()), 0);
+                let table = copy.as_ptr().add(16).cast::<*const [*const u8; 2]>().read_unaligned();
+                let [value, missing] = table.read_unaligned();
+                assert_ne!(value, first);
+                assert!(missing.is_null());
+                if kind == 0x1008 {
+                    assert_eq!(super::super::automation::SysStringByteLen(value.cast()), 3);
+                }
+                assert_eq!(std::slice::from_raw_parts(value, expected.len()), expected);
+                assert_eq!(super::super::PropVariantClear(copy.as_mut_ptr()), 0);
+                assert_eq!(copy, [0; 24]);
+            }
+            super::super::automation::SysFreeString(string);
+        }
+    }
+
+    #[test]
+    fn propvariant_variant_vector_deep_copies_and_clears_elements() {
+        use crate::ole::{CoTaskMemAlloc, PropVariantClear};
+        let mut source = [0u8; 24];
+        let mut dest = [0u8; 24];
+        unsafe {
+            let entries = CoTaskMemAlloc(48) as *mut u8;
+            assert!(!entries.is_null());
+            entries.write_bytes(0, 48);
+            assert_eq!(encode_value(&Value::Wide(vec![65]), entries), 0);
+            entries.add(24).cast::<u16>().write_unaligned(19); // VT_UI4
+            entries.add(32).cast::<u32>().write_unaligned(42);
+            source.as_mut_ptr().cast::<u16>().write_unaligned(0x100c);
+            source.as_mut_ptr().add(8).cast::<u32>().write_unaligned(2);
+            source.as_mut_ptr().add(16).cast::<*mut u8>().write_unaligned(entries);
+
+            assert_eq!(PropVariantCopy(dest.as_mut_ptr(), source.as_ptr()), 0);
+            let copy = dest.as_ptr().add(16).cast::<*const u8>().read_unaligned();
+            assert_ne!(copy, entries);
+            let original_text = entries.add(8).cast::<usize>().read_unaligned();
+            let copied_text = copy.add(8).cast::<*const u16>().read_unaligned();
+            assert_ne!(copied_text as usize, original_text);
+            assert_eq!(PropVariantClear(source.as_mut_ptr()), 0);
+            assert!(mead_rt::arena().tracked_size(entries as usize).is_none());
+            assert_eq!(mead_rt::wide_to_string(copied_text).as_deref(), Some("A"));
+            assert_eq!(copy.add(32).cast::<u32>().read_unaligned(), 42);
+            assert_eq!(PropVariantClear(dest.as_mut_ptr()), 0);
+            assert!(mead_rt::arena().tracked_size(copy as usize).is_none());
+            assert_eq!(dest, [0; 24]);
+        }
+    }
+
+    #[test]
     fn propvariant_copy_duplicates_string_and_filetime_vectors() {
         let mut source = [0u8; 24];
         let mut dest = [0xa5u8; 24];
@@ -1705,6 +1963,45 @@ mod tests {
             factory_release(factory);
             assert_eq!(release(created as *mut Store), 0);
             assert_eq!(release(direct as *mut Store), 0);
+        }
+    }
+
+    #[test]
+    fn propvariant_memory_store_preserves_strings_and_counted_payloads() {
+        unsafe {
+            let mut address = 0;
+            assert_eq!(PSCreateMemoryPropertyStore(PROPERTY_STORE.to_le_bytes().as_ptr(), &mut address), 0);
+            let store = &*(address as *const Store);
+            for (kind, offset, count, data) in [
+                (30u16, 8, 0, b"\xffX\0".as_slice()),
+                (65, 16, 3, b"A\0B".as_slice()),
+                (0x1012, 16, 2, &[0x34, 0x12, 0xcd, 0xab]),
+                (0x1048, 16, 1, &[0x5a; 16]),
+            ] {
+                let mut source = [0u8; 24];
+                let mut copied = [0u8; 24];
+                let mut result = [0u8; 24];
+                source.as_mut_ptr().cast::<u16>().write_unaligned(kind);
+                if offset == 16 {
+                    source.as_mut_ptr().add(8).cast::<u32>().write_unaligned(count);
+                }
+                source.as_mut_ptr().add(offset).cast::<usize>().write_unaligned(data.as_ptr() as usize);
+                assert_eq!(PropVariantCopy(copied.as_mut_ptr(), source.as_ptr()), 0);
+                assert_eq!(set(store, &FILE_NAME, copied.as_ptr()), 0);
+                assert_eq!(super::super::PropVariantClear(copied.as_mut_ptr()), 0);
+                assert_eq!(copied, [0; 24]);
+                assert_eq!(get(store, &FILE_NAME, result.as_mut_ptr()), 0);
+                assert_eq!(result.as_ptr().cast::<u16>().read_unaligned(), kind);
+                if offset == 16 {
+                    assert_eq!(result.as_ptr().add(8).cast::<u32>().read_unaligned(), count);
+                }
+                let payload = result.as_ptr().add(offset).cast::<*const u8>().read_unaligned();
+                assert_ne!(payload, data.as_ptr());
+                assert_eq!(std::slice::from_raw_parts(payload, data.len()), data);
+                assert_eq!(super::super::PropVariantClear(result.as_mut_ptr()), 0);
+                assert_eq!(result, [0; 24]);
+            }
+            assert_eq!(release(address as *mut Store), 0);
         }
     }
 

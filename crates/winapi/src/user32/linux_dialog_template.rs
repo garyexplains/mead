@@ -1,6 +1,6 @@
 //! Create dialogs from bounded RT_DIALOG resources.
 
-use super::{dispatch_to_wndproc, CreateWindowExW, DestroyWindow, GUEST_WINDOW_PROCS, WS_CHILD};
+use super::{CreateWindowExW, DestroyWindow, GUEST_WINDOW_PROCS, WS_CHILD, dispatch_to_wndproc};
 
 struct Reader<'a>(&'a [u8], usize);
 
@@ -246,7 +246,7 @@ pub(super) fn forget(hwnd: usize) {
         .retain(|(window, _)| *window != hwnd);
 }
 
-pub(crate) extern "win64" fn DefDlgProcA(hwnd: usize, msg: u32, wp: usize, lp: isize) -> isize {
+pub extern "win64" fn DefDlgProcA(hwnd: usize, msg: u32, wp: usize, lp: isize) -> isize {
     let procedure = CUSTOM_DIALOG_PROCS
         .lock()
         .unwrap()
@@ -274,6 +274,33 @@ pub(super) unsafe fn create(
     let Some(dialog) = parse(template) else {
         return 0;
     };
+    unsafe { create_parsed(dialog, instance, parent, procedure, parameter, modal) }
+}
+
+pub(super) unsafe fn create_hidden(template: &[u8], instance: usize, parent: usize) -> usize {
+    let Some(mut dialog) = parse(template) else {
+        return 0;
+    };
+    dialog.style &= !0x1000_0000; // Wait to show until WM_INITDIALOG.
+    unsafe { create_parsed(dialog, instance, parent, 0, 0, false) }
+}
+
+pub(super) fn attach_procedure(hwnd: usize, procedure: usize) {
+    if super::wndproc_for(hwnd).is_some() {
+        CUSTOM_DIALOG_PROCS.lock().unwrap().push((hwnd, procedure));
+    } else {
+        GUEST_WINDOW_PROCS.lock().unwrap().push((hwnd, procedure));
+    }
+}
+
+unsafe fn create_parsed(
+    dialog: Dialog,
+    instance: usize,
+    parent: usize,
+    procedure: usize,
+    parameter: isize,
+    modal: bool,
+) -> usize {
     let [x, y, width, height] = dialog.bounds;
     let hwnd = unsafe {
         CreateWindowExW(
@@ -325,17 +352,19 @@ pub(super) unsafe fn create(
         MODALS.lock().unwrap().push(Modal { hwnd, result: None });
     }
     if procedure != 0 {
-        if super::wndproc_for(hwnd).is_some() {
-            CUSTOM_DIALOG_PROCS.lock().unwrap().push((hwnd, procedure));
-        } else {
-            GUEST_WINDOW_PROCS.lock().unwrap().push((hwnd, procedure));
-        }
+        attach_procedure(hwnd, procedure);
         let focus = dispatch_to_wndproc(hwnd, 0x0110, first_tab, parameter); // WM_INITDIALOG
         if focus != 0 && first_tab != 0 {
             super::SetFocus(first_tab);
         }
     }
-    if modal && MODALS.lock().unwrap().iter().any(|entry| entry.hwnd == hwnd && entry.result.is_none()) {
+    if modal
+        && MODALS
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|entry| entry.hwnd == hwnd && entry.result.is_none())
+    {
         super::ShowWindow(hwnd, 1);
     }
     hwnd

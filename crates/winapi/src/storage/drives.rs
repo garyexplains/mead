@@ -790,8 +790,11 @@ mod tests {
         const CHILD: &str = "MEAD_TEST_OFFLINE_NETWORK_PROFILE";
         if std::env::var_os(CHILD).is_some() {
             let path_is_network = |path: &str| {
-                let path: Vec<_> = path.encode_utf16().chain([0]).collect();
-                unsafe { super::super::PathIsNetworkPathW(path.as_ptr()) }
+                let wide: Vec<_> = path.encode_utf16().chain([0]).collect();
+                let ansi = std::ffi::CString::new(path).unwrap();
+                let result = unsafe { super::super::PathIsNetworkPathW(wide.as_ptr()) };
+                assert_eq!(unsafe { super::super::PathIsNetworkPathA(ansi.as_ptr().cast()) }, result);
+                result
             };
             initialize(&std::env::current_exe().unwrap()).unwrap();
             assert_eq!(network_connection(b'X'), Err(1200));
@@ -803,6 +806,8 @@ mod tests {
             ]).unwrap();
             assert_eq!(network_connection(b'X'), Err(1201));
             assert_eq!(path_is_network(r"x:\folder"), 1);
+            assert_eq!(super::super::IsNetDrive(23), 1);
+            assert_eq!(super::super::IsNetDrive(-1), 0);
             assert_eq!(disconnect_smb(b'X', true), Ok(()));
             assert_eq!(network_connection(b'X'), Err(1200));
             assert_eq!(path_is_network(r"x:\folder"), 0);

@@ -1,5 +1,8 @@
 //! Locale APIs for Mead's configured English and invariant locales.
 
+mod number;
+pub use number::{GetCurrencyFormatA, GetCurrencyFormatW, GetCurrencyFormatEx, GetNumberFormatA, GetNumberFormatEx, GetNumberFormatW, number_format};
+
 use mead_rt as rt;
 
 const EN_US: u32 = 0x0409;
@@ -54,6 +57,38 @@ pub unsafe extern "win64" fn GetUserDefaultLocaleName(output: *mut u16, len: i32
     unsafe { write("en-US", output, len, true) }
 }
 
+pub unsafe extern "win64" fn GetSystemDefaultLocaleName(output: *mut u16, len: i32) -> i32 {
+    unsafe { write("en-US", output, len, true) }
+}
+
+pub unsafe extern "win64" fn ResolveLocaleName(name: *const u16, output: *mut u16, len: i32) -> i32 {
+    let Some(name) = (unsafe { rt::wide_to_string(name) }) else {
+        return unsafe { GetUserDefaultLocaleName(output, len) };
+    };
+    if !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')) {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    let english = name.split(['-', '_']).next().is_some_and(|language| language.eq_ignore_ascii_case("en"));
+    unsafe { write(if english { "en-US" } else { "" }, output, len, true) }
+}
+
+#[test]
+fn locale_resolution_supports_fallback_and_buffer_queries() {
+    let input: Vec<_> = "en-XA".encode_utf16().chain([0]).collect();
+    let unknown: Vec<_> = "qq-ZZ".encode_utf16().chain([0]).collect();
+    let mut output = [0u16; 6];
+    unsafe {
+        assert_eq!(ResolveLocaleName(input.as_ptr(), std::ptr::null_mut(), 0), 6);
+        assert_eq!(ResolveLocaleName(input.as_ptr(), output.as_mut_ptr(), 5), 0);
+        assert_eq!(ResolveLocaleName(input.as_ptr(), output.as_mut_ptr(), 6), 6);
+        assert_eq!(rt::wide_to_string(output.as_ptr()).as_deref(), Some("en-US"));
+        assert_eq!(ResolveLocaleName(unknown.as_ptr(), output.as_mut_ptr(), 6), 1);
+        assert_eq!(output[0], 0);
+        assert_eq!(GetSystemDefaultLocaleName(output.as_mut_ptr(), 6), 6);
+    }
+}
+
 pub unsafe extern "win64" fn IsValidLocaleName(name: *const u16) -> i32 {
     i32::from(!name.is_null() && locale(name).is_some())
 }
@@ -85,24 +120,555 @@ pub unsafe extern "win64" fn LocaleNameToLCID(name: *const u16, flags: u32) -> u
     })
 }
 
+pub fn enum_ui_language_name(flags: u32) -> Option<&'static str> {
+    match flags {
+        0 | 4 => Some("0409"),
+        8 => Some("en-US"),
+        _ => {
+            rt::set_guest_last_error(1004);
+            None
+        }
+    }
+}
+
+macro_rules! enum_ui_languages {
+    ($name:ident, $unit:ty, $encode:expr) => {
+        pub unsafe extern "win64" fn $name(callback: usize, flags: u32, data: isize) -> i32 {
+            if callback == 0 {
+                rt::set_guest_last_error(87);
+                return 0;
+            }
+            let Some(name) = enum_ui_language_name(flags) else { return 0; };
+            let mut text: Vec<$unit> = $encode(name);
+            text.push(0);
+            let callback: unsafe extern "win64" fn(*mut $unit, isize) -> i32 =
+                unsafe { std::mem::transmute(callback) };
+            unsafe { callback(text.as_mut_ptr(), data) };
+            1
+        }
+    };
+}
+
+enum_ui_languages!(EnumUILanguagesA, u8, |name: &str| name.as_bytes().to_vec());
+enum_ui_languages!(EnumUILanguagesW, u16, |name: &str| name.encode_utf16().collect());
+
+#[test]
+fn ui_language_enumeration_formats_names_and_identifiers() {
+    extern "win64" fn ansi(name: *mut u8, data: isize) -> i32 {
+        assert_eq!(unsafe { std::ffi::CStr::from_ptr(name.cast()) }.to_bytes(), b"0409");
+        assert_eq!(data, -42);
+        0
+    }
+    extern "win64" fn wide(name: *mut u16, data: isize) -> i32 {
+        assert_eq!(unsafe { rt::wide_to_string(name) }.as_deref(), Some("en-US"));
+        assert_eq!(data, 42);
+        0
+    }
+    unsafe {
+        assert_eq!(EnumUILanguagesA(ansi as *const () as usize, 0, -42), 1);
+        assert_eq!(EnumUILanguagesW(wide as *const () as usize, 8, 42), 1);
+        assert_eq!(EnumUILanguagesW(wide as *const () as usize, 12, 42), 0);
+        assert_eq!(rt::guest_last_error(), 1004);
+    }
+}
+
+pub fn enum_system_lcid_names(flags: u32) -> Option<impl Iterator<Item = String>> {
+    if flags & !7 != 0 || flags & 3 == 3 {
+        rt::set_guest_last_error(1004);
+        return None;
+    }
+    Some([EN_US].into_iter().map(|id| format!("{id:08x}")))
+}
+
+pub fn enum_system_locale_name(flags: u32) -> Result<Option<(&'static str, u32)>, u32> {
+    if flags & !0x3f != 0 {
+        return Err(1004);
+    }
+    const ENGLISH_FLAGS: u32 = 0x21;
+    Ok((flags == 0 || flags & ENGLISH_FLAGS != 0).then_some(("en-US", ENGLISH_FLAGS)))
+}
+
+pub unsafe extern "win64" fn EnumSystemLocalesA(callback: usize, flags: u32) -> i32 {
+    if callback == 0 {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    let Some(names) = enum_system_lcid_names(flags) else { return 0; };
+    let callback: unsafe extern "win64" fn(*mut u8) -> i32 = unsafe { std::mem::transmute(callback) };
+    for name in names {
+        let mut bytes = name.into_bytes();
+        bytes.push(0);
+        if unsafe { callback(bytes.as_mut_ptr()) } == 0 {
+            break;
+        }
+    }
+    1
+}
+
+pub unsafe extern "win64" fn EnumSystemLocalesW(callback: usize, flags: u32) -> i32 {
+    if callback == 0 {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    let Some(names) = enum_system_lcid_names(flags) else { return 0; };
+    let callback: unsafe extern "win64" fn(*mut u16) -> i32 = unsafe { std::mem::transmute(callback) };
+    for name in names {
+        let mut units: Vec<_> = name.encode_utf16().chain([0]).collect();
+        if unsafe { callback(units.as_mut_ptr()) } == 0 {
+            break;
+        }
+    }
+    1
+}
+
 pub unsafe extern "win64" fn EnumSystemLocalesEx(
     callback: usize,
     flags: u32,
     data: isize,
     reserved: *const u8,
 ) -> i32 {
-    if callback == 0 || !reserved.is_null() || flags & !0x3f != 0 {
+    if callback == 0 || !reserved.is_null() {
         rt::set_guest_last_error(87);
         return 0;
     }
+    let entry = match enum_system_locale_name(flags) {
+        Ok(entry) => entry,
+        Err(error) => {
+            rt::set_guest_last_error(error);
+            return 0;
+        }
+    };
     let callback: unsafe extern "win64" fn(*mut u16, u32, isize) -> i32 =
         unsafe { std::mem::transmute(callback) };
-    let mut name = [101, 110, 45, 85, 83, 0];
-    const ENGLISH_FLAGS: u32 = 0x21; // LOCALE_WINDOWS | LOCALE_SPECIFICDATA
-    if flags == 0 || flags & ENGLISH_FLAGS != 0 {
-        unsafe { callback(name.as_mut_ptr(), ENGLISH_FLAGS, data) };
+    if let Some((name, flags)) = entry {
+        let mut units: Vec<_> = name.encode_utf16().chain([0]).collect();
+        unsafe { callback(units.as_mut_ptr(), flags, data) };
     }
     1
+}
+
+#[test]
+fn locale_enumeration_uses_lcid_strings_and_extended_flags() {
+    extern "win64" fn legacy(name: *mut u8) -> i32 {
+        assert_eq!(unsafe { std::ffi::CStr::from_ptr(name.cast()) }.to_bytes(), b"00000409");
+        0
+    }
+    extern "win64" fn extended(name: *mut u16, flags: u32, data: isize) -> i32 {
+        assert_eq!(unsafe { rt::wide_to_string(name) }.as_deref(), Some("en-US"));
+        assert_eq!((flags, data), (0x21, -17));
+        0
+    }
+    unsafe {
+        assert_eq!(EnumSystemLocalesA(legacy as *const () as usize, 0), 1);
+        assert_eq!(EnumSystemLocalesEx(extended as *const () as usize, 0, -17, std::ptr::null()), 1);
+        assert_eq!(EnumSystemLocalesA(legacy as *const () as usize, 3), 0);
+        assert_eq!(rt::guest_last_error(), 1004);
+    }
+}
+
+const CAL_RETURN_NUMBER: u32 = 0x2000_0000;
+
+fn gregorian_field(kind: u32) -> Option<&'static str> {
+    if kind & !(0x6000_0000 | 0x8000_0000 | 0xffff) != 0 {
+        return None;
+    }
+    const DAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+    const SHORT_DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    const SHORTEST_DAYS: [&str; 7] = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"];
+    const MONTHS: [&str; 13] = [
+        "January", "February", "March", "April", "May", "June", "July", "August",
+        "September", "October", "November", "December", "",
+    ];
+    const SHORT_MONTHS: [&str; 13] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec", "",
+    ];
+    let field = (kind & 0xffff) as usize;
+    Some(match field {
+        1 => "1",
+        2 => "Gregorian Calendar",
+        3 => "1",
+        4 => "A.D.",
+        5 => "M/d/yyyy",
+        6 => "dddd, MMMM d, yyyy",
+        7..=13 => DAYS[field - 7],
+        14..=20 => SHORT_DAYS[field - 14],
+        21..=33 => MONTHS[field - 21],
+        34..=46 => SHORT_MONTHS[field - 34],
+        47 => "MMMM yyyy",
+        48 => "2049",
+        49..=55 => SHORTEST_DAYS[field - 49],
+        _ => return None,
+    })
+}
+
+pub fn enum_calendar_value(locale: u32, calendar: u32, kind: u32) -> Option<&'static str> {
+    if locale_name(locale).is_some() && matches!(calendar, 1 | u32::MAX) && kind & CAL_RETURN_NUMBER == 0 {
+        if let Some(value) = gregorian_field(kind) {
+            return Some(value);
+        }
+    }
+    rt::set_guest_last_error(87);
+    None
+}
+
+unsafe fn calendar_info(
+    calendar: u32, kind: u32, output: *mut u8, count: i32, number: *mut u32, wide: bool,
+) -> i32 {
+    let Some(value) = gregorian_field(kind).filter(|_| calendar == 1) else {
+        rt::set_guest_last_error(87);
+        return 0;
+    };
+    if kind & CAL_RETURN_NUMBER != 0 {
+        let Ok(value) = value.parse::<u32>() else {
+            rt::set_guest_last_error(87);
+            return 0;
+        };
+        if number.is_null() || !output.is_null() || count != 0 {
+            rt::set_guest_last_error(87);
+            return 0;
+        }
+        unsafe { number.write_unaligned(value) };
+        return if wide { 2 } else { 4 };
+    }
+    if wide {
+        return unsafe { write(value, output.cast(), count, true) };
+    }
+    let required = value.len() as i32 + 1;
+    if count == 0 {
+        return required;
+    }
+    if count < 0 || output.is_null() {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    if count < required {
+        rt::set_guest_last_error(122);
+        return 0;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(value.as_ptr(), output, value.len());
+        output.add(value.len()).write(0);
+    }
+    required
+}
+
+macro_rules! calendar_info_lcid {
+    ($name:ident, $unit:ty, $wide:literal) => {
+        pub unsafe extern "win64" fn $name(
+            locale: u32, calendar: u32, kind: u32, output: *mut $unit, count: i32, number: *mut u32,
+        ) -> i32 {
+            if locale_name(locale).is_none() {
+                rt::set_guest_last_error(87);
+                return 0;
+            }
+            unsafe { calendar_info(calendar, kind, output.cast(), count, number, $wide) }
+        }
+    };
+}
+
+calendar_info_lcid!(GetCalendarInfoA, u8, false);
+calendar_info_lcid!(GetCalendarInfoW, u16, true);
+
+pub unsafe extern "win64" fn GetCalendarInfoEx(
+    name: *const u16, calendar: u32, reserved: *const u16, kind: u32,
+    output: *mut u16, count: i32, number: *mut u32,
+) -> i32 {
+    if !reserved.is_null() || locale(name).is_none() {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    unsafe { calendar_info(calendar, kind, output.cast(), count, number, true) }
+}
+
+macro_rules! enum_calendar_info {
+    ($name:ident, $unit:ty, $encode:expr) => {
+        pub unsafe extern "win64" fn $name(callback: usize, locale: u32, calendar: u32, kind: u32) -> i32 {
+            if callback == 0 {
+                rt::set_guest_last_error(87);
+                return 0;
+            }
+            let Some(value) = enum_calendar_value(locale, calendar, kind) else { return 0; };
+            let mut units: Vec<$unit> = $encode(value);
+            units.push(0);
+            let callback: unsafe extern "win64" fn(*mut $unit) -> i32 =
+                unsafe { std::mem::transmute(callback) };
+            unsafe { callback(units.as_mut_ptr()) };
+            1
+        }
+    };
+}
+
+enum_calendar_info!(EnumCalendarInfoA, u8, |text: &str| text.as_bytes().to_vec());
+enum_calendar_info!(EnumCalendarInfoW, u16, |text: &str| text.encode_utf16().collect());
+
+pub unsafe fn enum_calendar_value_by_name(
+    name: *const u16, calendar: u32, reserved: *const u16, kind: u32,
+) -> Option<&'static str> {
+    if !reserved.is_null() {
+        rt::set_guest_last_error(87);
+        return None;
+    }
+    let Some(id) = locale(name) else {
+        rt::set_guest_last_error(87);
+        return None;
+    };
+    enum_calendar_value(id, calendar, kind)
+}
+
+macro_rules! enum_calendar_info_ex {
+    ($name:ident, $unit:ty, $encode:expr) => {
+        pub unsafe extern "win64" fn $name(callback: usize, locale: u32, calendar: u32, kind: u32) -> i32 {
+            if callback == 0 {
+                rt::set_guest_last_error(87);
+                return 0;
+            }
+            let Some(value) = enum_calendar_value(locale, calendar, kind) else { return 0; };
+            let mut units: Vec<$unit> = $encode(value);
+            units.push(0);
+            let callback: unsafe extern "win64" fn(*mut $unit, u32) -> i32 =
+                unsafe { std::mem::transmute(callback) };
+            unsafe { callback(units.as_mut_ptr(), 1) };
+            1
+        }
+    };
+}
+
+enum_calendar_info_ex!(EnumCalendarInfoExA, u8, |value: &str| value.as_bytes().to_vec());
+enum_calendar_info_ex!(EnumCalendarInfoExW, u16, |value: &str| value.encode_utf16().collect());
+
+pub unsafe extern "win64" fn EnumCalendarInfoExEx(
+    callback: usize, name: *const u16, calendar: u32, reserved: *const u16, kind: u32, data: isize,
+) -> i32 {
+    if callback == 0 {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    let Some(value) = (unsafe { enum_calendar_value_by_name(name, calendar, reserved, kind) }) else {
+        return 0;
+    };
+    let mut units: Vec<_> = value.encode_utf16().chain([0]).collect();
+    let callback: unsafe extern "win64" fn(*mut u16, u32, *mut u16, isize) -> i32 =
+        unsafe { std::mem::transmute(callback) };
+    unsafe { callback(units.as_mut_ptr(), 1, std::ptr::null_mut(), data) };
+    1
+}
+
+#[test]
+fn calendar_queries_and_enumeration_share_gregorian_fields() {
+    extern "win64" fn first(value: *mut u16) -> i32 {
+        assert_eq!(unsafe { rt::wide_to_string(value) }.as_deref(), Some("A.D."));
+        0
+    }
+    extern "win64" fn extended(value: *mut u16, calendar: u32, reserved: *mut u16, data: isize) -> i32 {
+        assert_eq!(unsafe { rt::wide_to_string(value) }.as_deref(), Some("Gregorian Calendar"));
+        assert_eq!(calendar, 1);
+        assert!(reserved.is_null());
+        assert_eq!(data, -42);
+        0
+    }
+    let mut number = 0;
+    let mut name = [0u8; 8];
+    unsafe {
+        assert_eq!(GetCalendarInfoW(EN_US, 1, CAL_RETURN_NUMBER | 1, std::ptr::null_mut(), 0, &mut number), 2);
+        assert_eq!(number, 1);
+        assert_eq!(GetCalendarInfoA(EN_US, 1, 7, name.as_mut_ptr(), 8, std::ptr::null_mut()), 7);
+        assert_eq!(&name[..7], b"Monday\0");
+        assert_eq!(EnumCalendarInfoW(first as *const () as usize, EN_US, u32::MAX, 4), 1);
+        assert_eq!(EnumCalendarInfoExEx(
+            extended as *const () as usize, std::ptr::null(), u32::MAX, std::ptr::null(), 2, -42,
+        ), 1);
+    }
+}
+
+const UNITED_STATES_GEO_ID: i32 = 244;
+
+pub fn enum_geo_id(class: u32, parent: i32) -> Result<Option<i32>, u32> {
+    if !matches!(class, 14 | 16) {
+        return Err(1004);
+    }
+    Ok((class == 16 && parent == 0).then_some(UNITED_STATES_GEO_ID))
+}
+
+pub fn enum_geo_name(class: u32) -> Result<Option<&'static str>, u32> {
+    match class {
+        0 | 16 => Ok(Some("US")),
+        14 => Ok(None),
+        _ => Err(1004),
+    }
+}
+
+pub unsafe extern "win64" fn EnumSystemGeoID(class: u32, parent: i32, callback: usize) -> i32 {
+    if callback == 0 {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    match enum_geo_id(class, parent) {
+        Ok(Some(id)) => {
+            let callback: unsafe extern "win64" fn(i32) -> i32 =
+                unsafe { std::mem::transmute(callback) };
+            unsafe { callback(id) };
+        }
+        Ok(None) => {}
+        Err(error) => {
+            rt::set_guest_last_error(error);
+            return 0;
+        }
+    }
+    1
+}
+
+pub unsafe extern "win64" fn EnumSystemGeoNames(class: u32, callback: usize, data: isize) -> i32 {
+    if callback == 0 {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    match enum_geo_name(class) {
+        Ok(Some(name)) => {
+            let mut text: Vec<_> = name.encode_utf16().chain([0]).collect();
+            let callback: unsafe extern "win64" fn(*mut u16, isize) -> i32 =
+                unsafe { std::mem::transmute(callback) };
+            unsafe { callback(text.as_mut_ptr(), data) };
+        }
+        Ok(None) => {}
+        Err(error) => {
+            rt::set_guest_last_error(error);
+            return 0;
+        }
+    }
+    1
+}
+
+#[test]
+fn geography_enumeration_respects_class_and_passes_callback_data() {
+    extern "win64" fn id(value: i32) -> i32 {
+        assert_eq!(value, UNITED_STATES_GEO_ID);
+        0
+    }
+    extern "win64" fn name(value: *mut u16, data: isize) -> i32 {
+        assert_eq!(unsafe { rt::wide_to_string(value) }.as_deref(), Some("US"));
+        assert_eq!(data, -3);
+        0
+    }
+    unsafe {
+        assert_eq!(EnumSystemGeoID(16, 0, id as *const () as usize), 1);
+        assert_eq!(EnumSystemGeoNames(0, name as *const () as usize, -3), 1);
+    }
+    assert_eq!(enum_geo_id(16, 5), Ok(None));
+    assert_eq!(enum_geo_name(14), Ok(None));
+    assert_eq!(enum_geo_name(99), Err(1004));
+}
+
+pub extern "win64" fn GetUserGeoID(class: u32) -> i32 {
+    match class {
+        16 => UNITED_STATES_GEO_ID,
+        14 => -1,
+        _ => {
+            rt::set_guest_last_error(1004);
+            -1
+        }
+    }
+}
+
+pub unsafe extern "win64" fn GetUserDefaultGeoName(output: *mut u16, capacity: i32) -> i32 {
+    unsafe { write("US", output, capacity, true) }
+}
+
+fn geographic_value(id: i32, kind: u32, language: u32) -> Result<&'static str, u32> {
+    if id != UNITED_STATES_GEO_ID {
+        return Err(87);
+    }
+    if language != 0 && locale_name(language).is_none() && language != 9 {
+        return Err(87);
+    }
+    Ok(match kind {
+        1 | 18 => "244",
+        4 | 17 => "US",
+        5 => "USA",
+        6 => "en-us",
+        7 => "00000409",
+        8 => "United States",
+        9 => "United States of America",
+        12 => "840",
+        14 => "1",
+        15 => "USD",
+        16 => "$",
+        _ => return Err(1004),
+    })
+}
+
+pub unsafe extern "win64" fn GetGeoInfoW(
+    id: i32, kind: u32, output: *mut u16, capacity: i32, language: u32,
+) -> i32 {
+    match geographic_value(id, kind, language) {
+        Ok(value) => unsafe { write(value, output, capacity, true) },
+        Err(error) => {
+            rt::set_guest_last_error(error);
+            0
+        }
+    }
+}
+
+pub unsafe extern "win64" fn GetGeoInfoA(
+    id: i32, kind: u32, output: *mut u8, capacity: i32, language: u32,
+) -> i32 {
+    let value = match geographic_value(id, kind, language) {
+        Ok(value) => value,
+        Err(error) => {
+            rt::set_guest_last_error(error);
+            return 0;
+        }
+    };
+    let required = value.len() as i32 + 1;
+    if capacity == 0 {
+        return required;
+    }
+    if capacity < 0 || output.is_null() {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    if capacity < required {
+        rt::set_guest_last_error(122);
+        return 0;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(value.as_ptr(), output, value.len());
+        output.add(value.len()).write(0);
+    }
+    required
+}
+
+pub unsafe extern "win64" fn GetGeoInfoEx(
+    name: *const u16, kind: u32, output: *mut u16, capacity: i32,
+) -> i32 {
+    let name = unsafe { rt::wide_to_string(name) };
+    if !name.is_some_and(|name| name.eq_ignore_ascii_case("US") || name == "840") {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    if matches!(kind, 1 | 6 | 7) {
+        rt::set_guest_last_error(1004);
+        return 0;
+    }
+    unsafe { GetGeoInfoW(UNITED_STATES_GEO_ID, kind, output, capacity, 0) }
+}
+
+#[test]
+fn geography_queries_agree_on_the_configured_country() {
+    let mut output = [0u16; 8];
+    let mut ansi = [0u8; 4];
+    let id = GetUserGeoID(16);
+    assert_eq!(id, 244);
+    unsafe {
+        assert_eq!(GetUserDefaultGeoName(output.as_mut_ptr(), 8), 3);
+        assert_eq!(rt::wide_to_string(output.as_ptr()).as_deref(), Some("US"));
+        assert_eq!(GetGeoInfoA(id, 5, ansi.as_mut_ptr(), 4, 0), 4);
+        assert_eq!(&ansi, b"USA\0");
+        let name = [b'U' as u16, b'S' as u16, 0];
+        assert_eq!(GetGeoInfoEx(name.as_ptr(), 15, output.as_mut_ptr(), 8), 4);
+        assert_eq!(rt::wide_to_string(output.as_ptr()).as_deref(), Some("USD"));
+        assert_eq!(GetGeoInfoW(id, 4, output.as_mut_ptr(), 2, 0), 0);
+        assert_eq!(rt::guest_last_error(), 122);
+    }
 }
 
 enum LocaleValue {
@@ -402,6 +968,131 @@ pub unsafe extern "win64" fn GetDateFormatEx(
     unsafe { write(&format_fields(&pattern, fields, true), output, count, true) }
 }
 
+pub fn enum_date_time_pattern(
+    locale_id: u32, flags: u32, date: bool,
+) -> Option<&'static str> {
+    const USE_ACP: u32 = 0x4000_0000;
+    if locale_name(locale_id).is_none() {
+        rt::set_guest_last_error(87);
+        return None;
+    }
+    let pattern = match (date, flags & !USE_ACP) {
+        (true, 0 | 1) => "M/d/yyyy",
+        (true, 2) => "dddd, MMMM d, yyyy",
+        (true, 8) => "MMMM yyyy",
+        (false, 0) => "h:mm:ss tt",
+        (false, 2) => "h:mm tt",
+        _ => {
+            rt::set_guest_last_error(1004);
+            return None;
+        }
+    };
+    Some(pattern)
+}
+
+pub unsafe fn enum_date_time_pattern_by_name(
+    name: *const u16, flags: u32, date: bool,
+) -> Option<&'static str> {
+    let Some(id) = locale(name) else {
+        rt::set_guest_last_error(87);
+        return None;
+    };
+    enum_date_time_pattern(id, flags, date)
+}
+
+macro_rules! enum_format_lcid {
+    ($name:ident, $unit:ty, $encode:expr, $date:literal) => {
+        pub unsafe extern "win64" fn $name(callback: usize, locale: u32, flags: u32) -> i32 {
+            if callback == 0 {
+                rt::set_guest_last_error(87);
+                return 0;
+            }
+            let Some(pattern) = enum_date_time_pattern(locale, flags, $date) else { return 0; };
+            let mut units: Vec<$unit> = $encode(pattern);
+            units.push(0);
+            let callback: unsafe extern "win64" fn(*mut $unit) -> i32 =
+                unsafe { std::mem::transmute(callback) };
+            unsafe { callback(units.as_mut_ptr()) };
+            1
+        }
+    };
+}
+
+enum_format_lcid!(EnumDateFormatsA, u8, |text: &str| text.as_bytes().to_vec(), true);
+enum_format_lcid!(EnumDateFormatsW, u16, |text: &str| text.encode_utf16().collect(), true);
+enum_format_lcid!(EnumTimeFormatsA, u8, |text: &str| text.as_bytes().to_vec(), false);
+enum_format_lcid!(EnumTimeFormatsW, u16, |text: &str| text.encode_utf16().collect(), false);
+
+macro_rules! enum_date_format_ex {
+    ($name:ident, $unit:ty, $encode:expr) => {
+        pub unsafe extern "win64" fn $name(callback: usize, locale: u32, flags: u32) -> i32 {
+            if callback == 0 {
+                rt::set_guest_last_error(87);
+                return 0;
+            }
+            let Some(pattern) = enum_date_time_pattern(locale, flags, true) else { return 0; };
+            let mut units: Vec<$unit> = $encode(pattern);
+            units.push(0);
+            let callback: unsafe extern "win64" fn(*mut $unit, u32) -> i32 =
+                unsafe { std::mem::transmute(callback) };
+            unsafe { callback(units.as_mut_ptr(), 1) };
+            1
+        }
+    };
+}
+
+enum_date_format_ex!(EnumDateFormatsExA, u8, |text: &str| text.as_bytes().to_vec());
+enum_date_format_ex!(EnumDateFormatsExW, u16, |text: &str| text.encode_utf16().collect());
+
+pub unsafe extern "win64" fn EnumDateFormatsExEx(
+    callback: usize, name: *const u16, flags: u32, data: isize,
+) -> i32 {
+    if callback == 0 {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    let Some(pattern) = (unsafe { enum_date_time_pattern_by_name(name, flags, true) }) else { return 0; };
+    let mut units: Vec<_> = pattern.encode_utf16().chain([0]).collect();
+    let callback: unsafe extern "win64" fn(*mut u16, u32, isize) -> i32 =
+        unsafe { std::mem::transmute(callback) };
+    unsafe { callback(units.as_mut_ptr(), 1, data) };
+    1
+}
+
+pub unsafe extern "win64" fn EnumTimeFormatsEx(
+    callback: usize, name: *const u16, flags: u32, data: isize,
+) -> i32 {
+    if callback == 0 {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    let Some(pattern) = (unsafe { enum_date_time_pattern_by_name(name, flags, false) }) else { return 0; };
+    let mut units: Vec<_> = pattern.encode_utf16().chain([0]).collect();
+    let callback: unsafe extern "win64" fn(*mut u16, isize) -> i32 =
+        unsafe { std::mem::transmute(callback) };
+    unsafe { callback(units.as_mut_ptr(), data) };
+    1
+}
+
+#[test]
+fn date_and_time_format_enumeration_dispatches_configured_patterns() {
+    extern "win64" fn date(value: *mut u16, calendar: u32, data: isize) -> i32 {
+        assert_eq!(unsafe { rt::wide_to_string(value) }.as_deref(), Some("MMMM yyyy"));
+        assert_eq!((calendar, data), (1, -7));
+        0
+    }
+    extern "win64" fn time(value: *mut u16, data: isize) -> i32 {
+        assert_eq!(unsafe { rt::wide_to_string(value) }.as_deref(), Some("h:mm tt"));
+        assert_eq!(data, 31);
+        0
+    }
+    unsafe {
+        assert_eq!(EnumDateFormatsExEx(date as *const () as usize, std::ptr::null(), 8, -7), 1);
+        assert_eq!(EnumTimeFormatsEx(time as *const () as usize, std::ptr::null(), 2, 31), 1);
+    }
+    assert!(enum_date_time_pattern(EN_US, 3, true).is_none());
+}
+
 fn counted_text(input: *const u16, length: i32) -> Option<String> {
     if input.is_null() || length < -1 {
         return None;
@@ -494,6 +1185,9 @@ pub unsafe extern "win64" fn GetStringTypeExW(
     length: i32,
     output: *mut u16,
 ) -> i32 {
+    if matches!(kind, 2 | 4) {
+        return unsafe { super::GetStringTypeW(kind, input, length, output) };
+    }
     if input.is_null() || output.is_null() || length == 0 || length < -1 || kind != 1 {
         rt::set_guest_last_error(87);
         return 0;

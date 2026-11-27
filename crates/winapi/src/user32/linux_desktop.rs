@@ -175,7 +175,7 @@ pub extern "win64" fn SetThreadDesktop(desktop: usize) -> i32 {
         return fail(50) as i32;
     }
     let thread = crate::kernel32::GetCurrentThreadId();
-    if super::WINDOWS
+    if super::linux_win_events::thread_has_hooks(thread) || super::WINDOWS
         .lock()
         .unwrap()
         .iter()

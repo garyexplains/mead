@@ -142,6 +142,7 @@ cairo! {
     surface_flush: Unary,
     create: unsafe extern "C" fn(Handle) -> Handle,
     destroy: Unary,
+    set_source_rgba: unsafe extern "C" fn(Handle, f64, f64, f64, f64),
     set_source_rgb: unsafe extern "C" fn(Handle, f64, f64, f64),
     rectangle: unsafe extern "C" fn(Handle, f64, f64, f64, f64),
     fill: Unary,
@@ -232,6 +233,15 @@ impl<'a> Canvas<'a> {
 
     pub fn fill(&self, bounds: [i32; 4], rgb: u32) {
         self.color(rgb);
+        self.path(bounds);
+        unsafe { (self.cairo.fill)(self.context) };
+    }
+
+    pub fn fill_argb(&self, bounds: [i32; 4], argb: u32) {
+        let channel = |shift: u32| f64::from((argb >> shift) & 255) / 255.0;
+        unsafe {
+            (self.cairo.set_source_rgba)(self.context, channel(16), channel(8), channel(0), channel(24));
+        }
         self.path(bounds);
         unsafe { (self.cairo.fill)(self.context) };
     }

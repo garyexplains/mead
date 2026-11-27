@@ -175,6 +175,135 @@ pub unsafe extern "win64" fn CallNtPowerInformation(
 }
 
 #[cfg(target_os = "linux")]
+const POWER_CAPABILITIES_SIZE: usize = 76;
+
+#[cfg(target_os = "linux")]
+fn power_capabilities(root: &Path) -> [u8; POWER_CAPABILITIES_SIZE] {
+    let states = fs::read_to_string(root.join("power/state")).unwrap_or_default();
+    let memory_states = fs::read_to_string(root.join("power/mem_sleep")).unwrap_or_default();
+    let has_state = |state| states.split_whitespace().any(|entry| entry == state);
+    let has_deep_sleep = memory_states
+        .split_whitespace()
+        .any(|entry| entry.trim_matches(['[', ']']) == "deep");
+    let inputs = fs::read_dir(root.join("class/input"))
+        .into_iter()
+        .flatten()
+        .flatten();
+    let mut caps = [0; POWER_CAPABILITIES_SIZE];
+    for input in inputs {
+        let Ok(name) = fs::read_to_string(input.path().join("name")) else {
+            continue;
+        };
+        match name.trim() {
+            "Power Button" => caps[0] = 1,
+            "Sleep Button" => caps[1] = 1,
+            "Lid Switch" => caps[2] = 1,
+            _ => {}
+        }
+    }
+    caps[3] = u8::from(has_state("standby")); // S1
+    caps[5] = u8::from(has_state("mem") && has_deep_sleep); // S3
+    caps[6] = u8::from(has_state("disk")); // S4
+    caps[7] = 1; // S5 soft-off
+    // A configured Linux resume device supplies the backing for hibernation.
+    caps[8] = u8::from(
+        caps[6] != 0
+            && fs::read_to_string(root.join("power/resume"))
+                .ok()
+                .and_then(|device| {
+                    let (major, minor) = device.trim().split_once(':')?;
+                    Some((major.parse::<u32>().ok()?, minor.parse::<u32>().ok()?))
+                })
+                .is_some_and(|device| device != (0, 0)),
+    );
+    caps[13] = u8::from(
+        fs::read_dir(root.join("class/thermal")).is_ok_and(|mut entries| {
+            entries.any(|entry| {
+                entry.is_ok_and(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("thermal_zone")
+                })
+            })
+        }),
+    );
+    let supplies = root.join("class/power_supply");
+    caps[12] = u8::from(system_power_supplies(&supplies).is_ok_and(|mut entries| {
+        entries.any(|supply| {
+            fs::read_to_string(supply.join("type")).is_ok_and(|kind| kind.trim() == "UPS")
+                && !fs::read_to_string(supply.join("present"))
+                    .is_ok_and(|present| present.trim() == "0")
+        })
+    }));
+    let battery_present = read_status(&supplies).1.present != 0;
+    caps[30] = u8::from(battery_present || caps[12] != 0);
+    caps[31] = u8::from(!battery_present && caps[12] != 0);
+    caps
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn GetPwrCapabilities(output: *mut u8) -> u8 {
+    if output.is_null() {
+        mead_rt::set_guest_last_error(87);
+        return 0;
+    }
+    unsafe {
+        output
+            .cast::<[u8; POWER_CAPABILITIES_SIZE]>()
+            .write_unaligned(power_capabilities(Path::new("/sys")))
+    };
+    1
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn IsPwrSuspendAllowed() -> u8 {
+    let caps = power_capabilities(Path::new("/sys"));
+    u8::from(caps[3..=5].contains(&1))
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn IsPwrHibernateAllowed() -> u8 {
+    let caps = power_capabilities(Path::new("/sys"));
+    caps[6] & caps[8]
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn IsPwrShutdownAllowed() -> u8 {
+    power_capabilities(Path::new("/sys"))[7]
+}
+
+#[cfg(target_os = "linux")]
+fn platform_role(root: &Path, version: u32) -> u32 {
+    if !matches!(version, 1 | 2) {
+        return 0; // PlatformRoleUnspecified
+    }
+    let profile = fs::read(root.join("firmware/acpi/tables/FACP"))
+        .ok()
+        .and_then(|table| {
+            if !table.starts_with(b"FACP") {
+                return None;
+            }
+            table.get(45).copied() // FADT Preferred_PM_Profile
+        });
+    match profile {
+        Some(8) if version == 1 => 2, // V1 represents a tablet as mobile.
+        Some(role @ 1..=8) => u32::from(role),
+        _ => 1 + u32::from(read_status(&root.join("class/power_supply")).1.present != 0),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn PowerDeterminePlatformRole() -> u32 {
+    PowerDeterminePlatformRoleEx(1)
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn PowerDeterminePlatformRoleEx(version: u32) -> u32 {
+    platform_role(Path::new("/sys"), version)
+}
+
+#[cfg(target_os = "linux")]
 unsafe fn power_information(
     level: u32,
     input: *const u8,
@@ -183,10 +312,12 @@ unsafe fn power_information(
     output_size: u32,
     processor_count: u32,
 ) -> i32 {
+    const SYSTEM_POWER_CAPABILITIES: u32 = 4;
     const SYSTEM_BATTERY_STATE: u32 = 5;
     const PROCESSOR_INFORMATION: u32 = 11;
     const SYSTEM_EXECUTION_STATE: u32 = 16;
     let required_size = match level {
+        SYSTEM_POWER_CAPABILITIES => POWER_CAPABILITIES_SIZE,
         SYSTEM_BATTERY_STATE => std::mem::size_of::<BatteryState>(),
         SYSTEM_EXECUTION_STATE => std::mem::size_of::<u32>(),
         PROCESSOR_INFORMATION => std::mem::size_of::<[u32; 6]>() * processor_count as usize,
@@ -198,7 +329,9 @@ unsafe fn power_information(
     if (output_size as usize) < required_size {
         return 0xc000_0023u32 as i32; // STATUS_BUFFER_TOO_SMALL
     }
-    if level == SYSTEM_BATTERY_STATE {
+    if level == SYSTEM_POWER_CAPABILITIES {
+        unsafe { GetPwrCapabilities(output) };
+    } else if level == SYSTEM_BATTERY_STATE {
         let (_, battery) = read_status(Path::new("/sys/class/power_supply"));
         unsafe { output.cast::<BatteryState>().write_unaligned(battery) };
     } else if level == SYSTEM_EXECUTION_STATE {
@@ -277,6 +410,16 @@ fn cpu_frequencies<'a>(
 }
 
 #[cfg(target_os = "linux")]
+fn system_power_supplies(root: &Path) -> std::io::Result<impl Iterator<Item = std::path::PathBuf>> {
+    Ok(fs::read_dir(root)?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            !fs::read_to_string(path.join("scope")).is_ok_and(|scope| scope.trim() == "Device")
+        }))
+}
+
+#[cfg(target_os = "linux")]
 fn read_status(root: &Path) -> (PowerStatus, BatteryState) {
     let mut status = PowerStatus {
         ac: 255,
@@ -298,7 +441,7 @@ fn read_status(root: &Path) -> (PowerStatus, BatteryState) {
         estimated: u32::MAX,
         alerts: [0; 2],
     };
-    let Ok(entries) = fs::read_dir(root) else {
+    let Ok(supplies) = system_power_supplies(root) else {
         return (status, battery);
     };
     let mut batteries = 0;
@@ -308,13 +451,9 @@ fn read_status(root: &Path) -> (PowerStatus, BatteryState) {
     let mut total_energy = Some(0u64);
     let mut total_full = Some(0u64);
     let mut total_power = Some(0i64);
-    for entry in entries.flatten() {
-        let path = entry.path();
+    for path in supplies {
         let read = |name: &str| fs::read_to_string(path.join(name)).ok();
         let number = |name| read(name).and_then(|value| value.trim().parse::<u64>().ok());
-        if read("scope").is_some_and(|scope| scope.trim() == "Device") {
-            continue;
-        }
         match read("type").as_deref().map(str::trim) {
             Some("Battery") if number("present") != Some(0) => {
                 batteries += 1;
@@ -418,6 +557,70 @@ fn read_status(root: &Path) -> (PowerStatus, BatteryState) {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn platform_role_uses_firmware_then_battery_and_maps_tablets_for_v1() {
+        let root = std::env::temp_dir().join(format!("mead-platform-role-{}", std::process::id()));
+        let battery = root.join("class/power_supply/BAT0");
+        let tables = root.join("firmware/acpi/tables");
+        fs::create_dir_all(&battery).unwrap();
+        fs::create_dir_all(&tables).unwrap();
+        assert_eq!(platform_role(&root, 2), 1);
+        fs::write(battery.join("type"), "Battery\n").unwrap();
+        assert_eq!(platform_role(&root, 2), 2);
+        let mut fadt = [0; 46];
+        fadt[..4].copy_from_slice(b"FACP");
+        fadt[45] = 8;
+        fs::write(tables.join("FACP"), fadt).unwrap();
+        assert_eq!(platform_role(&root, 1), 2);
+        assert_eq!(platform_role(&root, 2), 8);
+        assert_eq!(platform_role(&root, 0), 0);
+        fadt[45] = 4;
+        fs::write(tables.join("FACP"), fadt).unwrap();
+        assert_eq!(platform_role(&root, 2), 4);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn power_capabilities_distinguish_supported_sleep_from_configured_resume() {
+        let root =
+            std::env::temp_dir().join(format!("mead-power-capabilities-{}", std::process::id()));
+        let power = root.join("power");
+        fs::create_dir_all(&power).unwrap();
+        fs::write(power.join("state"), "freeze standby mem disk\n").unwrap();
+        fs::write(power.join("mem_sleep"), "[s2idle] deep\n").unwrap();
+        fs::write(power.join("resume"), "0:0\n").unwrap();
+        assert_eq!(&power_capabilities(&root)[3..=8], &[1, 0, 1, 1, 1, 0]);
+        fs::write(power.join("resume"), "8:3\n").unwrap();
+        assert_eq!(&power_capabilities(&root)[3..=8], &[1, 0, 1, 1, 1, 1]);
+        let ups = root.join("class/power_supply/UPS0");
+        fs::create_dir_all(&ups).unwrap();
+        fs::write(ups.join("type"), "UPS\n").unwrap();
+        let caps = power_capabilities(&root);
+        assert_eq!([caps[12], caps[30], caps[31]], [1, 1, 1]);
+        fs::write(ups.join("scope"), "Device\n").unwrap();
+        let caps = power_capabilities(&root);
+        assert_eq!([caps[12], caps[30], caps[31]], [0, 0, 0]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn capabilities_fit_both_guest_layouts_and_preserve_short_buffers() {
+        let mut output = [0xa5; POWER_CAPABILITIES_SIZE + 1];
+        let query = |out: &mut [u8], length| unsafe {
+            CallNtPowerInformation32(4, std::ptr::null(), 0, out.as_mut_ptr(), length)
+        };
+        assert_eq!(query(&mut output, 75) as u32, 0xc000_0023);
+        assert_eq!(output, [0xa5; POWER_CAPABILITIES_SIZE + 1]);
+        assert_eq!(query(&mut output, 76), 0);
+        assert_eq!(output[7], 1);
+        assert_eq!(output[76], 0xa5);
+        let mut native = [0u8; POWER_CAPABILITIES_SIZE];
+        assert_eq!(unsafe { GetPwrCapabilities(native.as_mut_ptr()) }, 1);
+        assert_eq!(native[32..], output[32..76]);
+        assert_eq!(unsafe { GetPwrCapabilities(std::ptr::null_mut()) }, 0);
+        assert_eq!(mead_rt::guest_last_error(), 87);
+    }
 
     #[test]
     fn execution_state_aggregates_threads_and_cleans_up_on_exit() {

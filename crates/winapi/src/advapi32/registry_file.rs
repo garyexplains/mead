@@ -19,23 +19,7 @@ fn access_at<T>(
     write: bool,
     operation: impl FnOnce(&mut Registry) -> Result<T, i32>,
 ) -> Result<T, i32> {
-    fs::create_dir_all(dir).map_err(registry_error)?;
-    // Lock a separate file so replacing the snapshot keeps the lock inode stable.
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .open(dir.join("registry.lock"))
-        .map_err(registry_error)?;
-    if write {
-        lock.lock()
-    } else {
-        lock.lock_shared()
-    }
-    .map_err(registry_error)?;
-
+    let _lock = lock_registry(dir, write)?;
     let path = dir.join("registry.dat");
     let mut store = match fs::read(&path) {
         Ok(bytes) => decode(&bytes).ok_or(1015)?, // ERROR_REGISTRY_CORRUPT
@@ -60,6 +44,37 @@ fn access_at<T>(
             .map_err(registry_error)?;
     }
     Ok(result)
+}
+
+fn lock_registry(dir: &Path, write: bool) -> Result<File, i32> {
+    fs::create_dir_all(dir).map_err(registry_error)?;
+    // Lock a separate file so replacing the snapshot keeps the lock inode stable.
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(dir.join("registry.lock"))
+        .map_err(registry_error)?;
+    if write {
+        lock.lock()
+    } else {
+        lock.lock_shared()
+    }
+    .map_err(registry_error)?;
+    Ok(lock)
+}
+
+pub(super) fn flush() -> Result<(), i32> {
+    let dir = crate::storage::config_dir().map_err(registry_error)?;
+    let _lock = lock_registry(&dir, true)?;
+    match File::open(dir.join("registry.dat")) {
+        Ok(file) => file.sync_all().map_err(registry_error)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(registry_error(error)),
+    }
+    File::open(&dir).and_then(|file| file.sync_all()).map_err(registry_error)
 }
 
 fn registry_error(error: io::Error) -> i32 {

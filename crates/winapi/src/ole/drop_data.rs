@@ -227,7 +227,7 @@ fn cida_filesystem_path(parent: &[u8], child: &[u8]) -> Option<String> {
     Some(format!("{}{separator}{path}", parent.trim_end_matches(['/', '\\'])))
 }
 
-fn shell_id_list_paths(block: &[u8], only_one: bool, limit: usize) -> Option<Vec<String>> {
+pub fn shell_id_list_paths(block: &[u8], only_one: bool, limit: usize) -> Option<Vec<String>> {
     let (parent, children) = cida_items(block, only_one, limit)?;
     children.into_iter().map(|child| cida_filesystem_path(parent, child)).collect()
 }

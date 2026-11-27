@@ -9,6 +9,7 @@ use std::sync::{atomic::Ordering, Mutex, OnceLock};
 type Rect = [i32; 4];
 const WHITE_BRUSH: usize = 0x1100_0000;
 const DEFAULT_FONT: usize = 0x1100_0011;
+const DEFAULT_PALETTE: usize = WHITE_BRUSH + 15;
 const DEFAULT_BITMAP: usize = 0x1100_0012;
 const INVALID_COLOR: u32 = u32::MAX;
 
@@ -231,6 +232,8 @@ struct Bitmap {
     top_down: bool,
     pixels: BitmapPixels,
     packed: Option<PackedDib>,
+    image_list_owned: bool,
+    dib_compression: Option<u32>,
 }
 
 struct PackedDib {
@@ -330,6 +333,8 @@ impl Bitmap {
             top_down: height < 0,
             pixels,
             packed: None,
+            image_list_owned: false,
+            dib_compression: None,
         })
     }
 
@@ -379,6 +384,7 @@ enum Object {
 #[derive(Clone)]
 struct Dc {
     hwnd: usize,
+    owned: bool,
     clip: Rect,
     excluded: Vec<Rect>,
     paint: bool,
@@ -411,13 +417,14 @@ impl Dc {
     fn new(hwnd: usize, clip: Rect, paint: bool) -> Self {
         Self {
             hwnd,
+            owned: hwnd == 0,
             clip,
             excluded: Vec::new(),
             paint,
             brush: WHITE_BRUSH,
             font: DEFAULT_FONT,
             bitmap: DEFAULT_BITMAP,
-            palette: 0,
+            palette: DEFAULT_PALETTE,
             pen: WHITE_BRUSH + 7,
             position: [0; 2],
             rop2: 13,
@@ -546,6 +553,12 @@ fn gdi() -> &'static Mutex<Gdi> {
                 }),
             );
         }
+        let system_colors = [
+            0x000000, 0x800000, 0x008000, 0x808000, 0x000080, 0x800080, 0x008080, 0xc0c0c0,
+            0xc0dcc0, 0xa6caf0, 0xfffbf0, 0xa0a0a4,
+            0x808080, 0xff0000, 0x00ff00, 0xffff00, 0x0000ff, 0xff00ff, 0x00ffff, 0xffffff,
+        ];
+        objects.insert(DEFAULT_PALETTE, Object::Palette(system_colors.into_iter().map(to_rgb).collect()));
         Mutex::new(Gdi {
             next_object: 0x1101_0000,
             objects,
@@ -609,8 +622,9 @@ pub(super) unsafe fn begin_paint(hwnd: usize, paint: *mut u8) -> usize {
 }
 
 pub(super) fn dc_window(hdc: usize) -> Option<usize> {
-    let hwnd = gdi().lock().unwrap().dcs.get(&hdc)?.hwnd;
-    (hwnd != 0).then_some(hwnd)
+    let gdi = gdi().lock().unwrap();
+    let dc = gdi.dcs.get(&hdc)?;
+    (!dc.owned).then_some(dc.hwnd)
 }
 
 pub(super) fn get_dc(hwnd: usize) -> Option<usize> {
@@ -622,8 +636,14 @@ pub(super) fn get_dc(hwnd: usize) -> Option<usize> {
 }
 
 pub(super) fn get_desktop_dc(bounds: Rect) -> usize {
+    desktop_dc(bounds, false)
+}
+
+pub(super) fn desktop_dc(bounds: Rect, owned: bool) -> usize {
     let hdc = NEXT_HDC.fetch_add(1, Ordering::Relaxed);
-    gdi().lock().unwrap().dcs.insert(hdc, Dc::new(super::GetDesktopWindow(), bounds, false));
+    let mut dc = Dc::new(super::GetDesktopWindow(), bounds, false);
+    dc.owned = owned;
+    gdi().lock().unwrap().dcs.insert(hdc, dc);
     hdc
 }
 
@@ -633,7 +653,7 @@ pub(super) fn release_dc(hwnd: usize, hdc: usize, paint: bool) -> bool {
     if !gdi
         .dcs
         .get(&hdc)
-        .is_some_and(|dc| dc.hwnd == hwnd && dc.paint == paint)
+        .is_some_and(|dc| !dc.owned && dc.hwnd == hwnd && dc.paint == paint)
     {
         return false;
     }
@@ -652,6 +672,24 @@ fn create_object(object: Object) -> usize {
     gdi.next_object += 1;
     gdi.objects.insert(handle, object);
     handle
+}
+
+pub(super) fn image_list_bitmap(width: i32, height: i32, pixels: &[u32]) -> Option<usize> {
+    let mut bitmap = Bitmap::new(width, -height)?;
+    bitmap.image_list_owned = true;
+    for (pixel, value) in bitmap.pixels.iter().zip(pixels) {
+        unsafe { pixel.get().write(*value) };
+    }
+    Some(create_object(Object::Bitmap(bitmap)))
+}
+
+pub(super) fn release_image_list_bitmap(handle: usize) {
+    let mut gdi = gdi().lock().unwrap();
+    if gdi.objects.remove(&handle).is_some() {
+        for dc in gdi.dcs.values_mut().filter(|dc| dc.bitmap == handle) {
+            dc.bitmap = DEFAULT_BITMAP;
+        }
+    }
 }
 
 pub(super) fn create_brush(color: u32) -> usize {
@@ -696,9 +734,56 @@ pub(super) fn create_font(logical: [u8; 28], mut face: String) -> usize {
     }))
 }
 
+const OBJ_PEN: u32 = 1;
+const OBJ_BRUSH: u32 = 2;
+const OBJ_DC: u32 = 3;
+const OBJ_PAL: u32 = 5;
+const OBJ_FONT: u32 = 6;
+const OBJ_BITMAP: u32 = 7;
+const OBJ_REGION: u32 = 8;
+const OBJ_MEMDC: u32 = 10;
+
+pub extern "win64" fn GetObjectType(handle: usize) -> u32 {
+    let gdi = gdi().lock().unwrap();
+    if let Some(dc) = gdi.dcs.get(&handle) {
+        return if dc.hwnd == 0 { OBJ_MEMDC } else { OBJ_DC };
+    }
+    match gdi.objects.get(&handle) {
+        Some(Object::Pen { .. }) => OBJ_PEN,
+        Some(Object::Brush(_)) => OBJ_BRUSH,
+        Some(Object::Palette(_)) => OBJ_PAL,
+        Some(Object::Font(_)) => OBJ_FONT,
+        Some(Object::Bitmap(_)) => OBJ_BITMAP,
+        Some(Object::Region(_)) => OBJ_REGION,
+        None if handle == DEFAULT_BITMAP => OBJ_BITMAP,
+        None => 0,
+    }
+}
+
+pub extern "win64" fn GetCurrentObject(handle: usize, object_type: u32) -> usize {
+    let gdi = gdi().lock().unwrap();
+    let Some(dc) = gdi.dcs.get(&handle) else {
+        return 0;
+    };
+    match object_type {
+        OBJ_PEN => dc.pen,
+        OBJ_BRUSH => dc.brush,
+        OBJ_PAL => dc.palette,
+        OBJ_FONT => dc.font,
+        OBJ_BITMAP if dc.hwnd == 0 => dc.bitmap,
+        _ => 0,
+    }
+}
+
 pub(crate) unsafe extern "win64" fn GetObjectA(handle: usize, count: i32, buffer: *mut u8) -> i32 {
     let gdi = gdi().lock().unwrap();
-    let Some(Object::Font(font)) = gdi.objects.get(&handle) else {
+    let Some(object) = gdi.objects.get(&handle) else {
+        return 0;
+    };
+    if let Some(written) = unsafe { non_font_object(object, count, buffer, false) } {
+        return written;
+    }
+    let Object::Font(font) = object else {
         return 0;
     };
     const SIZE: usize = 60; // LOGFONTA
@@ -720,72 +805,97 @@ pub(crate) unsafe extern "win64" fn GetObjectA(handle: usize, count: i32, buffer
     count as i32
 }
 
-pub(super) unsafe fn bitmap_object32(handle: usize, count: i32, output: *mut u8) -> Option<i32> {
+pub(super) unsafe fn object32(handle: usize, count: i32, output: *mut u8) -> Option<i32> {
     let gdi = gdi().lock().unwrap();
-    let Some(Object::Bitmap(bitmap)) = gdi.objects.get(&handle) else {
-        return None;
+    unsafe { non_font_object(gdi.objects.get(&handle)?, count, output, true) }
+}
+
+unsafe fn non_font_object(object: &Object, count: i32, output: *mut u8, x86: bool) -> Option<i32> {
+    let mut data = [0u8; 16];
+    let size = match object {
+        Object::Bitmap(bitmap) => return Some(unsafe { bitmap_object(bitmap, count, output, x86) }),
+        Object::Brush(color) => {
+            let style = u32::from(color.is_none());
+            let color = color.map_or(0, to_rgb);
+            data[..4].copy_from_slice(&style.to_le_bytes());
+            data[4..8].copy_from_slice(&color.to_le_bytes());
+            if x86 { 12 } else { 16 }
+        }
+        Object::Pen { style, width, color } => {
+            let fields = [*style as u32, *width as u32, 0, to_rgb(*color)];
+            unsafe { data.as_mut_ptr().cast::<[u32; 4]>().write_unaligned(fields) };
+            16
+        }
+        Object::Palette(entries) => {
+            data[..2].copy_from_slice(&(entries.len() as u16).to_le_bytes());
+            2
+        }
+        Object::Region(_) => return Some(0),
+        Object::Font(_) => return None,
     };
     if output.is_null() {
-        return Some(24);
+        return Some(size);
     }
-    if count < 24 {
+    if count < size {
         return Some(0);
     }
-    let (stride, depth, bits) = if let Some(dib) = &bitmap.packed {
-        (
-            dib.stride as u32,
-            u32::from(dib.depth),
-            dib.bits.base() as u32,
-        )
-    } else if let BitmapPixels::X86(mapping, _) = &bitmap.pixels {
-        (bitmap.width * 4, 32, mapping.base() as u32)
-    } else {
-        (bitmap.width * 4, 32, 0)
-    };
-    let fields = [
-        0,
-        bitmap.width,
-        bitmap.height,
-        stride,
-        (depth << 16) | 1,
-        bits,
-    ];
-    unsafe { output.cast::<[u32; 6]>().write_unaligned(fields) };
-    if bits == 0 || count < 84 {
-        return Some(24);
+    unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), output, size as usize) };
+    Some(size)
+}
+
+unsafe fn bitmap_object(bitmap: &Bitmap, count: i32, output: *mut u8, x86: bool) -> i32 {
+    let (bitmap_size, section_size, pointer_offset) = if x86 { (24, 84, 20) } else { (32, 104, 24) };
+    if output.is_null() {
+        return bitmap_size;
     }
-    let height = if bitmap.top_down {
-        -(bitmap.height as i32)
+    if count < bitmap_size {
+        return 0;
+    }
+
+    let (stride, depth, bits) = if let Some(dib) = &bitmap.packed {
+        (dib.stride as u32, u32::from(dib.depth), dib.bits.base())
     } else {
-        bitmap.height as i32
+        let bits = bitmap.dib_compression.map_or(0, |_| UnsafeCell::raw_get(bitmap.pixels.as_ptr()) as u64);
+        (bitmap.width * 4, 32, bits)
     };
-    let info = [
-        40,
-        bitmap.width,
-        height as u32,
-        (depth << 16) | 1,
-        0,
-        stride * bitmap.height,
-        0,
-        0,
-        bitmap
-            .packed
-            .as_ref()
-            .map_or(0, |dib| dib.palette.len() as u32),
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-    ];
-    unsafe { output.add(24).cast::<[u32; 15]>().write_unaligned(info) };
-    Some(84)
+    let planes_and_depth = (depth << 16) | 1;
+    let fields = [0, bitmap.width, bitmap.height, stride, planes_and_depth];
+    let mut data = [0u8; 104];
+    unsafe { data.as_mut_ptr().cast::<[u32; 5]>().write_unaligned(fields) };
+    if x86 {
+        data[pointer_offset..pointer_offset + 4].copy_from_slice(&(bits as u32).to_le_bytes());
+    } else {
+        data[pointer_offset..pointer_offset + 8].copy_from_slice(&(bits as u64).to_le_bytes());
+    }
+
+    let written = match bitmap.dib_compression {
+        Some(compression) if count >= section_size => {
+            let height = if bitmap.top_down { -(bitmap.height as i32) } else { bitmap.height as i32 };
+            let masks = if compression == 3 { [0xff0000, 0x00ff00, 0x0000ff] } else { [0; 3] };
+            let info = [
+                40, bitmap.width, height as u32, planes_and_depth, compression,
+                stride * bitmap.height, 0, 0,
+                bitmap.packed.as_ref().map_or(0, |dib| dib.palette.len() as u32), 0,
+                masks[0], masks[1], masks[2],
+            ];
+            unsafe { data.as_mut_ptr().add(bitmap_size as usize).cast::<[u32; 13]>().write_unaligned(info) };
+            section_size
+        }
+        _ => bitmap_size,
+    };
+    unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), output, written as usize) };
+    written
 }
 
 pub(crate) unsafe extern "win64" fn GetObjectW(handle: usize, count: i32, buffer: *mut u8) -> i32 {
     let gdi = gdi().lock().unwrap();
-    let Some(Object::Font(font)) = gdi.objects.get(&handle) else {
+    let Some(object) = gdi.objects.get(&handle) else {
+        return 0;
+    };
+    if let Some(written) = unsafe { non_font_object(object, count, buffer, false) } {
+        return written;
+    }
+    let Object::Font(font) = object else {
         return 0;
     };
     const SIZE: usize = 92; // LOGFONTW
@@ -903,7 +1013,7 @@ pub(super) unsafe fn dib_color_table(
 pub(super) fn create_pen(style: i32, width: i32, color: u32) -> usize {
     create_object(Object::Pen {
         style,
-        width: width.saturating_abs().max(1),
+        width: width.saturating_abs(),
         color: to_rgb(color),
     })
 }
@@ -963,7 +1073,7 @@ pub(super) fn line_to(hdc: usize, end: [i32; 2]) -> bool {
             _ => *color,
         };
         if *style != 5 {
-            canvas.line(start, end, *width, color);
+            canvas.line(start, end, (*width).max(1), color);
         }
         Some(())
     })
@@ -984,7 +1094,7 @@ pub(super) fn create_palette(entries: Vec<u32>) -> usize {
 
 pub(super) fn select_palette(hdc: usize, palette: usize) -> usize {
     let mut gdi = gdi().lock().unwrap();
-    if palette != 0 && !matches!(gdi.objects.get(&palette), Some(Object::Palette(_))) {
+    if !matches!(gdi.objects.get(&palette), Some(Object::Palette(_))) {
         return 0;
     }
     gdi.dcs
@@ -1004,8 +1114,132 @@ pub(super) fn palette_entries(palette: usize, start: usize, count: usize, out: *
         return 0;
     };
     let copied = count.min(entries.len());
-    unsafe { std::ptr::copy_nonoverlapping(entries.as_ptr(), out, copied) };
+    for (index, entry) in entries.iter().take(copied).enumerate() {
+        unsafe { out.add(index).write_unaligned(*entry) };
+    }
     copied as u32
+}
+
+/// # Safety
+/// A non-null input points to at least `count` readable PALETTEENTRY values.
+pub unsafe extern "win64" fn SetPaletteEntries(
+    palette: usize, start: u32, count: u32, entries: *const u32,
+) -> u32 {
+    if palette == DEFAULT_PALETTE || entries.is_null() {
+        return 0;
+    }
+    let mut gdi = gdi().lock().unwrap();
+    let Some(Object::Palette(colors)) = gdi.objects.get_mut(&palette) else {
+        return 0;
+    };
+    let Some(colors) = colors.get_mut(start as usize..) else {
+        return 0;
+    };
+    let count = count.min(colors.len() as u32);
+    for (index, color) in colors.iter_mut().take(count as usize).enumerate() {
+        *color = unsafe { entries.add(index).read_unaligned() };
+    }
+    count
+}
+
+pub extern "win64" fn GetNearestPaletteIndex(palette: usize, color: u32) -> u32 {
+    let gdi = gdi().lock().unwrap();
+    let Some(Object::Palette(colors)) = gdi.objects.get(&palette) else {
+        return u32::MAX;
+    };
+    nearest_color_entry(colors, color).map_or(u32::MAX, |(index, _)| index as u32)
+}
+
+fn nearest_color_entry(entries: &[u32], color: u32) -> Option<(usize, u32)> {
+    entries.iter().copied().enumerate().min_by_key(|(_, entry)| {
+        [0, 8, 16].into_iter().map(|shift| {
+            let delta = ((*entry >> shift) & 255) as i32 - ((color >> shift) & 255) as i32;
+            delta * delta
+        }).sum::<i32>()
+    })
+}
+
+pub extern "win64" fn GetNearestColor(hdc: usize, color: u32) -> u32 {
+    const CLR_INVALID: u32 = u32::MAX;
+    const RGB_MASK: u32 = 0x00ff_ffff;
+    let gdi = gdi().lock().unwrap();
+    let Some(dc) = gdi.dcs.get(&hdc) else {
+        return CLR_INVALID;
+    };
+    let color = match color >> 24 {
+        1 | 2 => {
+            let Some(Object::Palette(entries)) = gdi.objects.get(&dc.palette) else {
+                return CLR_INVALID;
+            };
+            let entry = if color >> 24 == 1 {
+                entries.get((color & 0xffff) as usize).or_else(|| entries.first()).copied()
+            } else {
+                nearest_color_entry(entries, color).map(|(_, entry)| entry)
+            };
+            let Some(entry) = entry else {
+                return CLR_INVALID;
+            };
+            entry & RGB_MASK
+        }
+        _ => color & RGB_MASK,
+    };
+    if dc.hwnd == 0 {
+        if dc.bitmap == DEFAULT_BITMAP {
+            return if color == dc.bk_color & RGB_MASK { RGB_MASK } else { 0 };
+        }
+        if let Some(Object::Bitmap(bitmap)) = gdi.objects.get(&dc.bitmap) {
+            if let Some(dib) = &bitmap.packed {
+                if !dib.palette.is_empty() {
+                    return nearest_color_entry(&dib.palette, to_rgb(color))
+                        .map_or(CLR_INVALID, |(_, entry)| to_rgb(entry));
+                }
+            }
+        }
+    }
+    color
+}
+
+pub extern "win64" fn ResizePalette(palette: usize, count: u32) -> i32 {
+    if palette == DEFAULT_PALETTE || count == 0 || count > u16::MAX.into() {
+        return 0;
+    }
+    let mut gdi = gdi().lock().unwrap();
+    let Some(Object::Palette(colors)) = gdi.objects.get_mut(&palette) else {
+        return 0;
+    };
+    let count = count as usize;
+    if colors.try_reserve_exact(count.saturating_sub(colors.len())).is_err() {
+        return 0;
+    }
+    colors.resize(count, 0);
+    1
+}
+
+/// # Safety
+/// A non-null input points to `count` readable PALETTEENTRY values.
+pub unsafe extern "win64" fn AnimatePalette(
+    palette: usize, start: u32, count: u32, entries: *const u32,
+) -> i32 {
+    const PC_RESERVED: u32 = 0x0100_0000;
+    if count != 0 && entries.is_null() {
+        return 0;
+    }
+    if palette == DEFAULT_PALETTE {
+        return 1;
+    }
+    let mut gdi = gdi().lock().unwrap();
+    let Some(Object::Palette(colors)) = gdi.objects.get_mut(&palette) else {
+        return 0;
+    };
+    if start as usize >= colors.len() {
+        return 0;
+    }
+    for (index, color) in colors[start as usize..].iter_mut().take(count as usize).enumerate() {
+        if *color & PC_RESERVED != 0 {
+            *color = unsafe { entries.add(index).read_unaligned() };
+        }
+    }
+    1
 }
 
 pub(super) fn delete_object(handle: usize) -> Option<bool> {
@@ -1014,13 +1248,16 @@ pub(super) fn delete_object(handle: usize) -> Option<bool> {
         // Other GDI stubs share DeleteObject and still return synthetic handles.
         return (handle >= 0x1100_0000).then_some(false);
     }
+    if matches!(gdi.objects.get(&handle), Some(Object::Bitmap(bitmap)) if bitmap.image_list_owned) {
+        return Some(false);
+    }
     if handle < 0x1101_0000 {
         return Some(true);
     }
     if gdi
         .dcs
         .values()
-        .any(|dc| dc.font == handle || dc.brush == handle || dc.bitmap == handle)
+        .any(|dc| dc.font == handle || dc.brush == handle || dc.bitmap == handle || dc.palette == handle)
     {
         return Some(false);
     }
@@ -1078,7 +1315,7 @@ pub(super) fn create_compatible_dc(hdc: usize) -> usize {
 
 pub(super) fn delete_dc(hdc: usize) -> bool {
     let mut gdi = gdi().lock().unwrap();
-    if gdi.dcs.get(&hdc).is_some_and(|dc| dc.hwnd == 0) {
+    if gdi.dcs.get(&hdc).is_some_and(|dc| dc.owned) {
         gdi.dcs.remove(&hdc);
         true
     } else {
@@ -1139,6 +1376,7 @@ pub(super) unsafe fn create_dib_section(
             .map(|index| unsafe { palette_start.add(index as usize).read_unaligned() } & 0xffffff)
             .collect();
         unsafe { bits.write_unaligned(mapping.base() as *mut u8) };
+        bitmap.dib_compression = Some(compression);
         bitmap.packed = Some(PackedDib {
             bits: mapping,
             stride,
@@ -1167,9 +1405,10 @@ pub(super) unsafe fn create_dib_section(
         }
         _ => return 0,
     }
-    let Some(bitmap) = Bitmap::with_pixels(width, height, x86) else {
+    let Some(mut bitmap) = Bitmap::with_pixels(width, height, x86) else {
         return 0;
     };
+    bitmap.dib_compression = Some(compression);
     let pixel_ptr = UnsafeCell::raw_get(bitmap.pixels.as_ptr()).cast::<u8>();
     let handle = create_object(Object::Bitmap(bitmap));
     unsafe { bits.write_unaligned(pixel_ptr) };
@@ -1183,6 +1422,8 @@ pub(super) fn load_bitmap(image: super::linux_toolbar_bitmap::Image) -> usize {
         top_down: true,
         pixels: BitmapPixels::Native(image.pixels.into_iter().map(UnsafeCell::new).collect()),
         packed: None,
+        image_list_owned: false,
+        dib_compression: None,
     };
     create_object(Object::Bitmap(bitmap))
 }
@@ -1828,6 +2069,112 @@ mod bitmap_tests {
     };
 
     #[test]
+    fn nearest_color_resolves_logical_and_indexed_bitmap_palettes() {
+        let dc = CreateCompatibleDC(0);
+        let screen = desktop_dc([0, 0, 1, 1], true);
+        assert_eq!(GetNearestColor(screen, 0x123456), 0x123456);
+        assert_eq!(GetNearestColor(screen, 0x0100_000d), 0xff);
+        let header = [40u32, 1, 1, 0x0001_0001, 0, 4, 0, 0, 2, 0, 0x000000ff, 0x00ff0000];
+        let mut bits = std::ptr::null_mut();
+        let bitmap = unsafe { CreateDIBSection(0, header.as_ptr().cast(), 0, &mut bits, 0, 0) };
+        assert_ne!(bitmap, 0);
+        let previous = SelectObject(dc, bitmap);
+        assert_ne!(previous, 0);
+        assert_eq!(GetNearestColor(dc, 0x0000_00fa), 0x0000_00ff);
+        assert_eq!(GetNearestColor(dc, 0x00fa_0000), 0x00ff_0000);
+        assert_eq!(GetNearestColor(0, 0), u32::MAX);
+        assert_eq!(SelectObject(dc, previous), bitmap);
+        assert_eq!(DeleteObject(bitmap), 1);
+        assert_eq!(DeleteDC(dc), 1);
+        assert_eq!(DeleteDC(screen), 1);
+    }
+
+    #[test]
+    fn palette_resize_and_animation_preserve_unreserved_entries() {
+        let palette = create_palette(vec![0x0000_00ff, 0x0100_ff00]);
+        assert_eq!(ResizePalette(palette, 3), 1);
+        let replacements = [0x0100_ff00, 0x01ff_0000, 0x0100_0000];
+        assert_eq!(unsafe { AnimatePalette(palette, 0, 3, replacements.as_ptr()) }, 1);
+        let mut entries = [u32::MAX; 3];
+        assert_eq!(palette_entries(palette, 0, 3, entries.as_mut_ptr()), 3);
+        assert_eq!(entries, [0x0000_00ff, 0x01ff_0000, 0]);
+        assert_eq!(ResizePalette(palette, 1), 1);
+        assert_eq!(palette_entries(palette, 0, 0, std::ptr::null_mut()), 1);
+        assert_eq!(ResizePalette(DEFAULT_PALETTE, 1), 0);
+        assert_eq!(DeleteObject(palette), 1);
+    }
+
+    #[test]
+    fn default_palette_is_selected_and_custom_entries_can_be_changed() {
+        let dc = CreateCompatibleDC(0);
+        assert_eq!(GetCurrentObject(dc, OBJ_PAL), stock_object(15));
+        assert_eq!(palette_entries(DEFAULT_PALETTE, 0, 0, std::ptr::null_mut()), 20);
+        assert_eq!(GetNearestPaletteIndex(DEFAULT_PALETTE, 0xff), 13);
+        let custom = create_palette(vec![0, 0x0000ff]);
+        assert_eq!(select_palette(dc, custom), DEFAULT_PALETTE);
+        assert_eq!(GetCurrentObject(dc, OBJ_PAL), custom);
+        assert_eq!(DeleteObject(custom), 0);
+        let replacement = [0x0100_ff00];
+        assert_eq!(unsafe { SetPaletteEntries(custom, 1, 1, replacement.as_ptr()) }, 1);
+        let mut actual = 0;
+        assert_eq!(palette_entries(custom, 1, 1, &mut actual), 1);
+        assert_eq!(actual, replacement[0]);
+        assert_eq!(GetNearestPaletteIndex(custom, 0x0000_fe00), 1);
+        assert_eq!(select_palette(dc, DEFAULT_PALETTE), custom);
+        assert_eq!(DeleteObject(custom), 1);
+        assert_eq!(GetNearestPaletteIndex(custom, 0), u32::MAX);
+        assert_eq!(DeleteDC(dc), 1);
+    }
+
+    #[test]
+    fn get_object_reports_brush_pen_and_palette_metadata() {
+        let brush = create_brush(0x123456);
+        let pen = create_pen(0, 0, 0x654321);
+        let palette = create_palette(vec![0, 0xffffff]);
+        let mut output = [0u32; 4];
+        unsafe {
+            let buffer = output.as_mut_ptr().cast();
+            assert_eq!(GetObjectW(brush, 16, buffer), 16);
+            assert_eq!(output, [0, 0x123456, 0, 0]);
+            output[3] = u32::MAX;
+            assert_eq!(object32(brush, 12, buffer), Some(12));
+            assert_eq!(output, [0, 0x123456, 0, u32::MAX]);
+            assert_eq!(GetObjectA(pen, 16, buffer), 16);
+            assert_eq!(output, [0, 0, 0, 0x654321]);
+            assert_eq!(GetObjectW(WHITE_BRUSH + 5, 16, buffer), 16);
+            assert_eq!(output, [1, 0, 0, 0]);
+            assert_eq!(GetObjectW(palette, 2, buffer), 2);
+            assert_eq!(output[0], 2);
+        }
+        for handle in [brush, pen, palette] {
+            assert_eq!(DeleteObject(handle), 1);
+        }
+    }
+
+    #[test]
+    fn get_object_win64_reports_bitmap_and_dibsection_layouts() {
+        let header = [40u32, 3, (-2i32) as u32, (32 << 16) | 1, 0, 24, 0, 0, 0, 0];
+        let mut bits = std::ptr::null_mut();
+        let bitmap = unsafe { CreateDIBSection(0, header.as_ptr().cast(), 0, &mut bits, 0, 0) };
+        assert_ne!(bitmap, 0);
+        assert!(!bits.is_null());
+        let mut output = [0xaau8; 108];
+        for get_object in [GetObjectW, GetObjectA] {
+            assert_eq!(unsafe { get_object(bitmap, 0, std::ptr::null_mut()) }, 32);
+            assert_eq!(unsafe { get_object(bitmap, 31, output.as_mut_ptr()) }, 0);
+            assert_eq!(unsafe { get_object(bitmap, 32, output.as_mut_ptr()) }, 32);
+            assert_eq!(&output[20..24], &[0; 4]);
+            assert_eq!(u64::from_le_bytes(output[24..32].try_into().unwrap()), bits as u64);
+            assert_eq!(unsafe { get_object(bitmap, 104, output.as_mut_ptr()) }, 104);
+            assert_eq!(&output[32..44], &[
+                40, 0, 0, 0, 3, 0, 0, 0, 0xfe, 0xff, 0xff, 0xff,
+            ]);
+            assert_eq!(&output[104..], &[0xaa; 4]);
+        }
+        assert_eq!(DeleteObject(bitmap), 1);
+    }
+
+    #[test]
     fn packed_pe32_dib_exposes_bgr_rows_and_padding() {
         let info = [40u32, 2, (-2i32) as u32, (24 << 16) | 1, 0, 16, 0, 0, 0, 0];
         let mut bits = 0;
@@ -2343,6 +2690,58 @@ pub extern "win64" fn GdiAlphaBlend(
         }
     }
     1
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_image_list_entry(
+    dc: usize,
+    image: &super::linux_toolbar_bitmap::Image,
+    [x, y]: [i32; 2],
+    (width, height): (i32, i32),
+    (full_width, full_height): (i32, i32),
+    (source_x, source_y): (i32, i32),
+    opacity: u32,
+    background: Option<u32>,
+    foreground: Option<u32>,
+    blend: u32,
+    mask_only: bool,
+    image_only: bool,
+) -> bool {
+    with_canvas(dc, true, |canvas, dc, _| {
+        let blend_color = to_rgb(foreground.unwrap_or(dc.text_color));
+        if let Some(background) = background.filter(|_| !mask_only && !image_only) {
+            canvas.fill([x, y, x.saturating_add(width), y.saturating_add(height)], to_rgb(background));
+        }
+        for dy in 0..height {
+            let row = (source_y + dy) as usize * image.height / full_height as usize * image.width;
+            for dx in 0..width {
+                let mut pixel = image.pixels[row + (source_x + dx) as usize * image.width / full_width as usize];
+                if mask_only {
+                    pixel = if pixel >> 24 == 0 { u32::MAX } else { 0xff00_0000 };
+                } else if image_only {
+                    pixel |= 0xff00_0000;
+                }
+                let alpha = (((pixel >> 24) * opacity + 127) / 255) << 24;
+                pixel = (pixel & 0x00ff_ffff) | alpha;
+                if alpha == 0 {
+                    continue;
+                }
+                if blend != 0 && !mask_only {
+                    let original = pixel;
+                    pixel = alpha;
+                    for shift in [0, 8, 16] {
+                        let source = (original >> shift) & 255;
+                        let target = (blend_color >> shift) & 255;
+                        pixel |= ((source * (256 - blend) + target * blend + 128) / 256) << shift;
+                    }
+                }
+                let (left, top) = (x.saturating_add(dx), y.saturating_add(dy));
+                canvas.fill_argb([left, top, left.saturating_add(1), top.saturating_add(1)], pixel);
+            }
+        }
+        Some(())
+    })
+    .is_some()
 }
 
 pub(super) fn draw_image(

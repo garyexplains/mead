@@ -31,6 +31,8 @@ fn signature(kind: &Kind, id: i32, flags: u32) -> Option<Signature> {
     let object_put = flags & PUT_REF != 0;
     let member: Signature = match kind {
         Kind::Document { settings, .. } => match id {
+            201 if get => (77, &[], VARIANT),
+            201 if object_put => (78, &[VARIANT], VOID),
             202 if method => (VALIDATE_DOCUMENT, &[], OBJECT),
             207 if method && settings.version6 => (VALIDATE_NODE, &[OBJECT], OBJECT),
             208 if method && settings.version6 => (IMPORT_NODE, &[OBJECT, BOOLEAN], OBJECT),

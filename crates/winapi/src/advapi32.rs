@@ -191,6 +191,28 @@ pub(crate) fn registry_values(path: &str, names: &[&str]) -> Result<Vec<Option<(
     })
 }
 
+pub(crate) fn registry_binary_values<T>(
+    path: &str,
+    write: bool,
+    operation: impl FnOnce(&mut HashMap<String, Vec<u8>>) -> Result<T, i32>,
+) -> Result<T, i32> {
+    with_registry(write, |store| {
+        let mut values = store.get(path).into_iter().flatten()
+            .filter(|(_, value)| value.kind == 3)
+            .map(|(name, value)| (name.clone(), value.bytes.clone()))
+            .collect();
+        let result = operation(&mut values)?;
+        if write {
+            #[cfg(target_os = "linux")]
+            create_key(store, path);
+            let key = store.entry(path.to_owned()).or_default();
+            key.retain(|_, value| value.kind != 3);
+            key.extend(values.into_iter().map(|(name, bytes)| (name, RegValue { kind: 3, bytes })));
+        }
+        Ok(result)
+    })
+}
+
 #[cfg(target_os = "linux")]
 pub fn installer_registry_string(path: &str, name: &str) -> std::io::Result<Option<String>> {
     with_registry(false, |store| {
@@ -216,6 +238,44 @@ pub fn installer_registry_write_strings(entries: Vec<(String, String, String)>) 
         }
         Ok(())
     }).map_err(|status| std::io::Error::other(format!("Mead registry write failed ({status})")))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn set_com_treat_as(original: &str, target: Option<&str>, restore_default: bool) -> i32 {
+    const CLASS_NOT_REGISTERED: i32 = 0x8004_0154u32 as i32;
+    const WRITE_REGISTRY: i32 = 0x8004_0151u32 as i32;
+    with_registry(true, |store| {
+        let class = [r"HKCU\Software\Classes", "HKCR", r"HKLM\Software\Classes"]
+            .into_iter()
+            .map(|hive| installer_key(&format!(r"{hive}\CLSID\{original}")))
+            .find(|key| store.contains_key(key));
+        let Some(class) = class else { return Ok(CLASS_NOT_REGISTERED) };
+        let key = format!(r"{class}\treatas");
+        let value = if restore_default {
+            let default_key = format!(r"{class}\autotreatas");
+            store.get(&default_key).and_then(|values| values.get(""))
+                .filter(|value| matches!(value.kind, 1 | 2))
+                .and_then(|value| {
+                    let units: Vec<_> = value.bytes.chunks_exact(2)
+                        .map(|word| u16::from_le_bytes([word[0], word[1]]))
+                        .take_while(|&unit| unit != 0).collect();
+                    String::from_utf16(&units).ok()
+                })
+                .filter(|text| crate::ole::parse_com_guid(text).is_some())
+        } else {
+            target.map(str::to_owned)
+        };
+        match value {
+            Some(value) => {
+                let bytes = value.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+                store.entry(key).or_default().insert(String::new(), RegValue { kind: 1, bytes });
+            }
+            None => {
+                store.remove(&key);
+            }
+        }
+        Ok(0)
+    }).unwrap_or(WRITE_REGISTRY)
 }
 
 #[cfg(target_os = "linux")]
@@ -296,19 +356,18 @@ pub fn installer_registry_children(path: &str) -> std::io::Result<Vec<String>> {
 static NEXT_HKEY: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(REG_KEY_BASE);
 
+fn open_key_path(key: usize) -> Option<String> {
+    match key {
+        0x8000_0000 | 0xFFFF_FFFF_8000_0000 => Some("HKCR".into()),
+        0x8000_0001 | 0xFFFF_FFFF_8000_0001 => Some("HKCU".into()),
+        0x8000_0002 | 0xFFFF_FFFF_8000_0002 => Some("HKLM".into()),
+        0x8000_0003 | 0xFFFF_FFFF_8000_0003 => Some("HKU".into()),
+        other => OPEN_KEYS.lock().unwrap().get(&other).cloned(),
+    }
+}
+
 fn resolve_key_path(parent: usize, subkey: *const u16) -> String {
-    let base = match parent {
-        0x8000_0000 | 0xFFFF_FFFF_8000_0000 => String::from("HKCR"),
-        0x8000_0001 | 0xFFFF_FFFF_8000_0001 => String::from("HKCU"),
-        0x8000_0002 | 0xFFFF_FFFF_8000_0002 => String::from("HKLM"),
-        0x8000_0003 | 0xFFFF_FFFF_8000_0003 => String::from("HKU"),
-        other => OPEN_KEYS
-            .lock()
-            .unwrap()
-            .get(&other)
-            .cloned()
-            .unwrap_or_else(|| format!("HKEY_{other:X}")),
-    };
+    let base = open_key_path(parent).unwrap_or_else(|| format!("HKEY_{parent:X}"));
     let sub = unsafe { rt::wide_to_string(subkey) }
         .unwrap_or_default()
         .trim_matches('\\')
@@ -324,6 +383,171 @@ fn allocate_key_handle(path: String) -> usize {
     let handle = NEXT_HKEY.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     OPEN_KEYS.lock().unwrap().insert(handle, path);
     handle
+}
+
+pub extern "win64" fn SHRegDuplicateHKey(key: usize) -> usize {
+    open_key_path(key).map_or(0, allocate_key_handle)
+}
+
+pub unsafe extern "win64" fn SHDeleteEmptyKeyW(key: usize, subkey: *const u16) -> i32 {
+    let Some(parent) = open_key_path(key) else { return 6 };
+    let name = unsafe { rt::wide_to_string(subkey) }.unwrap_or_default();
+    let name = name.trim_matches('\\').to_ascii_lowercase();
+    if name.is_empty() {
+        return 87;
+    }
+    let path = format!("{parent}\\{name}");
+    let prefix = format!("{path}\\");
+    with_registry(true, |store| {
+        if store.keys().any(|child| child.starts_with(&prefix)) {
+            return Err(1020); // ERROR_KEY_HAS_CHILDREN
+        }
+        let values = store.get(&path).ok_or(2)?;
+        if !values.is_empty() {
+            return Err(5); // ERROR_ACCESS_DENIED
+        }
+        store.remove(&path);
+        Ok(0)
+    }).unwrap_or_else(|error| error)
+}
+
+pub unsafe extern "win64" fn SHDeleteEmptyKeyA(key: usize, subkey: *const u8) -> i32 {
+    let units = unsafe { crate::storage::shell_string_units(subkey, false) };
+    unsafe { SHDeleteEmptyKeyW(key, units.as_ref().map_or(std::ptr::null(), |name| name.as_ptr())) }
+}
+
+fn copy_shell_registry_tree(store: &mut Registry, source: &str, destination: &str) -> i32 {
+    let prefix = format!("{source}\\");
+    // Snapshot before writing so overlapping paths cannot copy newly created keys.
+    let entries: Vec<_> = store.iter().filter_map(|(key, values)| {
+        let relative = if key == source { "" } else { key.strip_prefix(&prefix)? };
+        Some((relative.to_owned(), values.clone()))
+    }).collect();
+    if entries.is_empty() && !matches!(source, "HKCR" | "HKCU" | "HKLM" | "HKU") {
+        return 2;
+    }
+    for (relative, values) in entries {
+        let target = if relative.is_empty() {
+            destination.to_owned()
+        } else {
+            format!("{destination}\\{relative}")
+        };
+        create_key(store, &target);
+        store.get_mut(&target).unwrap().extend(values);
+    }
+    0
+}
+
+pub unsafe extern "win64" fn SHCopyKeyW(source: usize, subkey: *const u16, destination: usize, reserved: u32) -> i32 {
+    if reserved != 0 {
+        return 87;
+    }
+    let Some(source) = open_key_path(source) else { return 6 };
+    let Some(destination) = open_key_path(destination) else { return 6 };
+    let name = unsafe { rt::wide_to_string(subkey) }.unwrap_or_default();
+    let name = name.trim_matches('\\').to_ascii_lowercase();
+    let source = if name.is_empty() { source } else { format!("{source}\\{name}") };
+    with_registry(true, |store| {
+        match copy_shell_registry_tree(store, &source, &destination) {
+            0 => Ok(0),
+            error => Err(error),
+        }
+    }).unwrap_or_else(|error| error)
+}
+
+pub unsafe extern "win64" fn SHCopyKeyA(source: usize, subkey: *const u8, destination: usize, reserved: u32) -> i32 {
+    if subkey.is_null() {
+        return unsafe { SHCopyKeyW(source, std::ptr::null(), destination, reserved) };
+    }
+    let Some(units) = (unsafe { crate::storage::shell_string_units(subkey, false) }) else {
+        return 87;
+    };
+    unsafe { SHCopyKeyW(source, units.as_ptr(), destination, reserved) }
+}
+
+#[test]
+fn shell_registry_copy_merges_typed_values_and_preserves_empty_subkeys() {
+    let mut store = Registry::new();
+    let binary = RegValue { kind: 3, bytes: vec![0xff, 0, 1] };
+    let target_value = RegValue { kind: 4, bytes: vec![7, 0, 0, 0] };
+    store.insert(r"HKCU\source".into(), HashMap::from([("copy".into(), binary.clone())]));
+    store.insert(r"HKCU\source\child".into(), HashMap::new());
+    store.insert(r"HKCU\target".into(), HashMap::from([("keep".into(), target_value.clone())]));
+    assert_eq!(copy_shell_registry_tree(&mut store, r"HKCU\source", r"HKCU\target"), 0);
+    assert_eq!(store[r"HKCU\target"]["copy"], binary);
+    assert_eq!(store[r"HKCU\target"]["keep"], target_value);
+    assert!(store[r"HKCU\target\child"].is_empty());
+    assert_eq!(copy_shell_registry_tree(&mut store, r"HKCU\missing", r"HKCU\target"), 2);
+}
+
+fn delete_registry_tree(store: &mut Registry, path: &str, keep_root: bool) -> i32 {
+    let prefix = format!("{path}\\");
+    let mut found = false;
+    store.retain(|key, values| {
+        if key == path {
+            found = true;
+            if keep_root {
+                values.clear();
+            }
+            keep_root
+        } else if key.starts_with(&prefix) {
+            found = true;
+            false
+        } else {
+            true
+        }
+    });
+    if found || keep_root { 0 } else { 2 }
+}
+
+pub unsafe extern "win64" fn RegDeleteTreeW(key: usize, subkey: *const u16) -> i32 {
+    let Some(parent) = open_key_path(key) else { return 6 };
+    let name = unsafe { rt::wide_to_string(subkey) }.unwrap_or_default();
+    let name = name.trim_matches('\\').to_ascii_lowercase();
+    let keep_root = name.is_empty();
+    let path = if keep_root { parent } else { format!("{parent}\\{name}") };
+    with_registry(true, |store| {
+        let status = delete_registry_tree(store, &path, keep_root);
+        if status == 0 { Ok(0) } else { Err(status) }
+    }).unwrap_or_else(|error| error)
+}
+
+pub unsafe extern "win64" fn RegDeleteTreeA(key: usize, subkey: *const u8) -> i32 {
+    if subkey.is_null() {
+        return unsafe { RegDeleteTreeW(key, std::ptr::null()) };
+    }
+    let Some(units) = (unsafe { crate::storage::shell_string_units(subkey, false) }) else {
+        return 87;
+    };
+    unsafe { RegDeleteTreeW(key, units.as_ptr()) }
+}
+
+#[test]
+fn registry_tree_deletion_respects_path_boundaries_and_keeps_open_root() {
+    let mut registry = Registry::new();
+    for path in [r"HKCU\example", r"HKCU\example\child", r"HKCU\example\child\grandchild", r"HKCU\examples"] {
+        registry.entry(path.into()).or_default().insert("value".into(), RegValue { kind: 1, bytes: vec![0, 0] });
+    }
+    assert_eq!(delete_registry_tree(&mut registry, r"HKCU\example", true), 0);
+    assert!(registry[r"HKCU\example"].is_empty());
+    assert!(registry.contains_key(r"HKCU\examples"));
+    assert_eq!(registry.len(), 2);
+    assert_eq!(delete_registry_tree(&mut registry, r"HKCU\example", false), 0);
+    assert_eq!(delete_registry_tree(&mut registry, r"HKCU\example", false), 2);
+    assert_eq!(registry.len(), 1);
+}
+
+#[test]
+fn shell_registry_duplicate_has_an_independent_handle_lifetime() {
+    let source = SHRegDuplicateHKey(0x8000_0001);
+    let duplicate = SHRegDuplicateHKey(source);
+    assert_ne!(source, 0);
+    assert_ne!(duplicate, 0);
+    assert_ne!(source, duplicate);
+    assert_eq!(RegCloseKey(source), 0);
+    assert_eq!(SHRegDuplicateHKey(source), 0);
+    assert_eq!(open_key_path(duplicate).as_deref(), Some("HKCU"));
+    assert_eq!(RegCloseKey(duplicate), 0);
 }
 
 mod etw;
@@ -470,38 +694,50 @@ pub unsafe extern "win64" fn RegQueryValueExW(
     let name = unsafe { rt::wide_to_string(value_name) }
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let val = match with_registry(false, |store| {
-        #[cfg(target_os = "linux")]
-        if path == TCPIP_PARAMETERS && matches!(name.as_str(), "nameserver" | "searchlist") {
-            add_tcpip_defaults(store.entry(path.clone()).or_default());
-        }
-        let value = store.get(&path).and_then(|values| values.get(&name)).cloned();
-        #[cfg(target_os = "linux")]
-        let value = value.or_else(|| {
-            if path == WINDOWS_CURRENT_VERSION {
-                windows_directory_value(&name)
-            } else if path == WINDOWS_FONTS {
-                store.get(&path)?.iter()
-                    .find(|(key, _)| key.eq_ignore_ascii_case(&name))
-                    .map(|(_, value)| value.clone())
-            } else {
-                None
-            }
-        });
-        value.ok_or(2)
-    }) {
+    let val = match query_registry_value(&path, &name) {
         Ok(value) => value,
         Err(status) => return status,
     };
+    unsafe { write_registry_value(&val, kind_out, data_out, size_inout) }
+}
+
+fn query_registry_value(path: &str, name: &str) -> Result<RegValue, i32> {
+    with_registry(false, |store| registry_value_in(store, path, name))
+}
+
+fn registry_value_in(store: &mut Registry, path: &str, name: &str) -> Result<RegValue, i32> {
+    #[cfg(target_os = "linux")]
+    if path == TCPIP_PARAMETERS && matches!(name, "nameserver" | "searchlist") {
+        add_tcpip_defaults(store.entry(path.to_owned()).or_default());
+    }
+    let value = store.get(path).and_then(|values| values.get(name)).cloned();
+    #[cfg(target_os = "linux")]
+    let value = value.or_else(|| {
+        if path == WINDOWS_CURRENT_VERSION {
+            windows_directory_value(name)
+        } else if path == WINDOWS_FONTS {
+            store.get(path)?.iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.clone())
+        } else {
+            None
+        }
+    });
+    value.ok_or(2)
+}
+
+unsafe fn write_registry_value(
+    val: &RegValue, kind_out: *mut u32, data_out: *mut u8, size_inout: *mut u32,
+) -> i32 {
     if !kind_out.is_null() {
-        unsafe { *kind_out = val.kind };
+        unsafe { kind_out.write_unaligned(val.kind) };
     }
     let needed = val.bytes.len() as u32;
     if size_inout.is_null() {
         return 0;
     }
-    let capacity = unsafe { *size_inout };
-    unsafe { *size_inout = needed };
+    let capacity = unsafe { size_inout.read_unaligned() };
+    unsafe { size_inout.write_unaligned(needed) };
     if data_out.is_null() {
         return 0;
     }
@@ -514,27 +750,705 @@ pub unsafe extern "win64" fn RegQueryValueExW(
     0 // ERROR_SUCCESS
 }
 
-pub unsafe extern "win64" fn RegGetValueW(
-    key: usize,
-    subkey: *const u16,
-    value_name: *const u16,
-    _flags: u32,
-    kind_out: *mut u32,
-    data_out: *mut u8,
-    size_inout: *mut u32,
+fn expand_shell_registry_string(value: &mut RegValue, lookup: impl Fn(&str) -> Option<String>) {
+    if value.kind != 2 {
+        return;
+    }
+    let units: Vec<_> = value.bytes.chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .take_while(|unit| *unit != 0)
+        .collect();
+    let text = String::from_utf16_lossy(&units);
+    let mut rest = text.as_str();
+    let mut expanded = String::new();
+    while let Some((prefix, after)) = rest.split_once('%') {
+        expanded.push_str(prefix);
+        let Some((name, next)) = after.split_once('%') else {
+            expanded.push('%');
+            rest = after;
+            break;
+        };
+        if let Some(replacement) = lookup(name) {
+            expanded.push_str(&replacement);
+        } else {
+            expanded.push('%');
+            expanded.push_str(name);
+            expanded.push('%');
+        }
+        rest = next;
+    }
+    expanded.push_str(rest);
+    value.kind = 1;
+    value.bytes = expanded.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+}
+
+pub unsafe extern "win64" fn SHGetValueW(
+    key: usize, subkey: *const u16, name: *const u16, kind: *mut u32, data: *mut u8, size: *mut u32,
 ) -> i32 {
+    if open_key_path(key).is_none() {
+        return 6;
+    }
+    if !data.is_null() && size.is_null() {
+        return 87;
+    }
     let path = resolve_key_path(key, subkey);
-    let temp_key = allocate_key_handle(path);
-    let status = RegQueryValueExW(
-        temp_key,
-        value_name,
-        std::ptr::null_mut(),
-        kind_out,
-        data_out,
-        size_inout,
-    );
-    let _ = RegCloseKey(temp_key);
+    let name = unsafe { rt::wide_to_string(name) }.unwrap_or_default().to_ascii_lowercase();
+    let mut value = match query_registry_value(&path, &name) {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
+    expand_shell_registry_string(&mut value, crate::storage::lookup_guest_env);
+    unsafe { write_registry_value(&value, kind, data, size) }
+}
+
+pub unsafe extern "win64" fn SHQueryValueExW(
+    key: usize, name: *const u16, _reserved: *mut u32, kind: *mut u32, data: *mut u8, size: *mut u32,
+) -> i32 {
+    unsafe { SHGetValueW(key, std::ptr::null(), name, kind, data, size) }
+}
+
+pub unsafe extern "win64" fn SHSetValueW(
+    key: usize, subkey: *const u16, name: *const u16, kind: u32, data: *const u8, size: u32,
+) -> i32 {
+    if open_key_path(key).is_none() {
+        return 6;
+    }
+    if data.is_null() && size != 0 {
+        return 87;
+    }
+    let target = allocate_key_handle(resolve_key_path(key, subkey));
+    let status = unsafe { RegSetValueExW(target, name, 0, kind, data, size) };
+    RegCloseKey(target);
     status
+}
+
+pub unsafe extern "win64" fn SHDeleteValueW(key: usize, subkey: *const u16, name: *const u16) -> i32 {
+    if open_key_path(key).is_none() {
+        return 6;
+    }
+    let target = allocate_key_handle(resolve_key_path(key, subkey));
+    let status = unsafe { RegDeleteValueW(target, name) };
+    RegCloseKey(target);
+    status
+}
+
+fn registry_string_kind(kind: u32) -> bool {
+    matches!(kind, 1 | 2 | 7)
+}
+
+fn shell_registry_ansi_data(value: &mut RegValue) {
+    if registry_string_kind(value.kind) {
+        let units: Vec<_> = value.bytes.chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        // Mead's active ANSI code page is UTF-8. Preserve embedded NULs
+        // including the final empty member in REG_MULTI_SZ.
+        value.bytes = String::from_utf16_lossy(&units).into_bytes();
+    }
+}
+
+pub unsafe extern "win64" fn SHGetValueA(
+    key: usize, subkey: *const u8, name: *const u8, kind: *mut u32, data: *mut u8, size: *mut u32,
+) -> i32 {
+    if open_key_path(key).is_none() {
+        return 6;
+    }
+    if !data.is_null() && size.is_null() {
+        return 87;
+    }
+    let subkey = unsafe { crate::storage::shell_string_units(subkey, false) };
+    let name = unsafe { crate::storage::shell_string_units(name, false) };
+    let path = resolve_key_path(key, subkey.as_ref().map_or(std::ptr::null(), Vec::as_ptr));
+    let name = name.as_deref().map_or_else(String::new, |units| {
+        String::from_utf16_lossy(&units[..units.len() - 1]).to_ascii_lowercase()
+    });
+    let mut value = match query_registry_value(&path, &name) {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
+    expand_shell_registry_string(&mut value, crate::storage::lookup_guest_env);
+    shell_registry_ansi_data(&mut value);
+    unsafe { write_registry_value(&value, kind, data, size) }
+}
+
+pub unsafe extern "win64" fn SHQueryValueExA(
+    key: usize, name: *const u8, _reserved: *mut u32, kind: *mut u32, data: *mut u8, size: *mut u32,
+) -> i32 {
+    unsafe { SHGetValueA(key, std::ptr::null(), name, kind, data, size) }
+}
+
+pub unsafe extern "win64" fn SHSetValueA(
+    key: usize, subkey: *const u8, name: *const u8, kind: u32, data: *const u8, size: u32,
+) -> i32 {
+    if data.is_null() && size != 0 {
+        return 87;
+    }
+    let subkey = unsafe { crate::storage::shell_string_units(subkey, false) };
+    let name = unsafe { crate::storage::shell_string_units(name, false) };
+    let subkey = subkey.as_ref().map_or(std::ptr::null(), Vec::as_ptr);
+    let name = name.as_ref().map_or(std::ptr::null(), Vec::as_ptr);
+    if size == 0 || !registry_string_kind(kind) {
+        return unsafe { SHSetValueW(key, subkey, name, kind, data, size) };
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(data, size as usize) };
+    let wide: Vec<_> = String::from_utf8_lossy(bytes).encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let Ok(size) = u32::try_from(wide.len()) else { return 87 };
+    unsafe { SHSetValueW(key, subkey, name, kind, wide.as_ptr(), size) }
+}
+
+pub unsafe extern "win64" fn SHDeleteValueA(key: usize, subkey: *const u8, name: *const u8) -> i32 {
+    let subkey = unsafe { crate::storage::shell_string_units(subkey, false) };
+    let name = unsafe { crate::storage::shell_string_units(name, false) };
+    unsafe {
+        SHDeleteValueW(
+            key,
+            subkey.as_ref().map_or(std::ptr::null(), Vec::as_ptr),
+            name.as_ref().map_or(std::ptr::null(), Vec::as_ptr),
+        )
+    }
+}
+
+pub unsafe extern "win64" fn SHRegGetIntW(key: usize, name: *const u16, default: i32) -> i32 {
+    let mut buffer = [0u16; 32];
+    let mut size = std::mem::size_of_val(&buffer) as u32;
+    let mut kind = 0;
+    let status = unsafe { SHQueryValueExW(key, name, std::ptr::null_mut(), &mut kind, buffer.as_mut_ptr().cast(), &mut size) };
+    if status != 0 || kind != 1 || !matches!(buffer[0], 48..=57) {
+        return default;
+    }
+    buffer.into_iter().take_while(|unit| matches!(unit, 48..=57))
+        .fold(0i32, |value, unit| value.saturating_mul(10).saturating_add(i32::from(unit - 48)))
+}
+
+pub unsafe extern "win64" fn SHRegGetPathW(
+    key: usize, subkey: *const u16, name: *const u16, out: *mut u16, _flags: u32,
+) -> i32 {
+    if out.is_null() {
+        return 87;
+    }
+    let mut buffer = [0u16; 260];
+    let mut size = std::mem::size_of_val(&buffer) as u32;
+    let mut kind = 0;
+    let status = unsafe { SHGetValueW(key, subkey, name, &mut kind, buffer.as_mut_ptr().cast(), &mut size) };
+    if status != 0 {
+        return status;
+    }
+    let count = size as usize / 2;
+    if kind != 1 || size % 2 != 0 {
+        return 13;
+    }
+    let length = buffer[..count].iter().position(|&unit| unit == 0).unwrap_or(count);
+    if length == buffer.len() {
+        return 234;
+    }
+    unsafe {
+        out.copy_from_nonoverlapping(buffer.as_ptr(), length);
+        out.add(length).write(0);
+    }
+    0
+}
+
+pub unsafe extern "win64" fn SHRegGetPathA(
+    key: usize, subkey: *const u8, name: *const u8, out: *mut u8, _flags: u32,
+) -> i32 {
+    if out.is_null() {
+        return 87;
+    }
+    let mut buffer = [0u8; 260];
+    let mut size = buffer.len() as u32;
+    let mut kind = 0;
+    let status = unsafe { SHGetValueA(key, subkey, name, &mut kind, buffer.as_mut_ptr(), &mut size) };
+    if status != 0 {
+        return status;
+    }
+    if kind != 1 {
+        return 13;
+    }
+    let length = buffer[..size as usize].iter().position(|&unit| unit == 0).unwrap_or(size as usize);
+    if length == buffer.len() {
+        return 234;
+    }
+    unsafe {
+        out.copy_from_nonoverlapping(buffer.as_ptr(), length);
+        out.add(length).write(0);
+    }
+    0
+}
+
+pub unsafe extern "win64" fn SHRegSetPathW(
+    key: usize, subkey: *const u16, name: *const u16, path: *const u16, _flags: u32,
+) -> i32 {
+    let Some(path) = (unsafe { rt::wide_to_string(path) }) else { return 87 };
+    let replacement = crate::storage::unexpand_shell_path(&path, crate::storage::lookup_guest_env);
+    let kind = if replacement.is_some() { 2 } else { 1 };
+    let units: Vec<_> = replacement.unwrap_or(path).encode_utf16().chain([0]).collect();
+    unsafe { SHSetValueW(key, subkey, name, kind, units.as_ptr().cast(), (units.len() * 2) as u32) }
+}
+
+pub unsafe extern "win64" fn SHRegSetPathA(
+    key: usize, subkey: *const u8, name: *const u8, path: *const u8, flags: u32,
+) -> i32 {
+    let Some(path) = (unsafe { crate::storage::shell_string_units(path, false) }) else { return 87 };
+    let subkey = unsafe { crate::storage::shell_string_units(subkey, false) };
+    let name = unsafe { crate::storage::shell_string_units(name, false) };
+    unsafe {
+        SHRegSetPathW(key, subkey.as_ref().map_or(std::ptr::null(), Vec::as_ptr),
+            name.as_ref().map_or(std::ptr::null(), Vec::as_ptr), path.as_ptr(), flags)
+    }
+}
+
+fn filter_shell_registry_value(mut value: RegValue, flags: u32) -> Result<RegValue, i32> {
+    const NO_EXPAND: u32 = 0x1000_0000;
+    const TYPE_MASK: u32 = 0xffff;
+    let types = flags & TYPE_MASK;
+    if types == 0 || (types != TYPE_MASK && types & !0x7f != 0)
+        || (types != TYPE_MASK && types & 4 != 0 && flags & NO_EXPAND == 0)
+    {
+        return Err(87);
+    }
+    if flags & NO_EXPAND == 0 {
+        expand_shell_registry_string(&mut value, crate::storage::lookup_guest_env);
+    }
+    let kind = match value.kind {
+        0 => 1,
+        1 => 2,
+        2 => 4,
+        3 => 8,
+        4 => 16,
+        7 => 32,
+        11 => 64,
+        _ => 0,
+    };
+    if types != TYPE_MASK && types & kind == 0 {
+        return Err(1630); // ERROR_UNSUPPORTED_TYPE
+    }
+    if kind == 8 && ((types == 0x18 && value.bytes.len() != 4)
+        || (types == 0x48 && value.bytes.len() != 8))
+    {
+        return Err(1629); // ERROR_DATATYPE_MISMATCH
+    }
+    Ok(value)
+}
+
+fn terminate_registry_string(value: &mut RegValue) {
+    if !registry_string_kind(value.kind) {
+        return;
+    }
+    if value.bytes.len() % 2 != 0 {
+        value.bytes.push(0);
+    }
+    let required: usize = if value.kind == 7 { 2 } else { 1 };
+    let present = value.bytes.rchunks_exact(2).take_while(|unit| *unit == [0, 0]).count();
+    value.bytes.resize(value.bytes.len() + required.saturating_sub(present) * 2, 0);
+}
+
+unsafe fn write_filtered_shell_value(
+    result: Result<RegValue, i32>, flags: u32, kind: *mut u32, data: *mut u8,
+    size: *mut u32, ansi: bool,
+) -> i32 {
+    if !data.is_null() && size.is_null() {
+        return 87;
+    }
+    let capacity = if data.is_null() { 0 } else { unsafe { size.read_unaligned() } };
+    let status = match result.and_then(|value| filter_shell_registry_value(value, flags)) {
+        Ok(mut value) => {
+            terminate_registry_string(&mut value);
+            if ansi {
+                shell_registry_ansi_data(&mut value);
+            }
+            unsafe { write_registry_value(&value, kind, data, size) }
+        }
+        Err(error) => error,
+    };
+    if status != 0 && flags & 0x2000_0000 != 0 && capacity != 0 {
+        unsafe { data.write_bytes(0, capacity as usize) };
+    }
+    status
+}
+
+fn shell_value_at(key: usize, subkey: *const u16, name: *const u16) -> Result<RegValue, i32> {
+    if open_key_path(key).is_none() {
+        return Err(6);
+    }
+    let path = resolve_key_path(key, subkey);
+    let name = unsafe { rt::wide_to_string(name) }.unwrap_or_default().to_ascii_lowercase();
+    query_registry_value(&path, &name)
+}
+
+pub unsafe extern "win64" fn SHRegGetValueW(
+    key: usize, subkey: *const u16, name: *const u16, flags: u32,
+    kind: *mut u32, data: *mut u8, size: *mut u32,
+) -> i32 {
+    unsafe { write_filtered_shell_value(shell_value_at(key, subkey, name), flags, kind, data, size, false) }
+}
+
+pub unsafe extern "win64" fn SHRegGetValueA(
+    key: usize, subkey: *const u8, name: *const u8, flags: u32,
+    kind: *mut u32, data: *mut u8, size: *mut u32,
+) -> i32 {
+    let subkey = unsafe { crate::storage::shell_string_units(subkey, false) };
+    let name = unsafe { crate::storage::shell_string_units(name, false) };
+    let result = shell_value_at(key, subkey.as_ref().map_or(std::ptr::null(), Vec::as_ptr),
+        name.as_ref().map_or(std::ptr::null(), Vec::as_ptr));
+    unsafe { write_filtered_shell_value(result, flags, kind, data, size, true) }
+}
+
+pub unsafe extern "win64" fn SHRegGetValueFromHKCUHKLM(
+    subkey: *const u16, name: *const u16, flags: u32,
+    kind: *mut u32, data: *mut u8, size: *mut u32,
+) -> i32 {
+    unsafe { write_filtered_shell_value(user_or_machine_value(subkey, name, false), flags, kind, data, size, false) }
+}
+
+#[test]
+fn shell_registry_filters_zero_the_original_buffer_on_failure() {
+    let value = RegValue { kind: 3, bytes: vec![1, 2, 3, 4] };
+    let mut size = 2u32;
+    let mut data = [0xffu8; 3];
+    assert_eq!(unsafe {
+        write_filtered_shell_value(Ok(value), 0x2000_0008, std::ptr::null_mut(), data.as_mut_ptr(), &mut size, false)
+    }, 234);
+    assert_eq!(data, [0, 0, 0xff]);
+    assert_eq!(size, 4);
+    assert!(matches!(filter_shell_registry_value(RegValue { kind: 4, bytes: vec![0; 4] }, 2), Err(1630)));
+}
+
+fn user_or_machine_value(subkey: *const u16, name: *const u16, ignore_user: bool) -> Result<RegValue, i32> {
+    let name = unsafe { rt::wide_to_string(name) }.unwrap_or_default().to_ascii_lowercase();
+    if !ignore_user {
+        let path = resolve_key_path(0x8000_0001, subkey);
+        match query_registry_value(&path, &name) {
+            Err(2) => {}
+            result => return result,
+        }
+    }
+    let path = resolve_key_path(0x8000_0002, subkey);
+    query_registry_value(&path, &name)
+}
+
+unsafe fn write_user_or_machine_value(
+    result: Result<RegValue, i32>, kind: *mut u32, data: *mut u8, size: *mut u32,
+    fallback: *const u8, fallback_size: u32, ansi: bool,
+) -> i32 {
+    if !data.is_null() && size.is_null() {
+        return 87;
+    }
+    match result {
+        Ok(mut value) => {
+            if ansi {
+                shell_registry_ansi_data(&mut value);
+            }
+            unsafe { write_registry_value(&value, kind, data, size) }
+        }
+        Err(2) if !fallback.is_null() && fallback_size != 0 => {
+            if !size.is_null() {
+                let count = if data.is_null() { fallback_size } else {
+                    let count = unsafe { size.read_unaligned() }.min(fallback_size);
+                    unsafe { std::ptr::copy(fallback, data, count as usize) };
+                    count
+                };
+                unsafe { size.write_unaligned(count) };
+            }
+            0
+        }
+        Err(error) => error,
+    }
+}
+
+pub unsafe extern "win64" fn SHRegGetUSValueW(
+    subkey: *const u16, name: *const u16, kind: *mut u32, data: *mut u8, size: *mut u32,
+    ignore_user: i32, fallback: *const u8, fallback_size: u32,
+) -> i32 {
+    let value = user_or_machine_value(subkey, name, ignore_user != 0);
+    unsafe { write_user_or_machine_value(value, kind, data, size, fallback, fallback_size, false) }
+}
+
+pub unsafe extern "win64" fn SHRegGetUSValueA(
+    subkey: *const u8, name: *const u8, kind: *mut u32, data: *mut u8, size: *mut u32,
+    ignore_user: i32, fallback: *const u8, fallback_size: u32,
+) -> i32 {
+    let subkey = unsafe { crate::storage::shell_string_units(subkey, false) };
+    let name = unsafe { crate::storage::shell_string_units(name, false) };
+    let value = user_or_machine_value(
+        subkey.as_ref().map_or(std::ptr::null(), Vec::as_ptr),
+        name.as_ref().map_or(std::ptr::null(), Vec::as_ptr),
+        ignore_user != 0,
+    );
+    unsafe { write_user_or_machine_value(value, kind, data, size, fallback, fallback_size, true) }
+}
+
+fn shell_registry_bool(value: &RegValue, default: i32) -> i32 {
+    match (value.kind, value.bytes.as_slice()) {
+        (4, [a, b, c, d]) => i32::from(u32::from_le_bytes([*a, *b, *c, *d]) != 0),
+        (3, [byte]) => i32::from(*byte != 0),
+        (1, bytes) => {
+            let units: Vec<_> = bytes.chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .take_while(|unit| *unit != 0)
+                .collect();
+            match String::from_utf16_lossy(&units).to_ascii_lowercase().as_str() {
+                "yes" | "true" => 1,
+                "no" | "false" => 0,
+                _ => default,
+            }
+        }
+        _ => 0,
+    }
+}
+
+pub unsafe extern "win64" fn SHRegGetBoolUSValueW(
+    subkey: *const u16, name: *const u16, ignore_user: i32, default: i32,
+) -> i32 {
+    user_or_machine_value(subkey, name, ignore_user != 0)
+        .map_or(default, |value| shell_registry_bool(&value, default))
+}
+
+pub unsafe extern "win64" fn SHRegGetBoolUSValueA(
+    subkey: *const u8, name: *const u8, ignore_user: i32, default: i32,
+) -> i32 {
+    let subkey = unsafe { crate::storage::shell_string_units(subkey, false) };
+    let name = unsafe { crate::storage::shell_string_units(name, false) };
+    unsafe { SHRegGetBoolUSValueW(
+        subkey.as_ref().map_or(std::ptr::null(), Vec::as_ptr),
+        name.as_ref().map_or(std::ptr::null(), Vec::as_ptr),
+        ignore_user, default,
+    ) }
+}
+
+#[test]
+fn shell_user_registry_values_keep_default_bytes_and_parse_booleans() {
+    let mut buffer = [0u8; 2];
+    let mut size = 2;
+    let mut kind = 3;
+    assert_eq!(unsafe {
+        write_user_or_machine_value(Err(2), &mut kind, buffer.as_mut_ptr(), &mut size, [7, 8, 9].as_ptr(), 3, false)
+    }, 0);
+    assert_eq!((buffer, size, kind), ([7, 8], 2, 3));
+    assert_eq!(shell_registry_bool(&RegValue { kind: 4, bytes: vec![0, 1, 0, 0] }, 0), 1);
+    let bytes = "FaLsE".encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+    assert_eq!(shell_registry_bool(&RegValue { kind: 1, bytes }, 1), 0);
+}
+
+#[test]
+fn shell_registry_ansi_conversion_preserves_multistring_delimiters() {
+    let text = "é\0a\0\0";
+    let mut value = RegValue {
+        kind: 7,
+        bytes: text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+    };
+    shell_registry_ansi_data(&mut value);
+    assert_eq!(&value.bytes, text.as_bytes());
+    let mut binary = RegValue { kind: 3, bytes: vec![0xff, 0, 0xfe] };
+    shell_registry_ansi_data(&mut binary);
+    assert_eq!(binary.bytes, [0xff, 0, 0xfe]);
+}
+
+#[test]
+fn shell_registry_expands_known_variables_and_preserves_unknown_tokens() {
+    let mut value = RegValue {
+        kind: 2,
+        bytes: "%HOME%/%UNKNOWN%/%".encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect(),
+    };
+    expand_shell_registry_string(&mut value, |name| (name == "HOME").then(|| "C:".into()));
+    assert_eq!(value.kind, 1);
+    let expected: Vec<_> = "C:/%UNKNOWN%/%".encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+    assert_eq!(value.bytes, expected);
+}
+
+fn registry_read_flags(flags: u32) -> Result<u32, i32> {
+    if flags & 0x0003_0000 == 0x0003_0000 {
+        return Err(87);
+    }
+    Ok(if flags & 0xffff == 0 { flags | 0xffff } else { flags })
+}
+
+pub unsafe extern "win64" fn RegGetValueW(
+    key: usize, subkey: *const u16, name: *const u16, flags: u32,
+    kind: *mut u32, data: *mut u8, size: *mut u32,
+) -> i32 {
+    let (result, flags) = match registry_read_flags(flags) {
+        Ok(flags) => (shell_value_at(key, subkey, name), flags),
+        Err(error) => (Err(error), flags),
+    };
+    unsafe { write_filtered_shell_value(result, flags, kind, data, size, false) }
+}
+
+pub unsafe extern "win64" fn RegGetValueA(
+    key: usize, subkey: *const u8, name: *const u8, flags: u32,
+    kind: *mut u32, data: *mut u8, size: *mut u32,
+) -> i32 {
+    let subkey = unsafe { crate::storage::shell_string_units(subkey, false) };
+    let name = unsafe { crate::storage::shell_string_units(name, false) };
+    let (result, flags) = match registry_read_flags(flags) {
+        Ok(flags) => (shell_value_at(key, subkey.as_ref().map_or(std::ptr::null(), Vec::as_ptr),
+            name.as_ref().map_or(std::ptr::null(), Vec::as_ptr)), flags),
+        Err(error) => (Err(error), flags),
+    };
+    unsafe { write_filtered_shell_value(result, flags, kind, data, size, true) }
+}
+
+#[test]
+fn registry_get_value_supplies_missing_string_terminators() {
+    let mut value = RegValue { kind: 7, bytes: vec![b'a', 0, 0, 0] };
+    terminate_registry_string(&mut value);
+    assert_eq!(value.bytes, [b'a', 0, 0, 0, 0, 0]);
+    terminate_registry_string(&mut value);
+    assert_eq!(value.bytes.len(), 6);
+    assert_eq!(registry_read_flags(0), Ok(0xffff));
+    assert_eq!(registry_read_flags(0x30000), Err(87));
+}
+
+pub unsafe extern "win64" fn RegSetValueExA(
+    key: usize, name: *const u8, reserved: u32, kind: u32, data: *const u8, size: u32,
+) -> i32 {
+    if reserved != 0 {
+        return 87;
+    }
+    unsafe { SHSetValueA(key, std::ptr::null(), name, kind, data, size) }
+}
+
+pub unsafe extern "win64" fn RegQueryValueExA(
+    key: usize, name: *const u8, reserved: *mut u32, kind: *mut u32, data: *mut u8, size: *mut u32,
+) -> i32 {
+    if !reserved.is_null() || (!data.is_null() && size.is_null()) {
+        return 87;
+    }
+    let name = unsafe { crate::storage::shell_string_units(name, false) };
+    let mut value = match shell_value_at(key, std::ptr::null(), name.as_ref().map_or(std::ptr::null(), Vec::as_ptr)) {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
+    shell_registry_ansi_data(&mut value);
+    unsafe { write_registry_value(&value, kind, data, size) }
+}
+
+pub unsafe extern "win64" fn RegDeleteValueA(key: usize, name: *const u8) -> i32 {
+    unsafe { SHDeleteValueA(key, std::ptr::null(), name) }
+}
+
+/// Query a VALENT array using the caller's pointer width.
+///
+/// # Safety
+///
+/// All non-null guest pointers must point to readable or writable storage
+/// for the declared array, names, and output capacity.
+pub unsafe fn query_multiple_registry_values(
+    key: usize, entries: *mut u8, count: u32, data: *mut u8, size: *mut u32,
+    ansi: bool, pe32: bool,
+) -> i32 {
+    const LIMIT: usize = 1024 * 1024;
+    if size.is_null() || (entries.is_null() && count != 0) {
+        return 87;
+    }
+    let capacity = unsafe { size.read_unaligned() } as usize;
+    if data.is_null() && capacity != 0 {
+        return 87;
+    }
+    let Some(path) = open_key_path(key) else { return 6 };
+    let (stride, len_offset, pointer_offset, type_offset) = if pe32 { (16, 4, 8, 12) } else { (32, 8, 16, 24) };
+    let array_size = stride * count as usize;
+    if array_size > LIMIT {
+        return 111; // ERROR_BUFFER_OVERFLOW
+    }
+    let queried = with_registry(false, |store| {
+        let mut total = 0usize;
+        let mut result = Vec::with_capacity(count as usize);
+        for index in 0..count as usize {
+            let entry = unsafe { entries.add(index * stride) };
+            let name = if pe32 {
+                unsafe { entry.cast::<u32>().read_unaligned() as usize }
+            } else {
+                unsafe { entry.cast::<usize>().read_unaligned() }
+            };
+            let name = if ansi {
+                unsafe { crate::storage::shell_string_units(name as *const u8, false) }
+                    .map(|units| String::from_utf16_lossy(&units[..units.len() - 1]))
+            } else {
+                unsafe { rt::wide_to_string(name as *const u16) }
+            };
+            let mut value = registry_value_in(store, &path, &name.unwrap_or_default().to_ascii_lowercase())?;
+            if ansi {
+                shell_registry_ansi_data(&mut value);
+            }
+            total += value.bytes.len();
+            if total > LIMIT - array_size {
+                return Err(111); // ERROR_BUFFER_OVERFLOW
+            }
+            result.push(value);
+        }
+        Ok((result, total))
+    });
+    let (values, total) = match queried {
+        Ok(result) => result,
+        Err(error) => return error,
+    };
+    unsafe { size.write_unaligned(total as u32) };
+    if data.is_null() || capacity < total {
+        for (index, value) in values.iter().enumerate() {
+            unsafe { entries.add(index * stride + len_offset).cast::<u32>().write_unaligned(value.bytes.len() as u32) };
+        }
+        return 234;
+    }
+    let mut offset = 0;
+    for (index, value) in values.into_iter().enumerate() {
+        let entry = unsafe { entries.add(index * stride) };
+        let target = unsafe { data.add(offset) };
+        unsafe {
+            target.copy_from_nonoverlapping(value.bytes.as_ptr(), value.bytes.len());
+            entry.add(len_offset).cast::<u32>().write_unaligned(value.bytes.len() as u32);
+            entry.add(type_offset).cast::<u32>().write_unaligned(value.kind);
+            if pe32 {
+                entry.add(pointer_offset).cast::<u32>().write_unaligned(target as u32);
+            } else {
+                entry.add(pointer_offset).cast::<usize>().write_unaligned(target as usize);
+            }
+        }
+        offset += value.bytes.len();
+    }
+    0
+}
+
+pub unsafe extern "win64" fn RegQueryMultipleValuesW(
+    key: usize, entries: *mut u8, count: u32, data: *mut u8, size: *mut u32,
+) -> i32 {
+    unsafe { query_multiple_registry_values(key, entries, count, data, size, false, false) }
+}
+
+pub unsafe extern "win64" fn RegQueryMultipleValuesA(
+    key: usize, entries: *mut u8, count: u32, data: *mut u8, size: *mut u32,
+) -> i32 {
+    unsafe { query_multiple_registry_values(key, entries, count, data, size, true, false) }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn registry_multiple_values_reports_size_and_packs_value_pointers() {
+    const CHILD: &str = "MEAD_TEST_MULTI_REGISTRY_VALUES";
+    if std::env::var_os(CHILD).is_none() {
+        let directory = std::env::temp_dir().join(format!("mead-multi-registry-{}", std::process::id()));
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "advapi32::registry_multiple_values_reports_size_and_packs_value_pointers"])
+            .env(CHILD, "1").env("MEAD_CONFIG_DIR", &directory).status().unwrap();
+        let _ = std::fs::remove_dir_all(directory);
+        assert!(status.success());
+        return;
+    }
+    let key = 0x8000_0001;
+    let mut entries = [0usize; 8];
+    entries[0] = c"one".as_ptr() as usize;
+    entries[4] = c"two".as_ptr() as usize;
+    let mut size = 0;
+    unsafe {
+        assert_eq!(RegSetValueExA(key, c"one".as_ptr().cast(), 0, 3, [1u8, 2].as_ptr(), 2), 0);
+        assert_eq!(RegSetValueExA(key, c"two".as_ptr().cast(), 0, 1, c"é".as_ptr().cast(), 3), 0);
+        assert_eq!(RegQueryMultipleValuesA(key, entries.as_mut_ptr().cast(), 2, std::ptr::null_mut(), &mut size), 234);
+        assert_eq!(size, 5);
+        let mut data = [0u8; 5];
+        assert_eq!(RegQueryMultipleValuesA(key, entries.as_mut_ptr().cast(), 2, data.as_mut_ptr(), &mut size), 0);
+        assert_eq!(data, [1, 2, 0xc3, 0xa9, 0]);
+        assert_eq!(entries[2], data.as_ptr() as usize);
+        assert_eq!(entries[6], data.as_ptr().add(2) as usize);
+    }
 }
 
 pub unsafe extern "win64" fn RegDeleteValueW(key: usize, value_name: *const u16) -> i32 {
@@ -549,6 +1463,24 @@ pub unsafe extern "win64" fn RegDeleteValueW(key: usize, value_name: *const u16)
             .ok_or(2)
     })
     .map_or_else(|status| status, |_| 0)
+}
+
+pub extern "win64" fn RegFlushKey(key: usize) -> i32 {
+    if open_key_path(key).is_none() {
+        return 6;
+    }
+    #[cfg(target_os = "linux")]
+    return registry_file::flush().map_or_else(|error| error, |_| 0);
+    #[cfg(not(target_os = "linux"))]
+    0
+}
+
+pub unsafe extern "win64" fn RegOpenCurrentUser(_access: u32, output: *mut usize) -> i32 {
+    if output.is_null() {
+        return 87;
+    }
+    unsafe { output.write_unaligned(allocate_key_handle("HKCU".into())) };
+    0
 }
 
 pub extern "win64" fn RegCloseKey(handle: usize) -> i32 {
@@ -631,88 +1563,175 @@ pub extern "win64" fn RegNotifyChangeKeyValue(
     0
 }
 
-pub unsafe extern "win64" fn RegSetKeyValueW(
-    key: usize,
-    subkey: *const u16,
-    value_name: *const u16,
-    kind: u32,
-    data: *const u8,
-    size: u32,
+fn registry_key_sizes(store: &Registry, path: &str, ansi: bool) -> [usize; 7] {
+    let prefix = format!("{path}\\");
+    let children: std::collections::HashSet<_> = store.keys()
+        .filter_map(|key| key.strip_prefix(&prefix)?.split('\\').next())
+        .collect();
+    let entries = store.get(path);
+    let name_len = |name: &str| if ansi { name.len() } else { name.encode_utf16().count() };
+    [
+        children.len(),
+        children.iter().map(|name| name_len(name)).max().unwrap_or(0),
+        0,
+        entries.map_or(0, HashMap::len),
+        entries.into_iter().flat_map(|values| values.keys())
+            .map(|name| name_len(name)).max().unwrap_or(0),
+        entries.into_iter().flat_map(|values| values.values()).map(|value| {
+            if ansi && registry_string_kind(value.kind) {
+                let mut value = value.clone();
+                shell_registry_ansi_data(&mut value);
+                value.bytes.len()
+            } else {
+                value.bytes.len()
+            }
+        }).max().unwrap_or(0),
+        0,
+    ]
+}
+
+fn registry_key_info<Unit: Default>(
+    key: usize, class: *mut Unit, class_length: *mut u32, last_write: *mut u8,
+    outputs: [*mut u32; 7], ansi: bool,
 ) -> i32 {
-    let path = resolve_key_path(key, subkey);
-    let temp = allocate_key_handle(path);
-    let rc = RegSetValueExW(temp, value_name, 0, kind, data, size);
-    let _ = RegCloseKey(temp);
-    rc
+    let path = resolve_key_path(key, std::ptr::null());
+    let sizes = match with_registry(false, |store| Ok(registry_key_sizes(store, &path, ansi))) {
+        Ok(sizes) => sizes,
+        Err(error) => return error,
+    };
+    for (output, size) in outputs.into_iter().zip(sizes) {
+        if !output.is_null() {
+            unsafe { output.write_unaligned(size as u32) };
+        }
+    }
+    if !class_length.is_null() {
+        if !class.is_null() && unsafe { class_length.read_unaligned() } != 0 {
+            unsafe { class.write_unaligned(Unit::default()) };
+        }
+        unsafe { class_length.write_unaligned(0) };
+    }
+    if !last_write.is_null() {
+        unsafe { last_write.cast::<u64>().write_unaligned(0) };
+    }
+    0
 }
 
 pub extern "win64" fn RegQueryInfoKeyW(
-    key: usize,
-    class: *mut u16,
-    cch_class: *mut u32,
-    _reserved: *mut u32,
-    subkeys: *mut u32,
-    max_subkey_len: *mut u32,
-    max_class_len: *mut u32,
-    values: *mut u32,
-    max_value_name_len: *mut u32,
-    max_value_len: *mut u32,
-    sec_desc: *mut u32,
-    last_write: *mut u8,
+    key: usize, class: *mut u16, class_length: *mut u32, _reserved: *mut u32,
+    subkeys: *mut u32, max_subkey_len: *mut u32, max_class_len: *mut u32,
+    values: *mut u32, max_value_name_len: *mut u32, max_value_len: *mut u32,
+    sec_desc: *mut u32, last_write: *mut u8,
 ) -> i32 {
-    let path = resolve_key_path(key, std::ptr::null());
-    with_registry(false, |store| {
-        let prefix = format!("{path}\\");
-        let children: std::collections::HashSet<_> = store.keys()
-            .filter_map(|name| name.strip_prefix(&prefix).and_then(|name| name.split('\\').next()))
-            .collect();
-        let entries = store.get(&path);
-        for (output, value) in [
-            (subkeys, children.len()),
-            (max_subkey_len, children.iter().map(|name| name.encode_utf16().count()).max().unwrap_or(0)),
-            (max_class_len, 0),
-            (values, entries.map_or(0, HashMap::len)),
-            (max_value_name_len, entries.into_iter().flat_map(|values| values.keys())
-                .map(|name| name.encode_utf16().count()).max().unwrap_or(0)),
-            (max_value_len, entries.into_iter().flat_map(|values| values.values())
-                .map(|value| value.bytes.len()).max().unwrap_or(0)),
-            (sec_desc, 0),
-        ] {
-            if !output.is_null() {
-                unsafe { output.write_unaligned(value as u32) };
-            }
-        }
-        if !cch_class.is_null() {
-            if !class.is_null() && unsafe { cch_class.read_unaligned() } != 0 {
-                unsafe { class.write_unaligned(0) };
-            }
-            unsafe { cch_class.write_unaligned(0) };
-        }
-        if !last_write.is_null() {
-            unsafe { last_write.cast::<u64>().write_unaligned(0) };
-        }
-        Ok(0)
-    }).unwrap_or_else(|status| status)
+    registry_key_info(key, class, class_length, last_write,
+        [subkeys, max_subkey_len, max_class_len, values, max_value_name_len, max_value_len, sec_desc],
+        false)
+}
+
+pub extern "win64" fn RegQueryInfoKeyA(
+    key: usize, class: *mut u8, class_length: *mut u32, reserved: *mut u32,
+    subkeys: *mut u32, max_subkey_len: *mut u32, max_class_len: *mut u32,
+    values: *mut u32, max_value_name_len: *mut u32, max_value_len: *mut u32,
+    sec_desc: *mut u32, last_write: *mut u8,
+) -> i32 {
+    if !reserved.is_null() || (!class.is_null() && class_length.is_null()) {
+        return 87;
+    }
+    if open_key_path(key).is_none() {
+        return 6;
+    }
+    registry_key_info(key, class, class_length, last_write,
+        [subkeys, max_subkey_len, max_class_len, values, max_value_name_len, max_value_len, sec_desc],
+        true)
+}
+
+#[test]
+fn registry_key_sizes_match_ansi_enumeration_encoding() {
+    let bytes = "あ".encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+    let store = Registry::from([
+        ("HKCU".into(), HashMap::from([("é".into(), RegValue { kind: 1, bytes })])),
+        (r"HKCU\あ".into(), HashMap::new()),
+    ]);
+    assert_eq!(registry_key_sizes(&store, "HKCU", false), [1, 1, 0, 1, 1, 4, 0]);
+    assert_eq!(registry_key_sizes(&store, "HKCU", true), [1, 3, 0, 1, 2, 4, 0]);
 }
 
 pub extern "win64" fn RegDeleteKeyExW(
-    key: usize,
-    subkey: *const u16,
-    _sam_desired: u32,
-    _reserved: u32,
+    key: usize, subkey: *const u16, view: u32, reserved: u32,
 ) -> i32 {
-    let path = resolve_key_path(key, subkey);
-    if path == resolve_key_path(key, std::ptr::null()) {
-        return 87; // ERROR_INVALID_PARAMETER
+    if reserved != 0 || !matches!(view, 0 | 0x100 | 0x200) {
+        return 87;
     }
+    let Some(parent) = open_key_path(key) else { return 6 };
+    let name = unsafe { rt::wide_to_string(subkey) }.unwrap_or_default();
+    let name = name.trim_matches('\\').to_ascii_lowercase();
+    if name.is_empty() {
+        return 87;
+    }
+    let path = format!("{parent}\\{name}");
     let prefix = format!("{path}\\");
     with_registry(true, |store| {
         if store.keys().any(|child| child.starts_with(&prefix)) {
             return Err(5); // ERROR_ACCESS_DENIED
         }
         store.remove(&path).ok_or(2)
+    }).map_or_else(|status| status, |_| 0)
+}
+
+pub unsafe extern "win64" fn RegDeleteKeyExA(
+    key: usize, subkey: *const u8, view: u32, reserved: u32,
+) -> i32 {
+    let Some(units) = (unsafe { crate::storage::shell_string_units(subkey, false) }) else {
+        return 87;
+    };
+    RegDeleteKeyExW(key, units.as_ptr(), view, reserved)
+}
+
+pub extern "win64" fn RegDeleteKeyW(key: usize, subkey: *const u16) -> i32 {
+    RegDeleteKeyExW(key, subkey, 0, 0)
+}
+
+pub unsafe extern "win64" fn RegDeleteKeyA(key: usize, subkey: *const u8) -> i32 {
+    unsafe { RegDeleteKeyExA(key, subkey, 0, 0) }
+}
+
+fn enumerated_registry_value(key: usize, index: u32) -> Result<(String, RegValue), i32> {
+    let path = resolve_key_path(key, std::ptr::null());
+    with_registry(false, |store| {
+        let values = store.get(&path).ok_or(259)?;
+        let mut values: Vec<_> = values.iter().collect();
+        values.sort_unstable_by_key(|&(name, _)| name);
+        let &(name, value) = values.get(index as usize).ok_or(259)?;
+        if path.ends_with(r"\fonts") && std::env::var_os("MEAD_TRACE_FONTS").is_some() {
+            rt::log(format_args!("RegEnumValue({path:?}, {index}) -> {name:?}"));
+        }
+        Ok((name.clone(), value.clone()))
     })
-    .map_or_else(|status| status, |_| 0)
+}
+
+pub unsafe extern "win64" fn RegEnumValueA(
+    key: usize, index: u32, name: *mut u8, name_length: *mut u32, reserved: *mut u32,
+    kind: *mut u32, data: *mut u8, size: *mut u32,
+) -> i32 {
+    if name.is_null() || name_length.is_null() || !reserved.is_null() || (!data.is_null() && size.is_null()) {
+        return 87;
+    }
+    if open_key_path(key).is_none() {
+        return 6;
+    }
+    let (selected, mut value) = match enumerated_registry_value(key, index) {
+        Ok(entry) => entry,
+        Err(error) => return error,
+    };
+    if unsafe { name_length.read_unaligned() } as usize <= selected.len() {
+        return 234;
+    }
+    unsafe {
+        name.copy_from_nonoverlapping(selected.as_ptr(), selected.len());
+        name.add(selected.len()).write(0);
+        name_length.write_unaligned(selected.len() as u32);
+    }
+    shell_registry_ansi_data(&mut value);
+    unsafe { write_registry_value(&value, kind, data, size) }
 }
 
 pub extern "win64" fn RegEnumValueW(
@@ -728,40 +1747,19 @@ pub extern "win64" fn RegEnumValueW(
     if value_name.is_null() || cch_value_name.is_null() || (!data.is_null() && cb_data.is_null()) {
         return 87; // ERROR_INVALID_PARAMETER
     }
-    let path = resolve_key_path(key, std::ptr::null());
-    with_registry(false, |store| {
-        let values = store.get(&path).ok_or(259)?;
-        let mut values: Vec<_> = values.iter().collect();
-        values.sort_unstable_by_key(|&(name, _)| name);
-        let &(name, value) = values.get(index as usize).ok_or(259)?;
-        if path.ends_with(r"\fonts") && std::env::var_os("MEAD_TRACE_FONTS").is_some() {
-            rt::log(format_args!("RegEnumValueW({path:?}, {index}) -> {name:?}"));
-        }
-        let units: Vec<_> = name.encode_utf16().chain([0]).collect();
-        if unsafe { cch_value_name.read_unaligned() } < units.len() as u32 {
-            return Err(234); // ERROR_MORE_DATA
-        }
-        unsafe {
-            for (offset, unit) in units.iter().enumerate() {
-                value_name.add(offset).write_unaligned(*unit);
-            }
-            cch_value_name.write_unaligned(units.len() as u32 - 1);
-            if !kind.is_null() {
-                kind.write_unaligned(value.kind);
-            }
-            if !cb_data.is_null() {
-                let capacity = cb_data.read_unaligned();
-                cb_data.write_unaligned(value.bytes.len() as u32);
-                if !data.is_null() {
-                    if (capacity as usize) < value.bytes.len() {
-                        return Err(234);
-                    }
-                    data.copy_from_nonoverlapping(value.bytes.as_ptr(), value.bytes.len());
-                }
-            }
-        }
-        Ok(0)
-    }).unwrap_or_else(|status| status)
+    let (name, value) = match enumerated_registry_value(key, index) {
+        Ok(entry) => entry,
+        Err(error) => return error,
+    };
+    let units: Vec<_> = name.encode_utf16().chain([0]).collect();
+    if (unsafe { cch_value_name.read_unaligned() } as usize) < units.len() {
+        return 234;
+    }
+    unsafe {
+        value_name.copy_from_nonoverlapping(units.as_ptr(), units.len());
+        cch_value_name.write_unaligned(units.len() as u32 - 1);
+        write_registry_value(&value, kind, data, cb_data)
+    }
 }
 
 #[cfg(windows)]
@@ -910,38 +1908,97 @@ fn efs_exports_report_unencrypted_files_and_unsupported_metadata() {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub extern "win64" fn RegEnumKeyExW(
-    key: usize,
-    index: u32,
-    name: *mut u16,
-    cch_name: *mut u32,
-    _reserved: *mut u32,
-    class: *mut u16,
-    cch_class: *mut u32,
-    last_write: *mut u8,
-) -> i32 {
-    if name.is_null() || cch_name.is_null() { return 87; }
+fn enumerated_registry_subkey(key: usize, index: u32) -> Result<String, i32> {
     let parent = resolve_key_path(key, std::ptr::null());
     with_registry(false, |store| {
         let prefix = format!("{parent}\\");
         let children: std::collections::BTreeSet<_> = store.keys()
             .filter_map(|path| path.strip_prefix(&prefix)?.split('\\').next())
             .collect();
-        let selected = children.into_iter().nth(index as usize).ok_or(259)?;
-        let wide: Vec<_> = selected.encode_utf16().collect();
-        if unsafe { cch_name.read_unaligned() } as usize <= wide.len() { return Err(234); }
-        unsafe {
-            std::ptr::copy_nonoverlapping(wide.as_ptr(), name, wide.len());
-            name.add(wide.len()).write_unaligned(0);
-            cch_name.write_unaligned(wide.len() as u32);
-            if !cch_class.is_null() {
-                if !class.is_null() && cch_class.read_unaligned() != 0 { class.write_unaligned(0); }
-                cch_class.write_unaligned(0);
+        children.into_iter().nth(index as usize).map(str::to_owned).ok_or(259)
+    })
+}
+
+pub unsafe extern "win64" fn RegEnumKeyA(key: usize, index: u32, name: *mut u8, capacity: u32) -> i32 {
+    let mut capacity = capacity;
+    unsafe { RegEnumKeyExA(key, index, name, &mut capacity, std::ptr::null_mut(),
+        std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) }
+}
+
+pub unsafe extern "win64" fn RegEnumKeyExA(
+    key: usize, index: u32, name: *mut u8, name_length: *mut u32, reserved: *mut u32,
+    class: *mut u8, class_length: *mut u32, last_write: *mut u8,
+) -> i32 {
+    if name.is_null() || name_length.is_null() || !reserved.is_null() || (!class.is_null() && class_length.is_null()) {
+        return 87;
+    }
+    if open_key_path(key).is_none() {
+        return 6;
+    }
+    let selected = match enumerated_registry_subkey(key, index) {
+        Ok(name) => name,
+        Err(error) => return error,
+    };
+    if unsafe { name_length.read_unaligned() } as usize <= selected.len() {
+        return 234;
+    }
+    unsafe {
+        name.copy_from_nonoverlapping(selected.as_ptr(), selected.len());
+        name.add(selected.len()).write(0);
+        name_length.write_unaligned(selected.len() as u32);
+        if !class_length.is_null() {
+            if !class.is_null() && class_length.read_unaligned() != 0 {
+                class.write(0);
             }
-            if !last_write.is_null() { last_write.cast::<u64>().write_unaligned(0); }
+            class_length.write_unaligned(0);
         }
-        Ok(0)
-    }).unwrap_or_else(|status| status)
+        if !last_write.is_null() {
+            last_write.cast::<u64>().write_unaligned(0);
+        }
+    }
+    0
+}
+
+pub extern "win64" fn RegEnumKeyW(key: usize, index: u32, name: *mut u16, mut capacity: u32) -> i32 {
+    RegEnumKeyExW(key, index, name, &mut capacity, std::ptr::null_mut(),
+        std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut())
+}
+
+pub extern "win64" fn RegEnumKeyExW(
+    key: usize,
+    index: u32,
+    name: *mut u16,
+    cch_name: *mut u32,
+    reserved: *mut u32,
+    class: *mut u16,
+    cch_class: *mut u32,
+    last_write: *mut u8,
+) -> i32 {
+    if name.is_null() || cch_name.is_null() || !reserved.is_null()
+        || (!class.is_null() && cch_class.is_null())
+    {
+        return 87;
+    }
+    if open_key_path(key).is_none() {
+        return 6;
+    }
+    let selected = match enumerated_registry_subkey(key, index) {
+        Ok(name) => name,
+        Err(error) => return error,
+    };
+    let wide: Vec<_> = selected.encode_utf16().collect();
+    if unsafe { cch_name.read_unaligned() } as usize <= wide.len() { return 234; }
+    unsafe {
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), name, wide.len());
+        name.add(wide.len()).write_unaligned(0);
+        cch_name.write_unaligned(wide.len() as u32);
+        if !cch_class.is_null() {
+            if !class.is_null() && cch_class.read_unaligned() != 0 { class.write_unaligned(0); }
+            cch_class.write_unaligned(0);
+        }
+        if !last_write.is_null() { last_write.cast::<u64>().write_unaligned(0); }
+    }
+    0
 }
 
 pub unsafe extern "win64" fn GetFileSecurityW(
@@ -981,6 +2038,8 @@ pub extern "win64" fn RevertToSelf() -> i32 {
 
 #[cfg(target_os = "linux")]
 pub(crate) mod linux_ansi;
+#[cfg(target_os = "linux")]
+pub use linux_ansi::{RegCreateKeyA, RegCreateKeyExA, RegOpenKeyA};
 
 #[cfg(target_os = "linux")]
 static ALLOCATED_SIDS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<usize, Box<[u8]>>>> =

@@ -1,5 +1,7 @@
 //! Filesystem-backed common item dialogs on Linux.
 
+mod customize;
+
 use std::path::PathBuf;
 use std::sync::{
     Arc, LazyLock, Mutex,
@@ -20,9 +22,12 @@ const DIALOG_FOLDERS: &str = r"HKCU\Software\Mead\FileDialogFolders";
 const FAIL: i32 = 0x8000_4005u32 as i32;
 const OPEN_CLASS: &str = "9C5A1CDC8AE8DE4DA5A160F82A20AEF7";
 const SAVE_CLASS: &str = "F3E2B4C021BA73478DBA335EC946EB8B";
+const MODAL_IID: &str = "5716DBB4D7705E488E3E6FCB5A5C1802";
+const DIALOG2_IID: &str = "C74F7461B5859147A9B0272276309B13";
 const DIALOG_IID: &str = "3651F8427EDB9C4385F1E4075D135FC8";
 const OPEN_IID: &str = "88727CD5ADD46847BE029D969532D960";
 const SAVE_IID: &str = "23CDBC84DE5FDB4CAEA4AF64B83D78AB";
+const SHELL_ITEM2_IID: &str = "D3B09F7E9F910743AB2E9B1860310C93";
 const SHELL_IID: &str = "1E6D824318E7EE42BC55A1E261C37BFE";
 const ARRAY_IID: &str = "6DA73EB6851F6F45A19C48159EFA858B";
 const ENUM_IID: &str = "3390627063E3284AA5670DB78006E6D7";
@@ -36,11 +41,17 @@ struct Object {
     references: AtomicU32,
     show_status: AtomicI64,
     kind: Kind,
+    customize: DialogInterface,
+    extended: DialogInterface,
+}
+
+#[repr(C)]
+struct DialogInterface {
+    table: *const usize,
 }
 
 enum Kind {
     Dialog(Dialog),
-    Customize(usize),
     Item(String),
     Array(ShellItems),
     Enumerator(ShellItems, Mutex<usize>),
@@ -80,12 +91,16 @@ struct Dialog {
     filters: Vec<(String, String)>,
     title: String,
     accept_label: String,
+    file_name_label: Option<String>,
+    cancel_label: String,
+    controls: customize::Controls,
     name: String,
     extension: String,
     default_properties: Option<Arc<super::bind_context::GuestObject>>,
     collected_properties: Option<Option<Arc<super::bind_context::GuestObject>>>,
     folder: Option<String>,
     default_folder: Option<String>,
+    navigation_root: Option<PathBuf>,
     places: Vec<(PathBuf, bool)>,
     client_guid: Option<u128>,
     result: Option<Arc<[String]>>,
@@ -94,6 +109,25 @@ struct Dialog {
 }
 
 impl Dialog {
+    fn in_navigation_root(&self, path: &std::path::Path, allow_new_file: bool) -> bool {
+        let Some(root) = &self.navigation_root else {
+            return true;
+        };
+        let resolved = match path.canonicalize() {
+            Ok(path) => Ok(path),
+            Err(error) if allow_new_file && error.kind() == std::io::ErrorKind::NotFound
+                && matches!(path.symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+                    return false;
+                };
+                parent.canonicalize().map(|parent| parent.join(name))
+            }
+            Err(error) => Err(error),
+        };
+        resolved.is_ok_and(|path| path.starts_with(root))
+    }
+
     fn picker_filters(&self) -> Vec<(String, String)> {
         let mut filters = self.filters.clone();
         if let Some(index) = self.file_type.checked_sub(1).map(|index| index as usize)
@@ -143,7 +177,6 @@ fn object(kind: Kind) -> usize {
     let table = match &kind {
         Kind::Dialog(dialog) if dialog.save => SAVE_TABLE.as_ptr(),
         Kind::Dialog(_) => OPEN_TABLE.as_ptr(),
-        Kind::Customize(_) => CUSTOMIZE_TABLE.as_ptr(),
         Kind::Item(_) => ITEM_TABLE.as_ptr(),
         Kind::Array(_) => ARRAY_TABLE.as_ptr(),
         Kind::Enumerator(..) => ENUM_TABLE.as_ptr(),
@@ -153,6 +186,8 @@ fn object(kind: Kind) -> usize {
         references: AtomicU32::new(1),
         show_status: AtomicI64::new(DIALOG_IDLE),
         kind,
+        customize: DialogInterface { table: customize::TABLE.as_ptr() },
+        extended: DialogInterface { table: EXTENDED_TABLE.as_ptr() },
     })) as usize
 }
 
@@ -167,12 +202,32 @@ pub(super) unsafe fn create(
         SAVE_CLASS => true,
         _ => return None,
     };
+    Some(unsafe { create_dialog(save, outer, iid, out) })
+}
+
+static OPEN_FACTORY: super::property_store::Factory = super::property_store::Factory::new(
+    |outer, iid, out| unsafe { create_dialog(false, outer, iid, out) },
+);
+static SAVE_FACTORY: super::property_store::Factory = super::property_store::Factory::new(
+    |outer, iid, out| unsafe { create_dialog(true, outer, iid, out) },
+);
+
+pub(super) unsafe fn class_factory(class: &str, iid: *const u8, out: *mut usize) -> Option<i32> {
+    let factory = match class {
+        OPEN_CLASS => &OPEN_FACTORY,
+        SAVE_CLASS => &SAVE_FACTORY,
+        _ => return None,
+    };
+    Some(unsafe { factory.query(iid, out) })
+}
+
+unsafe fn create_dialog(save: bool, outer: *const u8, iid: *const u8, out: *mut usize) -> i32 {
     if out.is_null() {
-        return Some(INVALID);
+        return INVALID;
     }
     unsafe { out.write_unaligned(0) };
     if !outer.is_null() {
-        return Some(0x8004_0110u32 as i32);
+        return 0x8004_0110u32 as i32;
     }
     let dialog = object(Kind::Dialog(Dialog {
         save,
@@ -181,7 +236,7 @@ pub(super) unsafe fn create(
     }));
     let status = unsafe { query(dialog, iid, out) };
     unsafe { release(dialog) };
-    Some(status)
+    status
 }
 
 unsafe fn publish(kind: Kind, out: *mut usize) -> i32 {
@@ -223,6 +278,75 @@ pub unsafe extern "win64" fn SHCreateItemFromIDList(
         return INVALID;
     }
     unsafe { query_item(path, iid, out) }
+}
+
+pub unsafe extern "win64" fn SHCreateItemWithParent(
+    parent: *const u16, folder: usize, child: *const u16, iid: *const u8, out: *mut usize,
+) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe { out.write_unaligned(0) };
+    if child.is_null() || iid.is_null() {
+        return INVALID;
+    }
+    let mut owned = 0;
+    let parent = if parent.is_null() && folder != 0 {
+        let status = unsafe { SHGetIDListFromObject(folder, &mut owned) };
+        if status < 0 {
+            return status;
+        }
+        owned as *const u16
+    } else {
+        parent
+    };
+    let path = unsafe { crate::shell32::child_item_path(parent, child) };
+    super::CoTaskMemFree(owned as *mut u8);
+    match path {
+        Some(path) => unsafe { query_item(path, iid, out) },
+        None => INVALID,
+    }
+}
+
+pub unsafe extern "win64" fn SHCreateShellItem(
+    parent: *const u16, folder: usize, child: *const u16, out: *mut usize,
+) -> i32 {
+    let iid = 0xfe7bc361e2a155bc42eee71843826d1eu128.to_le_bytes();
+    unsafe { SHCreateItemWithParent(parent, folder, child, iid.as_ptr(), out) }
+}
+
+pub unsafe extern "win64" fn SHGetItemFromObject(
+    object: usize, iid: *const u8, out: *mut usize,
+) -> i32 {
+    use super::bind_context::GuestObject;
+    use super::property_store::invoke;
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe { out.write_unaligned(0) };
+    if object == 0 {
+        return NO_INTERFACE;
+    }
+    if iid.is_null() {
+        return INVALID;
+    }
+    let shell_item = 0xfe7bc361e2a155bc42eee71843826d1eu128.to_le_bytes();
+    let mut item = 0;
+    let status = unsafe {
+        invoke(object, 0, [shell_item.as_ptr() as usize, std::ptr::from_mut(&mut item) as usize, 0])
+    };
+    if status >= 0 && item != 0 {
+        let item = GuestObject(item);
+        return unsafe { invoke(item.0, 0, [iid as usize, out as usize, 0]) };
+    }
+    let mut pidl = 0;
+    let status = unsafe { SHGetIDListFromObject(object, &mut pidl) };
+    if status < 0 {
+        return status;
+    }
+    let result = unsafe { SHCreateItemFromIDList(pidl as *const u16, iid, out) };
+    super::CoTaskMemFree(pidl as *mut u8);
+    result
 }
 
 pub unsafe extern "win64" fn SHGetIDListFromObject(object: usize, out: *mut usize) -> i32 {
@@ -333,6 +457,11 @@ pub unsafe extern "win64" fn SHGetItemFromDataObject(
     }) else {
         return FAIL;
     };
+    let path = if flags & 1 != 0 {
+        crate::shell32::link_file::shortcut_target(&path).unwrap_or(path)
+    } else {
+        path
+    };
     unsafe { query_item(path, iid, out) }
 }
 
@@ -396,10 +525,42 @@ pub unsafe extern "win64" fn SHCreateItemFromRelativeName(
     result
 }
 
+pub unsafe extern "win64" fn SHCreateShellItemArray(
+    parent: *const u16, folder: usize, count: u32, children: *const *const u16, out: *mut usize,
+) -> i32 {
+    if out.is_null() {
+        return 0x8000_4003u32 as i32;
+    }
+    unsafe { out.write_unaligned(0) };
+    if parent.is_null() && folder == 0 {
+        return 0x8000_4003u32 as i32;
+    }
+    if count == 0 || children.is_null() {
+        return INVALID;
+    }
+    let mut owned = 0;
+    let parent = if parent.is_null() {
+        let status = unsafe { SHGetIDListFromObject(folder, &mut owned) };
+        if status < 0 {
+            return status;
+        }
+        owned as *const u16
+    } else {
+        parent
+    };
+    let result = unsafe { array_from_children(parent, count, children, out) };
+    super::CoTaskMemFree(owned as *mut u8);
+    result
+}
+
 pub unsafe extern "win64" fn SHCreateShellItemArrayFromIDLists(
-    count: u32,
-    items: *const *const u16,
-    out: *mut usize,
+    count: u32, items: *const *const u16, out: *mut usize,
+) -> i32 {
+    unsafe { array_from_children(std::ptr::null(), count, items, out) }
+}
+
+unsafe fn array_from_children(
+    parent: *const u16, count: u32, items: *const *const u16, out: *mut usize,
 ) -> i32 {
     if out.is_null() {
         return INVALID;
@@ -410,11 +571,11 @@ pub unsafe extern "win64" fn SHCreateShellItemArrayFromIDLists(
     }
     let mut paths = Vec::new();
     if paths.try_reserve_exact(count as usize).is_err() {
-        return 0x8007_000e_u32 as i32; // E_OUTOFMEMORY
+        return 0x8007_000e_u32 as i32;
     }
     for index in 0..count as usize {
         let item = unsafe { items.add(index).read_unaligned() };
-        let Some(path) = (unsafe { crate::shell32::item_id::item_path(item) }) else {
+        let Some(path) = (unsafe { crate::shell32::child_item_path(parent, item) }) else {
             return INVALID;
         };
         paths.push(path);
@@ -464,24 +625,28 @@ unsafe extern "win64" fn query(this: usize, iid_ptr: *const u8, out: *mut usize)
     }
     let iid = unsafe { super::format_guid_raw(iid_ptr) };
     let object = unsafe { &*(this as *const Object) };
-    if let Kind::Customize(owner) = object.kind {
-        if iid != CUSTOMIZE_IID {
-            return unsafe { query(owner, iid_ptr, out) };
+    if matches!(object.kind, Kind::Dialog(_)) {
+        let interface = match iid.as_str() {
+            CUSTOMIZE_IID => Some(&object.customize),
+            DIALOG2_IID => Some(&object.extended),
+            _ => None,
+        };
+        if let Some(interface) = interface {
+            unsafe {
+                add_ref(this);
+                out.write_unaligned(std::ptr::from_ref(interface) as usize);
+            }
+            return 0;
         }
-    }
-    if matches!(object.kind, Kind::Dialog(_)) && iid == CUSTOMIZE_IID {
-        unsafe { add_ref(this) };
-        return unsafe { publish(Kind::Customize(this), out) };
     }
     let supported = iid == UNKNOWN_IID
         || match &object.kind {
             Kind::Dialog(dialog) => {
-                iid == DIALOG_IID || iid == if dialog.save { SAVE_IID } else { OPEN_IID }
+                iid == MODAL_IID || iid == DIALOG_IID || iid == if dialog.save { SAVE_IID } else { OPEN_IID }
             }
-            Kind::Item(_) => iid == SHELL_IID,
+            Kind::Item(_) => matches!(iid.as_str(), SHELL_IID | SHELL_ITEM2_IID),
             Kind::Array(_) => iid == ARRAY_IID,
             Kind::Enumerator(..) => iid == ENUM_IID,
-            Kind::Customize(_) => iid == CUSTOMIZE_IID,
         };
     mead_rt::log(format_args!(
         "File dialog QueryInterface({iid}) -> {supported}"
@@ -509,16 +674,10 @@ unsafe extern "win64" fn release(this: usize) -> u32 {
         - 1;
     if count == 0 {
         let object = unsafe { Box::from_raw(this as *mut Object) };
-        match &object.kind {
-            Kind::Customize(owner) => {
-                unsafe { release(*owner) };
+        if let Kind::Dialog(dialog) = &object.kind {
+            for &(_, listener) in &dialog.listeners {
+                unsafe { event_method(listener, 2, 0) };
             }
-            Kind::Dialog(dialog) => {
-                for &(_, listener) in &dialog.listeners {
-                    unsafe { event_method(listener, 2, 0) };
-                }
-            }
-            _ => {}
         }
     }
     count
@@ -618,6 +777,8 @@ unsafe fn show_dialog(this: usize, closed: &dyn Fn() -> bool) -> i32 {
             .initial_folder()
             .and_then(|path| crate::storage::host_path(&path).ok())
             .filter(|path| !pick_folders || path.is_dir())
+            .filter(|path| dialog.in_navigation_root(path, false))
+            .or_else(|| dialog.navigation_root.clone())
             .or_else(|| crate::storage::host_path("C:\\").ok());
         let title = if !dialog.title.is_empty() {
             &dialog.title
@@ -638,9 +799,13 @@ unsafe fn show_dialog(this: usize, closed: &dyn Fn() -> bool) -> i32 {
             dialog.name.clone()
         };
         let filters = if pick_folders { Vec::new() } else { dialog.picker_filters() };
+        let places: Vec<_> = dialog.places.iter()
+            .filter(|(path, _)| dialog.in_navigation_root(path, false))
+            .cloned().collect();
         mead_host::linux_dialogs::choose_paths(
             dialog.save && !pick_folders, pick_folders, multiple, title, &initial,
-            &filters, &dialog.accept_label, &dialog.places, Some(closed),
+            &filters, &dialog.accept_label, &dialog.cancel_label, dialog.file_name_label.as_deref(),
+            &places, Some(closed),
         )
     };
     if closed() {
@@ -698,6 +863,9 @@ fn selected_paths(
     for mut path in selected {
         if dialog.save && path.extension().is_none() && !dialog.extension.is_empty() {
             path.set_extension(&dialog.extension);
+        }
+        if !dialog.in_navigation_root(&path, dialog.save && !pick_folders) {
+            return None;
         }
         if (pick_folders && !path.is_dir()) || (!dialog.save && !pick_folders && !path.is_file()) {
             return None;
@@ -801,7 +969,13 @@ macro_rules! text_property {
 text_property!(set_name, name);
 text_property!(set_title, title);
 text_property!(set_ok_label, accept_label);
+text_property!(set_cancel_label, cancel_label);
 text_property!(set_extension, extension);
+
+unsafe extern "win64" fn set_file_name_label(this: usize, value: *const u16) -> i32 {
+    unsafe { dialog(this) }.file_name_label = unsafe { mead_rt::wide_to_string(value) };
+    0
+}
 
 unsafe fn item_folder(item: *const Object) -> Option<String> {
     let item = unsafe { item.as_ref() }?;
@@ -1155,6 +1329,23 @@ unsafe extern "win64" fn get_properties(this: usize, out: *mut usize) -> i32 {
     }
 }
 
+unsafe fn query_shell_item2(item: usize) -> Result<super::bind_context::GuestObject, i32> {
+    let iid = 0x930c3160189b2eab4307919f7e9fb0d3u128.to_le_bytes();
+    let mut item2 = 0;
+    let status = unsafe {
+        super::property_store::invoke(
+            item, 0, [iid.as_ptr() as usize, std::ptr::from_mut(&mut item2) as usize, 0],
+        )
+    };
+    if status < 0 {
+        return Err(status);
+    }
+    if item2 == 0 {
+        return Err(NO_INTERFACE);
+    }
+    Ok(super::bind_context::GuestObject(item2))
+}
+
 unsafe extern "win64" fn apply_properties(
     _: usize, item: usize, source: usize, _: usize, sink: usize,
 ) -> i32 {
@@ -1174,18 +1365,10 @@ unsafe extern "win64" fn apply_properties(
         if let Some(path) = unsafe { item_folder(item as *const Object) } {
             return unsafe { property_store::apply_to_path(source, &path) };
         }
-        let iid = 0x930c3160189b2eab4307919f7e9fb0d3u128.to_le_bytes(); // IShellItem2
-        let mut item2 = 0;
-        let status = unsafe {
-            invoke(item, 0, [iid.as_ptr() as usize, std::ptr::from_mut(&mut item2) as usize, 0])
+        let item2 = match unsafe { query_shell_item2(item) } {
+            Ok(item) => item,
+            Err(status) => return status,
         };
-        if status < 0 {
-            return status;
-        }
-        if item2 == 0 {
-            return NO_INTERFACE;
-        }
-        let item2 = GuestObject(item2);
         let iid = property_store::PROPERTY_STORE.to_le_bytes();
         let mut destination = 0;
         let status = unsafe {
@@ -1305,24 +1488,91 @@ unsafe extern "win64" fn array_property_descriptions(
     if key.is_null() || iid.is_null() {
         return INVALID;
     }
-    let Kind::Array(ShellItems::Paths(paths)) = (unsafe { &(*(this as *const Object)).kind }) else {
-        return NO_INTERFACE;
+    let paths = match unsafe { &(*(this as *const Object)).kind } {
+        Kind::Array(ShellItems::Paths(paths)) => paths,
+        Kind::Array(ShellItems::Single(item)) => {
+            let item2 = match unsafe { query_shell_item2(item.0) } {
+                Ok(item) => item,
+                Err(status) => return status,
+            };
+            return unsafe {
+                super::property_store::invoke(item2.0, 11, [key as usize, iid as usize, out as usize])
+            };
+        }
+        _ => return NO_INTERFACE,
     };
+    unsafe { filesystem_property_descriptions(paths, key, iid, out) }
+}
+
+pub unsafe fn filesystem_property_descriptions(
+    paths: &[String], key: *const u8, iid: *const u8, out: *mut usize,
+) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe { out.write_unaligned(0) };
+    if key.is_null() || iid.is_null() {
+        return INVALID;
+    }
     const PROPERTY_LIST_FORMAT: u128 = 0x1b214ce2c7ae258248fea406c9944a21;
+    const NONPERSONAL_FORMAT: u128 = 0x8c66a98a30d23fb2493f082e49d1091f;
     const NOT_FOUND: i32 = 0x8007_0490u32 as i32;
-    if unsafe { key.cast::<u128>().read_unaligned() } != PROPERTY_LIST_FORMAT || paths.is_empty() {
+    const FILESYSTEM_DETAILS: &str = concat!(
+        "prop:System.FileName;System.FileExtension;System.ItemPathDisplay;System.Size;",
+        "System.FileAttributes;System.DateModified;System.DateCreated;System.DateAccessed"
+    );
+    const SUMMARY: &str = "prop:System.FileName;System.Size;System.DateModified";
+    if paths.is_empty() {
         return NOT_FOUND;
     }
-    // Mead's filesystem items all share these property descriptions.
-    let text = match unsafe { key.add(16).cast::<u32>().read_unaligned() } {
-        2 => concat!(
-            "prop:System.FileName;System.FileExtension;System.ItemPathDisplay;System.Size;",
-            "System.FileAttributes;System.DateModified;System.DateCreated;System.DateAccessed"
-        ),
-        4 | 8 => "prop:System.FileName;System.Size;System.DateModified",
-        5 | 6 => "prop:System.FileName",
+    let format = unsafe { key.cast::<u128>().read_unaligned() };
+    let id = unsafe { key.add(16).cast::<u32>().read_unaligned() };
+    // These are the defaults for Mead's filesystem items. Each list only
+    // references properties exposed by the filesystem property store.
+    let (value, default) = match (format, id) {
+        (PROPERTY_LIST_FORMAT, 2) => ("FullDetails", FILESYSTEM_DETAILS),
+        (PROPERTY_LIST_FORMAT, 3) => ("TileInfo", SUMMARY),
+        (PROPERTY_LIST_FORMAT, 4) => ("InfoTip", SUMMARY),
+        (PROPERTY_LIST_FORMAT, 5) => ("QuickTip", "prop:System.FileName"),
+        (PROPERTY_LIST_FORMAT, 6) => ("PreviewTitle", "prop:System.FileName"),
+        (PROPERTY_LIST_FORMAT, 8) => ("PreviewDetails", SUMMARY),
+        (PROPERTY_LIST_FORMAT, 9) => ("ExtendedTileInfo", SUMMARY),
+        (PROPERTY_LIST_FORMAT, 10) => ("FileOperationPrompt", SUMMARY),
+        (PROPERTY_LIST_FORMAT, 11) => ("ConflictPrompt", SUMMARY),
+        (PROPERTY_LIST_FORMAT, 13) => ("ContentViewModeForBrowse", SUMMARY),
+        (PROPERTY_LIST_FORMAT, 14) => ("ContentViewModeForSearch", SUMMARY),
+        (NONPERSONAL_FORMAT, 100) => ("NonPersonal", FILESYSTEM_DETAILS),
         _ => return NOT_FOUND,
     };
+    let mut lists = std::collections::HashMap::new();
+    let mut intersection: Option<Vec<String>> = None;
+    for path in paths.iter() {
+        let filename = path.rsplit(['\\', '/']).next().unwrap_or_default();
+        let extension = std::path::Path::new(filename).extension()
+            .and_then(|extension| extension.to_str())
+            .filter(|extension| !extension.is_empty())
+            .map(|extension| format!(".{}", extension.to_ascii_lowercase()));
+        let list = lists.entry(extension).or_insert_with_key(|extension| {
+            let registry = crate::shell32::association_registry_string;
+            let registered = extension.as_deref().and_then(|extension| {
+                registry(extension, "").filter(|class| !class.is_empty())
+                    .and_then(|class| registry(&class, value))
+                    .or_else(|| registry(extension, value))
+                    .or_else(|| registry(&format!(r"SystemFileAssociations\{extension}"), value))
+            });
+            registered.filter(|text| text.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("prop:")))
+                .unwrap_or_else(|| default.to_owned())
+        });
+        let names = list[5..].split(';').map(str::trim).filter(|name| !name.is_empty());
+        if let Some(common) = intersection.as_mut() {
+            common.retain(|name| names.clone().any(|candidate| {
+                name.trim_start_matches('*').eq_ignore_ascii_case(candidate.trim_start_matches('*'))
+            }));
+        } else {
+            intersection = Some(names.map(str::to_owned).collect());
+        }
+    }
+    let text = format!("prop:{}", intersection.unwrap_or_default().join(";"));
     let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
     unsafe { super::property_store::PSGetPropertyDescriptionListFromString(wide.as_ptr(), iid, out) }
 }
@@ -1343,18 +1593,28 @@ unsafe extern "win64" fn array_attributes(this: usize, flags: u32, mask: u32, ou
             return unsafe { crate::user32::call_guest_win64(method, item.0, mask as usize, out as usize, 0) } as i32;
         }
     };
+    match filesystem_array_attributes(paths, flags, mask) {
+        Ok(attributes) => {
+            unsafe { out.write_unaligned(attributes) };
+            i32::from(attributes != mask)
+        }
+        Err(status) => status,
+    }
+}
+
+pub fn filesystem_array_attributes(paths: &[String], flags: u32, mask: u32) -> Result<u32, i32> {
     const AND: u32 = 1;
     const OR: u32 = 2;
     const ALL_ITEMS: u32 = 0x4000;
     let mode = flags & 3;
     if paths.len() > 1 && !matches!(mode, AND | OR) {
-        return INVALID;
+        return Err(INVALID);
     }
     let mut attributes = 0;
     for (index, path) in paths.iter().enumerate() {
         let current = match path_attributes(path, mask) {
             Ok(current) => current,
-            Err(status) => return status,
+            Err(status) => return Err(status),
         };
         attributes = match (index, mode) {
             (0, _) => current,
@@ -1368,8 +1628,7 @@ unsafe extern "win64" fn array_attributes(this: usize, flags: u32, mask: u32, ou
             break;
         }
     }
-    unsafe { out.write_unaligned(attributes) };
-    i32::from(attributes != mask)
+    Ok(attributes)
 }
 
 unsafe extern "win64" fn enum_items(this: usize, out: *mut usize) -> i32 {
@@ -1482,6 +1741,7 @@ fn dialog_table<const N: usize>() -> [usize; N] {
         (16, get_name as *const ()),
         (17, set_title as *const ()),
         (18, set_ok_label as *const ()),
+        (19, set_file_name_label as *const ()),
         (20, get_result as *const ()),
         (21, add_place as *const ()),
         (22, set_extension as *const ()),
@@ -1511,7 +1771,94 @@ static SAVE_TABLE: LazyLock<[usize; 32]> = LazyLock::new(|| {
     table[31] = apply_properties as *const () as usize;
     table
 });
-static ITEM_TABLE: LazyLock<[usize; 8]> = LazyLock::new(|| {
+unsafe fn item_path<'a>(this: usize) -> &'a String {
+    let Kind::Item(path) = (unsafe { &(*(this as *const Object)).kind }) else {
+        unreachable!();
+    };
+    path
+}
+
+unsafe extern "win64" fn item_store(this: usize, flags: u32, iid: *const u8, out: *mut usize) -> i32 {
+    unsafe { super::property_store::open_array(std::slice::from_ref(item_path(this)), flags, iid, out) }
+}
+
+unsafe extern "win64" fn item_store_with_factory(
+    this: usize, flags: u32, _: usize, iid: *const u8, out: *mut usize,
+) -> i32 {
+    unsafe { item_store(this, flags, iid, out) }
+}
+
+unsafe extern "win64" fn item_store_for_keys(
+    this: usize, keys: *const u8, count: u32, flags: u32, iid: *const u8, out: *mut usize,
+) -> i32 {
+    unsafe { super::property_store::open_for_keys(item_path(this), keys, count, flags, iid, out) }
+}
+
+unsafe extern "win64" fn item_descriptions(
+    this: usize, key: *const u8, iid: *const u8, out: *mut usize,
+) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe { out.write_unaligned(0) };
+    if key.is_null() || iid.is_null() {
+        return INVALID;
+    }
+    unsafe { filesystem_property_descriptions(std::slice::from_ref(item_path(this)), key, iid, out) }
+}
+
+unsafe extern "win64" fn item_update(this: usize, _: usize) -> i32 {
+    // Properties are read fresh on each request.
+    match crate::storage::host_path(unsafe { item_path(this) }).and_then(std::fs::metadata) {
+        Ok(_) => 0,
+        Err(error) => (0x8007_0000 | crate::storage::file_error(&error)) as i32,
+    }
+}
+
+unsafe extern "win64" fn item_property(this: usize, key: *const u8, out: *mut u8) -> i32 {
+    unsafe { super::property_store::read_item_property(item_path(this), key, out) }
+}
+
+macro_rules! typed_item_property {
+    ($method:ident, $ty:ty, $conversion:path $(, $extra:expr)*) => {
+        unsafe extern "win64" fn $method(this: usize, key: *const u8, out: *mut $ty) -> i32 {
+            if out.is_null() {
+                return INVALID;
+            }
+            unsafe { out.write_unaligned(<$ty>::default()) };
+            let mut value = [0u8; 24];
+            let status = unsafe { item_property(this, key, value.as_mut_ptr()) };
+            if status < 0 {
+                return status;
+            }
+            let status = unsafe { $conversion(value.as_ptr() $(, $extra)*, out) };
+            super::PropVariantClear(value.as_mut_ptr());
+            status
+        }
+    };
+}
+
+unsafe fn item_variant_to_clsid(value: *const u8, out: *mut u128) -> i32 {
+    if unsafe { value.cast::<u16>().read_unaligned() } != 72 { // VT_CLSID
+        return 0x8002_0005u32 as i32;
+    }
+    let guid = unsafe { value.add(8).cast::<*const u128>().read_unaligned() };
+    if guid.is_null() {
+        return INVALID;
+    }
+    unsafe { out.write_unaligned(guid.read_unaligned()) };
+    0
+}
+
+typed_item_property!(item_clsid, u128, item_variant_to_clsid);
+typed_item_property!(item_file_time, u64, super::PropVariantToFileTime, 0);
+typed_item_property!(item_int32, i32, super::PropVariantToInt32);
+typed_item_property!(item_string, usize, super::PropVariantToStringAlloc);
+typed_item_property!(item_uint32, u32, super::PropVariantToUInt32);
+typed_item_property!(item_uint64, u64, super::PropVariantToUInt64);
+typed_item_property!(item_bool, i32, super::PropVariantToBoolean);
+
+static ITEM_TABLE: LazyLock<[usize; 21]> = LazyLock::new(|| {
     [
         query as *const (),
         add_ref as *const (),
@@ -1521,6 +1868,19 @@ static ITEM_TABLE: LazyLock<[usize; 8]> = LazyLock::new(|| {
         display_name as *const (),
         item_attributes as *const (),
         item_compare as *const (),
+        item_store as *const (),
+        item_store_with_factory as *const (),
+        item_store_for_keys as *const (),
+        item_descriptions as *const (),
+        item_update as *const (),
+        item_property as *const (),
+        item_clsid as *const (),
+        item_file_time as *const (),
+        item_int32 as *const (),
+        item_string as *const (),
+        item_uint32 as *const (),
+        item_uint64 as *const (),
+        item_bool as *const (),
     ]
     .map(|method| method as usize)
 });
@@ -1553,19 +1913,449 @@ static ENUM_TABLE: LazyLock<[usize; 7]> = LazyLock::new(|| {
     .map(|method| method as usize)
 });
 
-static CUSTOMIZE_TABLE: LazyLock<[usize; 30]> = LazyLock::new(|| {
-    let mut table = [unsupported as *const () as usize; 30];
-    table[..3].copy_from_slice(&[
-        query as *const () as usize,
-        add_ref as *const () as usize,
-        release as *const () as usize,
-    ]);
-    table
-});
+fn customize_owner(this: usize) -> usize {
+    this - std::mem::offset_of!(Object, customize)
+}
+
+unsafe extern "win64" fn customize_query(this: usize, iid: *const u8, out: *mut usize) -> i32 {
+    unsafe { query(customize_owner(this), iid, out) }
+}
+
+unsafe extern "win64" fn customize_add_ref(this: usize) -> u32 {
+    unsafe { add_ref(customize_owner(this)) }
+}
+
+unsafe extern "win64" fn customize_release(this: usize) -> u32 {
+    unsafe { release(customize_owner(this)) }
+}
+
+macro_rules! extended_vtable {
+    ($($method:ident ($($arg:ident: $ty:ty),*) -> $result:ty),+ $(,)?) => {
+        static EXTENDED_TABLE: LazyLock<[usize; 29]> = LazyLock::new(|| {
+            $(
+                mod $method {
+                    use super::*;
+                    #[allow(unused_unsafe)]
+                    pub unsafe extern "win64" fn invoke(this: usize $(, $arg: $ty)*) -> $result {
+                        let owner = this - std::mem::offset_of!(Object, extended);
+                        unsafe { super::$method(owner $(, $arg)*) }
+                    }
+                }
+            )+
+            [$($method::invoke as *const () as usize),+]
+        });
+    };
+}
+
+unsafe extern "win64" fn navigation_root(this: usize, item: usize) -> i32 {
+    let root = if item == 0 {
+        None
+    } else {
+        let path = match unsafe { shell_item_path(item) } {
+            Ok(path) => path,
+            Err(status) => return status,
+        };
+        match crate::storage::host_path(&path).and_then(|path| path.canonicalize()) {
+            Ok(path) if path.is_dir() => Some(path),
+            _ => return INVALID,
+        }
+    };
+    unsafe { dialog(this) }.navigation_root = root;
+    0
+}
+
+extended_vtable!(
+    query(iid_ptr: *const u8, out: *mut usize) -> i32,
+    add_ref() -> u32,
+    release() -> u32,
+    show(_parent: usize) -> i32,
+    types(count: u32, filters: *const Filter) -> i32,
+    set_type(index: u32) -> i32,
+    get_type(out: *mut u32) -> i32,
+    advise(listener: usize, cookie: *mut u32) -> i32,
+    unadvise(cookie: u32) -> i32,
+    set_options(value: u32) -> i32,
+    get_options(out: *mut u32) -> i32,
+    set_default_folder(item: *const Object) -> i32,
+    set_folder(item: *const Object) -> i32,
+    get_folder(out: *mut usize) -> i32,
+    get_current_selection(out: *mut usize) -> i32,
+    set_name(value: *const u16) -> i32,
+    get_name(out: *mut usize) -> i32,
+    set_title(value: *const u16) -> i32,
+    set_ok_label(value: *const u16) -> i32,
+    set_file_name_label(value: *const u16) -> i32,
+    get_result(out: *mut usize) -> i32,
+    add_place(item: usize, placement: u32) -> i32,
+    set_extension(value: *const u16) -> i32,
+    close(result: i32) -> i32,
+    set_client_guid(guid: *const u128) -> i32,
+    clear_client_data() -> i32,
+    set_filter(item: usize) -> i32,
+    set_cancel_label(value: *const u16) -> i32,
+    navigation_root(item: usize) -> i32,
+);
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_selection_can_traverse_a_relative_shortcut() {
+        let directory = std::env::temp_dir().join(format!("mead-selection-link-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let shortcut = directory.join("shortcut.lnk");
+        let target = directory.join("target.txt");
+        std::fs::write(&target, b"target").unwrap();
+        let mut bytes = vec![0; 76];
+        bytes[..4].copy_from_slice(&76u32.to_le_bytes());
+        bytes[4..20].copy_from_slice(&0x46000000000000c00000000000021401u128.to_le_bytes());
+        bytes[20..24].copy_from_slice(&0x88u32.to_le_bytes());
+        let units: Vec<_> = "target.txt".encode_utf16().collect();
+        bytes.extend((units.len() as u16).to_le_bytes());
+        bytes.extend(units.into_iter().flat_map(u16::to_le_bytes));
+        bytes.extend([0; 4]);
+        std::fs::write(&shortcut, bytes).unwrap();
+
+        unsafe {
+            let mut data = 0;
+            assert_eq!(super::super::drop_data::create(
+                &[shortcut.to_str().unwrap().to_owned()],
+                super::super::drop_data::DATA_OBJECT.to_le_bytes().as_ptr(), &mut data,
+            ), 0);
+            let data = super::super::bind_context::GuestObject(data);
+            let iid = 0xfe7bc361e2a155bc42eee71843826d1eu128.to_le_bytes();
+            for (flags, expected) in [(0, &shortcut), (1, &target)] {
+                let mut item = 0;
+                assert_eq!(SHGetItemFromDataObject(data.0, flags, iid.as_ptr(), &mut item), 0);
+                let Kind::Item(path) = &(*(item as *const Object)).kind else {
+                    panic!("expected a filesystem shell item");
+                };
+                assert_eq!(path, expected.to_str().unwrap());
+                assert_eq!(release(item), 0);
+            }
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn shell_item_with_parent_resolves_relative_child_pidl() {
+        let pidl = |path: &str| {
+            crate::shell32::filesystem_item_units(&path.encode_utf16().collect::<Vec<_>>()).unwrap()
+        };
+        let parent = pidl(r"C:\Files");
+        let child = pidl("example.txt");
+        let mut output = 0;
+        unsafe {
+            assert_eq!(SHCreateShellItem(parent.as_ptr(), 0, child.as_ptr(), &mut output), 0);
+            let Kind::Item(path) = &(*(output as *const Object)).kind else {
+                panic!("expected a filesystem shell item");
+            };
+            assert_eq!(path, r"C:\Files\example.txt");
+            assert_eq!(release(output), 0);
+            let children = [child.as_ptr()];
+            assert_eq!(SHCreateShellItemArray(parent.as_ptr(), 0, 1, children.as_ptr(), &mut output), 0);
+            let array = output;
+            assert_eq!(at(array, 0, &mut output), 0);
+            let Kind::Item(path) = &(*(output as *const Object)).kind else {
+                panic!("expected a filesystem shell item");
+            };
+            assert_eq!(path, r"C:\Files\example.txt");
+            assert_eq!(release(output), 0);
+            assert_eq!(release(array), 0);
+
+        }
+    }
+
+    #[test]
+    fn shell_item_from_object_preserves_identity_and_wraps_data_objects() {
+        let path = String::from(r"C:\Files\example.txt");
+        let item = object(Kind::Item(path.clone()));
+        let iid = 0x930c3160189b2eab4307919f7e9fb0d3u128.to_le_bytes();
+        let mut output = 0;
+        unsafe {
+            assert_eq!(SHGetItemFromObject(item, iid.as_ptr(), &mut output), 0);
+            assert_eq!(output, item);
+            assert_eq!(release(output), 1);
+            assert_eq!(release(item), 0);
+            let mut data = 0;
+            assert_eq!(super::super::drop_data::create(
+                std::slice::from_ref(&path), super::super::drop_data::DATA_OBJECT.to_le_bytes().as_ptr(), &mut data,
+            ), 0);
+            let data = super::super::bind_context::GuestObject(data);
+            assert_eq!(SHGetItemFromObject(data.0, iid.as_ptr(), &mut output), 0);
+            let Kind::Item(actual) = &(*(output as *const Object)).kind else {
+                panic!("expected a filesystem shell item");
+            };
+            assert_eq!(actual, &path);
+            assert_eq!(release(output), 0);
+        }
+    }
+
+    #[test]
+    fn filesystem_shell_item2_reads_properties_through_the_guest_vtable() {
+        let path = std::env::current_exe().unwrap();
+        let expected_size = std::fs::metadata(&path).unwrap().len();
+        let wide: Vec<_> = path.to_str().unwrap().encode_utf16().chain([0]).collect();
+        let item_iid = 0x930c3160189b2eab4307919f7e9fb0d3u128.to_le_bytes();
+        let store_iid = super::super::property_store::PROPERTY_STORE.to_le_bytes();
+        let size_name: Vec<_> = "System.Size".encode_utf16().chain([0]).collect();
+        let mut key = [0u8; 20];
+        let mut item = 0;
+        unsafe {
+            assert_eq!(item_from_path(wide.as_ptr(), item_iid.as_ptr(), &mut item), 0);
+            let table = *(item as *const *const usize);
+            assert_eq!(super::super::property_store::PSGetPropertyKeyFromName(
+                size_name.as_ptr(), key.as_mut_ptr(),
+            ), 0);
+            let get_size: unsafe extern "win64" fn(usize, *const u8, *mut u64) -> i32 =
+                std::mem::transmute(*table.add(19));
+            let mut size = 0;
+            assert_eq!(get_size(item, key.as_ptr(), &mut size), 0);
+            assert_eq!(size, expected_size);
+
+            let open: unsafe extern "win64" fn(usize, *const u8, u32, u32, *const u8, *mut usize) -> i32 =
+                std::mem::transmute(*table.add(10));
+            let mut store = 0;
+            assert_eq!(open(item, key.as_ptr(), 1, 0, store_iid.as_ptr(), &mut store), 0);
+            let store = super::super::bind_context::GuestObject(store);
+            let mut count = 0u32;
+            assert_eq!(super::super::property_store::invoke(
+                store.0, 3, [std::ptr::from_mut(&mut count) as usize, 0, 0],
+            ), 0);
+            assert_eq!(count, 1);
+            assert_eq!(release(item), 0);
+        }
+    }
+
+    #[test]
+    fn filesystem_array_intersects_registered_property_lists() {
+        const CHILD: &str = "MEAD_TEST_PROPERTY_LIST_ASSOCIATIONS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = std::env::temp_dir().join(format!("mead-test-property-lists-{}", std::process::id()));
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "ole::file_dialog::tests::filesystem_array_intersects_registered_property_lists"])
+                .env(CHILD, "1")
+                .env("MEAD_CONFIG_DIR", &dir)
+                .status().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        crate::advapi32::installer_registry_write_strings(vec![
+            (r"HKCU\Software\Classes\.mead-a".into(), "".into(), "Mead.A".into()),
+            (r"HKCU\Software\Classes\Mead.A".into(), "TileInfo".into(),
+                "prop:System.Size;System.FileName".into()),
+            (r"HKLM\Software\Classes\SystemFileAssociations\.mead-b".into(), "TileInfo".into(),
+                "Prop:*system.size;System.DateModified".into()),
+        ]).unwrap();
+        let array = object(Kind::Array(ShellItems::Paths(Arc::from([
+            r"C:\file.MEAD-A".into(), r"C:\other.mead-b".into(),
+        ]))));
+        let mut key = [0; 20];
+        key[..16].copy_from_slice(&0x1b214ce2c7ae258248fea406c9944a21u128.to_le_bytes());
+        key[16..].copy_from_slice(&3u32.to_le_bytes());
+        let iid = 0x0e44d36719017f814b26c39b1f9fc1d0u128.to_le_bytes();
+        let mut out = 0;
+        unsafe {
+            assert_eq!(array_property_descriptions(array, key.as_ptr(), iid.as_ptr(), &mut out), 0);
+            let list = super::super::bind_context::GuestObject(out);
+            let mut count = 0u32;
+            assert_eq!(super::super::property_store::invoke(
+                list.0, 3, [std::ptr::from_mut(&mut count) as usize, 0, 0],
+            ), 0);
+            assert_eq!(count, 1);
+            assert_eq!(release(array), 0);
+        }
+    }
+
+    #[test]
+    fn filesystem_array_exposes_standard_property_lists() {
+        let array = object(Kind::Array(ShellItems::Paths(Arc::from([r"C:\example.mead-test-unregistered-extension".into()]))));
+        let iid = 0x0e44d36719017f814b26c39b1f9fc1d0u128.to_le_bytes();
+        for (format, id, count) in [
+            (0x1b214ce2c7ae258248fea406c9944a21u128, 3u32, 3),
+            (0x1b214ce2c7ae258248fea406c9944a21, 11, 3),
+            (0x8c66a98a30d23fb2493f082e49d1091f, 100, 8),
+        ] {
+            let mut key = [0; 20];
+            key[..16].copy_from_slice(&format.to_le_bytes());
+            key[16..].copy_from_slice(&id.to_le_bytes());
+            let mut out = 0;
+            unsafe {
+                assert_eq!(array_property_descriptions(array, key.as_ptr(), iid.as_ptr(), &mut out), 0);
+                let list = super::super::bind_context::GuestObject(out);
+                let mut actual = 0u32;
+                assert_eq!(super::super::property_store::invoke(
+                    list.0, 3, [std::ptr::from_mut(&mut actual) as usize, 0, 0],
+                ), 0);
+                assert_eq!(actual, count);
+            }
+        }
+        assert_eq!(unsafe { release(array) }, 0);
+    }
+
+    #[test]
+    fn single_item_array_queries_the_items_property_description_list() {
+        unsafe extern "win64" fn query_item(
+            this: usize, iid: *const u128, out: *mut usize,
+        ) -> i32 {
+            assert_eq!(unsafe { iid.read_unaligned() }, 0x930c3160189b2eab4307919f7e9fb0d3);
+            unsafe { out.write(this) };
+            0
+        }
+
+        extern "win64" fn reference(_: usize) -> u32 { 1 }
+
+        unsafe extern "win64" fn descriptions(
+            _: usize, key: *const u8, iid: *const u8, out: *mut usize,
+        ) -> i32 {
+            assert_eq!(unsafe { key.read() }, 0x12);
+            assert_eq!(unsafe { iid.read() }, 0x34);
+            unsafe { out.write(0x1234) };
+            0
+        }
+
+        let mut table = [std::ptr::null(); 12];
+        table[0] = query_item as *const ();
+        table[1] = reference as *const ();
+        table[2] = reference as *const ();
+        table[11] = descriptions as *const ();
+        let vtable = table.as_ptr();
+        let guest = Arc::new(super::super::bind_context::GuestObject(&vtable as *const _ as usize));
+        let array = object(Kind::Array(ShellItems::Single(guest)));
+        let mut out = 0;
+        unsafe {
+            assert_eq!(array_property_descriptions(array, [0x12; 20].as_ptr(),
+                [0x34; 16].as_ptr(), &mut out), 0);
+            assert_eq!(out, 0x1234);
+            assert_eq!(release(array), 0);
+        }
+    }
+
+    #[test]
+    fn file_dialog_class_factories_create_the_requested_dialogs() {
+        let factory_iid = 0x46000000000000c0_0000000000000001u128.to_le_bytes();
+        for (class, iid, expected) in [
+            ("{DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7}", "{D57C7288-D4AD-4768-BE02-9D969532D960}", 0x1800),
+            ("{C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}", "{84BCCD23-5FDE-4CDB-AEA4-AF64B83D78AB}", 0x802),
+        ] {
+            let class = super::super::parse_com_guid(class).unwrap();
+            let iid = super::super::parse_com_guid(iid).unwrap();
+            unsafe {
+                let mut factory = 0;
+                assert_eq!(super::super::CoGetClassObject(class.as_ptr(), 1, std::ptr::null(),
+                    factory_iid.as_ptr(), &mut factory), 0);
+                let methods = *(factory as *const *const usize);
+                let create: unsafe extern "win64" fn(usize, *const u8, *const u8, *mut usize) -> i32 =
+                    std::mem::transmute(*methods.add(3));
+                let release_factory: unsafe extern "win64" fn(usize) -> u32 =
+                    std::mem::transmute(*methods.add(2));
+                let mut picker = 0;
+                assert_eq!(create(factory, std::ptr::null(), iid.as_ptr(), &mut picker), 0);
+                let mut options = 0;
+                let picker_methods = *(picker as *const *const usize);
+                let get_options: unsafe extern "win64" fn(usize, *mut u32) -> i32 =
+                    std::mem::transmute(*picker_methods.add(10));
+                assert_eq!(get_options(picker, &mut options), 0);
+                assert_eq!(options, expected);
+                release(picker);
+                release_factory(factory);
+            }
+        }
+    }
+
+    #[test]
+    fn extended_dialog_sets_cancel_label_through_its_vtable() {
+        let iid = 0x139b30762227b0a9479185b561744fc7u128.to_le_bytes();
+        let label: Vec<u16> = "Done".encode_utf16().chain([0]).collect();
+        for save in [false, true] {
+            let picker = object(Kind::Dialog(Dialog { save, options: 0x800, ..Dialog::default() }));
+            let mut extended = 0;
+            unsafe {
+                assert_eq!(query(picker, iid.as_ptr(), &mut extended), 0);
+                let table = *(extended as *const *const usize);
+                let get_options: unsafe extern "win64" fn(usize, *mut u32) -> i32 =
+                    std::mem::transmute(*table.add(10));
+                let set_label: unsafe extern "win64" fn(usize, *const u16) -> i32 =
+                    std::mem::transmute(*table.add(27));
+                let release_interface: unsafe extern "win64" fn(usize) -> u32 =
+                    std::mem::transmute(*table.add(2));
+                let mut options = 0;
+                assert_eq!(get_options(extended, &mut options), 0);
+                assert_eq!(options, 0x800);
+                assert_eq!(set_label(extended, std::ptr::null()), INVALID);
+                assert_eq!(set_label(extended, label.as_ptr()), 0);
+                assert_eq!(dialog(picker).cancel_label, "Done");
+                assert_eq!(release(picker), 1);
+                assert_eq!(release_interface(extended), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn extended_dialog_limits_selection_to_its_navigation_root() {
+        let directory = std::env::temp_dir().join(format!("mead-picker-root-{}", std::process::id()));
+        let root = directory.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let outside = directory.join("outside.txt");
+        std::fs::write(&outside, "").unwrap();
+        let link = root.join("link.txt");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        let iid = 0x139b30762227b0a9479185b561744fc7u128.to_le_bytes();
+        let picker = object(Kind::Dialog(Dialog { save: true, ..Dialog::default() }));
+        let folder = object(Kind::Item(root.to_str().unwrap().to_owned()));
+        unsafe {
+            let mut extended = 0;
+            assert_eq!(query(picker, iid.as_ptr(), &mut extended), 0);
+            let table = *(extended as *const *const usize);
+            let set_root: unsafe extern "win64" fn(usize, usize) -> i32 =
+                std::mem::transmute(*table.add(28));
+            assert_eq!(set_root(extended, folder), 0);
+            assert_eq!(release(folder), 0);
+            let state = dialog(picker);
+            assert!(state.in_navigation_root(&root.join("new.txt"), true));
+            assert!(selected_paths(state, vec![outside.clone()], false, &|| false).is_none());
+            assert!(selected_paths(state, vec![link], false, &|| false).is_none());
+            assert_eq!(set_root(extended, 0), 0);
+            assert!(dialog(picker).in_navigation_root(&outside, false));
+            assert_eq!(release(picker), 1);
+            assert_eq!(release(picker), 0);
+        }
+
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn customization_shares_dialog_identity_and_lifetime() {
+        let customize_iid = 0x3470a31b9fa68c9c4975163fe6fdd21au128.to_le_bytes();
+        let unknown_iid = 0x46000000000000c00000000000000000u128.to_le_bytes();
+        let modal_iid = 0x02185c5acb6f3e8e485e70d7b4db1657u128.to_le_bytes();
+        for save in [false, true] {
+            let picker = object(Kind::Dialog(Dialog { save, ..Dialog::default() }));
+            unsafe {
+                let mut custom = 0;
+                assert_eq!(query(picker, customize_iid.as_ptr(), &mut custom), 0);
+                assert_ne!(custom, picker);
+                let table = *(custom as *const *const usize);
+                let query_interface: unsafe extern "win64" fn(usize, *const u8, *mut usize) -> i32 =
+                    std::mem::transmute(*table);
+                let release_interface: unsafe extern "win64" fn(usize) -> u32 =
+                    std::mem::transmute(*table.add(2));
+
+                assert_eq!(release(picker), 1);
+                for (iid, expected) in [(customize_iid, custom), (unknown_iid, picker), (modal_iid, picker)] {
+                    let mut result = 0;
+                    assert_eq!(query_interface(custom, iid.as_ptr(), &mut result), 0);
+                    assert_eq!(result, expected);
+                    assert_eq!(release_interface(custom), 1);
+                }
+                assert_eq!(release_interface(custom), 0);
+            }
+        }
+    }
 
     #[test]
     fn folder_view_exposes_current_folder_id_list() {
@@ -1808,6 +2598,26 @@ mod tests {
             assert_eq!(release(default), 0);
             assert_eq!(release(explicit), 0);
             assert_eq!(release(picker), 0);
+        }
+    }
+
+    #[test]
+    fn file_name_label_uses_open_and_save_vtable_slot() {
+        let label: Vec<u16> = "Archive path".encode_utf16().chain([0]).collect();
+        unsafe {
+            for save in [false, true] {
+                let picker = object(Kind::Dialog(Dialog { save, ..Dialog::default() }));
+                let table = (*(picker as *const Object)).table;
+                let set: unsafe extern "win64" fn(usize, *const u16) -> i32 =
+                    std::mem::transmute(*table.add(19));
+                assert_eq!(set(picker, label.as_ptr()), 0);
+                assert_eq!(dialog(picker).file_name_label.as_deref(), Some("Archive path"));
+                assert_eq!(set(picker, [0u16].as_ptr()), 0);
+                assert_eq!(dialog(picker).file_name_label.as_deref(), Some(""));
+                assert_eq!(set(picker, std::ptr::null()), 0);
+                assert_eq!(dialog(picker).file_name_label, None);
+                assert_eq!(release(picker), 0);
+            }
         }
     }
 

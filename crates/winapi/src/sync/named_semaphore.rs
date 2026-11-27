@@ -53,14 +53,17 @@ impl Semaphore {
     }
 
     pub(super) fn take(&self) -> bool {
+        self.decrement().is_ok_and(|count| count >= 0)
+    }
+
+    pub(super) fn decrement(&self) -> Result<i32, u32> {
         self.update(|count, _| {
             if count > 0 {
-                (Some(count - 1), true)
+                (Some(count - 1), count - 1)
             } else {
-                (None, false)
+                (None, -1)
             }
         })
-        .unwrap_or(false)
     }
 
     pub(super) fn release(&self, increment: i32) -> Result<i32, u32> {

@@ -37,6 +37,7 @@ const PARSE_ERROR: u128 = 0x82787af800006f83_11d2272f3efaa426;
 const UNKNOWN: u128 = 0x46000000000000c0_0000000000000000;
 const DISPATCH: u128 = UNKNOWN | 0x20400;
 const ENUM_VARIANT: u128 = UNKNOWN | 0x20404;
+const LEGACY_CLASS: u128 = 0x603e984fc0000eb2_11d27b362933bf90;
 const CLASS: u128 = 0xb40b994fc0002eb3_11d39c73f6d90f11;
 const CLASS30: u128 = 0x21e21ff80000b989_11d3c551f5078f32;
 const CLASS60: u128 = 0xe551329640005fa6_11d4f19288d96a05;
@@ -349,38 +350,69 @@ fn release(objects: &mut HashMap<u32, Object>, address: u32) -> u32 {
 
 pub fn create(runtime: &Runtime, a: &[u32]) -> Option<u32> {
     let class = guid(a[0]);
-    if !matches!(class, CLASS | CLASS30 | CLASS60) {
-        return None;
+    is_document_class(class).then(|| create_instance(runtime, class, a[1], a[3], a[4]))
+}
+
+pub(super) fn dll_can_unload_now(runtime: &Runtime) -> u32 {
+    // Both DLL names share the same built-in XML object store.
+    u32::from(super::shell_link::has_xml_factories(runtime)
+        || *runtime.xml_server_locks.lock().unwrap() != 0
+        || !runtime.xml_objects.lock().unwrap().is_empty())
+}
+
+pub(super) unsafe fn dll_get_class_object(
+    runtime: &Runtime, dll: &str, class: u32, iid: u32, output: u32,
+) -> u32 {
+    if let Err(status) = put(output, 0u32) {
+        return status;
     }
-    Some(
-        (|| -> Result<u32, u32> {
-            put(a[4], 0u32)?;
-            if a[1] != 0 {
-                return Err(0x80040110);
-            }
-            let kind = Kind::Document {
-                model: Arc::new(Model::default()),
-                settings: Settings {
-                    asynchronous: true,
-                    validate: true,
-                    version6: class == CLASS60,
-                    prohibit_dtd: class == CLASS60,
-                    external: class != CLASS60,
-                    max_element_depth: 5000,
-                    ..Settings::default()
-                },
-                error: ParseError::default(),
-                url: String::new(),
-            };
-            if !kind.supports(guid(a[3])) {
-                return Err(0x80004002);
-            }
-            let mut objects = runtime.xml_objects.lock().unwrap();
-            put(a[4], object(runtime, &mut objects, kind, None)?)?;
-            Ok(0)
-        })()
-        .unwrap_or_else(|error| error),
-    )
+    if class == 0 || iid == 0 {
+        return INVALID;
+    }
+    let supported = if dll.eq_ignore_ascii_case("msxml6.dll") {
+        guid(class) == CLASS60
+    } else {
+        matches!(guid(class), LEGACY_CLASS | CLASS | CLASS30)
+    };
+    if !supported {
+        return 0x8004_0111; // CLASS_E_CLASSNOTAVAILABLE
+    }
+    unsafe { super::shell_link::class_object(runtime, &[class, 1, 0, iid, output]) }
+        .unwrap_or(0x8004_0111)
+}
+
+pub(super) fn is_document_class(class: u128) -> bool {
+    matches!(class, LEGACY_CLASS | CLASS | CLASS30 | CLASS60)
+}
+
+pub(super) fn create_instance(runtime: &Runtime, class: u128, outer: u32, iid: u32, output: u32) -> u32 {
+    (|| -> Result<u32, u32> {
+        put(output, 0u32)?;
+        if outer != 0 {
+            return Err(0x80040110);
+        }
+        let kind = Kind::Document {
+            model: Arc::new(Model::default()),
+            settings: Settings {
+                asynchronous: true,
+                validate: true,
+                version6: class == CLASS60,
+                prohibit_dtd: class == CLASS60,
+                external: class != CLASS60,
+                max_element_depth: 5000,
+                ..Settings::default()
+            },
+            error: ParseError::default(),
+            url: String::new(),
+        };
+        if !kind.supports(guid(iid)) {
+            return Err(0x80004002);
+        }
+        let mut objects = runtime.xml_objects.lock().unwrap();
+        put(output, object(runtime, &mut objects, kind, None)?)?;
+        Ok(0)
+    })()
+    .unwrap_or_else(|error| error)
 }
 
 fn get_dispatch_ids(kind: &Kind, args: &[u32]) -> Result<u32, u32> {
@@ -766,7 +798,7 @@ impl Model {
             return Cow::Borrowed(&self.source);
         };
         if self.structural_edits.load(Ordering::Relaxed) && matches!(node.kind, 1 | 9 | 11) {
-            return Cow::Owned(self.render_tree(&nodes, index));
+            return Cow::Owned(self.render_tree(&nodes, index, None).0);
         }
         let original = self.node_xml(node);
         let serialized_attribute = |attr: &Node| format!("{}=\"{}\"", attr.name, escape_attribute(&attr.value));
@@ -823,7 +855,7 @@ impl Model {
         Cow::Owned(result)
     }
 
-    fn render_tree(&self, nodes: &[Node], root: usize) -> String {
+    fn render_tree(&self, nodes: &[Node], root: usize, focus: Option<usize>) -> (String, Option<usize>) {
         use std::fmt::Write;
         let mut result = String::new();
         if nodes[root].kind == 9 && self.source.starts_with("<?xml ") {
@@ -831,12 +863,16 @@ impl Model {
                 result.push_str(&self.source[..end + 2]);
             }
         }
+        let mut focus_offset = None;
         let mut pending = vec![(root, false)];
         while let Some((id, closing)) = pending.pop() {
             let node = &nodes[id];
             if closing {
                 let _ = write!(result, "</{}>", node.name);
                 continue;
+            }
+            if focus == Some(id) {
+                focus_offset = Some(result.len());
             }
             match node.kind {
                 9 | 11 => pending.extend(node.children.iter().rev().map(|&id| (id, false))),
@@ -853,7 +889,24 @@ impl Model {
                             namespaces.push((prefix.into(), uri.into()));
                         }
                     };
-                    bind(&node.prefix, &node.namespace);
+                    let inherited_default = || {
+                        let ancestors = std::iter::successors(node.parent, |&id| nodes[id].parent);
+                        ancestors.filter_map(|id| {
+                            let ancestor = &nodes[id];
+                            if ancestor.kind != 1 {
+                                None
+                            } else if ancestor.prefix.is_empty() {
+                                Some(ancestor.namespace.as_str())
+                            } else {
+                                ancestor.lexical_namespaces.iter()
+                                    .find(|(prefix, _)| prefix.is_empty())
+                                    .map(|(_, uri)| uri.as_str())
+                            }
+                        }).next().is_some_and(|uri| !uri.is_empty())
+                    };
+                    if !node.prefix.is_empty() || !node.namespace.is_empty() || inherited_default() {
+                        bind(&node.prefix, &node.namespace);
+                    }
                     for attr in node.attributes.iter().map(|&id| &nodes[id]).filter(|a| !a.attribute_removed) {
                         if !attr.prefix.is_empty() {
                             bind(&attr.prefix, &attr.namespace);
@@ -881,7 +934,7 @@ impl Model {
                 _ => result.push_str(self.node_xml(node)),
             }
         }
-        result
+        (result, focus_offset)
     }
 
     fn attributes(&self, element: usize) -> Vec<usize> {
@@ -2147,22 +2200,33 @@ fn utf8_document(source: &str) -> std::borrow::Cow<'_, str> {
     output.into()
 }
 
-unsafe fn save_document(source: &str, destination: &[u32]) -> u32 {
-    let path = match destination[0] as u16 {
-        8 => destination[2],
-        0x4008 if destination[2] != 0 => unsafe {
-            (destination[2] as *const u32).read_unaligned()
-        },
-        0x4008 => return INVALID,
-        _ => return 1,
+/// Extract a filename from the PE32 VARIANT passed to load or save.
+fn variant_filename(value: &[u32]) -> Result<Option<u32>, u32> {
+    let path = match value[0] as u16 {
+        8 => value[2],
+        0x4008 if value[2] != 0 => unsafe { (value[2] as *const u32).read_unaligned() },
+        0x4008 => return Err(INVALID),
+        _ => return Ok(None),
     };
     if path == 0 {
-        return INVALID;
+        return Err(INVALID);
     }
-    unsafe { super::write_guest_file(path as *const u16, utf8_document(source).as_bytes()) }
+    Ok(Some(path))
+}
+
+unsafe fn save_document(source: &str, destination: &[u32]) -> u32 {
+    match variant_filename(destination) {
+        Ok(Some(path)) => unsafe {
+            super::write_guest_file(path as *const u16, utf8_document(source).as_bytes())
+        },
+        Ok(None) => 1,
+        Err(status) => status,
+    }
 }
 
 const STREAM: u128 = UNKNOWN | 0x0c;
+const PERSIST_STREAM: u128 = UNKNOWN | 0x109;
+const PERSIST_STREAM_INIT: u128 = 0x13c72e2b00082dae_101b4e077fd52380;
 const SEQUENTIAL_STREAM: u128 = 0x3d774400aa00e5ad_11ce2a1c0c733a30;
 
 unsafe fn stream_method(object: u32, index: usize) -> u32 {
@@ -2172,22 +2236,26 @@ unsafe fn stream_method(object: u32, index: usize) -> u32 {
 
 const STREAM_FAILURE: u32 = 0x80004005;
 
-fn with_stream<T>(
+fn with_source_interface<T>(
     unknown: u32,
     base: u32,
+    interfaces: &[u128],
     mut call: impl FnMut(u32, &[u32]) -> std::io::Result<u32>,
     operation: impl FnOnce(u32, &mut dyn FnMut(u32, &[u32]) -> std::io::Result<u32>) -> Result<T, u32>,
-) -> Result<T, u32> {
+) -> Result<Option<T>, u32> {
     if unknown == 0 {
         return Err(INVALID);
     }
     let query = unsafe { stream_method(unknown, 0) };
-    for iid in [STREAM, SEQUENTIAL_STREAM] {
+    for &iid in interfaces {
         put(base, iid)?;
         put(base + 16, 0u32)?;
         let status = call(query, &[unknown, base, base + 16]).map_err(|_| STREAM_FAILURE)?;
-        if status != 0 {
+        if status == 0x8000_4002 { // E_NOINTERFACE
             continue;
+        }
+        if status != 0 {
+            return Err(status);
         }
         let stream = unsafe { ((base + 16) as *const u32).read_unaligned() };
         if stream == 0 {
@@ -2198,9 +2266,54 @@ fn with_stream<T>(
         let released = call(release, &[stream]);
         let value = result?;
         released.map_err(|_| STREAM_FAILURE)?;
-        return Ok(value);
+        return Ok(Some(value));
     }
-    Err(INVALID)
+    Ok(None)
+}
+
+fn with_stream<T>(
+    unknown: u32,
+    base: u32,
+    call: impl FnMut(u32, &[u32]) -> std::io::Result<u32>,
+    operation: impl FnOnce(u32, &mut dyn FnMut(u32, &[u32]) -> std::io::Result<u32>) -> Result<T, u32>,
+) -> Result<T, u32> {
+    with_source_interface(unknown, base, &[STREAM, SEQUENTIAL_STREAM], call, operation)?
+        .ok_or(INVALID)
+}
+
+fn read_dom_source(
+    unknown: u32,
+    call: impl FnMut(u32, &[u32]) -> std::io::Result<u32>,
+    free: impl FnOnce(u32),
+) -> Result<Option<String>, u32> {
+    let scratch = ExecutableMapping::allocate_x86(24, 0).map_err(|_| 0x8007000eu32)?;
+    let base = scratch.base() as u32;
+    with_source_interface(unknown, base, &[DOCUMENT], call, |document, call| {
+        let get_xml = unsafe { stream_method(document, 34) };
+        let output = base + 20;
+        put(output, 0u32)?;
+        let status = call(get_xml, &[document, output]).map_err(|_| STREAM_FAILURE);
+        let xml = unsafe { (output as *const u32).read_unaligned() };
+        let result = status.and_then(|status| {
+            if (status as i32) < 0 {
+                return Err(status);
+            }
+            if xml == 0 {
+                return Ok(String::new());
+            }
+            let header = xml.checked_sub(4).ok_or(INVALID)?;
+            let bytes = unsafe { (header as *const u32).read_unaligned() };
+            if bytes % 2 != 0 || xml.checked_add(bytes).is_none() || xml % 2 != 0 {
+                return Err(INVALID);
+            }
+            let units = unsafe { std::slice::from_raw_parts(xml as *const u16, bytes as usize / 2) };
+            String::from_utf16(units).map_err(|_| INVALID)
+        });
+        if xml != 0 {
+            free(xml);
+        }
+        result
+    })
 }
 
 fn save_stream(
@@ -2235,12 +2348,12 @@ fn save_stream(
 fn read_stream(
     unknown: u32,
     call: impl FnMut(u32, &[u32]) -> std::io::Result<u32>,
-) -> Result<Result<String, String>, u32> {
+) -> Result<Option<Result<String, String>>, u32> {
     const CHUNK: u32 = 4096;
     let scratch = ExecutableMapping::allocate_x86(32 + CHUNK as usize, 0)
         .map_err(|_| 0x8007000eu32)?;
     let base = scratch.base() as u32;
-    let bytes = with_stream(unknown, base, call, |stream, call| {
+    let bytes = with_source_interface(unknown, base, &[STREAM, SEQUENTIAL_STREAM], call, |stream, call| {
         let read = unsafe { stream_method(stream, 3) };
         let mut bytes = Vec::new();
         loop {
@@ -2264,7 +2377,51 @@ fn read_stream(
             }
         }
     })?;
-    Ok(decode_xml(&bytes))
+    Ok(bytes.map(|bytes| decode_xml(&bytes)))
+}
+
+fn read_persisted_source(
+    unknown: u32,
+    stream: u32,
+    mut call: impl FnMut(u32, &[u32]) -> std::io::Result<u32>,
+) -> Result<Option<Result<String, String>>, u32> {
+    let scratch = ExecutableMapping::allocate_x86(20, 0).map_err(|_| 0x8007000eu32)?;
+    let saved = with_source_interface(
+        unknown, scratch.base() as u32, &[PERSIST_STREAM, PERSIST_STREAM_INIT], &mut call,
+        |source, call| {
+            let save = unsafe { stream_method(source, 6) };
+            let status = call(save, &[source, stream, 0]).map_err(|_| STREAM_FAILURE)?;
+            if (status as i32) < 0 { Err(status) } else { Ok(()) }
+        },
+    )?;
+    if saved.is_none() {
+        return Ok(None);
+    }
+    let seek = unsafe { stream_method(stream, 5) };
+    let status = call(seek, &[stream, 0, 0, 0, 0]).map_err(|_| STREAM_FAILURE)?;
+    if (status as i32) < 0 {
+        return Err(status);
+    }
+    read_stream(stream, call)?.map(Some).ok_or(STREAM_FAILURE)
+}
+
+fn external_xml_source(runtime: &Arc<Runtime>, unknown: u32) -> Result<Result<String, String>, u32> {
+    let call = |method, args: &[u32]| runtime.call_guest(method, args);
+    let free = |xml| super::free_bstr(&runtime.allocations, xml);
+    if let Some(xml) = read_dom_source(unknown, call, free)? {
+        return Ok(Ok(xml));
+    }
+    if let Some(xml) = read_stream(unknown, call)? {
+        return Ok(xml);
+    }
+
+    let stream = unsafe { super::lock_bytes::create_memory_stream(runtime, 0, 0) };
+    if stream == 0 {
+        return Err(0x8007000e);
+    }
+    let result = read_persisted_source(unknown, stream, call);
+    unsafe { super::lock_bytes::call_stream(runtime, 2, &[stream]) };
+    result?.ok_or(INVALID)
 }
 
 fn decode_xml(data: &[u8]) -> Result<String, String> {
@@ -2333,7 +2490,7 @@ fn with_byte_array<T>(address: u32, read: impl FnOnce(&[u8]) -> T) -> Result<T, 
 
 fn invoke(
     runtime: &Runtime, kind: &mut Kind, slot: usize, a: &[u32],
-    stream_source: Option<Result<String, String>>,
+    object_source: Option<Result<String, String>>,
 ) -> Result<Output, u32> {
     match kind {
         Kind::Document {
@@ -2398,10 +2555,10 @@ fn invoke(
                 }
                 let (source, location) = if slot == 65 {
                     (Ok(text(a[1])), String::new())
-                } else if let Some(source) = stream_source {
+                } else if let Some(source) = object_source {
                     (source, String::new())
-                } else if a[1] & 0xffff == 8 {
-                    let path = text(a[3]);
+                } else if let Some(filename) = variant_filename(&a[1..5])? {
+                    let path = text(filename);
                     (parse_file(&path), path)
                 } else if a[1] & 0xffff == 0x2011 {
                     // VT_ARRAY | VT_UI1
@@ -2430,7 +2587,17 @@ fn invoke(
                                 ..ParseError::default()
                             });
                         }
-                        parse_document(source, settings.whitespace, settings.prohibit_dtd, settings.max_element_depth)
+                        let parsed = parse_document(
+                            source, settings.whitespace, settings.prohibit_dtd, settings.max_element_depth,
+                        )?;
+                        if settings.version6 && settings.validate && doctype_span(&parsed.source).is_some() {
+                            if let Ok(error) = validate_model(&parsed, None) {
+                                if error.code != 0 {
+                                    return Err(error);
+                                }
+                            }
+                        }
+                        Ok(parsed)
                     })
                 {
                     Ok(mut parsed) => {
@@ -2454,7 +2621,14 @@ fn invoke(
                     }
                 }
             }
-            59 => put(a[1], if model.nodes.read().unwrap().is_empty() { 0u32 } else { 4 })?,
+            59 => {
+                if a[1] == 0 {
+                    return Err(INVALID);
+                }
+                // The synchronous loader has no pending work, even on an empty document.
+                const READYSTATE_COMPLETE: u32 = 4;
+                put(a[1], READYSTATE_COMPLETE)?;
+            }
             60 => return Ok(Output::Object(a[1], Some(Kind::Error(error.clone())))),
             61 => bstr(runtime, a[1], url)?,
             62 => boolean(a[1], settings.asynchronous)?,
@@ -2469,6 +2643,22 @@ fn invoke(
             70 => settings.external = a[1] as u16 != 0,
             71 => boolean(a[1], settings.whitespace)?,
             72 => settings.whitespace = a[1] as u16 != 0,
+            77 => {
+                // There is no attached schema collection until schema assignment is supported.
+                const VT_NULL: u32 = 1;
+                put(a[1], [VT_NULL, 0, 0, 0])?;
+                return Ok(Output::Status(1));
+            }
+            78 => {
+                // Empty variants and null interface pointers detach a schema collection.
+                let kind = a[1] as u16;
+                match kind {
+                    0 | 1 => {}
+                    9 | 13 if a[3] == 0 => {}
+                    9 | 13 => return Err(NOT_IMPL),
+                    _ => return Err(0x8000_4005),
+                }
+            }
             80 if text(a[1]) == "MaxXMLSize" => {
                 let value = automation_value::Value::read(a[2..6].try_into().unwrap())?.long()?;
                 if value > (1 << 22) - 1 {
@@ -2491,7 +2681,12 @@ fn invoke(
             80 => {
                 let name = text(a[1]);
                 let argument = automation_value::Value::read(a[2..6].try_into().unwrap())?;
-                if name.eq_ignore_ascii_case("SelectionLanguage") {
+                if name.eq_ignore_ascii_case("ValidateOnParse") {
+                    if !settings.version6 {
+                        return Err(0x8000_4005);
+                    }
+                    settings.validate = argument.boolean()? != 0;
+                } else if name.eq_ignore_ascii_case("SelectionLanguage") {
                     let value = argument.string()?;
                     let language = ["XPath", "XSLPattern"].into_iter()
                         .find(|language| value.eq_ignore_ascii_case(language))
@@ -2515,6 +2710,14 @@ fn invoke(
             }
             81 => {
                 let name = text(a[1]);
+                if name.eq_ignore_ascii_case("ValidateOnParse") {
+                    if !settings.version6 {
+                        return Err(0x8000_4005);
+                    }
+                    let value = if settings.validate { 0xffff } else { 0 };
+                    put(a[2], [11u32, 0, value, 0])?;
+                    return Ok(Output::Status(0));
+                }
                 if name == "MaxXMLSize" {
                     put(a[2], [3u32, 0, settings.max_xml_size, 0])?;
                     return Ok(Output::Status(0));
@@ -2532,7 +2735,7 @@ fn invoke(
                     name if name.eq_ignore_ascii_case("SelectionLanguage") => settings
                         .selection_language
                         .as_deref()
-                        .unwrap_or("XSLPattern"),
+                        .unwrap_or(if settings.version6 { "XPath" } else { "XSLPattern" }),
                     "SelectionNamespaces" => &settings.selection_namespaces,
                     _ => return Err(INVALID),
                 };
@@ -2839,12 +3042,51 @@ fn validate_dom(
     } else {
         None
     };
+    let error = validate_model(model, target)?;
+    let status = u32::from(error.code != 0);
+    if output != 0 {
+        put(output, object(runtime, objects, Kind::Error(error), None)?)?;
+    }
+    Ok(status)
+}
+
+fn validate_model(model: &Model, target: Option<(&Model, usize)>) -> Result<ParseError, u32> {
+    let focus = match target {
+        None => Some(0),
+        Some((tree, index)) if std::ptr::eq(model, tree) && tree.nodes.read().unwrap()[index].kind == 1 => Some(index),
+        _ => None,
+    };
+    let focus = focus.filter(|&focus| model.structural_edits.load(Ordering::Relaxed)
+        && doctype_span(&model.source).is_some_and(|(span, _)| {
+            let doctype = &model.source[span];
+            !doctype.contains('%') && !doctype.split('[').next().unwrap_or(doctype)
+                .split_ascii_whitespace().any(|word| matches!(word, "SYSTEM" | "PUBLIC"))
+        })
+        && model.descendants(focus).any(|index| model.nodes.read().unwrap()[index].kind == 5));
+    if let Some(focus) = focus {
+        // Reparse the current tree in its namespace context. The serialized
+        // start tag identifies the same element after replacement nodes are added.
+        let (xml, offset) = model.render_tree(&model.nodes.read().unwrap(), 0, Some(focus));
+        if let Some(offset) = offset {
+            return match parse_document(xml, true, false, 0) {
+                Ok(expanded) if target.is_none() => validate_model(&expanded, None),
+                Ok(expanded) => {
+                    let expanded_focus = expanded.nodes.read().unwrap().iter()
+                        .position(|node| node.kind == 1 && node.span.start == offset)
+                        .ok_or(NOT_IMPL)?;
+                    validate_model(&expanded, Some((&expanded, expanded_focus)))
+                }
+                Err(error) => Ok(error),
+            };
+        }
+    }
+
     let root = document_root(model);
     let doctype = doctype_span(&model.source);
     let (code, reason) = match (root, doctype) {
         (None, _) => (0xc00c_e223, "The document does not contain a root element.".into()),
         (Some(_), None) => (0xc00c_e224, "The document has no DTD or schema.".into()),
-        (Some(root), Some((_, name))) if node.is_none()
+        (Some(root), Some((_, name))) if target.is_none()
             && model.nodes.read().unwrap()[root].name != name =>
             (0xc00c_e013, "The root element does not match the document type.".into()),
         (Some(root), Some((span, _))) => {
@@ -2871,7 +3113,7 @@ fn validate_dom(
             let mut violation = None;
             let mut undeclared = None;
             let mut undeclared_attribute = None;
-            let same_tree = std::ptr::eq(tree, model.as_ref());
+            let same_tree = std::ptr::eq(tree, model);
             let document_nodes = (!same_tree).then(|| model.nodes.read().unwrap());
             let mut fully_checked = complete_declarations;
             let mut ids = if complete_declarations {
@@ -2915,6 +3157,18 @@ fn validate_dom(
                         .is_some_and(|declaration| dtd::supports_element_model(declaration));
                 }
                 let attributes = constraints.get(element.name.as_str()).map_or(&[][..], Vec::as_slice);
+                if complete_declarations
+                    && attributes.iter().filter(|(_, constraint)| constraint.kind == "ID").count() > 1
+                {
+                    violation = Some((0xc00c_e017, format!("Element '{}' declares more than one ID attribute.", element.name)));
+                    break;
+                }
+                if complete_declarations
+                    && attributes.iter().filter(|(_, constraint)| constraint.kind == "NOTATION").count() > 1
+                {
+                    violation = Some((0xc00c_e017, format!("Element '{}' declares more than one NOTATION attribute.", element.name)));
+                    break;
+                }
                 if let Some(attr) = attribute {
                     if complete_declarations && !attributes.iter().any(|(name, _)| *name == attr.name) {
                         undeclared_attribute = Some(attr.name.clone());
@@ -2938,6 +3192,14 @@ fn validate_dom(
                             || matches!(constraint.kind, "NMTOKEN" | "NMTOKENS")
                             || constraint.enumeration.is_some()
                             || matches!(constraint.kind, "ENTITY" | "ENTITIES");
+                        if constraint.kind == "NOTATION" && complete_declarations
+                            && (models.get(element.name.as_str()) == Some(&"EMPTY")
+                                || !constraint.enumeration.is_some_and(|values| {
+                                    values.split('|').all(|value| notation_exists(value.trim()))
+                                }))
+                        {
+                            return Some((0xc00c_e017, format!("Attribute '{name}' has an invalid NOTATION declaration.")));
+                        }
                         let actual = element.attributes.iter().map(|&id| &nodes[id])
                             .find(|attr| !attr.attribute_removed && attr.name == *name)
                             .map(|attr| attr.value.as_str())
@@ -2987,11 +3249,6 @@ fn validate_dom(
                                 dtd::is_xml_name(name)
                                     && (!complete_declarations || unparsed_entity_exists(name))
                             }),
-                            "NOTATION" => !complete_declarations
-                                || (models.get(element.name.as_str()) != Some(&"EMPTY")
-                                    && constraint.enumeration.is_some_and(|values| {
-                                        values.split('|').all(|value| notation_exists(value.trim()))
-                                    })),
                             "NMTOKEN" => dtd::is_xml_nmtoken(token),
                             "NMTOKENS" => !token.is_empty() && tokens().all(dtd::is_xml_nmtoken),
                             _ => true,
@@ -3036,11 +3293,7 @@ fn validate_dom(
             }
         }
     };
-    if output != 0 {
-        let error = Kind::Error(ParseError { code, reason, ..ParseError::default() });
-        put(output, object(runtime, objects, error, None)?)?;
-    }
-    Ok(u32::from(code != 0))
+    Ok(ParseError { code, reason, ..ParseError::default() })
 }
 
 fn set_document_element(
@@ -3378,16 +3631,24 @@ pub fn call(runtime: &Arc<Runtime>, slot: usize, a: &[u32]) -> u32 {
             }
             return Ok(unsafe { save_document(&xml, &a[1..]) });
         }
-        let stream_source = if slot == 58 && a[1] as u16 == 13 {
+        let object_source = if slot == 58 && matches!(a[1] as u16, 9 | 13) {
             boolean(a[5], false)?;
-            {
+            let document_source = {
                 let objects = runtime.xml_objects.lock().unwrap();
                 let obj = objects.get(&a[0]).ok_or(POINTER)?;
                 if !matches!(&obj.kind, Kind::Document { .. }) {
                     return Err(INVALID);
                 }
-            }
-            Some(read_stream(a[3], |method, args| runtime.call_guest(method, args))?)
+                match objects.get(&a[3]).map(|obj| &obj.kind) {
+                    Some(Kind::Document { model, .. }) => Some(model.clone()),
+                    Some(_) => return Err(INVALID),
+                    None => None,
+                }
+            };
+            Some(match document_source {
+                Some(model) => Ok(model.edited_xml(0).into_owned()),
+                None => external_xml_source(runtime, a[3])?,
+            })
         } else {
             None
         };
@@ -3535,7 +3796,7 @@ pub fn call(runtime: &Arc<Runtime>, slot: usize, a: &[u32]) -> u32 {
                 put(a[3], 0u32)?;
                 return Err(0x8002_000b); // DISP_E_BADINDEX, zero type-info entries
             }
-            _ => invoke(runtime, &mut object.kind, slot, a, stream_source)?,
+            _ => invoke(runtime, &mut object.kind, slot, a, object_source)?,
         };
         match output {
             Output::Status(status) => Ok(status),
@@ -3619,6 +3880,13 @@ pub(super) fn verify_document_nodes(runtime: &Arc<Runtime>) {
     };
     assert_eq!(create(runtime, &[scratch, 0, 1, scratch + 16, output]), Some(0));
     let document = read(output);
+    assert_eq!(invoke(document, 59, &[0]), INVALID);
+    assert_eq!(invoke(document, 59, &[output]), 0);
+    assert_eq!(read(output), 4);
+    assert_eq!(invoke(document, 77, &[output]), 1);
+    assert_eq!(unsafe { (output as *const [u32; 4]).read_unaligned() }, [1, 0, 0, 0]);
+    assert_eq!(invoke(document, 78, &[13, 0, 0, 0]), 0);
+    assert_eq!(invoke(document, 78, &[3, 0, 42, 0]), 0x8000_4005);
     assert_eq!(invoke(document, 3, &[output]), 0);
     assert_eq!(read(output), 0);
     put(output, u32::MAX).unwrap();
@@ -3628,6 +3896,10 @@ pub(super) fn verify_document_nodes(runtime: &Arc<Runtime>) {
     assert_ne!(property, 0);
     let name: Vec<u16> = "selectionlanguage".encode_utf16().chain([0]).collect();
     unsafe { std::ptr::copy_nonoverlapping(name.as_ptr(), property as *mut u16, name.len()) };
+    assert_eq!(invoke(document, 81, &[property, output]), 0);
+    let default_language = read(output + 8);
+    assert_eq!(text(default_language), "XSLPattern");
+    runtime.allocations.lock().unwrap().remove(&(default_language - 4));
     put(property + 40, [120u16, 112, 97, 116, 104, 0]).unwrap();
     put(property + 56, property + 40).unwrap();
     assert_eq!(invoke(document, 80, &[property, 0x4008, 0, property + 56, 0]), 0);
@@ -3651,6 +3923,9 @@ pub(super) fn verify_document_nodes(runtime: &Arc<Runtime>) {
     let parameters = scratch + 256;
     let arguments = scratch + 272;
     let error_index = scratch + 320;
+    put(parameters, [0u32; 4]).unwrap();
+    assert_eq!(invoke(document, 6, &[201, iid_null, 0, 2, parameters, output, 0, error_index]), 1);
+    assert_eq!(unsafe { (output as *const [u32; 4]).read_unaligned() }, [1, 0, 0, 0]);
     assert_eq!(invoke(document, 47, &[member, output]), 0);
     let first_root = read(output);
     assert_eq!(invoke(document, 46, &[first_root]), 0);
@@ -3700,6 +3975,16 @@ pub(super) fn verify_document_nodes(runtime: &Arc<Runtime>) {
     assert_eq!(invoke(document, 80, &[size_name, 3, 0, 0, 0]), 0);
     assert_eq!(invoke(document, 65, &[large_xml, 0]), 0);
     assert_eq!(invoke(document, 65, &[xml, 0]), 0);
+    assert_eq!(create(runtime, &[scratch, 0, 1, scratch + 16, output]), Some(0));
+    let destination = read(output);
+    for kind in [9, 13] {
+        assert_eq!(invoke(destination, 58, &[kind, 0, document, 0, output]), 0);
+        assert_eq!(read(output) as u16, u16::MAX);
+        assert_eq!(invoke(destination, 34, &[output]), 0);
+        assert_eq!(text(read(output)), text(xml));
+        super::free_bstr(&runtime.allocations, read(output));
+    }
+    assert_eq!(invoke(destination, 2, &[]), 0);
     put(arguments, [8u32, 0, xml, 0]).unwrap();
     assert_eq!(invoke(document, 6, load), 0);
     assert_eq!(read(output), 11);
@@ -4014,6 +4299,17 @@ pub(super) fn verify_document_nodes(runtime: &Arc<Runtime>) {
     put(fragment_iid, DOCUMENT3).unwrap();
     assert_eq!(create(runtime, &[scratch, 0, 1, fragment_iid, output]), Some(0));
     let destination = read(output);
+    let selection_language = "SelectionLanguage".encode_utf16().chain([0]).collect::<Vec<_>>();
+    let language_name = low_allocate(&runtime.allocations, selection_language.len() * 2);
+    assert_ne!(language_name, 0);
+    unsafe { std::ptr::copy_nonoverlapping(selection_language.as_ptr(), language_name as *mut u16, selection_language.len()) };
+    assert_eq!(invoke(destination, 81, &[language_name, output]), 0);
+    let default_language = read(output + 8);
+    assert_eq!(text(default_language), "XPath");
+    let mut allocations = runtime.allocations.lock().unwrap();
+    allocations.remove(&(default_language - 4));
+    allocations.remove(&language_name);
+    drop(allocations);
     assert_eq!(invoke(destination, 82, &[typed_node, output]), 0x8000_4005);
     assert_eq!(read(output), 0);
     assert_eq!(invoke(destination, 79, &[output]), 1);
@@ -4042,6 +4338,18 @@ pub(super) fn verify_document_nodes(runtime: &Arc<Runtime>) {
     write_wide(name, "ProhibitDTD");
     assert_eq!(invoke(destination, 80, &[name, 11, 0, 0, 0]), 0);
     write_wide(typed_xml, "<!DOCTYPE root [<!ELEMENT root (item,item)><!ELEMENT item EMPTY><!ATTLIST item key CDATA #REQUIRED>]><root><item key='yes'/><item/></root>");
+    write_wide(name, "ValidateOnParse");
+    assert_eq!(invoke(destination, 81, &[name, output]), 0);
+    assert_eq!(read(output + 8), 0xffff);
+    assert_eq!(invoke(destination, 65, &[typed_xml, output]), 1);
+    assert_eq!(invoke(destination, 60, &[output]), 0);
+    let parse_error = read(output);
+    assert_eq!(invoke(parse_error, 7, &[output]), 0);
+    assert_eq!(read(output), 0xc00c_e020);
+    invoke(parse_error, 2, &[]);
+    assert_eq!(invoke(destination, 80, &[name, 11, 0, 0, 0]), 0);
+    assert_eq!(invoke(destination, 67, &[output]), 0);
+    assert_eq!(read(output) as u16, 0);
     assert_eq!(invoke(destination, 65, &[typed_xml, output]), 0);
     assert_eq!(invoke(destination, 45, &[output]), 0);
     let root = read(output);
@@ -4434,6 +4742,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn validates_entity_replacement_elements_inserted_into_the_dom() {
+        let source = "<!DOCTYPE root [<!ELEMENT root (item)><!ELEMENT item EMPTY><!ENTITY item '<item/>'><!ENTITY wrong 'text'>]><root/>";
+        for (name, expected) in [("item", 0), ("wrong", 0xc00c_e018), ("missing", XML_PARSE_ERROR)] {
+            let model = parse_document(source.into(), false, false, 5000)
+                .unwrap_or_else(|error| panic!("parse failed: {}", error.reason));
+            let root = document_root(&model).unwrap();
+            let Kind::Node(detached, entity) = detached_node(5, name.into(), String::new()).unwrap() else {
+                unreachable!();
+            };
+            {
+                let mut nodes = model.nodes.write().unwrap();
+                let mut reference = detached.nodes.read().unwrap()[entity].clone();
+                reference.parent = Some(root);
+                let index = nodes.len();
+                nodes.push(reference);
+                nodes[root].children.push(index);
+            }
+            model.structural_edits.store(true, Ordering::Relaxed);
+            assert_eq!(validate_model(&model, None).unwrap().code, expected, "{name}");
+            assert_eq!(validate_model(&model, Some((&model, root))).unwrap().code, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn validates_one_id_attribute_per_element_type() {
+        let declarations = [
+            ("key ID #IMPLIED", 0),
+            ("key ID #IMPLIED other ID #IMPLIED", 0xc00c_e017),
+            ("key ID 'default'", 0xc00c_e017),
+        ];
+        for (attributes, expected) in declarations {
+            let xml = format!("<!DOCTYPE root [<!ELEMENT root EMPTY><!ATTLIST root {attributes}>]><root/>");
+            let model = parse_document(xml, false, false, 5000)
+                .unwrap_or_else(|error| panic!("parse failed: {}", error.reason));
+            assert_eq!(validate_model(&model, None).unwrap().code, expected, "{attributes}");
+        }
+    }
+
+    #[test]
+    fn validates_notation_declarations_even_when_attribute_is_absent() {
+        for (element_model, notation_declarations, attributes, content, expected) in [
+            ("ANY", "<!NOTATION gif SYSTEM 'image/gif'>", "format NOTATION (gif) #IMPLIED", " format='gif'", 0),
+            ("ANY", "", "format NOTATION (gif) #IMPLIED", "", 0xc00c_e017),
+            ("EMPTY", "<!NOTATION gif SYSTEM 'image/gif'>", "format NOTATION (gif) #IMPLIED", "", 0xc00c_e017),
+            ("ANY", "<!NOTATION gif SYSTEM 'image/gif'>", "format NOTATION (gif) #IMPLIED other NOTATION (gif) #IMPLIED", "", 0xc00c_e017),
+        ] {
+            let xml = format!("<!DOCTYPE root [<!ELEMENT root {element_model}>{notation_declarations}<!ATTLIST root {attributes}>]><root{content}/>");
+            let model = parse_document(xml, false, false, 5000)
+                .unwrap_or_else(|error| panic!("parse failed: {}", error.reason));
+            let error = validate_model(&model, None).unwrap();
+            assert_eq!(error.code, expected, "{attributes} on {element_model}");
+        }
+    }
+
+    #[test]
     fn created_element_and_attribute_expose_detached_node_data() {
         let Kind::Node(model, index) = detached_node(1, "p:élément".into(), "urn:mead".into())
             .unwrap_or_else(|status| panic!("{status:#x}")) else { unreachable!() };
@@ -4540,6 +4903,107 @@ mod tests {
     }
 
     #[test]
+    fn loads_persisted_xml_and_rewinds_before_reading() {
+        let memory = ExecutableMapping::allocate_x86(4096, 0).unwrap();
+        let source = memory.base() as u32;
+        let stream = source + 4;
+        let table = source + 16;
+        put(source, table).unwrap();
+        put(stream, table).unwrap();
+        put(table, [1u32, 0, 2, 3, 0, 5, 6]).unwrap();
+        let xml = b"<saved/>";
+        for (interface, failure) in [(PERSIST_STREAM, 0), (PERSIST_STREAM_INIT, 0), (PERSIST_STREAM, STREAM_FAILURE)] {
+            let mut calls = Vec::new();
+            let mut position = 0;
+            let result = read_persisted_source(source, stream, |method, args| {
+                calls.push(method);
+                match method {
+                    1 if args[0] == source && guid(args[1]) != interface => Ok(0x80004002),
+                    1 => {
+                        let expected = if args[0] == source { interface } else { STREAM };
+                        assert_eq!(guid(args[1]), expected);
+                        put(args[2], args[0]).unwrap();
+                        Ok(0)
+                    }
+                    2 => Ok(1),
+                    6 => {
+                        assert_eq!(args, [source, stream, 0]);
+                        position = xml.len();
+                        Ok(failure)
+                    }
+                    5 => {
+                        assert_eq!(args, [stream, 0, 0, 0, 0]);
+                        assert_eq!(position, xml.len());
+                        position = 0;
+                        Ok(0)
+                    }
+                    3 => {
+                        assert_eq!(args[0], stream);
+                        assert_eq!(position, 0);
+                        unsafe { std::ptr::copy_nonoverlapping(xml.as_ptr(), args[1] as *mut u8, xml.len()) };
+                        put(args[3], xml.len() as u32).unwrap();
+                        Ok(1)
+                    }
+                    _ => unreachable!(),
+                }
+            });
+            if failure != 0 {
+                assert_eq!(result, Err(failure));
+                assert_eq!(calls, [1, 6, 2]);
+            } else {
+                assert_eq!(result, Ok(Some(Ok("<saved/>".into()))));
+                let expected = [1, 6, 2, 5, 1, 3, 2];
+                assert_eq!(&calls[usize::from(interface == PERSIST_STREAM_INIT)..], expected);
+            }
+        }
+    }
+
+    #[test]
+    fn loads_an_external_dom_and_releases_its_interface_and_xml() {
+        let memory = ExecutableMapping::allocate_x86(4096, 0).unwrap();
+        let unknown = memory.base() as u32;
+        let document = unknown + 4;
+        let vtable = unknown + 16;
+        let xml = unknown + 516;
+        put(unknown, vtable).unwrap();
+        put(document, vtable).unwrap();
+        put(vtable, 1u32).unwrap();
+        put(vtable + 8, 2u32).unwrap();
+        put(vtable + 34 * 4, 3u32).unwrap();
+        let source: Vec<_> = "<root>λ</root>".encode_utf16().collect();
+        put(xml - 4, (source.len() * 2) as u32).unwrap();
+        unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), xml as *mut u16, source.len()) };
+        for status in [0, STREAM_FAILURE] {
+            let mut calls = Vec::new();
+            let mut freed = None;
+            let result = read_dom_source(unknown, |method, args| {
+                calls.push(method);
+                match method {
+                    1 => {
+                        assert_eq!(args[0], unknown);
+                        assert_eq!(guid(args[1]), DOCUMENT);
+                        put(args[2], document).unwrap();
+                        Ok(0)
+                    }
+                    2 => {
+                        assert_eq!(args, [document]);
+                        Ok(1)
+                    }
+                    3 => {
+                        assert_eq!(args[0], document);
+                        put(args[1], xml).unwrap();
+                        Ok(status)
+                    }
+                    _ => unreachable!(),
+                }
+            }, |value| freed = Some(value));
+            assert_eq!(calls, [1, 3, 2]);
+            assert_eq!(freed, Some(xml));
+            assert_eq!(result, if status == 0 { Ok(Some("<root>λ</root>".into())) } else { Err(status) });
+        }
+    }
+
+    #[test]
     fn loads_utf16_from_a_com_stream_and_releases_it_on_error() {
         let memory = ExecutableMapping::allocate_x86(4096, 0).unwrap();
         let stream = memory.base() as u32;
@@ -4585,7 +5049,7 @@ mod tests {
             if fail {
                 assert_eq!(result, Err(0x8003001e));
             } else {
-                assert_eq!(result.unwrap().unwrap(), source);
+                assert_eq!(result.unwrap().unwrap().unwrap(), source);
             }
         }
     }
@@ -4634,7 +5098,7 @@ mod tests {
     }
 
     #[test]
-    fn saves_document_as_utf8_through_pe32_bstr() {
+    fn loads_and_saves_document_paths_through_pe32_bstr() {
         let mut memory = ExecutableMapping::allocate_x86(4096, 0).unwrap();
         let base = memory.base() as u32;
         let path = std::env::temp_dir().join(format!("mead-msxml-{}-{base:x}.xml", std::process::id()));
@@ -4649,9 +5113,12 @@ mod tests {
         assert!(parse(saved, false).is_ok());
         put(base + 512, base).unwrap();
         assert_eq!(unsafe { save_document("<Short/>", &[0x4008, 0, base + 512, 0]) }, 0);
-        let saved = std::fs::read_to_string(&path).unwrap();
+        let filename = variant_filename(&[0x4008, 0, base + 512, 0]).unwrap().unwrap();
+        assert_eq!(parse_file(&text(filename)).unwrap(), "<Short/>");
+        assert_eq!(variant_filename(&[0x4008, 0, 0, 0]), Err(INVALID));
+        put(base + 512, 0u32).unwrap();
+        assert_eq!(variant_filename(&[0x4008, 0, base + 512, 0]), Err(INVALID));
         std::fs::remove_file(path).unwrap();
-        assert_eq!(saved, "<Short/>");
     }
 
     #[test]

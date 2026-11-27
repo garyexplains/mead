@@ -119,11 +119,16 @@ fn select_language(variants: &[(u32, usize)], language: u16) -> Option<usize> {
     let match_language = |id| find(id).or_else(|| find(id & 0x03ff));
     let selected = if language == 0 {
         crate::kernel32::with_thread_ui_languages(|languages| {
-            if languages.is_empty() {
-                match_language(crate::kernel32::GetThreadLocale())
-            } else {
-                languages.iter().find_map(|&id| match_language(u32::from(id)))
-            }
+            let explicit = languages.iter().find_map(|&id| match_language(u32::from(id)));
+            #[cfg(target_os = "linux")]
+            let explicit = explicit.or_else(|| {
+                crate::kernel32::process_ui_languages().into_iter()
+                    .find_map(|id| match_language(u32::from(id)))
+            });
+            explicit.or_else(|| {
+                if languages.is_empty() { match_language(crate::kernel32::GetThreadLocale()) }
+                else { None }
+            })
         })
     } else {
         match_language(crate::kernel32::ConvertDefaultLocale(u32::from(language)))

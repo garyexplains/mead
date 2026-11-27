@@ -1,4 +1,6 @@
-//! Desktop dialogs via Zenity. A missing helper is treated as cancellation.
+//! Desktop dialogs via Zenity and GTK. A missing helper is treated as cancellation.
+
+mod gtk_picker;
 
 use std::{
     io::Read,
@@ -23,7 +25,7 @@ pub fn choose_file_with_label(
     filters: &[(String, String)],
     accept_label: &str,
 ) -> Option<PathBuf> {
-    choose_paths(save, false, false, title, initial_path, filters, accept_label, &[], None)?
+    choose_paths(save, false, false, title, initial_path, filters, accept_label, "", None, &[], None)?
         .into_iter().next()
 }
 
@@ -34,14 +36,32 @@ pub fn choose_open_paths(
     filters: &[(String, String)],
     accept_label: &str,
 ) -> Option<Vec<PathBuf>> {
-    choose_paths(false, directories, true, title, initial_path, filters, accept_label, &[], None)
+    choose_paths(false, directories, true, title, initial_path, filters, accept_label, "", None, &[], None)
 }
 
 pub fn choose_paths(
     save: bool, directories: bool, multiple: bool, title: &str, initial_path: &str,
-    filters: &[(String, String)], accept_label: &str, places: &[(PathBuf, bool)],
+    filters: &[(String, String)], accept_label: &str, cancel_label: &str,
+    file_name_label: Option<&str>, places: &[(PathBuf, bool)],
     closed: Option<&dyn Fn() -> bool>,
 ) -> Option<Vec<PathBuf>> {
+    if let Some(file_name_label) = file_name_label {
+        let picker = gtk_picker::Picker {
+            save,
+            directories,
+            multiple,
+            title: title.into(),
+            initial_path: initial_path.into(),
+            filters: filters.to_vec(),
+            accept_label: accept_label.into(),
+            cancel_label: cancel_label.into(),
+            file_name_label: file_name_label.into(),
+            places: places.iter().map(|(path, _)| path.clone()).collect(),
+        };
+        if let Some(result) = gtk_picker::choose(picker, closed.unwrap_or(&|| false)) {
+            return result;
+        }
+    }
     const SEPARATOR: char = '\u{1f}';
     let mut command = Command::new("zenity");
     let bookmarks = if places.is_empty() {
@@ -54,6 +74,9 @@ pub fn choose_paths(
     command.args(["--file-selection", "--modal", "--title", title]);
     if !accept_label.is_empty() {
         command.arg("--ok-label").arg(accept_label);
+    }
+    if !cancel_label.is_empty() {
+        command.arg("--cancel-label").arg(cancel_label);
     }
     if save {
         command.arg("--save");

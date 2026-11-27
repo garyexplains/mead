@@ -1825,6 +1825,104 @@ pub(crate) fn query_semaphore(handle: usize) -> Result<(i32, i32), i32> {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub extern "win64" fn SHGlobalCounterGetValue(handle: usize) -> i32 {
+    query_semaphore(handle).map_or(0, |(count, _)| count)
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn SHGlobalCounterIncrement(handle: usize) -> i32 {
+    let mut previous = 0;
+    unsafe { ReleaseSemaphore(handle, 1, &mut previous) };
+    previous + 1
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn SHGlobalCounterDecrement(handle: usize) -> i32 {
+    with_object(handle, |object| match object {
+        KernelObject::NamedSemaphore(semaphore) if semaphore.access & 0x0010_0000 != 0 => {
+            semaphore.decrement().unwrap_or(-1)
+        }
+        KernelObject::Semaphore { count, .. } if *count > 0 => {
+            *count -= 1;
+            *count
+        }
+        _ => -1,
+    }).unwrap_or(-1)
+}
+
+#[cfg(target_os = "linux")]
+fn create_shell_counter(name: &[u16], initial: u32) -> usize {
+    let mut qualified: Vec<_> = "shell.".encode_utf16().collect();
+    qualified.extend(name.iter().copied().take(253));
+    qualified.push(0);
+    unsafe { CreateSemaphoreW(std::ptr::null(), initial as i32, i32::MAX, qualified.as_ptr()) }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn SHGlobalCounterCreateNamedW(name: *const u16, initial: u32) -> usize {
+    let units = unsafe { crate::storage::shell_string_units(name.cast(), true) };
+    create_shell_counter(units.as_deref().and_then(|units| units.split_last().map(|(_, rest)| rest)).unwrap_or_default(), initial)
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn SHGlobalCounterCreateNamedA(name: *const u8, initial: u32) -> usize {
+    let units = unsafe { crate::storage::shell_string_units(name, false) };
+    create_shell_counter(units.as_deref().and_then(|units| units.split_last().map(|(_, rest)| rest)).unwrap_or_default(), initial)
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn SHGlobalCounterCreate(guid: *const u8) -> usize {
+    let mut name = [0u16; 39];
+    if unsafe { crate::ole::StringFromGUID2(guid, name.as_mut_ptr(), 39) } == 0 {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    create_shell_counter(&name[..38], 0)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn shell_counter_reports_new_values_and_does_not_underflow() {
+    let handle = unsafe { CreateSemaphoreW(std::ptr::null(), 0, i32::MAX, std::ptr::null()) };
+    assert_ne!(handle, 0);
+    assert_eq!(SHGlobalCounterDecrement(handle), -1);
+    assert_eq!(SHGlobalCounterIncrement(handle), 1);
+    assert_eq!(SHGlobalCounterGetValue(handle), 1);
+    assert_eq!(SHGlobalCounterDecrement(handle), 0);
+    crate::storage::CloseHandle(handle);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn named_shell_counter_is_shared_with_a_child_process() {
+    const CHILD: &str = "MEAD_TEST_NAMED_SHELL_COUNTER";
+    if let Ok(name) = std::env::var(CHILD) {
+        let name = std::ffi::CString::new(name).unwrap();
+        let handle = unsafe { SHGlobalCounterCreateNamedA(name.as_ptr().cast(), 99) };
+        assert_ne!(handle, 0);
+        assert_eq!(SHGlobalCounterGetValue(handle), 7);
+        assert_eq!(SHGlobalCounterIncrement(handle), 8);
+        assert_eq!(SHGlobalCounterIncrement(handle), 9);
+        crate::storage::CloseHandle(handle);
+        return;
+    }
+
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let name = format!("mead-test-counter-{}-{nonce}", std::process::id());
+    let wide: Vec<_> = name.encode_utf16().chain([0]).collect();
+    let handle = unsafe { SHGlobalCounterCreateNamedW(wide.as_ptr(), 7) };
+    assert_ne!(handle, 0);
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    child.args(["--exact", "sync::named_shell_counter_is_shared_with_a_child_process"])
+        .env(CHILD, &name);
+    crate::linux_named_objects::inherit(&mut child);
+    assert!(child.status().unwrap().success());
+    assert_eq!(SHGlobalCounterGetValue(handle), 9);
+    assert_eq!(SHGlobalCounterDecrement(handle), 8);
+    crate::storage::CloseHandle(handle);
+}
+
 pub unsafe extern "win64" fn ReleaseSemaphore(
     handle: usize,
     release_count: i32,

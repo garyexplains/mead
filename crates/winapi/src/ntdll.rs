@@ -35,6 +35,45 @@ pub unsafe extern "win64" fn RtlGetDeviceFamilyInfoEnum(
     }
 }
 
+pub(crate) const GUEST_PRODUCT_TYPE: u8 = 1; // VER_NT_WORKSTATION
+
+pub unsafe extern "win64" fn RtlGetNtProductType(product_type: *mut u32) -> u8 {
+    if !product_type.is_null() {
+        unsafe { product_type.write_unaligned(u32::from(GUEST_PRODUCT_TYPE)) };
+    }
+    1
+}
+
+pub unsafe extern "win64" fn RtlGetProductInfo(
+    major: u32, minor: u32, _sp_major: u32, _sp_minor: u32, product: *mut u32,
+) -> u8 {
+    if product.is_null() {
+        return 0;
+    }
+    let edition = match (major, minor) {
+        (0..=5, _) => 0, // PRODUCT_UNDEFINED
+        (6, 0) => 6,     // PRODUCT_BUSINESS
+        _ => 0x30,      // PRODUCT_PROFESSIONAL
+    };
+    unsafe { product.write_unaligned(edition) };
+    u8::from(edition != 0)
+}
+
+#[test]
+fn rtl_product_queries_report_the_workstation_and_compatible_editions() {
+    let mut product = u32::MAX;
+    unsafe {
+        assert_eq!(RtlGetNtProductType(&mut product), 1);
+        assert_eq!(product, 1);
+        assert_eq!(RtlGetProductInfo(5, 1, 0, 0, &mut product), 0);
+        assert_eq!(product, 0);
+        assert_eq!(RtlGetProductInfo(6, 0, 0, 0, &mut product), 1);
+        assert_eq!(product, 6);
+        assert_eq!(RtlGetProductInfo(10, 0, 0, 0, &mut product), 1);
+        assert_eq!(product, 0x30);
+    }
+}
+
 pub unsafe extern "win64" fn RtlGetVersion(info: *mut u8) -> NtStatus {
     if info.is_null() {
         return STATUS_INVALID_PARAMETER;
@@ -1619,8 +1658,56 @@ pub unsafe extern "win64" fn RtlSetThreadErrorMode(mode: u32, old: *mut u32) -> 
     STATUS_SUCCESS
 }
 
+#[cfg(target_os = "linux")]
+pub extern "win64" fn RtlGetCurrentPeb() -> usize {
+    mead_host::linux::GuestThreadEnvironment::active_peb_base()
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn RtlGetNtGlobalFlags() -> u32 {
+    let peb = RtlGetCurrentPeb();
+    if peb == 0 {
+        return 0;
+    }
+    unsafe { ((peb + 0xbc) as *const u32).read_unaligned() }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn rtl_peb_queries_use_the_active_x64_environment() {
+    let environment = mead_host::linux::GuestThreadEnvironment::new(0x140000000);
+    assert_eq!(RtlGetCurrentPeb(), 0);
+    let _guard = environment.activate().unwrap();
+    let peb = RtlGetCurrentPeb();
+    assert_ne!(peb, 0);
+    assert_eq!(peb, unsafe { ((environment.teb_base() + 0x60) as *const usize).read_unaligned() });
+    unsafe { ((peb + 0xbc) as *mut u32).write_unaligned(0x70) };
+    assert_eq!(RtlGetNtGlobalFlags(), 0x70);
+}
+
+pub extern "win64" fn RtlGetLastNtStatus() -> NtStatus {
+    mead_rt::guest_last_status()
+}
+
+pub extern "win64" fn RtlGetLastWin32Error() -> u32 {
+    mead_rt::guest_last_error()
+}
+
+pub extern "win64" fn RtlSetLastWin32Error(error: u32) {
+    mead_rt::set_guest_last_error(error);
+}
+
+pub extern "win64" fn RtlSetLastWin32ErrorAndNtStatusFromNtStatus(status: NtStatus) {
+    mead_rt::set_guest_last_error(RtlNtStatusToDosError(status));
+}
+
 /// `RtlNtStatusToDosError` — map an NTSTATUS to a Win32 error code.
 pub extern "win64" fn RtlNtStatusToDosError(status: NtStatus) -> u32 {
+    mead_rt::set_guest_last_status(status);
+    RtlNtStatusToDosErrorNoTeb(status)
+}
+
+pub extern "win64" fn RtlNtStatusToDosErrorNoTeb(status: NtStatus) -> u32 {
     let mut status = status as u32;
     if status & 0x2000_0000 != 0 {
         return status; // Customer-defined values are preserved.
@@ -1667,6 +1754,22 @@ pub extern "win64" fn RtlNtStatusToDosError(status: NtStatus) -> u32 {
         0xc000_0185 => 1117, // STATUS_IO_DEVICE_ERROR
         _ => 317, // ERROR_MR_MID_NOT_FOUND
     }
+}
+
+#[test]
+fn rtl_last_error_and_status_accessors_share_thread_state() {
+    let status = 0xc000_014bu32 as i32;
+    RtlSetLastWin32ErrorAndNtStatusFromNtStatus(status);
+    assert_eq!(RtlGetLastNtStatus(), status);
+    assert_eq!(crate::kernel32::GetLastError(), 109);
+    crate::kernel32::SetLastError(5);
+    assert_eq!(RtlGetLastWin32Error(), 5);
+    assert_eq!(RtlNtStatusToDosErrorNoTeb(0), 0);
+    assert_eq!(RtlGetLastNtStatus(), status);
+    std::thread::spawn(|| assert_eq!(RtlGetLastNtStatus(), 0)).join().unwrap();
+    assert_eq!(RtlNtStatusToDosError(0), 0);
+    assert_eq!(RtlGetLastNtStatus(), 0);
+    assert_eq!(RtlGetLastWin32Error(), 5);
 }
 
 #[test]
@@ -4129,6 +4232,14 @@ pub unsafe extern "win64" fn RtlInitializeCriticalSectionAndSpinCount(cs: *mut u
 pub unsafe extern "win64" fn RtlInitializeCriticalSectionEx(cs: *mut u8, spin: u32, flags: u32) -> NtStatus {
     unsafe { crate::kernel32::InitializeCriticalSectionEx(cs, spin, flags) };
     STATUS_SUCCESS
+}
+
+pub extern "win64" fn RtlIsCriticalSectionLocked(cs: *mut u8) -> i32 {
+    i32::from(crate::kernel32::critical_section_owner(cs).is_some())
+}
+
+pub extern "win64" fn RtlIsCriticalSectionLockedByThread(cs: *mut u8) -> i32 {
+    i32::from(crate::kernel32::critical_section_owner(cs) == Some(std::thread::current().id()))
 }
 
 pub extern "win64" fn RtlLeaveCriticalSection(cs: *mut u8) -> NtStatus {

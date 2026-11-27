@@ -6,6 +6,8 @@
 //! proc messages) already match Win64 expectations.
 #![allow(clippy::needless_return)] // cfg-specific host paths return before synthetic fallbacks
 
+pub mod oem;
+
 use std::sync::Mutex;
 
 use mead_rt as rt;
@@ -65,6 +67,14 @@ unsafe extern "system" {
     ) -> i32;
     #[link_name = "GetWindowRect"]
     fn host_get_window_rect(window: usize, rect: *mut u8) -> i32;
+    #[link_name = "SetWinEventHook"]
+    fn host_set_win_event_hook(
+        first: u32, last: u32, module: usize, callback: usize, process: u32, thread: u32, flags: u32,
+    ) -> usize;
+    #[link_name = "UnhookWinEvent"]
+    fn host_unhook_win_event(hook: usize) -> i32;
+    #[link_name = "NotifyWinEvent"]
+    fn host_notify_win_event(event: u32, hwnd: usize, object: i32, child: i32);
     #[link_name = "GetClientRect"]
     fn host_get_client_rect(window: usize, rect: *mut u8) -> i32;
     #[link_name = "ClientToScreen"]
@@ -404,6 +414,14 @@ unsafe extern "system" {
     fn host_get_open_file_name_w(ofn: *mut u8) -> i32;
     #[link_name = "GetSaveFileNameW"]
     fn host_get_save_file_name_w(ofn: *mut u8) -> i32;
+    #[link_name = "FindTextA"]
+    fn host_find_text_a(request: *mut u8) -> usize;
+    #[link_name = "FindTextW"]
+    fn host_find_text_w(request: *mut u8) -> usize;
+    #[link_name = "ReplaceTextA"]
+    fn host_replace_text_a(request: *mut u8) -> usize;
+    #[link_name = "ReplaceTextW"]
+    fn host_replace_text_w(request: *mut u8) -> usize;
     #[link_name = "CommDlgExtendedError"]
     fn host_comm_dlg_extended_error() -> u32;
     #[link_name = "ChooseColorW"]
@@ -415,6 +433,8 @@ unsafe extern "system" {
 #[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    #[link_name = "GetLastError"]
+    fn host_last_error() -> u32;
     #[link_name = "GlobalAlloc"]
     fn host_global_alloc(flags: u32, bytes: usize) -> usize;
     #[link_name = "GlobalLock"]
@@ -484,6 +504,10 @@ unsafe extern "system" {
     fn host_create_font_indirect_w(logfont: *const u8) -> usize;
     #[link_name = "CreateCompatibleDC"]
     fn host_create_compatible_dc(hdc: usize) -> usize;
+    #[link_name = "CreateDCW"]
+    fn host_create_dc_w(
+        driver: *const u16, device: *const u16, output: *const u16, devmode: *const u8,
+    ) -> usize;
     #[link_name = "DeleteDC"]
     fn host_delete_dc(hdc: usize) -> i32;
     #[link_name = "CreateDIBSection"]
@@ -675,6 +699,8 @@ mod linux_edit;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux_dialog_template;
 #[cfg(target_os = "linux")]
+mod linux_find_dialog;
+#[cfg(target_os = "linux")]
 mod linux_buffered_paint;
 #[cfg(target_os = "linux")]
 pub use linux_buffered_paint::{BeginBufferedAnimation, EndBufferedAnimation, BufferedPaintRenderAnimation, BufferedPaintStopAllAnimations, begin_buffered_animation32, BufferedPaintInit, BufferedPaintUnInit, BeginBufferedPaint, EndBufferedPaint, GetBufferedPaintDC, GetBufferedPaintTargetDC, GetBufferedPaintTargetRect, GetBufferedPaintBits, BufferedPaintClear, BufferedPaintSetAlpha, begin_buffered_paint32, get_buffered_paint_bits32};
@@ -708,6 +734,8 @@ pub(crate) mod linux_keyboard;
 pub(crate) mod linux_bars;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux_hooks;
+#[cfg(target_os = "linux")]
+mod linux_win_events;
 #[cfg(target_os = "linux")]
 mod linux_tabs;
 #[cfg(target_os = "linux")]
@@ -1367,27 +1395,37 @@ fn dispatch_window_message(hwnd: usize, message: u32, wp: usize, lp: isize) -> i
 
 #[cfg(not(windows))]
 #[cfg(target_os = "linux")]
+type X86Callbacks = (
+    usize,
+    unsafe fn(usize, u32, [usize; 4]) -> usize,
+    unsafe fn(usize, u32, &[u32]),
+);
+
+#[cfg(target_os = "linux")]
 thread_local! {
-    static X86_WINDOW_CALLBACK: std::cell::Cell<Option<(usize, unsafe fn(usize, u32, [usize; 4]) -> usize)>> =
+    static X86_WINDOW_CALLBACK: std::cell::Cell<Option<X86Callbacks>> =
         const { std::cell::Cell::new(None) };
 }
 
 #[cfg(target_os = "linux")]
 pub unsafe fn with_x86_window_callback<T>(
-    context: usize, callback: unsafe fn(usize, u32, [usize; 4]) -> usize, run: impl FnOnce() -> T,
+    context: usize,
+    callback: unsafe fn(usize, u32, [usize; 4]) -> usize,
+    general_callback: unsafe fn(usize, u32, &[u32]),
+    run: impl FnOnce() -> T,
 ) -> T {
-    struct Restore(Option<(usize, unsafe fn(usize, u32, [usize; 4]) -> usize)>);
+    struct Restore(Option<X86Callbacks>);
     impl Drop for Restore {
         fn drop(&mut self) { X86_WINDOW_CALLBACK.set(self.0); }
     }
-    let _restore = Restore(X86_WINDOW_CALLBACK.replace(Some((context, callback))));
+    let _restore = Restore(X86_WINDOW_CALLBACK.replace(Some((context, callback, general_callback))));
     run()
 }
 
 /// Dispatch an architecture-appropriate guest window callback.
 pub(crate) unsafe fn call_guest_win64(callback: usize, a0: usize, a1: usize, a2: usize, a3: usize) -> usize {
     #[cfg(target_os = "linux")]
-    if let Some((context, dispatch)) = X86_WINDOW_CALLBACK.get() {
+    if let Some((context, dispatch, _)) = X86_WINDOW_CALLBACK.get() {
         if let Ok(address) = u32::try_from(callback) {
             return unsafe { dispatch(context, address, [a0, a1, a2, a3]) };
         }
@@ -1630,7 +1668,10 @@ pub unsafe extern "win64" fn CreateWindowExW(
     param: usize,
 ) -> usize {
     #[cfg(target_os = "linux")]
-    let interactive = linux_desktop::interactive();
+    let interactive = {
+        imm::register_thread();
+        linux_desktop::interactive()
+    };
     #[cfg(target_os = "linux")]
     if !interactive && style & 0x1000_0000 != 0 {
         // A child can carry WS_VISIBLE under a hidden window on its own
@@ -1903,12 +1944,18 @@ pub unsafe extern "win64" fn CreateWindowExW(
         "CreateWindowExW(class={:?}, title={title:?}, style=0x{style:X}, ex=0x{ex_style:X}, {width}x{height} @ ({x},{y})) -> hwnd 0x{window:X}",
         class.name
     ));
+    #[cfg(target_os = "linux")]
+    if IsWindow(window) != 0 {
+        linux_win_events::notify(0x8000, window, 0, 0); // EVENT_OBJECT_CREATE
+    }
     window
 }
 
 /// `DestroyWindow` — deliver `WM_DESTROY`/`WM_NCDESTROY` on Linux, then drop
 /// the token; the host window handles the sequence on Windows.
 pub extern "win64" fn DestroyWindow(window: usize) -> i32 {
+    #[cfg(target_os = "linux")]
+    crate::wtsapi32::forget(window);
     #[cfg(target_os = "linux")]
     linux_caret::forget(window);
     #[cfg(target_os = "linux")]
@@ -1936,6 +1983,12 @@ pub extern "win64" fn DestroyWindow(window: usize) -> i32 {
             }
             entry.destroying = true;
         }
+
+        #[cfg(target_os = "linux")]
+        linux_win_events::notify(0x8001, window, 0, 0); // EVENT_OBJECT_DESTROY
+
+        #[cfg(target_os = "linux")]
+        linux_find_dialog::destroy_owned(window);
 
         // WM_DESTROY sees live children. WM_NCDESTROY runs after their teardown.
         let wnd_proc = wndproc_for(window);
@@ -1979,6 +2032,9 @@ pub extern "win64" fn DestroyWindow(window: usize) -> i32 {
     }
     #[cfg(target_os = "linux")]
     {
+        crate::shell32::change_notify::forget(window);
+        imm::forget(window);
+        linux_find_dialog::forget(window);
         linux_dialog_template::forget(window);
         linux_timers::forget(window);
         linux_buffered_paint::forget_animations(window);
@@ -2119,6 +2175,10 @@ pub extern "win64" fn ShowWindow(_window: usize, _command: i32) -> i32 {
         drop(windows);
         if xid.is_none() && visible != previous {
             crate::d3d12::notify_occlusion_change();
+        }
+        if visible != previous {
+            let event = if visible { 0x8002 } else { 0x8003 }; // EVENT_OBJECT_SHOW/HIDE
+            linux_win_events::notify(event, _window, 0, 0);
         }
         return i32::from(previous);
     }
@@ -2671,15 +2731,10 @@ fn guest_screen_size() -> (i32, i32) {
 
 const PRIMARY_DISPLAY_NAME: &str = "\\\\.\\DISPLAY1";
 
-#[cfg(target_os = "linux")]
-pub extern "win64" fn GetDisplayConfigBufferSizes(
-    _flags: u32,
-    _path_count: *mut u32,
-    _mode_count: *mut u32,
-) -> i32 {
-    // The synthetic monitor is exposed through EnumDisplayMonitors.
-    50 // ERROR_NOT_SUPPORTED
-}
+#[cfg(any(target_os = "linux", windows))]
+mod display_config;
+#[cfg(any(target_os = "linux", windows))]
+pub use display_config::{DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig};
 
 #[cfg(target_os = "linux")]
 pub unsafe extern "win64" fn EnumDisplayDevicesW(
@@ -2898,7 +2953,7 @@ pub extern "win64" fn GetDC(_window: usize) -> usize {
     NEXT_HDC.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
 }
 
-/// `ReleaseDC` — always succeeds.
+/// Release a DC acquired through GetDC.
 pub extern "win64" fn ReleaseDC(_window: usize, _hdc: usize) -> i32 {
     #[cfg(windows)]
     {
@@ -2909,7 +2964,7 @@ pub extern "win64" fn ReleaseDC(_window: usize, _hdc: usize) -> i32 {
     #[cfg(target_os = "linux")]
     {
         let window = if _window == 0 { GetDesktopWindow() } else { _window };
-        linux_gdi::release_dc(window, _hdc, false);
+        return i32::from(linux_gdi::release_dc(window, _hdc, false));
     }
     #[allow(unreachable_code)]
     1
@@ -2919,15 +2974,21 @@ pub extern "win64" fn ReleaseDC(_window: usize, _hdc: usize) -> i32 {
 pub extern "win64" fn GetDeviceCaps(_hdc: usize, index: i32) -> i32 {
     #[cfg(windows)]
     return unsafe { host_get_device_caps(_hdc, index) };
+    #[cfg(target_os = "linux")]
+    if matches!(index, 8 | 10 | 117 | 118) {
+        let (width, height) = guest_screen_size();
+        return if matches!(index, 8 | 118) { width } else { height };
+    }
     #[allow(unreachable_code)]
     match index {
+        2 => 1,              // TECHNOLOGY: DT_RASDISPLAY
         8 => SCREEN_WIDTH,   // HORZRES
         10 => SCREEN_HEIGHT, // VERTRES
         12 => 32,            // BITSPIXEL
         14 => 1,             // PLANES
         88 => 96,            // LOGPIXELSX
         90 => 96,            // LOGPIXELSY
-        117 => 1,            // COLORRES
+        108 => 24,           // COLORRES
         _ => 0,
     }
 }
@@ -3784,6 +3845,9 @@ pub extern "win64" fn SetFocus(_window: usize) -> usize {
             if linux_edit::focus() == _window && wndproc_for(_window).is_some() {
                 SendMessageW(_window, 0x0007, previous, 0); // WM_SETFOCUS
             }
+            if _window != 0 && linux_edit::focus() == _window && IsWindow(_window) != 0 {
+                linux_win_events::notify(0x8005, _window, -4, 0); // EVENT_OBJECT_FOCUS, OBJID_CLIENT
+            }
         }
         previous
     }
@@ -3892,7 +3956,8 @@ fn message_queue_status(mask: u32, observe: bool) -> (u32, u32) {
         present |= if pending { QS_PAINT } else { 0 };
         changed |= if fresh { QS_PAINT } else { 0 };
     }
-    (present, changed)
+    let (event_present, event_changed) = linux_win_events::queue_status(thread, mask, observe);
+    (present | event_present, changed | event_changed)
 }
 
 #[cfg(target_os = "linux")]
@@ -4039,6 +4104,9 @@ pub unsafe extern "win64" fn PeekMessageW(
     {
         drain_host_events();
         let mask = _remove >> 16;
+        if mask == 0 || mask & 0x0108 != 0 {
+            linux_win_events::pump();
+        }
         message_queue_status(if mask == 0 { 0xffff } else { mask }, true);
         let popped = queued_message(_window, _min, _max, _remove & 1 != 0);
         if let Some(queued) = popped {
@@ -4079,6 +4147,7 @@ pub unsafe extern "win64" fn GetMessageW(
         }
         loop {
             drain_host_events();
+            linux_win_events::pump();
             message_queue_status(0xffff, true);
             let popped = queued_message(_window, _min, _max, true);
             if let Some(queued) = popped {
@@ -4921,8 +4990,16 @@ pub unsafe extern "win64" fn GetIconInfo32(icon: usize, output: *mut [u32; 5]) -
 }
 
 #[cfg(target_os = "linux")]
+pub use linux_gdi::{AnimatePalette, GetCurrentObject, GetNearestColor, GetNearestPaletteIndex, GetObjectType, ResizePalette, SetPaletteEntries};
+
+#[cfg(target_os = "linux")]
 pub unsafe extern "win64" fn GetObjectW32(handle: usize, count: i32, output: *mut u8) -> i32 {
-    unsafe { linux_gdi::bitmap_object32(handle, count, output).unwrap_or_else(|| linux_gdi::GetObjectW(handle, count, output)) }
+    unsafe { linux_gdi::object32(handle, count, output).unwrap_or_else(|| linux_gdi::GetObjectW(handle, count, output)) }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn GetObjectA32(handle: usize, count: i32, output: *mut u8) -> i32 {
+    unsafe { linux_gdi::object32(handle, count, output).unwrap_or_else(|| linux_gdi::GetObjectA(handle, count, output)) }
 }
 
 pub extern "win64" fn DestroyIcon(_icon: usize) -> i32 {
@@ -6351,6 +6428,12 @@ pub unsafe extern "win64" fn IsDialogMessageW(_dialog: usize, _msg: *mut u8) -> 
         let child = WINDOWS.lock().unwrap().iter().any(|window| {
             window.hwnd == hwnd && window.parent == Some(_dialog)
         });
+        let key = unsafe { _msg.add(16).cast::<usize>().read_unaligned() };
+        if (child || hwnd == _dialog) && message == WM_KEYDOWN
+            && linux_find_dialog::key(_dialog, key)
+        {
+            return 1;
+        }
         if !child { return 0; }
         unsafe {
             TranslateMessage(_msg);
@@ -6419,6 +6502,7 @@ unsafe fn populate_openfilename_path(ofn: *mut u8, path: &str) -> i32 {
 
 #[cfg(target_os = "linux")]
 unsafe fn pick_file(ofn: *mut u8, save: bool) -> i32 {
+    linux_find_dialog::clear_error();
     use mead_host::linux_dialogs;
     if ofn.is_null() || unsafe { ofn.cast::<u32>().read_unaligned() } < 112 {
         return 0;
@@ -6565,7 +6649,9 @@ pub extern "win64" fn CommDlgExtendedError() -> u32 {
         refresh_guest_tls_after_host_call();
         return err;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    return linux_find_dialog::last_error();
+    #[cfg(not(any(windows, target_os = "linux")))]
     0
 }
 
@@ -6599,12 +6685,67 @@ pub extern "win64" fn PrintDlgExW(_pd: *mut u8) -> i32 {
     0x8000_4005u32 as i32
 }
 
-pub extern "win64" fn FindTextW(_fr: *mut u8) -> usize {
+pub unsafe extern "win64" fn FindTextA(request: *mut u8) -> usize {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_find_text_a(request) };
+        refresh_guest_tls_after_host_call();
+        result
+    }
+    #[cfg(target_os = "linux")]
+    return unsafe { linux_find_dialog::open(request, false, false, true, linux_find_dialog::native_template) };
+    #[cfg(not(any(windows, target_os = "linux")))]
     0
 }
 
-pub extern "win64" fn ReplaceTextW(_fr: *mut u8) -> usize {
+pub unsafe extern "win64" fn FindTextW(request: *mut u8) -> usize {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_find_text_w(request) };
+        refresh_guest_tls_after_host_call();
+        result
+    }
+    #[cfg(target_os = "linux")]
+    return unsafe { linux_find_dialog::open(request, false, false, false, linux_find_dialog::native_template) };
+    #[cfg(not(any(windows, target_os = "linux")))]
     0
+}
+
+pub unsafe extern "win64" fn ReplaceTextA(request: *mut u8) -> usize {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_replace_text_a(request) };
+        refresh_guest_tls_after_host_call();
+        result
+    }
+    #[cfg(target_os = "linux")]
+    return unsafe { linux_find_dialog::open(request, true, false, true, linux_find_dialog::native_template) };
+    #[cfg(not(any(windows, target_os = "linux")))]
+    0
+}
+
+pub unsafe extern "win64" fn ReplaceTextW(request: *mut u8) -> usize {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_replace_text_w(request) };
+        refresh_guest_tls_after_host_call();
+        result
+    }
+    #[cfg(target_os = "linux")]
+    return unsafe { linux_find_dialog::open(request, true, false, false, linux_find_dialog::native_template) };
+    #[cfg(not(any(windows, target_os = "linux")))]
+    0
+}
+
+#[cfg(target_os = "linux")]
+pub use linux_dialog_template::DefDlgProcA;
+
+#[cfg(target_os = "linux")]
+pub unsafe fn find_dialog_x86(
+    request: *mut u8, replace: bool, ansi: bool,
+    template: impl FnOnce(usize) -> Option<Vec<u8>>,
+) -> usize {
+    unsafe { linux_find_dialog::open(request, replace, true, ansi, template) }
 }
 
 pub unsafe extern "win64" fn GetFileTitleW(
@@ -7311,11 +7452,6 @@ pub extern "win64" fn IsZoomed(window: usize) -> i32 {
 pub extern "win64" fn MessageBeep(_kind: u32) -> i32 {
     #[cfg(windows)]
     {
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            #[link_name = "GetLastError"]
-            fn host_last_error() -> u32;
-        }
         let result = unsafe { host_message_beep(_kind) };
         let error = if result == 0 { Some(unsafe { host_last_error() }) } else { None };
         refresh_guest_tls_after_host_call();
@@ -7403,22 +7539,50 @@ pub extern "win64" fn IsDlgButtonChecked(_dlg: usize, _id: i32) -> u32 {
 
 #[allow(clippy::too_many_arguments)]
 pub extern "win64" fn SetWinEventHook(
-    _event_min: u32,
-    _event_max: u32,
-    _mod_winevent_proc: usize,
-    _winevent_proc: usize,
-    _id_process: u32,
-    _id_thread: u32,
-    _flags: u32,
+    first: u32, last: u32, module: usize, callback: usize, process: u32, thread: u32, flags: u32,
 ) -> usize {
-    0x1009_0001
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_set_win_event_hook(first, last, module, callback, process, thread, flags) };
+        let error = (result == 0).then(|| unsafe { host_last_error() });
+        refresh_guest_tls_after_host_call();
+        if let Some(error) = error {
+            rt::set_guest_last_error(error);
+        }
+        result
+    }
+    #[cfg(target_os = "linux")]
+    return linux_win_events::register(first, last, module, callback, process, thread, flags);
+    #[cfg(not(any(windows, target_os = "linux")))]
+    0
 }
 
-pub extern "win64" fn UnhookWinEvent(_hook: usize) -> i32 {
-    1
+pub extern "win64" fn UnhookWinEvent(hook: usize) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_unhook_win_event(hook) };
+        let error = (result == 0).then(|| unsafe { host_last_error() });
+        refresh_guest_tls_after_host_call();
+        if let Some(error) = error {
+            rt::set_guest_last_error(error);
+        }
+        result
+    }
+    #[cfg(target_os = "linux")]
+    return linux_win_events::unregister(hook);
+    #[cfg(not(any(windows, target_os = "linux")))]
+    0
 }
 
-pub extern "win64" fn NotifyWinEvent(_event: u32, _hwnd: usize, _id_object: i32, _id_child: i32) {}
+pub extern "win64" fn NotifyWinEvent(event: u32, hwnd: usize, object: i32, child: i32) {
+    #[cfg(windows)]
+    {
+        unsafe { host_notify_win_event(event, hwnd, object, child) };
+        refresh_guest_tls_after_host_call();
+    }
+    #[cfg(target_os = "linux")]
+    linux_win_events::notify_explicit(event, hwnd, object, child);
+}
 
 pub extern "win64" fn SetMapMode(_hdc: usize, _mode: i32) -> i32 {
     #[cfg(windows)]
@@ -7518,13 +7682,63 @@ pub unsafe extern "win64" fn EnumFontsW(
     }
 }
 
-pub extern "win64" fn CreateDCW(
-    _driver: *const u16,
-    _device: *const u16,
-    _port: *const u16,
-    _devmode: *const u8,
+pub unsafe extern "win64" fn CreateDCW(
+    driver: *const u16,
+    device: *const u16,
+    output: *const u16,
+    devmode: *const u8,
 ) -> usize {
-    0
+    #[cfg(windows)]
+    {
+        let dc = unsafe { host_create_dc_w(driver, device, output, devmode) };
+        refresh_guest_tls_after_host_call();
+        dc
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = (output, devmode); // Display contexts use the active host display mode.
+        let driver = unsafe { rt::wide_to_string(driver) };
+        let device = unsafe { rt::wide_to_string(device) };
+        let display_driver = driver.as_deref().is_some_and(|name| {
+            name.eq_ignore_ascii_case("DISPLAY") || name.eq_ignore_ascii_case(PRIMARY_DISPLAY_NAME)
+        });
+        let display_device = device.as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case(PRIMARY_DISPLAY_NAME));
+        if !display_driver && !display_device {
+            rt::set_guest_last_error(1801); // ERROR_INVALID_PRINTER_NAME
+            return 0;
+        }
+        let (width, height) = guest_screen_size();
+        linux_gdi::desktop_dc([0, 0, width, height], true)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = (driver, device, output, devmode);
+        0
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn create_display_dc_uses_desktop_bounds_and_delete_dc_ownership() {
+    let display: Vec<u16> = "dIsPlAy".encode_utf16().chain([0]).collect();
+    let adapter: Vec<u16> = PRIMARY_DISPLAY_NAME.encode_utf16().chain([0]).collect();
+    let null = std::ptr::null();
+    let (width, height) = guest_screen_size();
+    for (driver, device) in [(display.as_ptr(), null), (null, adapter.as_ptr())] {
+        let dc = unsafe { CreateDCW(driver, device, null, std::ptr::null()) };
+        assert_ne!(dc, 0);
+        let mut bounds = [0; 4];
+        assert_eq!(unsafe { GetClipBox(dc, &mut bounds) }, 2);
+        assert_eq!(bounds, [0, 0, width, height]);
+        assert_eq!(GetDeviceCaps(dc, 8), width);
+        assert_eq!(GetDeviceCaps(dc, 10), height);
+        assert_eq!(WindowFromDC(dc), 0);
+        assert_eq!(ReleaseDC(0, dc), 0);
+        assert_eq!(DeleteDC(dc), 1);
+        assert_eq!(DeleteDC(dc), 0);
+    }
+    assert_eq!(unsafe { CreateDCW(null, null, null, std::ptr::null()) }, 0);
 }
 
 pub extern "win64" fn StartDocW(_hdc: usize, _docinfo: *const u8) -> i32 {
@@ -8047,11 +8261,8 @@ pub extern "win64" fn EnableThemeDialogTexture(window: usize, flags: u32) -> i32
     0
 }
 
-#[cfg(target_os = "linux")]
-pub extern "win64" fn ImmGetContext(_window: usize) -> usize {
-    // X11 key events in Mead do not currently provide an IMM input context.
-    0
-}
+#[cfg(any(target_os = "linux", windows))]
+pub mod imm;
 
 #[cfg(target_os = "linux")]
 pub fn decode_png_pixels(bytes: &[u8]) -> Option<(usize, usize, Vec<u32>)> {

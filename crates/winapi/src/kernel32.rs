@@ -757,34 +757,283 @@ fn capture_context_reports_caller_registers() {
     assert_eq!(quad(0xf8), rip as u64);
 }
 
-/// Look up unwind metadata registered by a guest JIT.
+#[cfg(target_os = "linux")]
+#[unsafe(naked)]
+pub unsafe extern "win64" fn RtlCaptureStackBackTrace(
+    _skip: u32, _count: u32, _output: *mut usize, _hash: *mut u32,
+) -> u16 {
+    std::arch::naked_asm!(
+        "sub rsp, 0x528",
+        "mov [rsp + 0x500], rcx",
+        "mov [rsp + 0x508], rdx",
+        "mov [rsp + 0x510], r8",
+        "mov [rsp + 0x518], r9",
+        "lea rcx, [rsp + 0x30]",
+        "call {capture}",
+        "lea rax, [rsp + 0x530]",
+        "mov [rsp + 0xc8], rax",
+        "mov rax, [rsp + 0x528]",
+        "mov [rsp + 0x128], rax",
+        "lea rax, [rsp + 0x30]",
+        "mov [rsp + 0x20], rax",
+        "mov rcx, [rsp + 0x500]",
+        "mov rdx, [rsp + 0x508]",
+        "mov r8, [rsp + 0x510]",
+        "mov r9, [rsp + 0x518]",
+        "call {walk}",
+        "add rsp, 0x528",
+        "ret",
+        capture = sym RtlCaptureContext,
+        walk = sym crate::msvcrt::linux_eh::capture_stack_backtrace,
+    );
+}
+
+#[cfg(windows)]
+pub unsafe extern "win64" fn RtlCaptureStackBackTrace(
+    skip: u32, count: u32, output: *mut usize, hash: *mut u32,
+) -> u16 {
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        #[link_name = "RtlCaptureStackBackTrace"]
+        fn native_capture(skip: u32, count: u32, output: *mut usize, hash: *mut u32) -> u16;
+    }
+    // Skip this forwarding frame on the native stack.
+    let captured = unsafe { native_capture(skip.saturating_add(1), count, output, hash) };
+    refresh_guest_static_tls_after_host_call();
+    captured
+}
+
+#[cfg(target_os = "linux")]
+#[unsafe(naked)]
+pub unsafe extern "win64" fn RtlWalkFrameChain(
+    _output: *mut usize, _count: u32, _flags: u32,
+) -> u32 {
+    std::arch::naked_asm!(
+        "mov rax, rcx",
+        "mov ecx, r8d",
+        "shr ecx, 8",
+        "sub edx, ecx",
+        "jbe 2f",
+        "mov r8, rax",
+        "xor r9d, r9d",
+        "jmp {capture}",
+        "2:",
+        "xor eax, eax",
+        "ret",
+        capture = sym RtlCaptureStackBackTrace,
+    );
+}
+
+#[cfg(windows)]
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    #[link_name = "RtlWalkFrameChain"]
+    fn native_walk_frame_chain(output: *mut usize, count: u32, flags: u32) -> u32;
+}
+
+#[cfg(windows)]
+#[unsafe(naked)]
+pub unsafe extern "win64" fn RtlWalkFrameChain(_output: *mut usize, _count: u32, _flags: u32) -> u32 {
+    std::arch::naked_asm!("jmp {native}", native = sym native_walk_frame_chain);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn rtl_walk_frame_chain_counts_skipped_frames_toward_the_limit() {
+    let mut output = [0usize; 2];
+    unsafe {
+        assert_eq!(RtlWalkFrameChain(output.as_mut_ptr(), 1, 1 << 8), 0);
+        assert_eq!(output, [0; 2]);
+        assert_eq!(RtlWalkFrameChain(output.as_mut_ptr(), 1, 0), 1);
+    }
+    assert_ne!(output[0], 0);
+    assert_eq!(output[1], 0);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn capture_stack_backtrace_records_the_guest_call_site_and_hash() {
+    let mut output = [0usize; 2];
+    let mut hash = 0u32;
+    let count: u16;
+    let site: usize;
+    unsafe {
+        std::arch::asm!(
+            "sub rsp, 32",
+            "xor ecx, ecx",
+            "mov edx, 1",
+            "call {capture}",
+            "2:",
+            "lea r10, [rip + 2b]",
+            "add rsp, 32",
+            capture = sym RtlCaptureStackBackTrace,
+            in("r8") output.as_mut_ptr(),
+            in("r9") &mut hash,
+            lateout("ax") count,
+            lateout("r10") site,
+            clobber_abi("win64"),
+        );
+    }
+    assert_eq!(count, 1);
+    assert_eq!(output, [site, 0]);
+    assert_eq!(hash, site as u32);
+}
+
+/// Look up static image or dynamically registered unwind metadata.
 pub extern "win64" fn RtlLookupFunctionEntry(
     _control_pc: u64,
     _image_base_out: *mut u64,
     _history: *mut u8,
 ) -> u64 {
+    #[cfg(windows)]
+    {
+        #[link(name = "ntdll")]
+        unsafe extern "system" {
+            #[link_name = "RtlLookupFunctionEntry"]
+            fn native_lookup(pc: u64, image_base: *mut u64, history: *mut u8) -> u64;
+        }
+        let entry = unsafe { native_lookup(_control_pc, _image_base_out, _history) };
+        refresh_guest_static_tls_after_host_call();
+        return entry;
+    }
     #[cfg(target_os = "linux")]
-    if let Some((entry, base)) = crate::ntdll_unwind::lookup(_control_pc) {
+    if let Some((entry, base)) = crate::msvcrt::linux_eh::lookup_image_function(_control_pc as usize)
+        .or_else(|| crate::ntdll_unwind::lookup(_control_pc))
+    {
         if !_image_base_out.is_null() {
             unsafe { _image_base_out.write_unaligned(base) };
         }
         return entry as u64;
     }
+    #[cfg(not(windows))]
     0
 }
 
-/// Crash path only â€” "no unwind performed".
+/// Unwind one Win64 function using its registered runtime metadata.
 pub extern "win64" fn RtlVirtualUnwind(
-    _handler_type: u32,
-    _image_base: u64,
-    _control_pc: u64,
-    _function_entry: usize,
-    _context: *mut u8,
-    _handler_data_out: *mut usize,
-    _establisher_frame_out: *mut u64,
-    _context_pointers: usize,
+    handler_type: u32,
+    image_base: u64,
+    control_pc: u64,
+    function_entry: usize,
+    context: *mut u8,
+    handler_data_out: *mut usize,
+    establisher_frame_out: *mut u64,
+    context_pointers: usize,
 ) -> u64 {
+    #[cfg(windows)]
+    {
+        #[link(name = "ntdll")]
+        unsafe extern "system" {
+            #[link_name = "RtlVirtualUnwind"]
+            fn native_unwind(kind: u32, base: u64, pc: u64, entry: usize, context: *mut u8,
+                data: *mut usize, frame: *mut u64, pointers: usize) -> u64;
+        }
+        let result = unsafe { native_unwind(handler_type, image_base, control_pc, function_entry,
+            context, handler_data_out, establisher_frame_out, context_pointers) };
+        refresh_guest_static_tls_after_host_call();
+        result
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Some((handler, data, frame)) = (unsafe {
+            crate::msvcrt::linux_eh::virtual_unwind(handler_type, image_base as usize,
+                control_pc as usize, function_entry, context, context_pointers as *mut usize)
+        }) else { return 0 };
+        unsafe {
+            if !handler_data_out.is_null() {
+                handler_data_out.write_unaligned(data);
+            }
+            if !establisher_frame_out.is_null() {
+                establisher_frame_out.write_unaligned(frame as u64);
+            }
+        }
+        handler as u64
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     0
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn rtl_virtual_unwind_restores_win64_caller_registers_and_locations() {
+    let mut mapping = mead_host::linux::ExecutableMapping::allocate(4096, 0).unwrap();
+    let base = mapping.base();
+    // Version 1, 5-byte prolog: push rbx; sub rsp, 32.
+    let codes = [1u8, 5, 2, 0, 5, 0x32, 1, 0x30];
+    unsafe { std::ptr::copy_nonoverlapping(codes.as_ptr(), mapping.as_mut_ptr().add(128), codes.len()) };
+    let function = [16u32, 64, 128];
+    let stack = [0usize, 0, 0, 0, 0x1234, 0x5678];
+    let mut context = [0usize; 0x4d0 / 8];
+    let mut pointers = [0usize; 32];
+    let mut frame = 0;
+    let mut data = usize::MAX;
+    context[0x98 / 8] = stack.as_ptr() as usize;
+    assert_eq!(RtlVirtualUnwind(0, base, base + 24, function.as_ptr() as usize,
+        context.as_mut_ptr().cast(), &mut data, &mut frame, pointers.as_mut_ptr() as usize), 0);
+    assert_eq!(data, 0);
+    assert_eq!(frame, stack.as_ptr() as u64);
+    assert_eq!(context[0x90 / 8], 0x1234);
+    assert_eq!(context[0xf8 / 8], 0x5678);
+    assert_eq!(context[0x98 / 8], unsafe { stack.as_ptr().add(6) } as usize);
+    assert_eq!(pointers[19], &stack[4] as *const usize as usize);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn rtl_virtual_unwind_applies_chained_records_before_returning() {
+    let mut mapping = mead_host::linux::ExecutableMapping::allocate(4096, 0).unwrap();
+    let base = mapping.base();
+    unsafe {
+        let ptr = mapping.as_mut_ptr();
+        ptr.add(128).cast::<[u8; 8]>().write([0x21, 1, 1, 0, 1, 0x32, 0, 0]);
+        ptr.add(136).cast::<[u32; 3]>().write([16, 32, 160]);
+        ptr.add(160).cast::<[u8; 8]>().write([0x11, 1, 1, 0, 1, 0x30, 0, 0]);
+        ptr.add(168).cast::<u32>().write(80);
+    }
+    let function = [32u32, 64, 128];
+    let stack = [0usize, 0, 0, 0, 0x1234, 0x5678];
+    let mut context = [0usize; 0x4d0 / 8];
+    let mut frame = 0;
+    let mut data = 0;
+    context[0x98 / 8] = stack.as_ptr() as usize;
+    assert_eq!(RtlVirtualUnwind(2, base, base + 40, function.as_ptr() as usize,
+        context.as_mut_ptr().cast(), &mut data, &mut frame, 0), base + 80);
+    assert_eq!(data as u64, base + 172);
+    assert_eq!(frame, stack.as_ptr() as u64);
+    assert_eq!(context[0x90 / 8], 0x1234);
+    assert_eq!(context[0xf8 / 8], 0x5678);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn rtl_virtual_unwind_continues_a_partially_executed_epilogue() {
+    let mut mapping = mead_host::linux::ExecutableMapping::allocate(4096, 0).unwrap();
+    let base = mapping.base();
+    let prolog = [0x11u8, 5, 2, 0, 5, 0x32, 1, 0x30];
+    let epilogue = [0x48u8, 0x83, 0xc4, 0x20, 0x5b, 0xc3];
+    unsafe {
+        let ptr = mapping.as_mut_ptr();
+        std::ptr::copy_nonoverlapping(prolog.as_ptr(), ptr.add(128), prolog.len());
+        std::ptr::copy_nonoverlapping(epilogue.as_ptr(), ptr.add(58), epilogue.len());
+        ptr.add(136).cast::<u32>().write(80);
+    }
+    let function = [16u32, 64, 128];
+    let stack = [0usize, 0, 0, 0, 0x1234, 0x5678];
+    for (pc, sp) in [(58, 0), (62, 4), (63, 5)] {
+        let mut context = [0usize; 0x4d0 / 8];
+        let mut pointers = [0usize; 32];
+        let mut frame = 0;
+        let mut data = usize::MAX;
+        context[0x90 / 8] = if sp == 5 { 0x1234 } else { 0 };
+        context[0x98 / 8] = &stack[sp] as *const usize as usize;
+        assert_eq!(RtlVirtualUnwind(2, base, base + pc, function.as_ptr() as usize,
+            context.as_mut_ptr().cast(), &mut data, &mut frame, pointers.as_mut_ptr() as usize), 0);
+        assert_eq!(data, 0);
+        assert_eq!(context[0x90 / 8], 0x1234);
+        assert_eq!(context[0xf8 / 8], 0x5678);
+        assert_eq!(context[0x98 / 8], unsafe { stack.as_ptr().add(6) } as usize);
+        assert_eq!(pointers[19], if sp == 5 { 0 } else { &stack[4] as *const usize as usize });
+    }
 }
 
 static UNHANDLED_EXCEPTION_FILTER: std::sync::atomic::AtomicUsize =
@@ -963,7 +1212,7 @@ pub unsafe extern "win64" fn ExpandEnvironmentStringsW(
 
 /// The guests' environment for now: exactly the handful of variables the
 /// CRT startup or path expansion actually touches.
-fn expand_env_vars(text: &str) -> String {
+pub(crate) fn expand_env_vars(text: &str) -> String {
     if !text.contains('%') {
         return text.to_string();
     }
@@ -1231,6 +1480,18 @@ static CONSOLE_OUTPUT_MODE: std::sync::atomic::AtomicU32 = std::sync::atomic::At
 static CONSOLE_ERROR_MODE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(3);
 
 pub(crate) fn write_guest_console(stderr: bool, bytes: &[u8]) -> std::io::Result<usize> {
+    use std::io::IsTerminal;
+    let terminal = if stderr { std::io::stderr().is_terminal() } else { std::io::stdout().is_terminal() };
+    let page = GetConsoleOutputCP();
+    if terminal && page != 65001 {
+        let text = decode_console_text(bytes, page);
+        write_guest_console_utf8(stderr, text.as_bytes())?;
+        return Ok(bytes.len());
+    }
+    write_guest_console_utf8(stderr, bytes)
+}
+
+fn write_guest_console_utf8(stderr: bool, bytes: &[u8]) -> std::io::Result<usize> {
     let slot = if stderr { &CONSOLE_ERROR_MODE } else { &CONSOLE_OUTPUT_MODE };
     mead_console::write_console_bytes_with_mode(
         stderr, bytes, slot.load(std::sync::atomic::Ordering::Relaxed),
@@ -1239,6 +1500,10 @@ pub(crate) fn write_guest_console(stderr: bool, bytes: &[u8]) -> std::io::Result
 
 static CONSOLE_INPUT_MODE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(7);
 static CONSOLE_WIDE_INPUT: std::sync::Mutex<std::collections::VecDeque<u16>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+#[cfg(target_os = "linux")]
+static CONSOLE_BYTE_INPUT: std::sync::Mutex<std::collections::VecDeque<u8>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
 
 #[cfg(target_os = "linux")]
@@ -1254,6 +1519,10 @@ impl ConsoleTerminalMode {
     }
 
     pub(crate) fn with_timeout(fd: i32, mode: u32, timeout: u8) -> std::io::Result<Self> {
+        Self::with_read_limits(fd, mode, u8::from(timeout == 0), timeout)
+    }
+
+    fn with_read_limits(fd: i32, mode: u32, minimum: u8, timeout: u8) -> std::io::Result<Self> {
         let mut previous = std::mem::MaybeUninit::uninit();
         if unsafe { libc::tcgetattr(fd, previous.as_mut_ptr()) } < 0 {
             return Err(std::io::Error::last_os_error());
@@ -1267,7 +1536,7 @@ impl ConsoleTerminalMode {
             }
         }
         if mode & 2 == 0 {
-            configured.c_cc[libc::VMIN] = u8::from(timeout == 0);
+            configured.c_cc[libc::VMIN] = minimum;
             configured.c_cc[libc::VTIME] = timeout;
         }
         if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &configured) } < 0 {
@@ -1302,11 +1571,43 @@ fn with_console_input<T>(
 }
 
 pub(crate) fn read_guest_console(target: &mut [u8]) -> std::io::Result<usize> {
+    read_console_bytes(target, false)
+}
+
+fn read_console_bytes(target: &mut [u8], normalize_line: bool) -> std::io::Result<usize> {
     use std::io::Read;
     if target.is_empty() {
         return Ok(0);
     }
-    with_console_input(|stdin, _| stdin.read(target))
+    with_console_input(|stdin, line_mode| {
+        #[cfg(target_os = "linux")]
+        if crate::storage::is_terminal(0) {
+            let mut bytes = CONSOLE_BYTE_INPUT.lock().unwrap();
+            let page = GetConsoleCP();
+            if bytes.is_empty() {
+                let mut text = CONSOLE_WIDE_INPUT.lock().unwrap();
+                let complete = console_input::take_text(&mut text, line_mode);
+                if !text.is_empty() || (line_mode && normalize_line) || page != 65001 {
+                    if !complete && (line_mode || text.is_empty()) {
+                        text.extend(read_console_text(stdin, line_mode)?);
+                    }
+                    let units = text.make_contiguous();
+                    let decoded = String::from_utf16_lossy(units);
+                    bytes.extend(encode_console_text(&decoded, page));
+                    text.clear();
+                }
+            }
+            if !bytes.is_empty() || (line_mode && normalize_line) || page != 65001 {
+                let count = bytes.len().min(target.len());
+                for (destination, byte) in target.iter_mut().zip(bytes.drain(..count)) {
+                    *destination = byte;
+                }
+                return Ok(count);
+            }
+        }
+        let _ = (line_mode, normalize_line);
+        stdin.read(target)
+    })
 }
 
 fn console_mode_slot(handle: usize) -> Option<(bool, &'static std::sync::atomic::AtomicU32)> {
@@ -1345,9 +1646,87 @@ pub extern "win64" fn GetFileType(handle: usize) -> u32 {
     crate::storage::GetFileType(handle)
 }
 
-/// The mead console backend writes UTF-8 to the host terminal.
+static CONSOLE_INPUT_CP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(65001);
+static CONSOLE_OUTPUT_CP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(65001);
+
+pub extern "win64" fn GetConsoleCP() -> u32 {
+    CONSOLE_INPUT_CP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub extern "win64" fn GetConsoleOutputCP() -> u32 {
-    65001 // CP_UTF8
+    CONSOLE_OUTPUT_CP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn set_console_code_page(slot: &std::sync::atomic::AtomicU32, page: u32) -> i32 {
+    if IsValidCodePage(page) == 0 {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    slot.store(page, std::sync::atomic::Ordering::Relaxed);
+    1
+}
+
+pub extern "win64" fn SetConsoleCP(page: u32) -> i32 {
+    set_console_code_page(&CONSOLE_INPUT_CP, page)
+}
+
+pub extern "win64" fn SetConsoleOutputCP(page: u32) -> i32 {
+    set_console_code_page(&CONSOLE_OUTPUT_CP, page)
+}
+
+mod console_oem;
+
+pub(crate) fn decode_code_page(bytes: &[u8], page: u32) -> (std::borrow::Cow<'_, str>, bool) {
+    if let Some(table) = console_oem::table(page) {
+        let text = bytes.iter().map(|&byte| {
+            if byte < 128 { char::from(byte) }
+            else { char::from_u32(table[usize::from(byte - 128)].into()).unwrap() }
+        }).collect::<String>();
+        return (text.into(), false);
+    }
+    code_page_encoding(page).unwrap().decode_without_bom_handling(bytes)
+}
+
+fn decode_console_text(bytes: &[u8], page: u32) -> std::borrow::Cow<'_, str> {
+    decode_code_page(bytes, page).0
+}
+
+#[cfg(target_os = "linux")]
+fn encode_console_text(text: &str, page: u32) -> Vec<u8> {
+    encode_code_page(text, page, b'?').0
+}
+
+pub(crate) fn encode_code_page(text: &str, page: u32, replacement: u8) -> (Vec<u8>, bool) {
+    if let Some(table) = console_oem::table(page) {
+        let mut replaced = false;
+        let bytes = text.chars().map(|character| {
+            if character.is_ascii() {
+                character as u8
+            } else if let Some(index) = table.iter().position(|&unit| u32::from(unit) == character as u32) {
+                index as u8 + 128
+            } else {
+                replaced = true;
+                replacement
+            }
+        }).collect();
+        return (bytes, replaced);
+    }
+    let encoding = code_page_encoding(page).unwrap();
+    let (bytes, _, failed) = encoding.encode(text);
+    if !failed {
+        return (bytes.into_owned(), false);
+    }
+    let mut bytes = Vec::new();
+    for character in text.chars() {
+        let mut utf8 = [0; 4];
+        let (encoded, _, failed) = encoding.encode(character.encode_utf8(&mut utf8));
+        if failed {
+            bytes.push(replacement);
+        } else {
+            bytes.extend_from_slice(&encoded);
+        }
+    }
+    (bytes, true)
 }
 
 /// Guest handle for the mead process heap.
@@ -1406,6 +1785,9 @@ fn mead_module(name: &str) -> bool {
             | "winhttp"
             | "powrprof"
             | "psapi"
+            | "ext-ms-win-cmd-util-l1-1-0"
+            | "cmdext"
+            | "ext-ms-win-ntuser-sysparams-ext-l1-1-1"
     ) || stem.starts_with("api-ms-win-core-")
         || stem.starts_with("api-ms-win-crt-")
         || file == "vulkan-1.dll"
@@ -1439,6 +1821,9 @@ fn mead_module(name: &str) -> bool {
             | "rpcrt4"
             | "msvcrt"
             | "ucrtbase"
+            | "ext-ms-win-cmd-util-l1-1-0"
+            | "cmdext"
+            | "ext-ms-win-ntuser-sysparams-ext-l1-1-1"
     ) || stem.starts_with("api-ms-win-core-")
         || stem.starts_with("api-ms-win-crt-")
 }
@@ -3478,7 +3863,7 @@ fn linux_version_info(info: *mut u8, basic: u32) -> i32 {
             info.add(4 + index * 4).cast::<u32>().write_unaligned(value);
         }
         if size != basic {
-            info.add(basic as usize + 6).write(1); // VER_NT_WORKSTATION
+            info.add(basic as usize + 6).write(crate::ntdll::GUEST_PRODUCT_TYPE);
         }
     }
     1
@@ -3691,9 +4076,12 @@ pub extern "win64" fn LocalFree(_mem: usize) -> usize {
     }
 }
 
-pub extern "win64" fn SetConsoleCtrlHandler(_handler: usize, _add: i32) -> i32 {
-    1 // TRUE — registered, but Ctrl+C follows host console semantics for now
-}
+mod console_control;
+mod console_input;
+pub use console_input::{GetNumberOfConsoleInputEvents, PeekConsoleInputA, PeekConsoleInputW, ReadConsoleInputA, ReadConsoleInputW, WriteConsoleInputA, WriteConsoleInputW};
+pub use console_control::{GenerateConsoleCtrlEvent, SetConsoleCtrlHandler};
+#[cfg(target_os = "linux")]
+pub use console_control::{initialize_inherited_console_control, register_console_control_callback};
 
 thread_local! {
     static THREAD_UI_LANGUAGES: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -3724,6 +4112,68 @@ pub extern "win64" fn SetThreadUILanguage(lang: u16) -> u16 {
     lang
 }
 
+pub unsafe extern "win64" fn WriteConsoleA(
+    handle: usize,
+    buffer: *const u8,
+    chars: u32,
+    written: *mut u32,
+    reserved: *mut u8,
+) -> i32 {
+    if !written.is_null() {
+        unsafe { written.write_unaligned(0) };
+    }
+    #[cfg(target_os = "linux")]
+    let output = crate::storage::stdio_index(handle);
+    #[cfg(not(target_os = "linux"))]
+    let output = match handle {
+        mead_console::HSTD_OUTPUT => Some(1),
+        mead_console::HSTD_ERROR => Some(2),
+        _ => None,
+    };
+    let Some(output @ (1 | 2)) = output else {
+        rt::set_guest_last_error(6);
+        return 0;
+    };
+    if !reserved.is_null() || (buffer.is_null() && chars != 0) {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    if chars == 0 {
+        return 1;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(buffer, chars as usize) };
+    let text = decode_console_text(bytes, GetConsoleOutputCP());
+    if let Err(error) = write_guest_console_utf8(output == 2, text.as_bytes()) {
+        rt::set_guest_last_error(crate::storage::file_error(&error));
+        return 0;
+    }
+    if !written.is_null() {
+        unsafe { written.write_unaligned(chars) };
+    }
+    1
+}
+
+#[test]
+fn ansi_console_output_uses_output_page_and_reports_source_bytes() {
+    const CHILD: &str = "MEAD_TEST_ANSI_CONSOLE_OUTPUT";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "kernel32::ansi_console_output_uses_output_page_and_reports_source_bytes"])
+            .env(CHILD, "1")
+            .output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+        assert!(output.stdout.windows(2).any(|bytes| bytes == "é".as_bytes()));
+        return;
+    }
+    assert_eq!(SetConsoleOutputCP(1252), 1);
+    let mut written = 0;
+    let bytes = [0xe9];
+    assert_eq!(unsafe { WriteConsoleA(
+        mead_console::HSTD_OUTPUT, bytes.as_ptr(), 1, &mut written, std::ptr::null_mut(),
+    ) }, 1);
+    assert_eq!(written, 1);
+}
+
 pub unsafe extern "win64" fn WriteConsoleW(
     handle: usize,
     buffer: *const u16,
@@ -3748,7 +4198,7 @@ pub unsafe extern "win64" fn WriteConsoleW(
     #[cfg(not(target_os = "linux"))]
     let stdout = mead_console::is_std_output(handle);
     let text = mead_console::utf16_to_string(slice);
-    if write_guest_console(!stdout, text.as_bytes()).is_err() {
+    if write_guest_console_utf8(!stdout, text.as_bytes()).is_err() {
         if !written.is_null() {
             unsafe { written.write_unaligned(0) };
         }
@@ -3782,34 +4232,18 @@ pub unsafe extern "win64" fn WideCharToMultiByte(
         rt::set_guest_last_error(87); // ERROR_INVALID_PARAMETER
         return 0;
     }
-    let Some(encoding) = code_page_encoding(resolve_code_page(code_page)) else {
-        rt::set_guest_last_error(87);
-        return 0;
-    };
-    if encoding == encoding_rs::UTF_8 && (!default_char.is_null() || !used.is_null()) {
+    let page = resolve_code_page(code_page);
+    if IsValidCodePage(page) == 0
+        || (page == 65001 && (!default_char.is_null() || !used.is_null()))
+    {
         rt::set_guest_last_error(87);
         return 0;
     }
     let includes_nul = wide_chars == -1;
     let units = if includes_nul { unsafe { lstrlenW(wide) } } else { wide_chars };
     let source = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(wide, units as usize) });
-    let (encoded, _, errors) = encoding.encode(&source);
-    let mut bytes = if errors {
-        let replacement = if default_char.is_null() { b'?' } else { unsafe { default_char.read() } };
-        let mut bytes = Vec::with_capacity(source.len());
-        for ch in source.chars() {
-            let mut scalar = [0; 4];
-            let (encoded, _, error) = encoding.encode(ch.encode_utf8(&mut scalar));
-            if error {
-                bytes.push(replacement);
-            } else {
-                bytes.extend_from_slice(&encoded);
-            }
-        }
-        bytes
-    } else {
-        encoded.into_owned()
-    };
+    let replacement = if default_char.is_null() { b'?' } else { unsafe { default_char.read() } };
+    let (mut bytes, errors) = encode_code_page(&source, page, replacement);
     if !used.is_null() {
         unsafe { used.write_unaligned(i32::from(errors)) };
     }
@@ -3846,10 +4280,11 @@ pub unsafe extern "win64" fn MultiByteToWideChar(
         return 0;
     }
 
-    let Some(encoding) = code_page_encoding(resolve_code_page(code_page)) else {
+    let page = resolve_code_page(code_page);
+    if IsValidCodePage(page) == 0 {
         rt::set_guest_last_error(87);
         return 0;
-    };
+    }
     let (bytes, includes_nul) = if input_bytes == -1 {
         let mut bytes = Vec::new();
         for index in 0..(1 << 20) {
@@ -3867,7 +4302,7 @@ pub unsafe extern "win64" fn MultiByteToWideChar(
         )
     };
 
-    let (text, errors) = encoding.decode_without_bom_handling(&bytes);
+    let (text, errors) = decode_code_page(&bytes, page);
     if errors && flags & 8 != 0 {
         rt::set_guest_last_error(1113); // ERROR_NO_UNICODE_TRANSLATION
         return 0;
@@ -4093,6 +4528,15 @@ pub unsafe extern "win64" fn lstrcmpiW(a: *const u16, b: *const u16) -> i32 {
     CompareStringOrdinal(a, -1, b, -1, 1) - 2
 }
 
+pub(crate) fn ordinal_uppercase_unit(word: u16) -> u16 {
+    let Some(character) = char::from_u32(u32::from(word)) else { return word };
+    let mut uppercase = character.to_uppercase();
+    match (uppercase.next(), uppercase.next()) {
+        (Some(character), None) => u16::try_from(u32::from(character)).unwrap_or(word),
+        _ => word,
+    }
+}
+
 pub unsafe extern "win64" fn FindStringOrdinal(
     flags: u32, source: *const u16, source_len: i32, value: *const u16, value_len: i32,
     ignore_case: i32,
@@ -4116,17 +4560,7 @@ pub unsafe extern "win64" fn FindStringOrdinal(
     if source_len < value_len {
         return -1;
     }
-    let fold = |word: u16| {
-        if ignore_case == 0 {
-            return word;
-        }
-        let Some(character) = char::from_u32(u32::from(word)) else { return word };
-        let mut uppercase = character.to_uppercase();
-        match (uppercase.next(), uppercase.next()) {
-            (Some(character), None) => u16::try_from(u32::from(character)).unwrap_or(word),
-            _ => word,
-        }
-    };
+    let fold = |word| if ignore_case == 0 { word } else { ordinal_uppercase_unit(word) };
     let needle: Vec<_> = (0..value_len as usize)
         .map(|index| fold(unsafe { value.add(index).read_unaligned() }))
         .collect();
@@ -4163,15 +4597,10 @@ fn find_string_ordinal_returns_utf16_offsets_and_preserves_embedded_nuls() {
     assert_eq!(rt::guest_last_error(), 1004);
 }
 
-pub unsafe extern "win64" fn FoldStringW(
-    _map_flags: u32,
-    src: *const u16,
-    src_len: i32,
-    dest: *mut u16,
-    dest_len: i32,
-) -> i32 {
-    LCMapStringW(std::ptr::null(), 0, src, src_len, dest, dest_len)
-}
+mod fold_string;
+mod idn;
+pub use idn::{IdnToAscii, IdnToNameprepUnicode, IdnToUnicode};
+pub use fold_string::{FoldStringA, FoldStringW, IsNormalizedString, NormalizeString};
 
 pub unsafe extern "win64" fn OutputDebugStringA(msg: *const u8) {
     let text = unsafe { ms_string(msg) };
@@ -4190,6 +4619,14 @@ pub extern "win64" fn DebugBreak() {
 
 pub extern "win64" fn GetUserDefaultUILanguage() -> u16 {
     0x0409 // en-US
+}
+
+#[cfg(target_os = "linux")]
+static PROCESS_UI_LANGUAGES: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(target_os = "linux")]
+pub(crate) fn process_ui_languages() -> Vec<u16> {
+    PROCESS_UI_LANGUAGES.lock().unwrap().clone()
 }
 
 #[cfg(target_os = "linux")]
@@ -4212,12 +4649,28 @@ pub unsafe extern "win64" fn GetThreadPreferredUILanguages(
         return 0;
     }
     let mut languages = with_thread_ui_languages(<[u16]>::to_vec);
-    let default = GetUserDefaultUILanguage();
-    if flags & THREAD_LANGUAGES == 0 && !languages.contains(&default) {
-        languages.push(default);
+    if flags & THREAD_LANGUAGES == 0 {
+        for language in process_ui_languages().into_iter().chain([GetUserDefaultUILanguage()]) {
+            if !languages.contains(&language) {
+                languages.push(language);
+            }
+        }
     }
+    unsafe { write_preferred_ui_languages(&languages, flags, count, output, size) }
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn write_preferred_ui_languages(
+    languages: &[u16], flags: u32, count: *mut u32, output: *mut u16, size: *mut u32,
+) -> i32 {
+    if size.is_null() {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    const LANGUAGE_ID: u32 = 4;
+    let default = GetUserDefaultUILanguage();
     let mut units = Vec::new();
-    for &language in &languages {
+    for &language in languages {
         if flags & LANGUAGE_ID != 0 {
             units.extend(format!("{language:04x}").encode_utf16());
         } else if language == default {
@@ -4252,6 +4705,90 @@ pub unsafe extern "win64" fn GetThreadPreferredUILanguages(
         unsafe { count.write_unaligned(languages.len() as u32) };
     }
     1
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn GetProcessPreferredUILanguages(
+    flags: u32, count: *mut u32, output: *mut u16, size: *mut u32,
+) -> i32 {
+    if !matches!(flags, 0 | 4 | 8) {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    unsafe { write_preferred_ui_languages(&process_ui_languages(), flags, count, output, size) }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn GetUserPreferredUILanguages(
+    flags: u32, count: *mut u32, output: *mut u16, size: *mut u32,
+) -> i32 {
+    if !matches!(flags, 0 | 4 | 8) {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    unsafe { write_preferred_ui_languages(&[GetUserDefaultUILanguage()], flags, count, output, size) }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn GetSystemPreferredUILanguages(
+    flags: u32, count: *mut u32, output: *mut u16, size: *mut u32,
+) -> i32 {
+    const MACHINE_SETTINGS: u32 = 0x400;
+    if !matches!(flags & !MACHINE_SETTINGS, 0 | 4 | 8) {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    if flags & MACHINE_SETTINGS != 0 {
+        return unsafe { write_preferred_ui_languages(&[], flags, count, output, size) };
+    }
+    unsafe { GetUserPreferredUILanguages(flags, count, output, size) }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn SetProcessPreferredUILanguages(
+    flags: u32, input: *const u16, count: *mut u32,
+) -> i32 {
+    if !count.is_null() {
+        unsafe { count.write_unaligned(0) };
+    }
+    if !matches!(flags, 0 | 4 | 8) {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    let Some(languages) = (unsafe { read_thread_ui_languages(input, flags == 4) }) else {
+        rt::set_guest_last_error(87);
+        return 0;
+    };
+    if !count.is_null() {
+        unsafe { count.write_unaligned(languages.len() as u32) };
+    }
+    *PROCESS_UI_LANGUAGES.lock().unwrap() = languages;
+    1
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn process_preferred_ui_languages_use_multistrings() {
+    let input: Vec<_> = "0409\0\0".encode_utf16().collect();
+    let mut count = 0;
+    let mut capacity = 0;
+    let mut output = [0u16; 8];
+    unsafe {
+        assert_eq!(SetProcessPreferredUILanguages(4, input.as_ptr(), &mut count), 1);
+        assert_eq!(count, 1);
+        assert_eq!(GetProcessPreferredUILanguages(4, &mut count, std::ptr::null_mut(), &mut capacity), 1);
+        assert_eq!((count, capacity), (1, 6));
+        assert_eq!(GetProcessPreferredUILanguages(4, &mut count, output.as_mut_ptr(), &mut capacity), 1);
+        assert_eq!(&output[..6], input);
+        assert_eq!(SetProcessPreferredUILanguages(4, std::ptr::null(), &mut count), 1);
+        capacity = 0;
+        assert_eq!(GetProcessPreferredUILanguages(4, &mut count, std::ptr::null_mut(), &mut capacity), 1);
+        assert_eq!((count, capacity), (0, 2));
+        assert_eq!(GetSystemPreferredUILanguages(0x404, &mut count, std::ptr::null_mut(), &mut capacity), 0);
+        capacity = 0;
+        assert_eq!(GetSystemPreferredUILanguages(0x404, &mut count, std::ptr::null_mut(), &mut capacity), 1);
+        assert_eq!((count, capacity), (0, 2));
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -4546,6 +5083,86 @@ pub unsafe extern "win64" fn GetTimeFormatW(
             time
         };
         host_bool_result(unsafe { native_time_format(locale, flags, time, format, buffer, cch) })
+    }
+}
+
+type FormatDateTimeWide = unsafe extern "win64" fn(
+    u32, u32, *const u16, *const u16, *mut u16, i32,
+) -> i32;
+
+unsafe fn format_date_time_ansi(
+    format_wide: FormatDateTimeWide, locale: u32, flags: u32,
+    time: *const u16, format: *const u8, output: *mut u8, capacity: i32,
+) -> i32 {
+    if capacity < 0 || (capacity > 0 && output.is_null()) {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    let mut local = [0u16; 8];
+    let time = if time.is_null() {
+        unsafe { GetLocalTime(local.as_mut_ptr()) };
+        local.as_ptr()
+    } else {
+        time
+    };
+    let page = GetACP();
+    let wide_pattern = if format.is_null() {
+        None
+    } else {
+        let raw = unsafe { std::ffi::CStr::from_ptr(format.cast()).to_bytes() };
+        Some(decode_code_page(raw, page).0.encode_utf16().chain([0]).collect::<Vec<_>>())
+    };
+    let pattern = wide_pattern.as_ref().map_or_else(std::ptr::null, |value| value.as_ptr());
+    let required = unsafe { format_wide(locale, flags, time, pattern, std::ptr::null_mut(), 0) };
+    if required <= 0 {
+        return 0;
+    }
+    let mut units = vec![0u16; required as usize];
+    let written = unsafe { format_wide(locale, flags, time, pattern, units.as_mut_ptr(), required) };
+    if written <= 0 {
+        return 0;
+    }
+    let (bytes, _) = encode_code_page(&String::from_utf16_lossy(&units[..written as usize]), page, b'?');
+    let Ok(required) = i32::try_from(bytes.len()) else {
+        rt::set_guest_last_error(8);
+        return 0;
+    };
+    if capacity == 0 {
+        return required;
+    }
+    if capacity < required {
+        rt::set_guest_last_error(122);
+        return 0;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len()) };
+    required
+}
+
+pub unsafe extern "win64" fn GetDateFormatA(
+    locale: u32, flags: u32, date: *const u16, format: *const u8, buffer: *mut u8, count: i32,
+) -> i32 {
+    unsafe { format_date_time_ansi(GetDateFormatW, locale, flags, date, format, buffer, count) }
+}
+
+pub unsafe extern "win64" fn GetTimeFormatA(
+    locale: u32, flags: u32, time: *const u16, format: *const u8, buffer: *mut u8, count: i32,
+) -> i32 {
+    unsafe { format_date_time_ansi(GetTimeFormatW, locale, flags, time, format, buffer, count) }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn ansi_date_and_time_formats_measure_encoded_output() {
+    let time = [2026u16, 5, 0, 4, 17, 6, 7, 0];
+    let mut buffer = [0u8; 16];
+    let pattern = "'é' yyyy\0";
+    unsafe {
+        assert_eq!(GetDateFormatA(0x409, 0, time.as_ptr(), pattern.as_ptr(), std::ptr::null_mut(), 0), 8);
+        assert_eq!(GetDateFormatA(0x409, 0, time.as_ptr(), pattern.as_ptr(), buffer.as_mut_ptr(), 7), 0);
+        assert_eq!(GetDateFormatA(0x409, 0, time.as_ptr(), pattern.as_ptr(), buffer.as_mut_ptr(), 16), 8);
+        assert_eq!(&buffer[..8], "é 2026\0".as_bytes());
+        assert_eq!(GetTimeFormatA(0x409, 0, time.as_ptr(), c"HH:mm".as_ptr().cast(), buffer.as_mut_ptr(), 16), 6);
+        assert_eq!(&buffer[..6], b"17:06\0");
     }
 }
 
@@ -5222,6 +5839,7 @@ unsafe fn create_process(
             crate::storage::drives::inherit(&mut command);
             affinity::inherit_process_affinity(&mut command, false);
             command.env(GUEST_PARENT_ENV, GetCurrentProcessId().to_string());
+            console_control::inherit(&mut command, _creation_flags);
             command.env_remove(linux_startup_gate::ENV);
             let handle_list = if _creation_flags & 0x0008_0000 != 0 {
                 match unsafe { process_startup_attributes(_startup_info) } {
@@ -5739,6 +6357,15 @@ fn thread_identity(handle: usize) -> Option<(u32, u32)> {
 }
 
 #[cfg(target_os = "linux")]
+pub extern "win64" fn RtlIsCurrentThread(handle: usize) -> u8 {
+    let is_current = handle == CURRENT_THREAD || handle == usize::MAX - 1
+        || child_thread_handle(handle).is_some_and(|record| {
+            record.thread.process_id == GetCurrentProcessId() && record.thread.id == GetCurrentThreadId()
+        });
+    u8::from(is_current)
+}
+
+#[cfg(target_os = "linux")]
 pub extern "win64" fn GetThreadId(handle: usize) -> u32 {
     thread_identity(handle).map_or(0, |(_, tid)| tid)
 }
@@ -5857,6 +6484,13 @@ fn duplicated_current_thread_is_a_real_waitable_handle() {
     assert_eq!(rt::guest_last_error(), 87);
     let current = OpenThread(0x0800, 0, GetCurrentThreadId());
     assert_ne!(current, 0);
+    rt::set_guest_last_error(123);
+    assert_eq!(RtlIsCurrentProcess(GetCurrentProcess()), 1);
+    assert_eq!(RtlIsCurrentProcess(current), 0);
+    assert_eq!(RtlIsCurrentThread(current), 1);
+    assert_eq!(RtlIsCurrentThread(usize::MAX - 1), 1);
+    assert_eq!(RtlIsCurrentThread(handle), 0);
+    assert_eq!(rt::guest_last_error(), 123);
     assert_eq!(GetThreadId(current), GetCurrentThreadId());
     assert_eq!(crate::storage::CloseHandle(current), 1);
     let wait_only = open_child_thread(pid as usize, tid as usize, 0x0010_0000).unwrap();
@@ -6401,6 +7035,14 @@ pub(crate) fn child_basic_information(process: usize) -> Option<(u32, usize, u32
 }
 
 #[cfg(target_os = "linux")]
+pub extern "win64" fn RtlIsCurrentProcess(handle: usize) -> u8 {
+    let is_current = handle == GetCurrentProcess()
+        || CHILD_EXIT_CODES.lock().unwrap().get(&handle)
+            .is_some_and(|process| process.pid == GetCurrentProcessId());
+    u8::from(is_current)
+}
+
+#[cfg(target_os = "linux")]
 pub extern "win64" fn GetProcessId(process: usize) -> u32 {
     if process == GetCurrentProcess() {
         return GetCurrentProcessId();
@@ -6554,7 +7196,7 @@ pub unsafe extern "win64" fn ProcessIdToSessionId(pid: u32, session: *mut u32) -
         return 0;
     }
     // The current guest and its child processes share Mead's interactive session.
-    unsafe { session.write_unaligned(1) };
+    unsafe { session.write_unaligned(crate::wtsapi32::INTERACTIVE_SESSION) };
     1
 }
 
@@ -7840,6 +8482,49 @@ fn read_console_text(input: &mut impl std::io::BufRead, line_mode: bool) -> std:
     Ok(String::from_utf8_lossy(&bytes).encode_utf16().collect())
 }
 
+fn console_text_input_handle(handle: usize) -> bool {
+    #[cfg(target_os = "linux")]
+    return crate::storage::stdio_index(handle) == Some(0);
+    #[cfg(not(target_os = "linux"))]
+    return mead_console::is_std_input(handle);
+}
+
+pub unsafe extern "win64" fn ReadConsoleA(
+    handle: usize,
+    buffer: *mut u8,
+    chars_to_read: u32,
+    chars_read: *mut u32,
+    input_control: *const u8,
+) -> i32 {
+    if !chars_read.is_null() {
+        unsafe { chars_read.write_unaligned(0) };
+    }
+    if !console_text_input_handle(handle) {
+        rt::set_guest_last_error(6);
+        return 0;
+    }
+    if !input_control.is_null() || (buffer.is_null() && chars_to_read != 0) {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    if chars_to_read == 0 {
+        return 1;
+    }
+    let target = unsafe { std::slice::from_raw_parts_mut(buffer, chars_to_read as usize) };
+    match read_console_bytes(target, true) {
+        Ok(count) => {
+            if !chars_read.is_null() {
+                unsafe { chars_read.write_unaligned(count as u32) };
+            }
+            1
+        }
+        Err(error) => {
+            rt::set_guest_last_error(crate::storage::file_error(&error));
+            0
+        }
+    }
+}
+
 pub unsafe extern "win64" fn ReadConsoleW(
     handle: usize,
     buffer: *mut u16,
@@ -7847,14 +8532,10 @@ pub unsafe extern "win64" fn ReadConsoleW(
     chars_read: *mut u32,
     _input_control: *const u8,
 ) -> i32 {
-    #[cfg(target_os = "linux")]
-    let valid = crate::storage::stdio_index(handle) == Some(0);
-    #[cfg(not(target_os = "linux"))]
-    let valid = mead_console::is_std_input(handle);
     if !chars_read.is_null() {
         unsafe { chars_read.write_unaligned(0) };
     }
-    if !valid {
+    if !console_text_input_handle(handle) {
         rt::set_guest_last_error(6);
         return 0;
     }
@@ -7868,7 +8549,13 @@ pub unsafe extern "win64" fn ReadConsoleW(
     let result = with_console_input(|stdin, line_mode| {
         let mut pending = CONSOLE_WIDE_INPUT.lock().unwrap();
         if pending.is_empty() {
-            pending.extend(read_console_text(stdin, line_mode)?);
+            #[cfg(target_os = "linux")]
+            let queued = crate::storage::is_terminal(0) && console_input::take_text(&mut pending, line_mode);
+            #[cfg(not(target_os = "linux"))]
+            let queued = false;
+            if !queued {
+                pending.extend(read_console_text(stdin, line_mode)?);
+            }
         }
         let count = pending.len().min(chars_to_read as usize);
         for (index, unit) in pending.drain(..count).enumerate() {
@@ -8261,6 +8948,8 @@ pub extern "win64" fn FlushConsoleInputBuffer(handle: usize) -> i32 {
                 // the buffered byte count without reading from the terminal.
                 input.consume(isize::MAX as usize);
                 CONSOLE_WIDE_INPUT.lock().unwrap().clear();
+                CONSOLE_BYTE_INPUT.lock().unwrap().clear();
+                console_input::flush();
                 return 1;
             }
             let error = std::io::Error::last_os_error();
@@ -8524,6 +9213,15 @@ static CRITICAL_SECTIONS: std::sync::LazyLock<(
     std::sync::Condvar,
 )> = std::sync::LazyLock::new(Default::default);
 
+pub(crate) fn critical_section_owner(cs: *mut u8) -> Option<std::thread::ThreadId> {
+    CRITICAL_SECTIONS
+        .0
+        .lock()
+        .unwrap()
+        .get(&(cs as usize))
+        .map(|&(owner, _)| owner)
+}
+
 fn acquire_critical_section(
     owners: &mut CriticalSectionOwners, key: usize, thread: std::thread::ThreadId,
 ) -> bool {
@@ -8647,14 +9345,69 @@ pub extern "win64" fn DecodePointer(ptr: usize) -> usize {
     ptr
 }
 
-/// `IsProcessorFeaturePresent` — report standard x64 baseline features as present.
+/// Report the available processor instructions and guest platform features.
 pub extern "win64" fn IsProcessorFeaturePresent(feature: u32) -> i32 {
-    match feature {
-        // PF_FLOATING_POINT_PRECISION_ERRATA (0) or unknown exotic flags -> 0
-        0 => 0,
-        // Standard x64 features queried by MSVC CRT (XMMI/SSE/SSE2/XSAVE/FASTFAIL, etc.)
-        _ => 1,
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            #[link_name = "IsProcessorFeaturePresent"]
+            fn native_feature(feature: u32) -> i32;
+        }
+        unsafe { native_feature(feature) }
     }
+    #[cfg(not(windows))]
+    {
+        use std::arch::x86_64::{__cpuid, __cpuid_count};
+        let max = __cpuid(0).eax;
+        let basic = __cpuid(1);
+        let extended = (__cpuid(0x8000_0000).eax >= 0x8000_0001)
+            .then(|| __cpuid(0x8000_0001));
+        let features = (max >= 7).then(|| __cpuid_count(7, 0));
+        let ready = match feature {
+            2 => basic.edx & (1 << 8) != 0,   // CMPXCHG8B
+            3 => basic.edx & (1 << 23) != 0,  // MMX
+            6 => is_x86_feature_detected!("sse"),
+            7 => extended.is_some_and(|r| r.edx & (1 << 31) != 0),
+            8 => basic.edx & (1 << 4) != 0,   // RDTSC
+            9 => basic.edx & (1 << 6) != 0,   // PAE
+            10 | 11 => is_x86_feature_detected!("sse2"),
+            12 => extended.is_some_and(|r| r.edx & (1 << 20) != 0),
+            13 => is_x86_feature_detected!("sse3"),
+            14 => basic.ecx & (1 << 13) != 0, // CMPXCHG16B
+            17 => basic.ecx & (3 << 26) == (3 << 26), // XSAVE enabled by the OS
+            23 => true, // Guest fast-fail terminates the process.
+            28 => is_x86_feature_detected!("rdrand"),
+            32 => extended.is_some_and(|r| r.edx & (1 << 27) != 0), // RDTSCP
+            33 => features.is_some_and(|r| r.ecx & (1 << 22) != 0), // RDPID
+            35 => extended.is_some_and(|r| r.ecx & (1 << 29) != 0), // MONITORX
+            36 => is_x86_feature_detected!("ssse3"),
+            37 => is_x86_feature_detected!("sse4.1"),
+            38 => is_x86_feature_detected!("sse4.2"),
+            39 => is_x86_feature_detected!("avx"),
+            40 => is_x86_feature_detected!("avx2"),
+            41 => is_x86_feature_detected!("avx512f"),
+            42 => features.is_some_and(|r| r.ebx & (1 << 9) != 0), // ERMS
+            60 => is_x86_feature_detected!("bmi2"),
+            61 => features.is_some_and(|r| r.ecx & (1 << 28) != 0), // MOVDIR64B
+            _ => false,
+        };
+        i32::from(ready)
+    }
+}
+
+pub extern "win64" fn RtlIsProcessorFeaturePresent(feature: u32) -> u8 {
+    u8::from(IsProcessorFeaturePresent(feature) != 0)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn processor_feature_queries_reflect_the_available_x86_instruction_sets() {
+    assert_eq!(RtlIsProcessorFeaturePresent(18), 0); // ARM VFP
+    assert_eq!(RtlIsProcessorFeaturePresent(u32::MAX), 0);
+    assert_eq!(RtlIsProcessorFeaturePresent(10), 1); // x86-64 baseline SSE2
+    assert_eq!(RtlIsProcessorFeaturePresent(39), u8::from(is_x86_feature_detected!("avx")));
+    assert_eq!(RtlIsProcessorFeaturePresent(40), u8::from(is_x86_feature_detected!("avx2")));
 }
 
 /// `IsDebuggerPresent` — guest runs without a guest-attached debugger.
@@ -8769,48 +9522,107 @@ fn resolve_code_page(page: u32) -> u32 {
     }
 }
 
-fn code_page_encoding(page: u32) -> Option<&'static encoding_rs::Encoding> {
+const CODE_PAGE_ENCODINGS: &[(u32, &encoding_rs::Encoding)] = {
     use encoding_rs::*;
-    let encoding = match page {
-        874 => WINDOWS_874,
-        932 => SHIFT_JIS,
-        936 => GBK,
-        949 => EUC_KR,
-        950 => BIG5,
-        1250 => WINDOWS_1250,
-        1251 => WINDOWS_1251,
-        1252 => WINDOWS_1252,
-        1253 => WINDOWS_1253,
-        1254 => WINDOWS_1254,
-        1255 => WINDOWS_1255,
-        1256 => WINDOWS_1256,
-        1257 => WINDOWS_1257,
-        1258 => WINDOWS_1258,
-        10000 => MACINTOSH,
-        54936 => GB18030,
-        65001 => UTF_8,
-        _ => return None,
-    };
-    Some(encoding)
+    &[
+        (874, WINDOWS_874),
+        (932, SHIFT_JIS),
+        (936, GBK),
+        (949, EUC_KR),
+        (950, BIG5),
+        (1250, WINDOWS_1250),
+        (1251, WINDOWS_1251),
+        (1252, WINDOWS_1252),
+        (1253, WINDOWS_1253),
+        (1254, WINDOWS_1254),
+        (1255, WINDOWS_1255),
+        (1256, WINDOWS_1256),
+        (1257, WINDOWS_1257),
+        (1258, WINDOWS_1258),
+        (10000, MACINTOSH),
+        (54936, GB18030),
+        (65001, UTF_8),
+    ]
+};
+
+fn code_page_encoding(page: u32) -> Option<&'static encoding_rs::Encoding> {
+    CODE_PAGE_ENCODINGS.binary_search_by_key(&page, |&(id, _)| id).ok()
+        .map(|index| CODE_PAGE_ENCODINGS[index].1)
+}
+
+pub fn enum_code_page_ids(flags: u32) -> Option<impl Iterator<Item = u32>> {
+    // Every encoding Mead supports is available to the current guest.
+    if !matches!(flags, 1 | 2) {
+        rt::set_guest_last_error(1004); // ERROR_INVALID_FLAGS
+        return None;
+    }
+    Some(console_oem::PAGES.into_iter().chain(CODE_PAGE_ENCODINGS.iter().map(|&(id, _)| id)))
+}
+
+pub unsafe extern "win64" fn EnumSystemCodePagesA(callback: usize, flags: u32) -> i32 {
+    if callback == 0 {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    let Some(pages) = enum_code_page_ids(flags) else { return 0; };
+    let callback: unsafe extern "win64" fn(*mut u8) -> i32 = unsafe { std::mem::transmute(callback) };
+    for page in pages {
+        let mut text = page.to_string().into_bytes();
+        text.push(0);
+        if unsafe { callback(text.as_mut_ptr()) } == 0 {
+            break;
+        }
+    }
+    1
+}
+
+pub unsafe extern "win64" fn EnumSystemCodePagesW(callback: usize, flags: u32) -> i32 {
+    if callback == 0 {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    let Some(pages) = enum_code_page_ids(flags) else { return 0; };
+    let callback: unsafe extern "win64" fn(*mut u16) -> i32 = unsafe { std::mem::transmute(callback) };
+    for page in pages {
+        let mut text: Vec<_> = page.to_string().encode_utf16().chain([0]).collect();
+        if unsafe { callback(text.as_mut_ptr()) } == 0 {
+            break;
+        }
+    }
+    1
 }
 
 pub extern "win64" fn IsValidCodePage(page: u32) -> i32 {
-    i32::from(code_page_encoding(page).is_some())
+    i32::from(code_page_encoding(page).is_some() || console_oem::table(page).is_some())
+}
+
+fn code_page_width(page: u32) -> (u32, &'static [u8]) {
+    match page {
+        932 => (2, &[0x81, 0x9f, 0xe0, 0xfc]),
+        936 | 949 | 950 => (2, &[0x81, 0xfe]),
+        54936 | 65001 => (4, &[]),
+        _ => (1, &[]),
+    }
+}
+
+pub extern "win64" fn IsDBCSLeadByteEx(page: u32, byte: u8) -> i32 {
+    let page = resolve_code_page(page);
+    i32::from(code_page_width(page).1.chunks_exact(2)
+        .any(|range| (range[0]..=range[1]).contains(&byte)))
+}
+
+pub extern "win64" fn IsDBCSLeadByte(byte: u8) -> i32 {
+    IsDBCSLeadByteEx(GetACP(), byte)
 }
 
 /// Fill the 20-byte, ABI-aligned CPINFO structure.
 pub unsafe extern "win64" fn GetCPInfo(page: u32, info: *mut u8) -> i32 {
     let page = resolve_code_page(page);
-    if info.is_null() || code_page_encoding(page).is_none() {
+    if info.is_null() || IsValidCodePage(page) == 0 {
         rt::set_guest_last_error(87);
         return 0;
     }
-    let (max_char_size, lead_bytes): (u32, &[u8]) = match page {
-        932 => (2, &[0x81, 0x9f, 0xe0, 0xfc]),
-        936 | 949 | 950 => (2, &[0x81, 0xfe]),
-        54936 | 65001 => (4, &[]),
-        _ => (1, &[]),
-    };
+    let (max_char_size, lead_bytes) = code_page_width(page);
     unsafe {
         info.write_bytes(0, 20);
         info.cast::<u32>().write_unaligned(max_char_size);
@@ -8820,30 +9632,109 @@ pub unsafe extern "win64" fn GetCPInfo(page: u32, info: *mut u8) -> i32 {
     1
 }
 
-pub unsafe extern "win64" fn GetCPInfoExW(page: u32, flags: u32, info: *mut u8) -> i32 {
+fn code_page_name(page: u32) -> &'static str {
+    match page {
+        437 => "IBM437",
+        850 => "IBM850",
+        852 => "IBM852",
+        866 => "IBM866",
+        _ => code_page_encoding(page).unwrap().name(),
+    }
+}
+
+unsafe fn code_page_info_ex_prefix(page: u32, flags: u32, info: *mut u8) -> Option<u32> {
     if flags != 0 || info.is_null() {
         rt::set_guest_last_error(87);
-        return 0;
+        return None;
     }
     let page = resolve_code_page(page);
-    let mut data = [0u8; 544];
-    if unsafe { GetCPInfo(page, data.as_mut_ptr()) } == 0 {
+    if unsafe { GetCPInfo(page, info) } == 0 {
+        return None;
+    }
+    unsafe {
+        info.add(18).cast::<u16>().write_unaligned(b'?' as u16);
+        info.add(20).cast::<u32>().write_unaligned(page);
+    }
+    Some(page)
+}
+
+pub unsafe extern "win64" fn GetCPInfoExW(page: u32, flags: u32, info: *mut u8) -> i32 {
+    let Some(page) = (unsafe { code_page_info_ex_prefix(page, flags, info) }) else {
         return 0;
+    };
+    let target = unsafe { info.add(24).cast::<u16>() };
+    unsafe { target.cast::<u8>().write_bytes(0, 520) };
+    for (index, unit) in code_page_name(page).encode_utf16().take(259).enumerate() {
+        unsafe { target.add(index).write_unaligned(unit) };
     }
-    let encoding = code_page_encoding(page).unwrap();
-    data[18..20].copy_from_slice(&(b'?' as u16).to_le_bytes());
-    data[20..24].copy_from_slice(&page.to_le_bytes());
-    for (unit, target) in encoding.name().encode_utf16().zip(data[24..].chunks_exact_mut(2)) {
-        target.copy_from_slice(&unit.to_le_bytes());
-    }
-    unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), info, data.len()) };
     1
+}
+
+pub unsafe extern "win64" fn GetCPInfoExA(page: u32, flags: u32, info: *mut u8) -> i32 {
+    let Some(page) = (unsafe { code_page_info_ex_prefix(page, flags, info) }) else {
+        return 0;
+    };
+    let name = code_page_name(page).as_bytes();
+    let target = unsafe { info.add(24) };
+    unsafe {
+        target.write_bytes(0, 260);
+        std::ptr::copy_nonoverlapping(name.as_ptr(), target, name.len().min(259));
+    }
+    1
+}
+
+#[test]
+fn code_page_enumeration_stops_on_callback_request() {
+    thread_local! {
+        static SEEN: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    extern "win64" fn stop_after_one(name: *mut u16) -> i32 {
+        let page = unsafe { mead_rt::wide_to_string(name) }.unwrap().parse().unwrap();
+        SEEN.with(|seen| seen.borrow_mut().push(page));
+        0
+    }
+    assert_eq!(unsafe { EnumSystemCodePagesW(stop_after_one as *const () as usize, 2) }, 1);
+    SEEN.with(|seen| assert_eq!(&*seen.borrow(), &[437]));
+    let pages: Vec<_> = enum_code_page_ids(1).unwrap().collect();
+    assert!(pages.contains(&65001));
+    assert!(pages.iter().all(|&page| IsValidCodePage(page) == 1));
+    assert!(enum_code_page_ids(3).is_none());
+}
+
+#[test]
+fn oem_code_pages_support_standard_conversion_and_default_bytes() {
+    use std::ptr::{null, null_mut};
+    let input = [0x82, 0];
+    let mut wide = [0u16; 2];
+    let mut narrow = [0u8; 3];
+    let mut used = 0;
+    let mut info = [0u8; 544];
+    unsafe {
+        assert_eq!(IsValidCodePage(437), 1);
+        assert_eq!(GetCPInfoExW(437, 0, info.as_mut_ptr()), 1);
+        assert_eq!(u32::from_le_bytes(info[..4].try_into().unwrap()), 1);
+        assert_eq!(MultiByteToWideChar(437, 8, input.as_ptr(), -1, wide.as_mut_ptr(), 2), 2);
+        assert_eq!(wide, [0x00e9, 0]);
+        assert_eq!(WideCharToMultiByte(437, 0, wide.as_ptr(), -1, null_mut(), 0, null(), null_mut()), 2);
+        let source = [0x00e9, 0x2603, 0];
+        assert_eq!(WideCharToMultiByte(437, 0, source.as_ptr(), -1, narrow.as_mut_ptr(), 3, &b'!', &mut used), 3);
+        assert_eq!(narrow, [0x82, b'!', 0]);
+        assert_eq!(used, 1);
+    }
 }
 
 #[test]
 fn code_page_queries_and_conversions_use_consistent_encodings() {
     use std::ptr::{null, null_mut};
     let mut info = [0u8; 544];
+    let mut ansi = [0xccu8; 285];
+    assert_eq!(unsafe { GetCPInfoExA(437, 0, ansi.as_mut_ptr()) }, 1);
+    assert_eq!(&ansi[24..31], b"IBM437\0");
+    assert_eq!(ansi[284], 0xcc);
+    assert_eq!(IsDBCSLeadByteEx(932, 0x81), 1);
+    assert_eq!(IsDBCSLeadByteEx(932, 0xa0), 0);
+    assert_eq!(IsDBCSLeadByteEx(437, 0x81), 0);
+    assert_eq!(IsDBCSLeadByte(0x81), 0);
     assert_eq!(IsValidCodePage(0), 0);
     assert_eq!(IsValidCodePage(1252), 1);
     assert_eq!(IsValidCodePage(u32::MAX), 0);
@@ -8911,15 +9802,172 @@ pub unsafe extern "win64" fn LCMapStringW(
     mapped.len() as i32
 }
 
+#[cfg(target_os = "linux")]
+fn unicode_character_symbol(name: &str) -> Option<usize> {
+    use mead_host::linux_x11::HostLibrary;
+    static ICU: std::sync::OnceLock<Option<(HostLibrary, u32)>> = std::sync::OnceLock::new();
+    let (library, version) = ICU.get_or_init(|| {
+        (50..=99).rev().find_map(|version| {
+            HostLibrary::load(&format!("libicuuc.so.{version}")).map(|library| (library, version))
+        })
+    }).as_ref()?;
+    library.symbol(&format!("{name}_{version}")).or_else(|| library.symbol(name))
+}
+
+#[cfg(target_os = "linux")]
+fn bidi_character_type(unit: u16) -> u16 {
+    type Direction = unsafe extern "C" fn(i32) -> i32;
+    static DIRECTION: std::sync::OnceLock<Option<Direction>> = std::sync::OnceLock::new();
+    let direction = DIRECTION.get_or_init(|| {
+        unicode_character_symbol("u_charDirection")
+            .map(|address| unsafe { std::mem::transmute::<usize, Direction>(address) })
+    });
+    let direction = direction.map_or(-1, |direction| unsafe { direction(i32::from(unit)) });
+    match direction {
+        0 => 1,
+        1 | 13 => 2,
+        2..=10 => direction as u16 + 1,
+        _ => 0,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn extended_character_type(unit: u16) -> u16 {
+    if (0xd800..=0xdbff).contains(&unit) {
+        return 0x0800;
+    }
+    if (0xdc00..=0xdfff).contains(&unit) {
+        return 0x1000;
+    }
+    type Category = unsafe extern "C" fn(i32) -> i8;
+    type Property = unsafe extern "C" fn(i32, i32) -> i32;
+    type BinaryProperty = unsafe extern "C" fn(i32, i32) -> i8;
+    static ICU: std::sync::OnceLock<Option<(Category, Property, BinaryProperty)>> = std::sync::OnceLock::new();
+    let ch = i32::from(unit);
+    let mut flags = if char::from_u32(u32::from(unit)).is_some_and(char::is_alphabetic) {
+        0x8000
+    } else {
+        0
+    };
+    if let Some((category, property, binary)) = ICU.get_or_init(|| {
+        Some(unsafe {
+            (
+                std::mem::transmute::<usize, Category>(unicode_character_symbol("u_charType")?),
+                std::mem::transmute::<usize, Property>(unicode_character_symbol("u_getIntPropertyValue")?),
+                std::mem::transmute::<usize, BinaryProperty>(unicode_character_symbol("u_hasBinaryProperty")?),
+            )
+        })
+    }) {
+        let category = unsafe { category(ch) };
+        if matches!(category, 6 | 7) {
+            flags |= 0x0001; // Nonspacing or enclosing mark.
+        }
+        if unsafe { binary(ch, 7) } != 0 { // UCHAR_DIACRITIC
+            flags |= 0x0002;
+        }
+        if category == 6 && unsafe { binary(ch, 0) } != 0 { // UCHAR_ALPHABETIC on a nonspacing mark.
+            flags |= 0x0004;
+        }
+        if matches!(category, 24..=27) {
+            flags |= 0x0008;
+        }
+        flags |= match unsafe { property(ch, 0x1004) } { // East Asian width.
+            2 => 0x0040,
+            3 | 5 => 0x0080,
+            _ => 0,
+        };
+        if unsafe { binary(ch, 17) } != 0 { // UCHAR_IDEOGRAPHIC
+            flags |= 0x0100;
+        }
+    }
+    flags | match unit {
+        0x30a1..=0x30fa | 0x30fd..=0x30ff | 0x31f0..=0x31ff | 0xff66..=0xff9d => 0x0010,
+        0x3041..=0x3096 | 0x309d..=0x309f => 0x0020,
+        0x0640 => 0x0200,
+        0x0027 | 0x002d | 0x00ad | 0x2010 | 0x2011 | 0x2019 => 0x0400,
+        _ => 0,
+    }
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    #[link_name = "GetStringTypeW"]
+    fn host_character_type(kind: u32, src: *const u16, count: i32, out: *mut u16) -> i32;
+}
+
+pub unsafe extern "win64" fn GetStringTypeA(
+    _locale: u32,
+    info_type: u32,
+    src: *const u8,
+    src_len: i32,
+    char_type: *mut u16,
+) -> i32 {
+    if src.is_null() || char_type.is_null() || src_len < -1 || src_len == 0 || !matches!(info_type, 1 | 2 | 4) {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    let bytes = if src_len == -1 {
+        unsafe { std::ffi::CStr::from_ptr(src.cast()).to_bytes_with_nul() }
+    } else {
+        unsafe { std::slice::from_raw_parts(src, src_len as usize) }
+    };
+    let text = decode_code_page(bytes, GetACP()).0;
+    let wide: Vec<_> = text.encode_utf16().collect();
+    let Ok(count) = i32::try_from(wide.len()) else {
+        rt::set_guest_last_error(87);
+        return 0;
+    };
+    unsafe { GetStringTypeW(info_type, wide.as_ptr(), count, char_type) }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn extended_character_classification_covers_marks_scripts_and_surrogates() {
+    let units = [0x0301, 0x3042, 0xff76, 0x4e00, 0x0640, 0xd83d, 0xde00];
+    let mut output = [0; 7];
+    assert_eq!(unsafe { GetStringTypeW(4, units.as_ptr(), 7, output.as_mut_ptr()) }, 1);
+    for (flags, expected) in output.into_iter().zip([3, 0x20, 0x50, 0x100, 0x200, 0x800, 0x1000]) {
+        assert_eq!(flags & expected, expected);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn unicode_direction_classifies_latin_hebrew_arabic_and_numbers() {
+    let units: Vec<_> = "Aאا1١ ".encode_utf16().collect();
+    let mut output = [0; 6];
+    assert_eq!(unsafe { GetStringTypeW(2, units.as_ptr(), 6, output.as_mut_ptr()) }, 1);
+    assert_eq!(output, [1, 2, 2, 3, 6, 10]);
+}
+
+#[test]
+fn ansi_character_classification_counts_decoded_units() {
+    let mut types = [0xffff; 4];
+    let text = "é2\0";
+    assert_eq!(unsafe { GetStringTypeA(0x0409, 1, text.as_ptr(), -1, types.as_mut_ptr()) }, 1);
+    assert_eq!(types[0] & 0x0102, 0x0102);
+    assert_eq!(types[1] & 0x0004, 0x0004);
+    assert_eq!(types[2] & 0x0020, 0x0020);
+    assert_eq!(types[3], 0xffff);
+}
+
 /// `GetStringTypeW` — classify wide characters (`CT_CTYPE1` flags).
 pub unsafe extern "win64" fn GetStringTypeW(
-    _info_type: u32,
+    info_type: u32,
     src: *const u16,
     src_len: i32,
     char_type: *mut u16,
 ) -> i32 {
-    if src.is_null() || char_type.is_null() {
+    if src.is_null() || char_type.is_null() || src_len < -1 || src_len == 0
+        || !matches!(info_type, 1 | 2 | 4)
+    {
+        rt::set_guest_last_error(87);
         return 0;
+    }
+    #[cfg(windows)]
+    if info_type != 1 {
+        return unsafe { host_character_type(info_type, src, src_len, char_type) };
     }
     let slice = if src_len < 0 {
         let mut len = 0usize;
@@ -8931,6 +9979,14 @@ pub unsafe extern "win64" fn GetStringTypeW(
         std::slice::from_raw_parts(src, src_len as usize)
     };
     for (i, &u) in slice.iter().enumerate() {
+        if info_type != 1 {
+            #[cfg(target_os = "linux")]
+            let flags = if info_type == 2 { bidi_character_type(u) } else { extended_character_type(u) };
+            #[cfg(not(target_os = "linux"))]
+            let flags = 0;
+            unsafe { char_type.add(i).write_unaligned(flags) };
+            continue;
+        }
         let mut flags = 0u16;
         if let Some(ch) = char::from_u32(u as u32) {
             if ch.is_alphabetic() {
@@ -8964,7 +10020,7 @@ pub unsafe extern "win64" fn GetStringTypeW(
                 flags |= 0x0080; // C1_XDIGIT
             }
         }
-        char_type.add(i).write(flags);
+        char_type.add(i).write_unaligned(flags);
     }
     1
 }
@@ -9100,7 +10156,327 @@ pub unsafe extern "win64" fn RtlPcToFileHeader(pc: usize, base_of_image: *mut us
     resolved
 }
 
-/// `RtlUnwindEx` — placeholder unwinder entry point.
+#[cfg(target_os = "linux")]
+#[unsafe(naked)]
+pub unsafe extern "win64" fn RtlUnwindEx(
+    _target_frame: usize, _target_ip: usize, _exception_record: usize, _return_value: usize,
+    _context_record: usize, _history_table: usize,
+) {
+    std::arch::naked_asm!(
+        "sub rsp, 0x58",
+        "mov [rsp + 0x30], rcx",
+        "mov [rsp + 0x38], rdx",
+        "mov [rsp + 0x40], r8",
+        "mov [rsp + 0x48], r9",
+        "mov rcx, [rsp + 0x80]",
+        "test rcx, rcx",
+        "jz 2f",
+        "test rcx, 15",
+        "jnz 2f",
+        "call {capture}",
+        "mov rcx, [rsp + 0x80]",
+        "lea rax, [rsp + 0x60]",
+        "mov [rcx + 0x98], rax",
+        "mov rax, [rsp + 0x58]",
+        "mov [rcx + 0xf8], rax",
+        "2:",
+        "mov [rsp + 0x20], rcx",
+        "mov rax, [rsp + 0x88]",
+        "mov [rsp + 0x28], rax",
+        "mov rcx, [rsp + 0x30]",
+        "mov rdx, [rsp + 0x38]",
+        "mov r8, [rsp + 0x40]",
+        "mov r9, [rsp + 0x48]",
+        "call {unwind}",
+        "ud2",
+        capture = sym RtlCaptureContext,
+        unwind = sym unwind_ex_linux,
+    );
+}
+
+/// Unwind with an internal context record.
+#[cfg(target_os = "linux")]
+#[unsafe(naked)]
+pub unsafe extern "win64" fn RtlUnwind(
+    _target_frame: usize, _target_ip: usize, _exception_record: usize, _return_value: usize,
+) {
+    std::arch::naked_asm!(
+        // Shadow space and dispatcher arguments precede the aligned CONTEXT.
+        "sub rsp, 0x528",
+        "mov [rsp + 0x500], rcx",
+        "mov [rsp + 0x508], rdx",
+        "mov [rsp + 0x510], r8",
+        "mov [rsp + 0x518], r9",
+        "lea rcx, [rsp + 0x30]",
+        "call {capture}",
+        "lea rax, [rsp + 0x530]",
+        "mov [rsp + 0xc8], rax",
+        "mov rax, [rsp + 0x528]",
+        "mov [rsp + 0x128], rax",
+        "lea rax, [rsp + 0x30]",
+        "mov [rsp + 0x20], rax",
+        "mov qword ptr [rsp + 0x28], 0",
+        "mov rcx, [rsp + 0x500]",
+        "mov rdx, [rsp + 0x508]",
+        "mov r8, [rsp + 0x510]",
+        "mov r9, [rsp + 0x518]",
+        "call {unwind}",
+        "ud2",
+        capture = sym RtlCaptureContext,
+        unwind = sym unwind_ex_linux,
+    );
+}
+
+#[cfg(windows)]
+pub unsafe extern "win64" fn RtlUnwind(
+    target_frame: usize, target_ip: usize, exception_record: usize, return_value: usize,
+) {
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        #[link_name = "RtlUnwind"]
+        fn native_unwind(frame: usize, ip: usize, record: usize, value: usize);
+    }
+    unsafe { native_unwind(target_frame, target_ip, exception_record, return_value) };
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct UnwindDispatcherContext {
+    control_pc: usize,
+    image_base: usize,
+    function_entry: usize,
+    frame: usize,
+    target_ip: usize,
+    context: *mut u8,
+    handler: usize,
+    handler_data: usize,
+    history: *mut u8,
+    scope_index: u32,
+}
+
+#[cfg(target_os = "linux")]
+unsafe extern "win64" fn unwind_ex_linux(
+    target_frame: usize, target_ip: usize, record: *mut RaisedException64, return_value: usize,
+    context: *mut u8, history: *mut u8,
+) -> ! {
+    const INVALID_TARGET: u32 = 0xc000_0029;
+    const INVALID_DISPOSITION: u32 = 0xc000_0026;
+    const UNWINDING: u32 = 2;
+    const TARGET_UNWIND: u32 = 0x20;
+    const STATUS_UNWIND: u32 = 0xc000_0027;
+    #[repr(align(16))]
+    struct Context([u8; 0x4d0]);
+    fn fail(code: u32) -> ! {
+        unsafe { RaiseException(code, 1, 0, 0) };
+        std::process::abort()
+    }
+    if context.is_null() || context as usize & 15 != 0 || target_frame == 0 || target_ip == 0 {
+        fail(INVALID_TARGET);
+    }
+    let rsp = |context: *const u8| unsafe { context.add(0x98).cast::<usize>().read_unaligned() };
+    let rip = |context: *const u8| unsafe { context.add(0xf8).cast::<usize>().read_unaligned() };
+    let Some(stack) = crate::msvcrt::linux_eh::stack_mapping(rsp(context)) else {
+        fail(INVALID_TARGET);
+    };
+    if !stack.contains(&target_frame) || target_frame < rsp(context) {
+        fail(INVALID_TARGET);
+    }
+    let mut local = RaisedException64 {
+        code: STATUS_UNWIND, flags: 0, nested: 0, address: rip(context),
+        count: 0, alignment: 0, information: [0; 15],
+    };
+    let record = if record.is_null() { &mut local } else { unsafe { &mut *record } };
+    record.flags |= UNWINDING;
+    let mut caller = Context([0; 0x4d0]);
+    for _ in 0..1024 {
+        let sp = rsp(context);
+        let pc = rip(context);
+        if pc == 0 { break }
+        if pc == std::ptr::addr_of!(mead_consolidation_return) as usize {
+            if sp < stack.start || sp.checked_add(56).is_none_or(|end| end > stack.end) {
+                break;
+            }
+            let saved = unsafe { ((sp + 48) as *const *const u8).read_unaligned() };
+            if saved.is_null() || rsp(saved) <= sp {
+                break;
+            }
+            unsafe { std::ptr::copy(saved, context, caller.0.len()) };
+            continue;
+        }
+        let mut base = 0;
+        let entry = RtlLookupFunctionEntry(pc as u64, &mut base, history) as usize;
+        let next = caller.0.as_mut_ptr();
+        unsafe { std::ptr::copy_nonoverlapping(context, next, caller.0.len()) };
+        let (handler, data, frame) = if entry == 0 {
+            if sp.checked_add(8).is_none_or(|end| end > stack.end) || sp < stack.start { break }
+            unsafe {
+                let return_pc = (sp as *const usize).read_unaligned();
+                next.add(0xf8).cast::<usize>().write_unaligned(return_pc);
+                next.add(0x98).cast::<usize>().write_unaligned(sp + 8);
+            }
+            (0, 0, sp)
+        } else {
+            let Some(result) = (unsafe { crate::msvcrt::linux_eh::virtual_unwind(
+                2, base as usize, pc, entry, next, std::ptr::null_mut(),
+            ) }) else { break };
+            result
+        };
+        let mut dispatcher = UnwindDispatcherContext {
+            control_pc: pc, image_base: base as usize, function_entry: entry, frame, target_ip,
+            context, handler, handler_data: data, history, scope_index: 0,
+        };
+        let mut collisions = 0;
+        loop {
+            let frame = dispatcher.frame;
+            if frame > target_frame || !stack.contains(&frame) || !stack.contains(&rsp(context))
+                || rsp(next) <= rsp(context) || rsp(next) > stack.end
+            {
+                fail(INVALID_TARGET);
+            }
+            record.flags &= !TARGET_UNWIND;
+            if frame == target_frame {
+                record.flags |= TARGET_UNWIND;
+            }
+            if dispatcher.handler == 0 {
+                break;
+            }
+            let handler: unsafe extern "win64" fn(*mut RaisedException64, usize, *mut u8, *mut UnwindDispatcherContext) -> i32 =
+                unsafe { std::mem::transmute(dispatcher.handler) };
+            match unsafe { handler(record, frame, context, &mut dispatcher) } {
+                1 => {
+                    record.flags &= !0x40; // EXCEPTION_COLLIDED_UNWIND
+                    break;
+                }
+                3 if collisions < 64 && !dispatcher.context.is_null() => {
+                    collisions += 1;
+                    unsafe { std::ptr::copy(dispatcher.context, context, caller.0.len()) };
+                    dispatcher.context = context;
+                    unsafe { std::ptr::copy_nonoverlapping(context, next, caller.0.len()) };
+                    if unsafe { crate::msvcrt::linux_eh::virtual_unwind(
+                        0, dispatcher.image_base, dispatcher.control_pc, dispatcher.function_entry,
+                        next, std::ptr::null_mut(),
+                    ) }.is_none() {
+                        fail(INVALID_TARGET);
+                    }
+                    record.flags |= 0x40; // EXCEPTION_COLLIDED_UNWIND
+                }
+                _ => fail(INVALID_DISPOSITION),
+            }
+        }
+        let frame = dispatcher.frame;
+        if frame == target_frame {
+            unsafe {
+                context.add(0x78).cast::<usize>().write_unaligned(return_value);
+                if record.code != 0x8000_0029 {
+                    context.add(0xf8).cast::<usize>().write_unaligned(target_ip);
+                }
+                RtlRestoreContext(context, (record as *mut RaisedException64).cast())
+            }
+        }
+        unsafe { std::ptr::copy_nonoverlapping(next, context, caller.0.len()) };
+    }
+    fail(INVALID_TARGET);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn rtl_unwind_entry_points_transfer_to_the_target_and_set_rax() {
+    #[repr(align(16))]
+    struct Context([u8; 0x4d0]);
+    let mut context = Context([0; 0x4d0]);
+    for unwind in [RtlUnwind as *const (), RtlUnwindEx as *const ()] {
+        let result: usize;
+        unsafe {
+            std::arch::asm!(
+                "sub rsp, 48",
+                "mov [rsp + 32], rcx",
+                "mov qword ptr [rsp + 40], 0",
+                "mov rcx, rsp",
+                "lea rdx, [rip + 2f]",
+                "xor r8d, r8d",
+                "mov r9d, 24680",
+                "call r10",
+                "ud2",
+                "2:",
+                "add rsp, 48",
+                in("r10") unwind,
+                in("rcx") context.0.as_mut_ptr(),
+                lateout("rax") result,
+                clobber_abi("win64"),
+            );
+        }
+        assert_eq!(result, 24680);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn rtl_unwind_ex_retries_a_collided_termination_handler_before_resuming() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static OBSERVED_FLAGS: AtomicU32 = AtomicU32::new(0);
+    unsafe extern "win64" fn handler(
+        record: *mut RaisedException64, _: usize, _: *mut u8, dispatcher: *mut UnwindDispatcherContext,
+    ) -> i32 {
+        if unsafe { (*dispatcher).control_pc - (*dispatcher).image_base } == 35 {
+            let flags = unsafe { (*record).flags };
+            OBSERVED_FLAGS.fetch_or(flags, Ordering::Relaxed);
+            if flags & 0x40 == 0 {
+                return 3; // ExceptionCollidedUnwind
+            }
+        }
+        1
+    }
+
+    let mut mapping = mead_host::linux::ExecutableMapping::allocate(4096, 0).unwrap();
+    let base = mapping.base();
+    let mut code = vec![
+        0x48, 0x83, 0xec, 0x38,             // sub rsp, 56
+        0x4c, 0x89, 0x44, 0x24, 0x20,       // mov [rsp + 32], r8
+        0x45, 0x31, 0xc0,                   // xor r8d, r8d
+        0x4c, 0x89, 0x44, 0x24, 0x28,       // mov [rsp + 40], r8
+        0x41, 0xb9, 0x68, 0x24, 0, 0,       // mov r9d, 0x2468
+        0x48, 0xb8,                         // mov rax, RtlUnwindEx
+    ];
+    code.extend_from_slice(&(RtlUnwindEx as *const () as usize).to_le_bytes());
+    code.extend_from_slice(&[0xff, 0xd0, 0x0f, 0x0b]); // call rax; ud2
+    let mut thunk = vec![0x48, 0xb8];
+    thunk.extend_from_slice(&(handler as *const () as usize).to_le_bytes());
+    thunk.extend_from_slice(&[0xff, 0xe0]); // jmp rax
+    let function = [0u32, code.len() as u32, 128];
+    unsafe {
+        let ptr = mapping.as_mut_ptr();
+        std::ptr::copy_nonoverlapping(code.as_ptr(), ptr, code.len());
+        std::ptr::copy_nonoverlapping(thunk.as_ptr(), ptr.add(64), thunk.len());
+        ptr.add(128).cast::<[u8; 8]>().write([0x11, 4, 1, 0, 4, 0x62, 0, 0]);
+        ptr.add(136).cast::<u32>().write(64);
+        assert_eq!(crate::ntdll_unwind::RtlAddFunctionTable(function.as_ptr() as usize, 1, base), 1);
+    }
+
+    #[repr(align(16))]
+    struct Context([u8; 0x4d0]);
+    let mut context = Context([0; 0x4d0]);
+    let result: usize;
+    unsafe {
+        std::arch::asm!(
+            "sub rsp, 32",
+            "mov rcx, rsp",
+            "lea rdx, [rip + 2f]",
+            "call rax",
+            "ud2",
+            "2:",
+            "add rsp, 32",
+            in("r8") context.0.as_mut_ptr(),
+            inlateout("rax") base as usize => result,
+            clobber_abi("win64"),
+        );
+    }
+    assert_eq!(crate::ntdll_unwind::RtlDeleteFunctionTable(function.as_ptr() as usize), 1);
+    assert_eq!(result, 0x2468);
+    assert_eq!(OBSERVED_FLAGS.load(Ordering::Relaxed), 0x42);
+}
+
+/// Unwind through the native exception dispatcher on Windows.
+#[cfg(not(target_os = "linux"))]
 pub extern "win64" fn RtlUnwindEx(
     _target_frame: usize,
     _target_ip: usize,
@@ -9109,6 +10485,19 @@ pub extern "win64" fn RtlUnwindEx(
     _context_record: usize,
     _history_table: usize,
 ) {
+    #[cfg(windows)]
+    {
+        #[link(name = "ntdll")]
+        unsafe extern "system" {
+            #[link_name = "RtlUnwindEx"]
+            fn native_unwind(frame: usize, ip: usize, record: usize, value: usize,
+                context: usize, history: usize);
+        }
+        unsafe { native_unwind(_target_frame, _target_ip, _exception_record, _return_value,
+            _context_record, _history_table) };
+        refresh_guest_static_tls_after_host_call();
+    }
+    #[cfg(not(windows))]
     rt::log(format_args!("RtlUnwindEx called"));
 }
 
@@ -9204,15 +10593,55 @@ unsafe extern "win64" fn restore_context64(_context: *const u8) -> ! {
     );
 }
 
+#[cfg(target_os = "linux")]
+unsafe extern "win64" {
+    static mead_consolidation_return: u8;
+}
+
+// The saved CONTEXT is a synthetic caller for unwinds started inside the callback.
+#[cfg(target_os = "linux")]
+#[unsafe(naked)]
+unsafe extern "win64" fn call_consolidation(
+    _context: *mut u8, _callback: usize, _record: *const u8,
+) -> usize {
+    std::arch::naked_asm!(
+        "sub rsp, 56",
+        // Keep the saved CONTEXT beyond the shadow space and two stack arguments.
+        "mov [rsp + 48], rcx",
+        "mov rcx, r8",
+        "call rdx",
+        ".globl mead_consolidation_return",
+        ".hidden mead_consolidation_return",
+        "mead_consolidation_return:",
+        "add rsp, 56",
+        "ret",
+    );
+}
+
 /// Restore a captured x64 context, optionally applying CRT long-jump state.
 pub unsafe extern "win64" fn RtlRestoreContext(context: *mut u8, record: *const u8) -> ! {
     if !record.is_null() {
-        let record = unsafe { &*record.cast::<RaisedException64>() };
+        let record_address = record.cast::<RaisedException64>();
+        let record = unsafe { record_address.read_unaligned() };
         if record.count != 0 && record.information[0] != 0 {
             match record.code {
                 0x8000_0026 => unsafe { apply_jump_buffer64(context, record.information[0] as *const u8) },
                 0x8000_0029 => {
-                    rt::log(format_args!("RtlRestoreContext: frame consolidation is unavailable"));
+                    #[cfg(target_os = "linux")]
+                    unsafe {
+                        let ip = call_consolidation(context, record.information[0], record_address.cast());
+                        context.add(0xf8).cast::<usize>().write_unaligned(ip);
+                    }
+                    #[cfg(windows)]
+                    {
+                        #[link(name = "ntdll")]
+                        unsafe extern "system" {
+                            #[link_name = "RtlRestoreContext"]
+                            fn native_restore(context: *mut u8, record: *const RaisedException64) -> !;
+                        }
+                        unsafe { native_restore(context, record_address) };
+                    }
+                    #[cfg(not(any(target_os = "linux", windows)))]
                     std::process::abort();
                 }
                 _ => {}
@@ -9271,6 +10700,71 @@ unsafe fn apply_jump_buffer64(context: *mut u8, buffer: *const u8) {
         context.add(0x118).cast::<u32>().write_unaligned(mxcsr);
         context.add(0x100).cast::<u16>().write_unaligned(control);
         ptr::copy_nonoverlapping(buffer.add(0x60), context.add(0x200), 10 * 16);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn rtl_restore_context_uses_the_consolidation_callback_continuation() {
+    unsafe extern "win64" fn callback(record: *const RaisedException64) -> usize {
+        unsafe { (*record).information[1] }
+    }
+
+    #[unsafe(naked)]
+    unsafe extern "win64" fn nested_callback(_record: *const RaisedException64) -> usize {
+        std::arch::naked_asm!(
+            "mov rdx, [rcx + 40]",
+            "mov rax, [rcx + 56]",
+            "mov [rsp + 40], rax",
+            "mov qword ptr [rsp + 48], 0",
+            "mov rcx, [rcx + 48]",
+            "xor r8d, r8d",
+            "mov r9d, 23456",
+            "jmp {unwind}",
+            unwind = sym RtlUnwindEx,
+        );
+    }
+
+    #[repr(align(16))]
+    struct Context([u8; 0x4d0]);
+    let mut context = Context([0; 0x4d0]);
+    let mut nested_context = Context([0; 0x4d0]);
+    for (handler, expected) in [
+        (callback as *const () as usize, 12345),
+        (nested_callback as *const () as usize, 23456),
+    ] {
+        let mut record = RaisedException64 {
+            code: 0x8000_0029, flags: 0, nested: 0, address: 0, count: 4, alignment: 0,
+            information: [0; 15],
+        };
+        record.information[0] = handler;
+        record.information[3] = nested_context.0.as_mut_ptr() as usize;
+        let result: usize;
+        unsafe {
+            std::arch::asm!(
+                "sub rsp, 48",
+                "mov [rsp + 32], rcx",
+                "mov [rsp + 40], rdx",
+                "call {capture}",
+                "mov rcx, [rsp + 32]",
+                "mov rdx, [rsp + 40]",
+                "lea rax, [rip + 2f]",
+                "mov [rdx + 40], rax",
+                "mov [rdx + 48], rsp",
+                "mov qword ptr [rcx + 0x78], 12345",
+                "call {restore}",
+                "ud2",
+                "2:",
+                "add rsp, 48",
+                capture = sym RtlCaptureContext,
+                restore = sym RtlRestoreContext,
+                in("rcx") context.0.as_mut_ptr(),
+                in("rdx") &mut record,
+                lateout("rax") result,
+                clobber_abi("win64"),
+            );
+        }
+        assert_eq!(result, expected);
     }
 }
 
@@ -9515,19 +11009,19 @@ pub unsafe extern "win64" fn RtlGetNtVersionNumbers(major: *mut u32, minor: *mut
 }
 
 #[cfg(target_os = "linux")]
-pub unsafe extern "win64" fn GetProductInfo(_major: u32, _minor: u32, _sp_major: u32, _sp_minor: u32, product: *mut u32) -> i32 {
-    if product.is_null() { return 0; }
-    unsafe { product.write_unaligned(0x30) }; // PRODUCT_PROFESSIONAL, a workstation edition
-    1
+pub unsafe extern "win64" fn GetProductInfo(major: u32, minor: u32, sp_major: u32, sp_minor: u32, product: *mut u32) -> i32 {
+    i32::from(unsafe { crate::ntdll::RtlGetProductInfo(major, minor, sp_major, sp_minor, product) })
 }
 
 mod power_status;
 pub use power_status::GetSystemPowerStatus;
 #[cfg(target_os = "linux")]
-pub use power_status::{CallNtPowerInformation, CallNtPowerInformation32, SetThreadExecutionState, x86_processor_count};
+pub use power_status::{CallNtPowerInformation, CallNtPowerInformation32, GetPwrCapabilities, IsPwrHibernateAllowed, IsPwrShutdownAllowed, IsPwrSuspendAllowed, PowerDeterminePlatformRole, PowerDeterminePlatformRoleEx, SetThreadExecutionState, x86_processor_count};
 
 #[cfg(target_os = "linux")]
 pub(crate) mod linux_nls;
+#[cfg(target_os = "linux")]
+pub use linux_nls::{enum_geo_id, enum_geo_name, EnumSystemGeoID, EnumSystemGeoNames, GetUserGeoID, GetUserDefaultGeoName, GetGeoInfoA, GetGeoInfoW, GetGeoInfoEx, GetCurrencyFormatA, GetCurrencyFormatW, GetCurrencyFormatEx, GetNumberFormatA, GetNumberFormatW, GetNumberFormatEx, number_format, GetDateFormatEx, GetTimeFormatEx, enum_date_time_pattern, enum_date_time_pattern_by_name, EnumDateFormatsA, EnumDateFormatsW, EnumDateFormatsExA, EnumDateFormatsExW, EnumDateFormatsExEx, EnumTimeFormatsA, EnumTimeFormatsW, EnumTimeFormatsEx, enum_calendar_value, enum_calendar_value_by_name, EnumCalendarInfoExA, EnumCalendarInfoExW, EnumCalendarInfoExEx, GetCalendarInfoA, GetCalendarInfoW, GetCalendarInfoEx, EnumCalendarInfoA, EnumCalendarInfoW, enum_ui_language_name, EnumUILanguagesA, EnumUILanguagesW, enum_system_lcid_names, enum_system_locale_name, EnumSystemLocalesA, EnumSystemLocalesW, GetStringTypeExW, GetSystemDefaultLocaleName, ResolveLocaleName, GetUserDefaultLocaleName, IsValidLocaleName, LCIDToLocaleName, LocaleNameToLCID, GetLocaleInfoEx};
 
 static RESTART_SETTINGS: std::sync::Mutex<Option<(Vec<u16>, u32)>> = std::sync::Mutex::new(None);
 

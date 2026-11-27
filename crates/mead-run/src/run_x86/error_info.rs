@@ -48,10 +48,7 @@ unsafe fn query(runtime: &Arc<Runtime>, object: u32, iid: u128) -> io::Result<(u
 pub(super) const ARGS: [u32; 13] = [3, 1, 1, 5, 2, 3, 1, 1, 2, 2, 2, 2, 2];
 
 pub(super) fn gate_offset(runtime: &Runtime) -> usize {
-    runtime.shell_folder_offset
-        + super::shell_folder::ARGS.len()
-        + super::shell_folder::ENUM_ARGS.len()
-        + super::shell_data::ARGS.len()
+    super::shell_item::array_offset(runtime) + super::shell_item::ARRAY_ARGS.len()
 }
 
 const ERROR_TABLE_OFFSET: u32 = 8 * 4;
@@ -567,12 +564,69 @@ pub(super) fn capture(
     Ok(0)
 }
 
+unsafe fn inspect_string(runtime: &Arc<Runtime>, args: &[u32], wide: bool) -> u32 {
+    let (handle, args) = if wide {
+        (u64::from(args[0]) | (u64::from(args[1]) << 32), &args[2..])
+    } else {
+        (u64::from(args[0]), &args[1..])
+    };
+    let [machine, callback, context, length, address] = args[..5].try_into().unwrap();
+    if length == 0 || address == 0 {
+        return INVALID_ARG;
+    }
+    unsafe {
+        (length as *mut u32).write_unaligned(0);
+        if wide {
+            (address as *mut u64).write_unaligned(0);
+        } else {
+            (address as *mut u32).write_unaligned(0);
+        }
+    }
+    if callback == 0 || (!wide && machine as u16 == 0x8664) {
+        return INVALID_ARG;
+    }
+    match mead_winapi::ole::inspect_hstring(handle, machine as u16, |target, bytes| {
+        let Ok(mut scratch) = ExecutableMapping::allocate_x86(bytes.len(), 0) else {
+            return 0x8007_000eu32 as i32;
+        };
+        let target_args = [context, target as u32, (target >> 32) as u32, bytes.len() as u32, scratch.base() as u32];
+        let callback_args = if wide {
+            target_args.to_vec()
+        } else {
+            vec![target_args[0], target_args[1], target_args[3], target_args[4]]
+        };
+        match runtime.call_guest(callback, &callback_args) {
+            Ok(0) => {
+                unsafe { std::ptr::copy_nonoverlapping(scratch.as_mut_ptr(), bytes.as_mut_ptr(), bytes.len()) };
+                0
+            }
+            Ok(status) => status as i32,
+            Err(_) => 0x8000_4005u32 as i32,
+        }
+    }) {
+        Ok((count, buffer)) => {
+            unsafe {
+                (length as *mut u32).write_unaligned(count);
+                if wide {
+                    (address as *mut u64).write_unaligned(buffer);
+                } else {
+                    (address as *mut u32).write_unaligned(buffer as u32);
+                }
+            }
+            0
+        }
+        Err(status) => status as u32,
+    }
+}
+
 pub(super) unsafe fn dispatch(
     runtime: &Arc<Runtime>,
     name: &str,
     args: &[u32],
 ) -> io::Result<(u32, u32)> {
     Ok(match name {
+        "WindowsInspectString" => (6, unsafe { inspect_string(runtime, args, false) }),
+        "WindowsInspectString2" => (7, unsafe { inspect_string(runtime, args, true) }),
         "SetErrorInfo" if args[0] != 0 => (2, INVALID_ARG),
         "SetErrorInfo" => {
             if args[1] != 0 {
@@ -1009,6 +1063,22 @@ pub(super) fn verify_pe32_reference_transfer(runtime: &Arc<Runtime>) {
         (text as *mut u16).write(90);
         let (_, copied_raw) = call("WindowsGetStringRawBuffer", &[copied, 0]);
         assert_eq!((copied_raw as *const [u16; 4]).read(), [65, 0, 67, 0]);
+        // Copy the debugger's requested bytes from the target to its output buffer.
+        let reader = [
+            0x56, 0x57, // push esi; push edi
+            0x8b, 0x74, 0x24, 0x10, // mov esi, [esp+16] (target)
+            0x8b, 0x4c, 0x24, 0x14, // mov ecx, [esp+20] (size)
+            0x8b, 0x7c, 0x24, 0x18, // mov edi, [esp+24] (buffer)
+            0xf3, 0xa4, // rep movsb
+            0x5f, 0x5e, 0x31, 0xc0, 0xc2, 0x10, 0x00,
+        ];
+        let mut reader_code = ExecutableMapping::allocate_x86(reader.len(), 0).unwrap();
+        std::ptr::copy_nonoverlapping(reader.as_ptr(), reader_code.as_mut_ptr(), reader.len());
+        let callback = reader_code.base() as u32;
+        assert_eq!(call("WindowsInspectString", &[copied, 0x014c, callback, 0, output, output + 4]), (6, 0));
+        assert_eq!((output as *const [u32; 2]).read_unaligned(), [3, copied_raw]);
+        assert_eq!(call("WindowsInspectString", &[copied, 0x8664, callback, 0, output, output + 4]), (6, INVALID_ARG));
+        assert_eq!((output as *const [u32; 2]).read_unaligned(), [0, 0]);
         for (name, expected) in [
             ("WindowsTrimStringStart", [0, 67, 0]),
             ("WindowsTrimStringEnd", [65, 0, 0]),

@@ -96,6 +96,10 @@ unsafe extern "win64" fn get_logical_id(_: *const Context, output: *mut u8) -> i
 }
 
 unsafe extern "win64" fn set_logical_id(_: *const Context, id: *const [u8; 16]) -> i32 {
+    unsafe { set_current_logical_thread_id(id) }
+}
+
+pub unsafe fn set_current_logical_thread_id(id: *const [u8; 16]) -> i32 {
     if id.is_null() {
         return POINTER;
     }

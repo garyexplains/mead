@@ -170,7 +170,7 @@ pub fn set_guest_loader_lock_owned(owned: bool) {
 }
 
 struct GuestThreadState {
-    teb: Box<[u8]>,
+    teb: Box<UnsafeCell<[u8; 0x2000]>>,
     peb: Box<UnsafeCell<[u8; PAGE_SIZE]>>,
     stack_bounds: Option<(usize, usize)>,
     _process_parameters: Box<[u8]>,
@@ -229,7 +229,8 @@ impl GuestThreadEnvironment {
 
     /// Build TEB/PEB pages for this guest image and host thread.
     pub fn new(image_base: u64) -> Self {
-        let mut teb = vec![0u8; 0x2000].into_boxed_slice();
+        let teb_storage = Box::new(UnsafeCell::new([0u8; 0x2000]));
+        let teb = unsafe { &mut *teb_storage.get() };
         let mut peb = Box::new(UnsafeCell::new([0u8; PAGE_SIZE]));
         let mut process_parameters = vec![0u8; 0x440].into_boxed_slice();
         let tls_slots = vec![Cell::new(0); Self::STATIC_TLS_SLOTS].into_boxed_slice();
@@ -245,15 +246,15 @@ impl GuestThreadEnvironment {
         // follow a garbage function pointer.
         let stack_bounds = Self::current_stack_bounds();
         if let Some((limit, base)) = stack_bounds {
-            write_usize(&mut teb, 0x08, base);
-            write_usize(&mut teb, 0x10, limit);
+            write_usize(teb, 0x08, base);
+            write_usize(teb, 0x10, limit);
         }
-        write_usize(&mut teb, 0x28, 0); // security cookie: guest CRT fills it
-        write_usize(&mut teb, 0x30, teb_ptr);
-        write_usize(&mut teb, 0x40, std::process::id() as usize);
-        write_usize(&mut teb, 0x48, current_thread_id() as usize);
-        write_usize(&mut teb, 0x58, tls_ptr);
-        write_usize(&mut teb, 0x60, peb_ptr);
+        write_usize(teb, 0x28, 0); // security cookie: guest CRT fills it
+        write_usize(teb, 0x30, teb_ptr);
+        write_usize(teb, 0x40, std::process::id() as usize);
+        write_usize(teb, 0x48, current_thread_id() as usize);
+        write_usize(teb, 0x58, tls_ptr);
+        write_usize(teb, 0x60, peb_ptr);
 
         // PEB: +0x10 ImageBaseAddress, +0x18 Ldr, +0x20 ProcessParameters.
         write_usize(peb.get_mut(), 0x10, image_base as usize);
@@ -266,7 +267,7 @@ impl GuestThreadEnvironment {
         write_usize(peb.get_mut(), 0x110, std::ptr::addr_of!(GUEST_LOADER_LOCK) as usize);
 
         Self(Rc::new(GuestThreadState {
-            teb,
+            teb: teb_storage,
             peb,
             stack_bounds,
             _process_parameters: process_parameters,
@@ -277,7 +278,7 @@ impl GuestThreadEnvironment {
 
     /// TEB base to install as GS base for the guest thread.
     pub fn teb_base(&self) -> usize {
-        self.0.teb.as_ptr() as usize
+        self.0.teb.get() as usize
     }
 
     /// Populate one static TLS slot and return its guest-visible data block.
@@ -334,7 +335,11 @@ impl GuestThreadEnvironment {
             return Err(io::Error::last_os_error());
         }
         let previous_guest = ACTIVE_GUEST.with(|active| active.replace(Some(self.0.clone())));
-        Ok(GsBaseGuard { previous, previous_guest })
+        let teb = self.teb_base() as *mut u8;
+        let errors = unsafe {
+            mead_rt::attach_guest_error_slots(teb.add(0x68).cast(), teb.add(0x1250).cast())
+        };
+        Ok(GsBaseGuard { previous, previous_guest, errors: Some(errors) })
     }
 }
 
@@ -368,6 +373,7 @@ impl GuestThreadState {
 pub struct GsBaseGuard {
     previous: usize,
     previous_guest: Option<Rc<GuestThreadState>>,
+    errors: Option<mead_rt::GuestErrorSlotsGuard>,
 }
 
 /// Guest image extent used to annotate crash addresses.
@@ -827,6 +833,7 @@ pub unsafe fn arm_guest_watchpoints(image_base: u64, rvas: &[u64]) {
 
 impl Drop for GsBaseGuard {
     fn drop(&mut self) {
+        drop(self.errors.take());
         ACTIVE_GUEST.with(|active| active.replace(self.previous_guest.take()));
         unsafe {
             let _ = syscall(SYS_ARCH_PRCTL, ARCH_SET_GS, self.previous);
@@ -935,6 +942,17 @@ mod guest_thread_tests {
         let teb = environment.teb_base() as *const usize;
         let (base, limit) = unsafe { (teb.add(1).read(), teb.add(2).read()) };
         assert!(limit <= address && address < base);
+    }
+
+    #[test]
+    fn active_teb_error_slots_share_state_with_the_runtime() {
+        let environment = GuestThreadEnvironment::new(0);
+        let teb = environment.teb_base() as *mut u8;
+        let _guard = environment.activate().unwrap();
+        mead_rt::set_guest_last_error(123);
+        assert_eq!(unsafe { teb.add(0x68).cast::<u32>().read_unaligned() }, 123);
+        unsafe { teb.add(0x1250).cast::<i32>().write_unaligned(-7) };
+        assert_eq!(mead_rt::guest_last_status(), -7);
     }
 
     #[test]

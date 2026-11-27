@@ -13,6 +13,7 @@ use std::{
 const UNKNOWN: u128 = 0x46000000000000c00000000000000000;
 const ENUM_ID_LIST: u128 = 0x46000000000000c000000000000214f2;
 const FOLDER: u128 = 0x46000000000000c000000000000214e6;
+const QUERY_INFO: u128 = 0x46000000000000c00000000000021500;
 const INVALID: u32 = 0x8007_0057;
 const NO_INTERFACE: u32 = 0x8000_4002;
 const OUT_OF_MEMORY: u32 = 0x8007_000e;
@@ -21,6 +22,15 @@ const NOT_IMPLEMENTED: u32 = 0x8000_4001;
 
 pub(super) const ARGS: [u32; 13] = [3, 1, 1, 7, 4, 5, 5, 4, 4, 4, 7, 4, 6];
 pub(super) const ENUM_ARGS: [u32; 7] = [3, 1, 1, 4, 2, 1, 2];
+pub(super) const INFO_ARGS: [u32; 5] = [3, 1, 1, 3, 2];
+pub(super) type InfoObjects = HashMap<u32, FolderInfo>;
+
+pub(super) struct FolderInfo {
+    _mapping: ExecutableMapping,
+    references: u32,
+    name: String,
+}
+
 pub(super) type Enumerators = HashMap<u32, Enumerator>;
 
 pub(super) struct Enumerator {
@@ -109,15 +119,32 @@ unsafe fn make(runtime: &Runtime, path: Option<String>, output: u32) -> u32 {
     }
 }
 
-unsafe fn object_method(runtime: &Arc<Runtime>, slot: usize, args: &[u32]) -> std::io::Result<u32> {
+pub(super) unsafe fn object_method(runtime: &Arc<Runtime>, slot: usize, args: &[u32]) -> std::io::Result<u32> {
     let table = unsafe { (args[0] as *const u32).read_unaligned() } as *const u32;
     let method = unsafe { table.add(slot).read_unaligned() };
     runtime.call_guest(method, args)
 }
 
 unsafe fn data_object_pidl(runtime: &Arc<Runtime>, object: u32, format: u32, medium: u32) -> std::io::Result<Option<Vec<u8>>> {
+    unsafe {
+        read_data_object_selection(runtime, object, format, medium, true, |cida, bytes| {
+            if cida {
+                mead_winapi::ole::shell_id_list_pidl(bytes)
+            } else {
+                let path = shell::drop_file_paths(bytes, true, 1)?.pop()?;
+                make_pidl_bytes(&path)
+            }
+        })
+    }
+}
+
+pub(super) unsafe fn read_data_object_selection<T>(
+    runtime: &Arc<Runtime>, object: u32, format: u32, medium: u32,
+    allow_hdrop: bool, parse: impl Fn(bool, &[u8]) -> Option<T>,
+) -> std::io::Result<Option<T>> {
     let shell_id_list = mead_winapi::ole::shell_id_list_format();
-    for kind in [shell_id_list, 15].into_iter().filter(|&kind| kind != 0) {
+    let hdrop = if allow_hdrop { 15 } else { 0 };
+    for kind in [shell_id_list, hdrop].into_iter().filter(|&kind| kind != 0) {
         unsafe {
             // FORMATETC: null target device, DVASPECT_CONTENT, lindex=-1, TYMED_HGLOBAL.
             (format as *mut [u32; 5]).write([u32::from(kind), 0, 1, u32::MAX, 1]);
@@ -132,12 +159,7 @@ unsafe fn data_object_pidl(runtime: &Arc<Runtime>, object: u32, format: u32, med
             let allocations = runtime.allocations.lock().unwrap();
             allocations.get(&storage[1]).and_then(|item| {
                 let bytes = unsafe { std::slice::from_raw_parts(storage[1] as *const u8, item.requested) };
-                if kind == shell_id_list {
-                    mead_winapi::ole::shell_id_list_pidl(bytes)
-                } else {
-                    let path = shell::drop_file_paths(bytes, true, 1)?.pop()?;
-                    make_pidl_bytes(&path)
-                }
+                parse(kind == shell_id_list, bytes)
             })
         } else {
             None
@@ -241,6 +263,10 @@ pub(super) unsafe fn id_list_from_object(runtime: &Arc<Runtime>, object: u32, ou
         return Ok(0);
     }
     Ok(NO_INTERFACE)
+}
+
+pub(super) fn path_for_folder(runtime: &Runtime, folder: u32) -> Option<Option<String>> {
+    runtime.shell_folders.lock().unwrap().get(&folder).map(|folder| folder.path.clone())
 }
 
 pub(super) unsafe fn desktop(runtime: &Runtime, output: u32) -> u32 {
@@ -477,7 +503,18 @@ pub(super) unsafe fn call(runtime: &Arc<Runtime>, slot: usize, args: &[u32]) -> 
         }
         8 => {
             unsafe { write_output(args[3], 0) };
-            NOT_IMPLEMENTED
+            if args[2] == 0 || args[3] == 0 {
+                return INVALID;
+            }
+            let iid = unsafe { (args[2] as *const u128).read_unaligned() };
+            if iid != QUERY_INFO {
+                return NO_INTERFACE;
+            }
+            let name = folder.path.as_deref().map_or("Desktop", |path| {
+                path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or(path)
+            }).to_owned();
+            drop(objects);
+            unsafe { make_info(runtime, name, args[3]) }
         }
         10 => {
             drop(objects);
@@ -489,6 +526,83 @@ pub(super) unsafe fn call(runtime: &Arc<Runtime>, slot: usize, args: &[u32]) -> 
             unsafe { set_name(runtime, folder.as_deref(), args[2], args[3], args[5]) }
         }
         _ => NOT_IMPLEMENTED,
+    }
+}
+
+unsafe fn make_info(runtime: &Runtime, name: String, output: u32) -> u32 {
+    let Ok(mut memory) = ExecutableMapping::allocate_x86((INFO_ARGS.len() + 1) * 4, 0) else {
+        return OUT_OF_MEMORY;
+    };
+    let address = memory.base() as u32;
+    let table = memory.as_mut_ptr().cast::<u32>();
+    let offset = super::shell_item::gate_offset(runtime) - INFO_ARGS.len();
+    unsafe {
+        table.write(address + 4);
+        for slot in 0..INFO_ARGS.len() {
+            table.add(slot + 1).write(runtime.gates.import(offset + slot));
+        }
+    }
+    runtime.shell_folder_info.lock().unwrap().insert(address, FolderInfo {
+        _mapping: memory,
+        references: 1,
+        name,
+    });
+    unsafe { write_output(output, address) };
+    0
+}
+
+pub(super) unsafe fn info_call(runtime: &Runtime, slot: usize, args: &[u32]) -> u32 {
+    let mut objects = runtime.shell_folder_info.lock().unwrap();
+    let Some(info) = objects.get_mut(&args[0]) else {
+        return INVALID;
+    };
+    match slot {
+        0 => {
+            unsafe { write_output(args[2], 0) };
+            if args[1] == 0 || args[2] == 0 {
+                return INVALID;
+            }
+            if !matches!(unsafe { (args[1] as *const u128).read_unaligned() }, UNKNOWN | QUERY_INFO) {
+                return NO_INTERFACE;
+            }
+            info.references += 1;
+            unsafe { write_output(args[2], args[0]) };
+            0
+        }
+        1 => {
+            info.references += 1;
+            info.references
+        }
+        2 => {
+            info.references -= 1;
+            let remaining = info.references;
+            if remaining == 0 {
+                objects.remove(&args[0]);
+            }
+            remaining
+        }
+        3 => {
+            if args[2] == 0 {
+                return INVALID;
+            }
+            unsafe { write_output(args[2], 0) };
+            let units: Vec<_> = info.name.encode_utf16().chain([0]).collect();
+            drop(objects);
+            let text = low_allocate(&runtime.allocations, units.len() * 2);
+            if text == 0 {
+                return OUT_OF_MEMORY;
+            }
+            unsafe {
+                ptr::copy_nonoverlapping(units.as_ptr(), text as *mut u16, units.len());
+                write_output(args[2], text);
+            }
+            0
+        }
+        4 if args[1] != 0 => {
+            unsafe { write_output(args[1], 0) };
+            0
+        }
+        _ => INVALID,
     }
 }
 
@@ -522,6 +636,17 @@ unsafe fn display_name(
     0
 }
 
+pub(super) unsafe fn bind_folder_path(runtime: &Runtime, path: &str, iid: u32, output: u32) -> u32 {
+    if output == 0 {
+        return INVALID;
+    }
+    unsafe { write_output(output, 0) };
+    if let Err(status) = unsafe { supported(iid) } {
+        return status;
+    }
+    unsafe { make(runtime, Some(path.to_owned()), output) }
+}
+
 unsafe fn bind_storage(
     runtime: &Arc<Runtime>,
     item: u32,
@@ -536,6 +661,22 @@ unsafe fn bind_storage(
     if iid == 0 || item == 0 {
         return INVALID;
     }
+    let Some(path) = (unsafe { shell::item_path(item as *const u16) }) else {
+        return INVALID;
+    };
+    unsafe { bind_stream_path(runtime, path, context, iid, output) }
+}
+
+pub(super) unsafe fn bind_stream_path(
+    runtime: &Arc<Runtime>, path: String, context: u32, iid: u32, output: u32,
+) -> u32 {
+    if output == 0 {
+        return INVALID;
+    }
+    unsafe { write_output(output, 0) };
+    if iid == 0 {
+        return INVALID;
+    }
     const STREAM: u128 = 0x46000000000000c0000000000000000c;
     const SEQUENTIAL_STREAM: u128 = 0x3d774400aa00e5ad11ce2a1c0c733a30;
     if !matches!(
@@ -544,9 +685,6 @@ unsafe fn bind_storage(
     ) {
         return NO_INTERFACE;
     }
-    let Some(path) = (unsafe { shell::item_path(item as *const u16) }) else {
-        return INVALID;
-    };
     let mode = if context == 0 {
         0
     } else {

@@ -120,6 +120,16 @@ pub fn by_address(runtime: &Runtime, address: u32) -> Option<u32> {
         .map(|(&base, _)| base)
 }
 
+pub fn retain_by_address(runtime: &Runtime, address: u32) -> Option<u32> {
+    let mut modules = runtime.dlls.lock().unwrap();
+    let (&base, module) = modules.entries.iter_mut().find(|(base, module)| {
+        module.attached && address.checked_sub(**base)
+            .is_some_and(|offset| (offset as usize) < module._mapping.size())
+    })?;
+    module.refs += 1;
+    Some(base)
+}
+
 pub fn filename(runtime: &Runtime, base: u32) -> Option<String> {
     let path = runtime
         .dlls

@@ -10,9 +10,11 @@ pub(crate) mod recent;
 #[cfg(target_os = "linux")]
 pub(crate) mod item_id;
 #[cfg(target_os = "linux")]
+pub mod link_file;
+#[cfg(target_os = "linux")]
 pub use crate::ole::file_dialog::filesystem_display_name_text;
 #[cfg(target_os = "linux")]
-pub use item_id::{append_id_bytes, folder_location_units, filesystem_pidl_from_path, ILFindLastID, ILGetNext, ILRemoveLastID, ILFindChild, ILGetSize, ILIsEqual, ILIsParent, serialized_pidl_size, valid_serialized_pidl, filesystem_item_units, item_path, SHGetPathFromIDListA, SHGetPathFromIDListEx};
+pub use item_id::{child_item_path, join_item_path, append_id_bytes, folder_location_units, filesystem_pidl_from_path, ILFindLastID, ILGetNext, ILRemoveLastID, ILFindChild, ILGetSize, ILIsEqual, ILIsParent, serialized_pidl_size, valid_serialized_pidl, filesystem_item_units, item_path, SHGetPathFromIDListA, SHGetPathFromIDListEx};
 #[cfg(target_os = "linux")]
 pub(crate) mod folder;
 #[cfg(target_os = "linux")]
@@ -836,23 +838,56 @@ pub unsafe extern "win64" fn BrandingFormatString(format: *const u16) -> *mut u1
 
 // --- ext-ms-win-cmd-util-l1-1-0.dll & Wldp.dll delay-load surface -----------
 
-pub extern "win64" fn DoSHChangeNotify(
-    _event_id: i32,
-    _flags: u32,
-    _item1: *const u8,
-    _item2: *const u8,
-) {
+#[cfg(any(target_os = "linux", windows))]
+pub mod change_notify;
+
+pub unsafe extern "win64" fn DoSHChangeNotify(event: i32, flags: u32, first: *const u8, second: *const u8) {
+    #[cfg(any(target_os = "linux", windows))]
+    unsafe { change_notify::SHChangeNotify(event, flags, first, second) };
 }
 
-pub extern "win64" fn ShellExecuteWorker(
-    _hwnd: usize,
-    _verb: *const u16,
-    _file: *const u16,
-    _params: *const u16,
-    _dir: *const u16,
+/// Launch through the shell and return either the process handle or a shell error code.
+pub unsafe extern "win64" fn ShellExecuteWorker(
+    _flags: u32,
+    file: *const u16,
+    params: *const u16,
+    dir: *const u16,
     _show: i32,
+    process_out: *mut usize,
+    error_out: *mut u32,
 ) -> i32 {
-    1
+    if process_out.is_null() || error_out.is_null() {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    let (instance, process) = unsafe { shell_execute(0x40, std::ptr::null(), file, params, dir) };
+    if instance > 32 {
+        unsafe { process_out.write_unaligned(process) };
+        1
+    } else {
+        let error = match instance {
+            0 => 8, // Out of memory.
+            32 => 2, // The command processor reports a missing file.
+            code => code as u32,
+        };
+        unsafe { error_out.write_unaligned(error) };
+        0
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn shell_execute_worker_reports_launch_failure() {
+    let file: Vec<u16> = "mead-unsupported-scheme:".encode_utf16().chain([0]).collect();
+    let null = std::ptr::null();
+    let mut process = usize::MAX;
+    let mut error = 0;
+    assert_eq!(unsafe {
+        ShellExecuteWorker(0, file.as_ptr(), null, null, 1, &mut process, &mut error)
+    }, 0);
+    assert_eq!(process, usize::MAX);
+    assert_eq!(error, 31);
+    assert_eq!(rt::guest_last_error(), 1155);
 }
 
 pub extern "win64" fn GetVDMCurrentDirectoriesStub(_cch: u32, _buf: *mut u8) -> u32 {
@@ -1605,6 +1640,16 @@ mod color_tests {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) fn association_registry_string(suffix: &str, value: &str) -> Option<String> {
+    [r"HKCU\Software\Classes", r"HKCR", r"HKLM\Software\Classes"]
+        .into_iter()
+        .find_map(|root| {
+            crate::advapi32::installer_registry_string(&format!("{root}\\{suffix}"), value)
+                .ok().flatten()
+        })
+}
+
+#[cfg(target_os = "linux")]
 pub unsafe extern "win64" fn AssocQueryStringW(
     flags: u32, kind: u32, association: *const u16, extra: *const u16,
     output: *mut u16, count: *mut u32,
@@ -1614,14 +1659,7 @@ pub unsafe extern "win64" fn AssocQueryStringW(
     }
     let association = unsafe { rt::wide_to_string(association) }.unwrap_or_default();
     let verb = unsafe { rt::wide_to_string(extra) }.filter(|verb| !verb.is_empty()).unwrap_or_else(|| "open".into());
-    let registry = |suffix: &str, value| {
-        for root in [r"HKCU\Software\Classes", r"HKLM\Software\Classes"] {
-            if let Some(result) = crate::advapi32::installer_registry_string(&format!("{root}\\{suffix}"), value).ok().flatten() {
-                return Some(result);
-            }
-        }
-        None
-    };
+    let registry = association_registry_string;
     let class = if association.starts_with('.') { registry(&association, "") } else { Some(association.clone()) };
     let command = || {
         let class = class.as_deref()?;

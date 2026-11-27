@@ -31,7 +31,7 @@ fn element_size(kind: u32) -> Option<u32> {
 }
 
 fn features(kind: u32) -> u16 {
-    FEATURES | if kind == 8 { 0x100 } else { 0 }
+    if kind == 0 { 0x2000 } else { FEATURES | if kind == 8 { 0x100 } else { 0 } }
 }
 
 unsafe fn clone_bstr(allocations: &mut Allocations, source: u32) -> Result<u32, u32> {
@@ -94,6 +94,50 @@ pub(super) fn create(allocations: &Mutex<Allocations>, kind: u32, lower: i32, co
     )
 }
 
+pub(super) unsafe fn vector_from_bstr(allocations: &Mutex<Allocations>, source: u32, output: u32) -> u32 {
+    if output == 0 {
+        return INVALID;
+    }
+    let output = output as *mut u32;
+    unsafe { output.write_unaligned(0) };
+    let count = if source == 0 { 0 } else { unsafe { ((source - 4) as *const u32).read_unaligned() } };
+    let array = create_owned(
+        &mut allocations.lock().unwrap(), 17, &[Bound { count, lower: 0 }], false,
+    );
+    if array == 0 {
+        return OOM;
+    }
+    unsafe {
+        if count != 0 {
+            let data = (array as *const Array).read_unaligned().data;
+            ptr::copy_nonoverlapping(source as *const u8, data as *mut u8, count as usize);
+        }
+        output.write_unaligned(array);
+    }
+    0
+}
+
+pub(super) unsafe fn bstr_from_vector(allocations: &Mutex<Allocations>, array: u32, output: u32) -> u32 {
+    if output == 0 {
+        return INVALID;
+    }
+    let output = output as *mut u32;
+    unsafe { output.write_unaligned(0) };
+    if array == 0 {
+        return INVALID;
+    }
+    let array = unsafe { (array as *const Array).read_unaligned() };
+    if array.dimensions != 1 || array.element_size != 1 || (array.count != 0 && array.data == 0) {
+        return INVALID;
+    }
+    let result = unsafe { super::allocate_bstr_bytes(allocations, array.data, array.count) };
+    if result == 0 {
+        return OOM;
+    }
+    unsafe { output.write_unaligned(result) };
+    0
+}
+
 pub(super) unsafe fn init_variant_from_buffer(
     allocations: &Mutex<Allocations>,
     source: u32,
@@ -140,6 +184,10 @@ fn create_owned(allocations: &mut Allocations, kind: u32, bounds: &[Bound], fixe
     let Some(size) = element_size(kind) else {
         return 0;
     };
+    create_owned_with_size(allocations, kind, size, bounds, fixed)
+}
+
+fn create_owned_with_size(allocations: &mut Allocations, kind: u32, size: u32, bounds: &[Bound], fixed: bool) -> u32 {
     let Ok(dimensions) = u16::try_from(bounds.len()) else {
         return 0;
     };
@@ -191,17 +239,20 @@ unsafe fn owned(allocations: &Allocations, address: u32) -> Option<(u32, Array, 
     }
     let kind = unsafe { (base as *const u32).read() };
     let array = unsafe { (address as *const Array).read() };
-    let size = element_size(kind)?;
+    let size = if kind == 0 { array.element_size } else { element_size(kind)? };
     let header = header_size(array.dimensions)?;
     if header as usize > owner.requested {
         return None;
     }
     let count = total_elements(unsafe { bounds_at(address, array.dimensions) })?;
-    let bytes = count.checked_mul(size)?.checked_add(header)?;
-    (array.features & !0x10 == features(kind)
-        && array.element_size == size
-        && array.data == base.checked_add(header)?
-        && bytes as usize == owner.requested)
+    let bytes = count.checked_mul(size)?;
+    let data_valid = match owner.safearray_data {
+        Some(data) => array.data == data
+            && allocations.get(&data).is_some_and(|storage| storage.requested == bytes.max(1) as usize),
+        None => array.data == 0 || (array.data == base.checked_add(header)?
+            && bytes.checked_add(header)? as usize == owner.requested),
+    };
+    (array.features & !0x10 == features(kind) && array.element_size == size && data_valid)
         .then_some((base, array, kind, count))
 }
 
@@ -216,10 +267,125 @@ pub(super) unsafe fn destroy(allocations: &Mutex<Allocations>, address: u32) -> 
     if array.locks != 0 {
         return LOCKED;
     }
-    if kind == 8 {
-        unsafe { free_elements(&mut allocations, array.data, count) };
-    }
+    unsafe { release_data(&mut allocations, base, address, array, kind, count) };
     allocations.remove(&base);
+    0
+}
+
+unsafe fn release_data(allocations: &mut Allocations, base: u32, address: u32, array: Array, kind: u32, count: u32) {
+    if array.data != 0 && kind == 8 {
+        unsafe { free_elements(allocations, array.data, count) };
+    }
+    if let Some(data) = allocations.blocks.get_mut(&base).unwrap().safearray_data.take() {
+        allocations.remove(&data);
+    }
+    unsafe { (*(address as *mut Array)).data = 0 };
+}
+
+unsafe fn destroy_data(allocations: &Mutex<Allocations>, address: u32) -> u32 {
+    let mut allocations = allocations.lock().unwrap();
+    let Some((base, array, kind, count)) = (unsafe { owned(&allocations, address) }) else {
+        return INVALID;
+    };
+    if array.locks != 0 {
+        return LOCKED;
+    }
+    unsafe { release_data(&mut allocations, base, address, array, kind, count) };
+    0
+}
+
+unsafe fn allocate_data(allocations: &Mutex<Allocations>, address: u32) -> u32 {
+    let mut allocations = allocations.lock().unwrap();
+    let Some((base, array, _, count)) = (unsafe { owned(&allocations, address) }) else {
+        return INVALID;
+    };
+    if array.locks != 0 {
+        return LOCKED;
+    }
+    if array.data != 0 || array.element_size == 0 {
+        return INVALID;
+    }
+    let Some(bytes) = count.checked_mul(array.element_size) else { return OOM };
+    let size = bytes.max(1) as usize;
+    let Ok(mapping) = ExecutableMapping::allocate_x86(size, 0) else { return OOM };
+    let data = mapping.base() as u32;
+    allocations.insert(data, mapping, size);
+    allocations.blocks.get_mut(&base).unwrap().safearray_data = Some(data);
+    unsafe { (*(address as *mut Array)).data = data };
+    0
+}
+
+unsafe fn allocate_descriptor(allocations: &Mutex<Allocations>, kind: Option<u32>, dimensions: u32, output: u32) -> u32 {
+    if output == 0 {
+        return INVALID;
+    }
+    unsafe { (output as *mut u32).write_unaligned(0) };
+    let (Ok(dimensions), Some(size)) = (u16::try_from(dimensions), kind.map_or(Some(0), element_size)) else {
+        return INVALID;
+    };
+    let kind = kind.unwrap_or(0);
+    let Some(header) = header_size(dimensions) else { return INVALID };
+    let Ok(mapping) = ExecutableMapping::allocate_x86(header as usize, 0) else { return OOM };
+    let base = mapping.base() as u32;
+    allocations.lock().unwrap().insert(base, mapping, header as usize);
+    unsafe {
+        (base as *mut u32).write(kind);
+        ((base + 4) as *mut Array).write(Array {
+            dimensions, features: features(kind), element_size: size, locks: 0, data: 0, count: 0, lower: 0,
+        });
+        (output as *mut u32).write_unaligned(base + 4);
+    }
+    0
+}
+
+pub(super) unsafe fn redim(allocations: &Mutex<Allocations>, address: u32, bound: u32) -> u32 {
+    if bound == 0 {
+        return INVALID;
+    }
+    let mut allocations = allocations.lock().unwrap();
+    let Some((base, array, kind, old_count)) = (unsafe { owned(&allocations, address) }) else {
+        return INVALID;
+    };
+    if array.data == 0 {
+        return INVALID;
+    }
+    if array.locks != 0 || array.features & 0x10 != 0 {
+        return LOCKED;
+    }
+    let bound = unsafe { (bound as *const Bound).read_unaligned() };
+    if bound.count != 0 && i32::try_from(i64::from(bound.lower) + i64::from(bound.count) - 1).is_err() {
+        return INVALID;
+    }
+    let descriptor = address as *mut Array;
+    if bound.count == array.count {
+        unsafe { (*descriptor).lower = bound.lower };
+        return 0;
+    }
+    let bounds = unsafe { bounds_at(address, array.dimensions) };
+    let Some(count) = total_elements(&bounds[1..]).and_then(|stride| stride.checked_mul(bound.count))
+    else {
+        return OOM;
+    };
+    let Some(bytes) = count.checked_mul(array.element_size) else { return OOM; };
+    let size = bytes.max(1) as usize;
+    let Ok(mapping) = ExecutableMapping::allocate_x86(size, 0) else { return OOM; };
+    let data = mapping.base() as u32;
+    let retained = old_count.min(count);
+    let retained_bytes = retained * array.element_size;
+    unsafe {
+        ptr::copy_nonoverlapping(array.data as *const u8, data as *mut u8, retained_bytes as usize);
+        if kind == 8 && retained < old_count {
+            free_elements(&mut allocations, array.data + retained_bytes, old_count - retained);
+        }
+        (*descriptor).data = data;
+        (*descriptor).count = bound.count;
+        (*descriptor).lower = bound.lower;
+    }
+    let previous = allocations.blocks.get_mut(&base).unwrap().safearray_data.replace(data);
+    allocations.insert(data, mapping, size);
+    if let Some(previous) = previous {
+        allocations.remove(&previous);
+    }
     0
 }
 
@@ -229,8 +395,9 @@ pub(super) unsafe fn copy(allocations: &Mutex<Allocations>, address: u32) -> Res
     }
     let mut owner = allocations.lock().unwrap();
     let (_, array, kind, count) = unsafe { owned(&owner, address) }.ok_or(INVALID)?;
+    if array.data == 0 { return Err(INVALID); }
     let bounds = unsafe { bounds_at(address, array.dimensions) };
-    let result = create_owned(&mut owner, kind, bounds, array.features & 0x10 != 0);
+    let result = create_owned_with_size(&mut owner, kind, array.element_size, bounds, array.features & 0x10 != 0);
     if result == 0 {
         return Err(OOM);
     }
@@ -259,6 +426,38 @@ pub(super) unsafe fn copy(allocations: &Mutex<Allocations>, address: u32) -> Res
     Ok(result)
 }
 
+pub(super) unsafe fn copy_data(allocations: &Mutex<Allocations>, source: u32, target: u32) -> u32 {
+    let (source_data, target_data, bytes, kind) = {
+        let owner = allocations.lock().unwrap();
+        let Some((_, from, from_kind, count)) = (unsafe { owned(&owner, source) }) else { return INVALID; };
+        let Some((_, to, to_kind, _)) = (unsafe { owned(&owner, target) }) else { return INVALID; };
+        if from_kind != to_kind || from.dimensions != to.dimensions || from.element_size != to.element_size
+            || unsafe { bounds_at(source, from.dimensions) }.iter()
+                .zip(unsafe { bounds_at(target, to.dimensions) }).any(|(a, b)| a.count != b.count)
+        {
+            return INVALID;
+        }
+        (from.data, to.data, count as usize * from.element_size as usize, from_kind)
+    };
+    if source == target || bytes == 0 {
+        return 0;
+    }
+    if source_data == 0 || target_data == 0 {
+        return INVALID;
+    }
+    if kind != 8 {
+        unsafe { ptr::copy(source_data as *const u8, target_data as *mut u8, bytes) };
+        return 0;
+    }
+    let temporary = match unsafe { copy(allocations, source) } {
+        Ok(array) => array,
+        Err(error) => return error,
+    };
+    let temporary_data = unsafe { (temporary as *const Array).read_unaligned().data };
+    unsafe { ptr::swap_nonoverlapping(temporary_data as *mut u8, target_data as *mut u8, bytes) };
+    unsafe { destroy(allocations, temporary) }
+}
+
 pub(super) unsafe fn dispatch(
     name: &str,
     args: &[u32],
@@ -266,10 +465,11 @@ pub(super) unsafe fn dispatch(
 ) -> Option<(u32, u32)> {
     let address = args[0];
     match name {
-        "SafeArrayCreateVector" => {
-            return Some((3, create(allocations, address, args[1] as i32, args[2])));
+        "SafeArrayCreateVector" | "SafeArrayCreateVectorEx" => {
+            let argc = if name.ends_with("Ex") { 4 } else { 3 };
+            return Some((argc, create(allocations, address, args[1] as i32, args[2])));
         }
-        "SafeArrayCreate" => {
+        "SafeArrayCreate" | "SafeArrayCreateEx" => {
             let array = if (1..=u32::from(u16::MAX)).contains(&args[1]) && args[2] != 0 {
                 let bounds = args[2] as *const Bound;
                 let reversed: Vec<_> = (0..args[1] as usize)
@@ -280,8 +480,13 @@ pub(super) unsafe fn dispatch(
             } else {
                 0
             };
-            return Some((3, array));
+            return Some((if name.ends_with("Ex") { 4 } else { 3 }, array));
         }
+        "SafeArrayAllocDescriptor" => return Some((2, unsafe { allocate_descriptor(allocations, None, args[0], args[1]) })),
+        "SafeArrayAllocDescriptorEx" => return Some((3, unsafe { allocate_descriptor(allocations, Some(args[0] & 0xffff), args[1], args[2]) })),
+        "SafeArrayAllocData" => return Some((1, unsafe { allocate_data(allocations, address) })),
+        "SafeArrayDestroyData" => return Some((1, unsafe { destroy_data(allocations, address) })),
+        "SafeArrayDestroyDescriptor" => return Some((1, unsafe { destroy(allocations, address) })),
         "SafeArrayDestroy" => return Some((1, unsafe { destroy(allocations, address) })),
         "SafeArrayCopy" => {
             if args[1] == 0 {
@@ -330,7 +535,7 @@ pub(super) unsafe fn dispatch(
     let result = match name {
         "SafeArrayGetDim" => u32::from(array.dimensions),
         "SafeArrayGetElemsize" => array.element_size,
-        "SafeArrayGetVartype" if args[1] != 0 => {
+        "SafeArrayGetVartype" if kind != 0 && args[1] != 0 => {
             unsafe { (args[1] as *mut u16).write_unaligned(kind as u16) };
             0
         }
@@ -372,7 +577,7 @@ pub(super) unsafe fn dispatch(
             0
         }
         "SafeArrayGetElement" | "SafeArrayPutElement" | "SafeArrayPtrOfIndex"
-            if args[1] != 0 && (args[2] != 0 || kind == 8 && name == "SafeArrayPutElement") =>
+            if array.data != 0 && args[1] != 0 && (args[2] != 0 || kind == 8 && name == "SafeArrayPutElement") =>
         {
             let mut offset = 0u32;
             let mut stride = 1u32;
@@ -438,6 +643,55 @@ pub(super) unsafe fn dispatch(
 mod tests {
     use super::*;
     use crate::run_x86::{allocate_bstr, low_allocate};
+
+    #[test]
+    fn x86_safearray_redim_retains_descriptor_and_reclaims_replaced_buffers() {
+        let allocations = Mutex::new(Allocations::default());
+        let bound = low_allocate(&allocations, 8);
+        let address = create_owned(&mut allocations.lock().unwrap(), 19, &[Bound { count: 2, lower: 1 }], false);
+        assert_ne!(address, 0);
+        let descriptor = address as *const Array;
+        unsafe {
+            ((*descriptor).data as *mut u32).write(42);
+            (bound as *mut Bound).write(Bound { count: 4, lower: 5 });
+            assert_eq!(redim(&allocations, address, bound), 0);
+            let data = (*descriptor).data;
+            assert_eq!(((*descriptor).count, (*descriptor).lower), (4, 5));
+            assert_eq!(std::slice::from_raw_parts(data as *const u32, 4), &[42, 0, 0, 0]);
+            (bound as *mut Bound).write(Bound { count: 1, lower: 5 });
+            assert_eq!(redim(&allocations, address, bound), 0);
+            assert!(!allocations.lock().unwrap().contains_key(&data));
+            let data = (*descriptor).data;
+            assert_eq!((data as *const u32).read(), 42);
+            assert_eq!(destroy(&allocations, address), 0);
+            assert!(!allocations.lock().unwrap().contains_key(&data));
+        }
+    }
+
+    #[test]
+    fn x86_safearray_untyped_descriptor_copy_keeps_element_size_and_contents() {
+        let allocations = Mutex::new(Allocations::default());
+        let output = low_allocate(&allocations, 4);
+        assert_ne!(output, 0);
+        unsafe {
+            assert_eq!(dispatch("SafeArrayAllocDescriptor", &[1, output], &allocations), Some((2, 0)));
+            let source = (output as *const u32).read();
+            assert_ne!(source, 0);
+            let array = source as *mut Array;
+            (*array).element_size = 3;
+            (*array).count = 2;
+            (*array).lower = -1;
+            assert_eq!(dispatch("SafeArrayAllocData", &[source], &allocations), Some((1, 0)));
+            ((*array).data as *mut [u8; 6]).write([1, 2, 3, 4, 5, 6]);
+            let copy = copy(&allocations, source).unwrap();
+            assert_ne!((copy as *const Array).read().data, (*array).data);
+            assert_eq!(destroy(&allocations, source), 0);
+            let copy_desc = (copy as *const Array).read();
+            assert_eq!((copy_desc.element_size, copy_desc.count, copy_desc.lower), (3, 2, -1));
+            assert_eq!((copy_desc.data as *const [u8; 6]).read(), [1, 2, 3, 4, 5, 6]);
+            assert_eq!(destroy(&allocations, copy), 0);
+        }
+    }
 
     #[test]
     fn x86_safearray_multidimensional_copy_preserves_bounds_and_elements() {

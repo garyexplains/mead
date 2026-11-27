@@ -75,6 +75,7 @@ fn cmd_run(path: &Path, args: &[String]) -> i32 {
                 Err(error) => { eprintln!("error: {}: {error}", path.display()); 1 }
             };
         }
+        mead_winapi::kernel32::initialize_inherited_console_control();
         run_linux::run(path, args)
     }
     #[cfg(not(any(windows, target_os = "linux")))]

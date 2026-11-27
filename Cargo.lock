@@ -244,6 +244,9 @@ dependencies = [
 [[package]]
 name = "mead-host"
 version = "0.1.0"
+dependencies = [
+ "mead-rt",
+]
 
 [[package]]
 name = "mead-loader"
@@ -289,6 +292,7 @@ dependencies = [
  "mead-loader",
  "mead-pe",
  "mead-rt",
+ "roxmltree",
  "sha2",
 ]
 
