@@ -492,7 +492,11 @@ extern "win64" fn destroy(this: &Storage, name: *const u16) -> i32 {
     } else {
         return FILE_NOT_FOUND;
     };
-    if result.is_ok() { 0 } else { WRITE_FAULT }
+    if result.is_ok() {
+        0
+    } else {
+        WRITE_FAULT
+    }
 }
 
 unsafe extern "win64" fn set_class(this: &Storage, class: *const [u8; 16]) -> i32 {
@@ -542,30 +546,163 @@ unsafe extern "win64" fn stat(this: &Storage, out: *mut Stat, flags: u32) -> i32
     let Ok(entry) = this.document.lock().unwrap().entry(&this.path) else {
         return FILE_NOT_FOUND;
     };
-    let name = if flags == 0 && this.path != Path::new("/") {
+    match entry_stat(&entry, this.mode, flags == 0 && this.path != Path::new("/")) {
+        Ok(value) => {
+            unsafe { out.write_unaligned(value) };
+            0
+        }
+        Err(status) => status,
+    }
+}
+
+fn entry_stat(entry: &cfb::Entry, mode: u32, named: bool) -> Result<Stat, i32> {
+    let name = if named {
         let units: Vec<_> = entry.name().encode_utf16().chain([0]).collect();
         let name = super::CoTaskMemAlloc(units.len() * 2);
         if name == 0 {
-            return 0x8007_000eu32 as i32;
+            return Err(0x8003_0008u32 as i32); // STG_E_INSUFFICIENTMEMORY
         }
         unsafe { std::ptr::copy_nonoverlapping(units.as_ptr(), name as *mut u16, units.len()) };
         name
     } else {
         0
     };
-    unsafe {
-        out.write_unaligned(Stat {
-            name,
-            kind: 1,
-            size: 0,
-            times: [0; 3],
-            mode: this.mode,
-            locks: 0,
-            class: entry.clsid().to_bytes_le(),
-            state: entry.state_bits(),
-            reserved: 0,
-        })
+    let filetime = |time| {
+        let (low, high) = crate::storage::filetime_from_system(time);
+        (u64::from(high) << 32) | u64::from(low)
     };
+    Ok(Stat {
+        name,
+        kind: if entry.is_stream() { 2 } else { 1 },
+        size: if entry.is_stream() { entry.len() } else { 0 },
+        times: [filetime(entry.modified()), filetime(entry.created()), 0],
+        mode,
+        locks: 0,
+        class: entry.clsid().to_bytes_le(),
+        state: entry.state_bits(),
+        reserved: 0,
+    })
+}
+
+#[repr(C)]
+struct StatEnumerator {
+    table: &'static StatEnumeratorTable,
+    entries: Arc<[cfb::Entry]>,
+    position: Mutex<usize>,
+}
+
+#[repr(transparent)]
+struct StatEnumeratorTable([*const (); 7]);
+unsafe impl Sync for StatEnumeratorTable {}
+
+static ENUM_TABLE: StatEnumeratorTable = StatEnumeratorTable([
+    enum_query as _,
+    enum_add_ref as _,
+    enum_release as _,
+    enum_next as _,
+    enum_skip as _,
+    enum_reset as _,
+    enum_clone as _,
+]);
+
+fn stat_enumerator(entries: Arc<[cfb::Entry]>, position: usize) -> usize {
+    Arc::into_raw(Arc::new(StatEnumerator {
+        table: &ENUM_TABLE,
+        entries,
+        position: Mutex::new(position),
+    })) as usize
+}
+
+unsafe extern "win64" fn enum_query(
+    this: *const StatEnumerator,
+    iid: *const u128,
+    out: *mut usize,
+) -> i32 {
+    if out.is_null() || iid.is_null() {
+        return invalid_output(out, INVALID);
+    }
+    if !matches!(
+        unsafe { iid.read_unaligned() },
+        0x46000000000000c00000000000000000 | 0x46000000000000c0000000000000000d
+    ) {
+        return invalid_output(out, NO_INTERFACE);
+    }
+    unsafe {
+        enum_add_ref(this);
+        out.write_unaligned(this as usize);
+    }
+    0
+}
+
+unsafe extern "win64" fn enum_add_ref(this: *const StatEnumerator) -> u32 {
+    unsafe { Arc::increment_strong_count(this) };
+    let owner = std::mem::ManuallyDrop::new(unsafe { Arc::from_raw(this) });
+    Arc::strong_count(&owner) as u32
+}
+
+unsafe extern "win64" fn enum_release(this: *const StatEnumerator) -> u32 {
+    let owner = unsafe { Arc::from_raw(this) };
+    (Arc::strong_count(&owner) - 1) as u32
+}
+
+unsafe extern "win64" fn enum_next(
+    this: &StatEnumerator,
+    count: u32,
+    out: *mut Stat,
+    fetched: *mut u32,
+) -> i32 {
+    if !fetched.is_null() {
+        unsafe { fetched.write_unaligned(0) };
+    }
+    if out.is_null() || (count != 1 && fetched.is_null()) {
+        return INVALID;
+    }
+    let mut pos = this.position.lock().unwrap();
+    let count = count as usize;
+    let available = count.min(this.entries.len() - *pos);
+    for index in 0..available {
+        match entry_stat(&this.entries[*pos + index], 0, true) {
+            Ok(value) => unsafe { out.add(index).write_unaligned(value) },
+            Err(status) => {
+                for index in 0..index {
+                    let name =
+                        unsafe { std::ptr::addr_of!((*out.add(index)).name).read_unaligned() };
+                    super::CoTaskMemFree(name as *mut u8);
+                    unsafe {
+                        out.add(index)
+                            .cast::<u8>()
+                            .write_bytes(0, std::mem::size_of::<Stat>())
+                    };
+                }
+                return status;
+            }
+        }
+    }
+    *pos += available;
+    if !fetched.is_null() {
+        unsafe { fetched.write_unaligned(available as u32) };
+    }
+    i32::from(available != count) // S_FALSE on a short batch.
+}
+
+extern "win64" fn enum_skip(this: &StatEnumerator, count: u32) -> i32 {
+    let mut pos = this.position.lock().unwrap();
+    let skipped = (count as usize).min(this.entries.len() - *pos);
+    *pos += skipped;
+    i32::from(skipped != count as usize)
+}
+
+extern "win64" fn enum_reset(this: &StatEnumerator) -> i32 {
+    *this.position.lock().unwrap() = 0;
+    0
+}
+
+unsafe extern "win64" fn enum_clone(this: &StatEnumerator, out: *mut usize) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    let position = *this.position.lock().unwrap();
+    unsafe { out.write_unaligned(stat_enumerator(this.entries.clone(), position)) };
     0
 }
 
@@ -575,8 +712,25 @@ extern "win64" fn copy_to(_: &Storage, _: u32, _: usize, _: usize, _: usize) -> 
 extern "win64" fn move_element(_: &Storage, _: usize, _: usize, _: usize, _: u32) -> i32 {
     NOT_IMPLEMENTED
 }
-extern "win64" fn enumerate(_: &Storage, _: u32, _: usize, _: u32, out: *mut usize) -> i32 {
-    invalid_output(out, NOT_IMPLEMENTED)
+unsafe extern "win64" fn enumerate(
+    this: &Storage,
+    reserved1: u32,
+    reserved2: usize,
+    reserved3: u32,
+    out: *mut usize,
+) -> i32 {
+    if out.is_null() || reserved1 != 0 || reserved2 != 0 || reserved3 != 0 {
+        return invalid_output(out, INVALID);
+    }
+    if this.mode & 3 == 1 {
+        return invalid_output(out, ACCESS_DENIED);
+    }
+    let file = this.document.lock().unwrap();
+    let Ok(entries) = file.read_storage(&this.path) else {
+        return invalid_output(out, FILE_NOT_FOUND);
+    };
+    unsafe { out.write_unaligned(stat_enumerator(entries.collect(), 0)) };
+    0
 }
 extern "win64" fn rename(_: &Storage, _: usize, _: usize) -> i32 {
     NOT_IMPLEMENTED
@@ -680,6 +834,9 @@ fn compound_storage_round_trips_through_guest_lock_bytes() {
             0
         );
         assert_eq!(destroy(&*child, name.as_ptr()), ACCESS_DENIED);
+        let mut enumerator = 0;
+        assert_eq!(enumerate(&*child, 0, 0, 0, &mut enumerator), 0);
+        let enumerator = enumerator as *const StatEnumerator;
         release(child);
         release(root);
         let mut result = [0; 5];
@@ -689,5 +846,27 @@ fn compound_storage_round_trips_through_guest_lock_bytes() {
         );
         assert_eq!(&result, b"hello");
         release_stream(stream);
+        let mut results = [const { std::mem::MaybeUninit::<Stat>::uninit() }; 2];
+        let mut fetched = 0;
+        assert_eq!(
+            enum_next(&*enumerator, 2, results.as_mut_ptr().cast(), &mut fetched),
+            1
+        );
+        assert_eq!(fetched, 1);
+        let entry = results[0].assume_init_ref();
+        assert_eq!((entry.kind, entry.size), (2, 5));
+        assert_eq!(
+            mead_rt::wide_to_string(entry.name as *const u16).as_deref(),
+            Some("Data")
+        );
+        super::CoTaskMemFree(entry.name as *mut u8);
+        let mut cloned = 0;
+        assert_eq!(enum_clone(&*enumerator, &mut cloned), 0);
+        let cloned = cloned as *const StatEnumerator;
+        assert_eq!(enum_skip(&*cloned, 1), 1);
+        assert_eq!(enum_reset(&*enumerator), 0);
+        assert_eq!(enum_skip(&*enumerator, 1), 0);
+        enum_release(cloned);
+        enum_release(enumerator);
     }
 }

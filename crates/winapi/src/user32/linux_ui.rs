@@ -95,6 +95,7 @@ struct PopupLayout {
     rows: Vec<Bounds>,
 }
 
+#[derive(Clone)]
 struct MenuItem {
     flags: u32,
     popup_id: u32,
@@ -1189,44 +1190,8 @@ fn draw_menu(
         };
         let handle = item.id;
         let popup = layout_popup(canvas, items, anchor, width, height, level != 0);
-        let [left, top, right, bottom] = popup.bounds;
-        canvas.fill(popup.bounds, 0x858585);
-        canvas.fill([left + 1, top + 1, right - 1, bottom - 1], 0xf7f7f7);
-        for (index, (item, &[l, t, r, b])) in items.iter().zip(&popup.rows).enumerate() {
-            if item.flags & MF_SEPARATOR != 0 {
-                let middle = (t + b) / 2;
-                canvas.fill([l + 5, middle, r - 5, middle + 1], 0xc0c0c0);
-            } else if item.is_text() {
-                if item.flags & MF_HILITE != 0 || (
-                    (ui.hovered_row == Some((level, index)) || ui.submenu_rows.get(level) == Some(&index))
-                        && item.enabled()
-                )
-                {
-                    canvas.fill([l, t, r, b], MENU_HIGHLIGHT);
-                }
-                if item.flags & MF_CHECKED != 0 {
-                    canvas.text(
-                        [l, t, (l + 22).min(r), b],
-                        if item.flags & MFT_RADIOCHECK != 0 {
-                            "●"
-                        } else {
-                            "✓"
-                        },
-                        Equal,
-                        item.color(),
-                    );
-                }
-                if item.flags & MF_POPUP != 0 {
-                    canvas.text([r - 18, t, r - 4, b], "›", Equal, item.color());
-                }
-                with_menu_item_font(canvas, item, || canvas.text(
-                    [l + 24, t, r - 5, b],
-                    &menu_label(&item.text),
-                    Less,
-                    item.color(),
-                ));
-            }
-        }
+        let hovered = ui.hovered_row.filter(|&(row_level, _)| row_level == level).map(|(_, row)| row);
+        draw_popup_rows(canvas, items, &popup, hovered, ui.submenu_rows.get(level).copied());
         let next = ui
             .submenu_rows
             .get(level)
@@ -1237,6 +1202,47 @@ fn draw_menu(
         anchor = row;
     }
     (headers, popups)
+}
+
+fn draw_popup_rows(
+    canvas: &Canvas<'_>, items: &[MenuItem], popup: &PopupLayout, hovered: Option<usize>, child: Option<usize>,
+) {
+    let [left, top, right, bottom] = popup.bounds;
+    canvas.fill(popup.bounds, 0x858585);
+    canvas.fill([left + 1, top + 1, right - 1, bottom - 1], 0xf7f7f7);
+    for (index, (item, &[l, t, r, b])) in items.iter().zip(&popup.rows).enumerate() {
+        if item.flags & MF_SEPARATOR != 0 {
+            let middle = (t + b) / 2;
+            canvas.fill([l + 5, middle, r - 5, middle + 1], 0xc0c0c0);
+        } else if item.is_text() {
+            if item.flags & MF_HILITE != 0
+                || ((hovered == Some(index) || child == Some(index)) && item.enabled())
+            {
+                canvas.fill([l, t, r, b], MENU_HIGHLIGHT);
+            }
+            if item.flags & MF_CHECKED != 0 {
+                canvas.text(
+                    [l, t, (l + 22).min(r), b],
+                    if item.flags & MFT_RADIOCHECK != 0 {
+                        "●"
+                    } else {
+                        "✓"
+                    },
+                    Equal,
+                    item.color(),
+                );
+            }
+            if item.flags & MF_POPUP != 0 {
+                canvas.text([r - 18, t, r - 4, b], "›", Equal, item.color());
+            }
+            with_menu_item_font(canvas, item, || canvas.text(
+                [l + 24, t, r - 5, b],
+                &menu_label(&item.text),
+                Less,
+                item.color(),
+            ));
+        }
+    }
 }
 
 impl Menus {
@@ -1942,3 +1948,7 @@ pub extern "win64" fn GetMenuItemID(menu: usize, index: i32) -> u32 {
         .filter(|item| item.flags & MF_POPUP == 0)
         .map_or(u32::MAX, |item| item.id as u32)
 }
+
+
+#[path = "linux_popup.rs"]
+pub(super) mod popup;

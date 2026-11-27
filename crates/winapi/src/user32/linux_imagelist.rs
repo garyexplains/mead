@@ -261,6 +261,10 @@ pub(crate) fn decode_file_icon(bytes: &[u8], index: i32, size: i32) -> Option<us
     }), size)
 }
 
+pub(crate) fn icon_pixels(handle: usize) -> Option<(usize, usize, Vec<u32>)> {
+    icon_image(handle).map(|image| (image.width, image.height, image.pixels))
+}
+
 pub(super) fn icon_image(handle: usize) -> Option<Image> {
     ICONS.lock().unwrap().get(&handle).cloned()
 }

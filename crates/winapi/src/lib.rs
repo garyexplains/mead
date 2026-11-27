@@ -5,6 +5,8 @@
 #[cfg(target_os = "linux")]
 mod avrt;
 #[cfg(target_os = "linux")]
+mod authz;
+#[cfg(target_os = "linux")]
 mod bcrypt;
 #[cfg(target_os = "linux")]
 mod wintrust;
@@ -170,6 +172,18 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "waveOutOpen" => Some(fn_addr!(winmm::waveOutOpen)),
         #[cfg(target_os = "linux")]
         "PlaySoundW" => Some(fn_addr!(winmm::PlaySoundW)),
+        #[cfg(target_os = "linux")]
+        "AuthzAccessCheck" => Some(fn_addr!(authz::AuthzAccessCheck)),
+        #[cfg(target_os = "linux")]
+        "AuthzFreeContext" => Some(fn_addr!(authz::AuthzFreeContext)),
+        #[cfg(target_os = "linux")]
+        "AuthzFreeResourceManager" => Some(fn_addr!(authz::AuthzFreeResourceManager)),
+        #[cfg(target_os = "linux")]
+        "AuthzInitializeContextFromSid" => Some(fn_addr!(authz::AuthzInitializeContextFromSid)),
+        #[cfg(target_os = "linux")]
+        "AuthzInitializeContextFromToken" => Some(fn_addr!(authz::AuthzInitializeContextFromToken)),
+        #[cfg(target_os = "linux")]
+        "AuthzInitializeResourceManager" => Some(fn_addr!(authz::AuthzInitializeResourceManager)),
         #[cfg(target_os = "linux")]
         "AvSetMmThreadCharacteristicsA" => Some(fn_addr!(avrt::AvSetMmThreadCharacteristicsA)),
         #[cfg(target_os = "linux")]
@@ -1533,6 +1547,8 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         #[cfg(target_os = "linux")]
         "FreeLibraryAndExitThread" => Some(fn_addr!(kernel32::FreeLibraryAndExitThread)),
         "ExitThread" => Some(fn_addr!(kernel32::ExitThread)),
+        #[cfg(target_os = "linux")]
+        "TerminateThread" => Some(fn_addr!(kernel32::TerminateThread)),
         "SwitchToThread" => Some(fn_addr!(kernel32::SwitchToThread)),
         "SetThreadPriority" => Some(fn_addr!(kernel32::SetThreadPriority)),
         "GetThreadPriority" => Some(fn_addr!(kernel32::GetThreadPriority)),
@@ -2296,6 +2312,10 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         #[cfg(target_os = "linux")]
         "DrawIconEx" => Some(fn_addr!(user32::DrawIconEx)),
         #[cfg(target_os = "linux")]
+        "Shell_NotifyIconW" => Some(fn_addr!(shell32::tray::Shell_NotifyIconW)),
+        #[cfg(target_os = "linux")]
+        "Shell_NotifyIconGetRect" => Some(fn_addr!(shell32::tray::Shell_NotifyIconGetRect)),
+        #[cfg(target_os = "linux")]
         "SHGetFileInfoW" => Some(fn_addr!(shell32::icons::SHGetFileInfoW)),
         #[cfg(target_os = "linux")]
         "SHBrowseForFolderW" => Some(fn_addr!(shell32::SHBrowseForFolderW)),
@@ -2615,6 +2635,7 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "CheckMenuItem" => Some(fn_addr!(user32::CheckMenuItem)),
         "EnableMenuItem" => Some(fn_addr!(user32::EnableMenuItem)),
         "TrackPopupMenu" => Some(fn_addr!(user32::TrackPopupMenu)),
+        "TrackPopupMenuEx" => Some(fn_addr!(user32::TrackPopupMenuEx)),
         "SetTimer" => Some(fn_addr!(user32::SetTimer)),
         "KillTimer" => Some(fn_addr!(user32::KillTimer)),
         "OpenClipboard" => Some(fn_addr!(user32::OpenClipboard)),
@@ -2892,6 +2913,7 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         #[cfg(target_os = "linux")]
         "FlashWindowEx" => Some(fn_addr!(user32::FlashWindowEx)),
         "SetForegroundWindow" => Some(fn_addr!(user32::SetForegroundWindow)),
+        "AllowSetForegroundWindow" => Some(fn_addr!(user32::AllowSetForegroundWindow)),
         #[cfg(target_os = "linux")]
         "RegisterHotKey" => Some(fn_addr!(user32::linux_hotkeys::RegisterHotKey)),
         #[cfg(target_os = "linux")]
@@ -2950,6 +2972,7 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "ReleaseCapture" => Some(fn_addr!(user32::ReleaseCapture)),
         "TrackMouseEvent" => Some(fn_addr!(user32::TrackMouseEvent)),
         "GetCursorPos" => Some(fn_addr!(user32::GetCursorPos)),
+        "SendInput" => Some(fn_addr!(user32::SendInput)),
         "SetCursorPos" => Some(fn_addr!(user32::SetCursorPos)),
         "GetClipCursor" => Some(fn_addr!(user32::GetClipCursor)),
         "ClipCursor" => Some(fn_addr!(user32::ClipCursor)),

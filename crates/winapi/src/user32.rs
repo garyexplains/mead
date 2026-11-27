@@ -152,6 +152,8 @@ unsafe extern "system" {
     fn host_get_foreground_window() -> usize;
     #[link_name = "GetShellWindow"]
     fn host_get_shell_window() -> usize;
+    #[link_name = "AllowSetForegroundWindow"]
+    fn host_allow_set_foreground_window(pid: u32) -> i32;
     #[link_name = "SetForegroundWindow"]
     fn host_set_foreground_window(window: usize) -> i32;
     #[link_name = "GetActiveWindow"]
@@ -188,6 +190,8 @@ unsafe extern "system" {
     fn host_track_mouse_event(event: *mut u8) -> i32;
     #[link_name = "GetCursorPos"]
     fn host_get_cursor_pos(point: *mut u8) -> i32;
+    #[link_name = "SendInput"]
+    fn host_send_input(count: u32, input: *const u8, size: i32) -> u32;
     #[link_name = "SetCursorPos"]
     fn host_set_cursor_pos(x: i32, y: i32) -> i32;
     #[link_name = "GetClipCursor"]
@@ -306,6 +310,8 @@ unsafe extern "system" {
     fn host_check_menu_item(menu: usize, item_id: u32, check: u32) -> u32;
     #[link_name = "EnableMenuItem"]
     fn host_enable_menu_item(menu: usize, item_id: u32, enable: u32) -> i32;
+    #[link_name = "TrackPopupMenuEx"]
+    fn host_track_popup_menu_ex(menu: usize, flags: u32, x: i32, y: i32, window: usize, params: *const u32) -> i32;
     #[link_name = "TrackPopupMenu"]
     fn host_track_popup_menu(
         menu: usize,
@@ -1138,6 +1144,9 @@ fn drain_host_events() {
     linux_ui::present_dirty();
     let mut occlusion_changed = false;
     for event in mead_host::linux_x11::poll_events() {
+        if linux_ui::popup::route(event) || crate::shell32::tray::route(event) {
+            continue;
+        }
         let Some(hwnd) = mead_host::linux_x11::hwnd_for_xid(event.xid) else {
             continue;
         };
@@ -1157,10 +1166,12 @@ fn drain_host_events() {
             | HostEventKind::MouseUp { screen } = kind
         {
             let [x, y] = screen;
+            linux_send_input::real_pointer_event();
             POINTER_POSITION.store(u64::from(x as u32) | (u64::from(y as u32) << 32),
                 std::sync::atomic::Ordering::Relaxed);
         }
         match kind {
+            HostEventKind::Destroyed => {},
             HostEventKind::VisibilityChanged => occlusion_changed = true,
             HostEventKind::Maximized(maximized) => {
                 if let Some(window) = WINDOWS.lock().unwrap().iter_mut()
@@ -2100,6 +2111,8 @@ pub extern "win64" fn DestroyWindow(window: usize) -> i32 {
 
         #[cfg(target_os = "linux")]
         linux_hotkeys::forget(window);
+        #[cfg(target_os = "linux")]
+        crate::shell32::tray::forget(window);
         #[cfg(target_os = "linux")]
         linux_device_notifications::forget(window);
         #[cfg(target_os = "linux")]
@@ -4522,12 +4535,20 @@ pub unsafe extern "win64" fn TranslateMessage(_message: *const u8) -> i32 {
         }
         let lp = unsafe { _message.add(0x18).cast::<usize>().read_unaligned() };
         let value = ((lp >> 32) & 0x1f_ffff) as u32;
-        if let Some(ch) = char::from_u32(value).filter(|&ch| ch != '\0') {
+        let key = unsafe { _message.add(0x10).cast::<usize>().read_unaligned() };
+        let mut units = [0; 2];
+        let text = if key == linux_send_input::PACKET_KEY as usize {
+            units[0] = value as u16;
+            Some(&units[..1])
+        } else {
+            char::from_u32(value).filter(|&ch| ch != '\0')
+                .map(|ch| &*ch.encode_utf16(&mut units))
+        };
+        if let Some(text) = text {
             let hwnd = unsafe { _message.cast::<usize>().read_unaligned() };
-            let mut units = [0; 2];
             // Deliver the translated units before later input already in the queue.
             let mut queue = MESSAGE_QUEUE.lock().unwrap();
-            for &unit in ch.encode_utf16(&mut units).iter().rev() {
+            for &unit in text.iter().rev() {
                 queue.push_front(QueuedMessage { seen: 0, thread: crate::kernel32::GetCurrentThreadId(), hwnd, message: linux_edit::WM_CHAR,
                     wp: unit as usize, lp: lp as u32 as i32 as isize,
                     time: unsafe { _message.add(0x20).cast::<u32>().read_unaligned() },
@@ -4978,6 +4999,29 @@ fn bring_window_to_top_reorders_siblings_without_changing_bounds() {
     assert_eq!(unsafe { GetWindowRect(first, after.as_mut_ptr().cast()) }, 1);
     assert_eq!(after, before);
     assert_eq!(DestroyWindow(parent), 1);
+}
+
+pub extern "win64" fn AllowSetForegroundWindow(_pid: u32) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_allow_set_foreground_window(_pid) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if _pid == 0 || (_pid != u32::MAX && !std::path::Path::new("/proc").join(_pid.to_string()).is_dir()) {
+            rt::set_guest_last_error(87); // ERROR_INVALID_PARAMETER
+            return 0;
+        }
+        if !linux_desktop::interactive() || !mead_host::linux_x11::allow_guest_foreground(_pid) {
+            rt::set_guest_last_error(5); // ERROR_ACCESS_DENIED
+            return 0;
+        }
+        return 1;
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    0
 }
 
 pub extern "win64" fn SetForegroundWindow(_window: usize) -> i32 {
@@ -5908,7 +5952,7 @@ pub unsafe extern "win64" fn GetCursorPos(point: *mut u8) -> i32 {
             rt::set_guest_last_error(87);
             return 0;
         }
-        let position = mead_host::linux_x11::pointer_position().unwrap_or_else(pointer_position);
+        let position = linux_send_input::cursor_position();
         unsafe { point.cast::<[i32; 2]>().write_unaligned(position) };
         1
     }
@@ -5921,6 +5965,22 @@ pub unsafe extern "win64" fn GetCursorPos(point: *mut u8) -> i32 {
         1
     }
 }
+
+pub unsafe extern "win64" fn SendInput(count: u32, input: *const u8, size: i32) -> u32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_send_input(count, input, size) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[cfg(target_os = "linux")]
+    return unsafe { linux_send_input::send(count, input, size) };
+    #[cfg(not(any(windows, target_os = "linux")))]
+    0
+}
+
+#[cfg(target_os = "linux")]
+mod linux_send_input;
 
 pub extern "win64" fn SetCursorPos(x: i32, y: i32) -> i32 {
     #[cfg(windows)]
@@ -6476,6 +6536,32 @@ pub extern "win64" fn EnableMenuItem(_menu: usize, _item_id: u32, _enable: u32) 
     0
 }
 
+pub unsafe extern "win64" fn TrackPopupMenuEx(
+    menu: usize, flags: u32, x: i32, y: i32, window: usize, params: *const u32,
+) -> i32 {
+    #[cfg(windows)]
+    {
+        let result = unsafe { host_track_popup_menu_ex(menu, flags, x, y, window, params) };
+        refresh_guest_tls_after_host_call();
+        return result;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let excluded = if params.is_null() {
+            None
+        } else {
+            if unsafe { params.read_unaligned() } != 20 {
+                rt::set_guest_last_error(87);
+                return 0;
+            }
+            Some(unsafe { params.add(1).cast::<[i32; 4]>().read_unaligned() })
+        };
+        linux_ui::popup::run(menu, flags, x, y, window, excluded)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    0
+}
+
 pub unsafe extern "win64" fn TrackPopupMenu(
     _menu: usize,
     _flags: u32,
@@ -6492,7 +6578,9 @@ pub unsafe extern "win64" fn TrackPopupMenu(
         refresh_guest_tls_after_host_call();
         return result;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    return unsafe { TrackPopupMenuEx(_menu, _flags, _x, _y, _window, std::ptr::null()) };
+    #[cfg(not(any(windows, target_os = "linux")))]
     1
 }
 

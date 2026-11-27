@@ -6,6 +6,7 @@
 //! to them.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 /// A `dlopen`ed library handle.
 pub struct HostLibrary {
@@ -87,6 +88,9 @@ struct Xlib {
         usize, usize, usize, i64, i64, i32, usize, *mut usize, *mut i32,
         *mut usize, *mut usize, *mut *mut u8,
     ) -> i32,
+    XGetSelectionOwner: unsafe extern "C" fn(usize, usize) -> usize,
+    XGetGeometry: unsafe extern "C" fn(usize, usize, *mut usize, *mut i32, *mut i32, *mut u32, *mut u32, *mut u32, *mut u32) -> i32,
+    XTranslateCoordinates: unsafe extern "C" fn(usize, usize, usize, i32, i32, *mut i32, *mut i32, *mut usize) -> i32,
     XChangeProperty: unsafe extern "C" fn(usize, usize, usize, usize, i32, i32, *const u8, i32) -> i32,
     XDeleteProperty: unsafe extern "C" fn(usize, usize, usize) -> i32,
     XSendEvent: unsafe extern "C" fn(usize, usize, i32, i64, *mut u8) -> i32,
@@ -103,6 +107,11 @@ struct Xlib {
     ) -> usize,
     XStoreName: unsafe extern "C" fn(display: usize, window: usize, name: *const u8) -> i32,
     XMoveResizeWindow: unsafe extern "C" fn(usize, usize, i32, i32, u32, u32) -> i32,
+    XChangeWindowAttributes: unsafe extern "C" fn(usize, usize, usize, *mut PopupAttributes) -> i32,
+    XGrabPointer: unsafe extern "C" fn(usize, usize, i32, u32, i32, i32, usize, usize, usize) -> i32,
+    XGrabKeyboard: unsafe extern "C" fn(usize, usize, i32, i32, i32, usize) -> i32,
+    XUngrabPointer: unsafe extern "C" fn(usize, usize) -> i32,
+    XUngrabKeyboard: unsafe extern "C" fn(usize, usize) -> i32,
     XMapWindow: unsafe extern "C" fn(display: usize, window: usize) -> i32,
     XRaiseWindow: unsafe extern "C" fn(display: usize, window: usize) -> i32,
     XUnmapWindow: unsafe extern "C" fn(display: usize, window: usize) -> i32,
@@ -167,12 +176,20 @@ fn resolve() -> Option<Xlib> {
         XGetInputFocus: transmute_symbol(&library, "XGetInputFocus")?,
         XQueryPointer: transmute_symbol(&library, "XQueryPointer")?,
         XGetWindowProperty: transmute_symbol(&library, "XGetWindowProperty")?,
+        XGetSelectionOwner: transmute_symbol(&library, "XGetSelectionOwner")?,
+        XGetGeometry: transmute_symbol(&library, "XGetGeometry")?,
+        XTranslateCoordinates: transmute_symbol(&library, "XTranslateCoordinates")?,
         XChangeProperty: transmute_symbol(&library, "XChangeProperty")?,
         XDeleteProperty: transmute_symbol(&library, "XDeleteProperty")?,
         XSendEvent: transmute_symbol(&library, "XSendEvent")?,
         XCreateSimpleWindow: transmute_symbol(&library, "XCreateSimpleWindow")?,
         XStoreName: transmute_symbol(&library, "XStoreName")?,
         XMoveResizeWindow: transmute_symbol(&library, "XMoveResizeWindow")?,
+        XChangeWindowAttributes: transmute_symbol(&library, "XChangeWindowAttributes")?,
+        XGrabPointer: transmute_symbol(&library, "XGrabPointer")?,
+        XGrabKeyboard: transmute_symbol(&library, "XGrabKeyboard")?,
+        XUngrabPointer: transmute_symbol(&library, "XUngrabPointer")?,
+        XUngrabKeyboard: transmute_symbol(&library, "XUngrabKeyboard")?,
         XMapWindow: transmute_symbol(&library, "XMapWindow")?,
         XRaiseWindow: transmute_symbol(&library, "XRaiseWindow")?,
         XUnmapWindow: transmute_symbol(&library, "XUnmapWindow")?,
@@ -204,6 +221,7 @@ struct X11State {
     wm_state: usize,
     net_wm_state: usize,
     demands_attention: usize,
+    foreground_grant: usize,
     maximize_atoms: [usize; 2],
 }
 
@@ -238,6 +256,7 @@ fn state() -> Option<&'static X11State> {
                 atom(c"_NET_WM_STATE_MAXIMIZED_VERT"),
                 atom(c"_NET_WM_STATE_MAXIMIZED_HORZ"),
             ];
+            let foreground_grant = atom(c"_MEAD_FOREGROUND_GRANT");
             Some(X11State {
                 lib,
                 display,
@@ -248,6 +267,7 @@ fn state() -> Option<&'static X11State> {
                 wm_state,
                 net_wm_state,
                 demands_attention,
+                foreground_grant,
                 maximize_atoms,
             })
         })
@@ -332,6 +352,66 @@ pub fn create_window(title: &str, width: u32, height: u32, visible: bool) -> Opt
     }
     unsafe { (state.lib.XFlush)(state.display) };
     Some(HostWindow { xid })
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct PopupAttributes {
+    background_pixmap: usize,
+    background_pixel: usize,
+    border_pixmap: usize,
+    border_pixel: usize,
+    bit_gravity: i32,
+    win_gravity: i32,
+    backing_store: i32,
+    backing_planes: usize,
+    backing_pixel: usize,
+    save_under: i32,
+    event_mask: i64,
+    do_not_propagate_mask: i64,
+    override_redirect: i32,
+    colormap: usize,
+    cursor: usize,
+}
+
+pub struct PopupWindow(pub HostWindow);
+
+impl PopupWindow {
+    pub fn open(x: i32, y: i32, width: u32, height: u32) -> Option<Self> {
+        let state = state()?;
+        let window = create_window("", width, height, false)?;
+        let xid = window.xid;
+        let mut attributes = PopupAttributes { override_redirect: 1, ..Default::default() };
+        unsafe {
+            (state.lib.XChangeWindowAttributes)(state.display, xid, 1 << 9, &mut attributes);
+            (state.lib.XMoveResizeWindow)(state.display, xid, x, y, width, height);
+            (state.lib.XMapWindow)(state.display, xid);
+            let pointer = (state.lib.XGrabPointer)(state.display, xid, 0, 0x4c, 1, 1, 0, 0, 0);
+            if pointer != 0 {
+                destroy_window(window);
+                return None;
+            }
+            let keyboard = (state.lib.XGrabKeyboard)(state.display, xid, 0, 1, 1, 0);
+            if keyboard != 0 {
+                (state.lib.XUngrabPointer)(state.display, 0);
+                destroy_window(window);
+                return None;
+            }
+        }
+        Some(Self(window))
+    }
+}
+
+impl Drop for PopupWindow {
+    fn drop(&mut self) {
+        if let Some(state) = state() {
+            unsafe {
+                (state.lib.XUngrabKeyboard)(state.display, 0);
+                (state.lib.XUngrabPointer)(state.display, 0);
+            }
+        }
+        destroy_window(self.0);
+    }
 }
 
 // Public XImage fields through the channel masks, in Xlib's native layout.
@@ -773,16 +853,89 @@ pub fn minimize_window(window: HostWindow) {
     }
 }
 
-/// Return the focused X11 window if it belongs to this guest.
-pub fn focused_guest_window() -> Option<usize> {
-    let state = state()?;
+fn focused_xid(state: &X11State) -> Option<usize> {
     let mut xid = 0;
     let mut revert_to = 0;
     let result = unsafe { (state.lib.XGetInputFocus)(state.display, &mut xid, &mut revert_to) };
-    if result == 0 || xid <= 1 {
-        return None;
+    (result != 0 && xid > 1).then_some(xid)
+}
+
+/// Return the focused X11 window if it belongs to this guest.
+pub fn focused_guest_window() -> Option<usize> {
+    hwnd_for_xid(focused_xid(state()?)?)
+}
+
+const ASFW_ANY: u32 = u32::MAX;
+const XA_CARDINAL: usize = 6;
+static LAST_INPUT_TIME: AtomicU32 = AtomicU32::new(0);
+static LOCAL_GRANTOR: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Clone, Copy)]
+struct ForegroundGrant {
+    owner: usize,
+    pid: u32,
+    timestamp: u32,
+}
+
+impl ForegroundGrant {
+    fn read(values: &[usize]) -> Option<Self> {
+        let [owner, pid, timestamp] = *values else { return None };
+        Some(Self { owner, pid: pid as u32, timestamp: timestamp as u32 })
     }
-    hwnd_for_xid(xid)
+
+    fn permits(self, focus: usize, pid: u32) -> bool {
+        self.owner == focus && focus > 1 && (self.pid == pid || self.pid == ASFW_ANY)
+    }
+}
+
+fn foreground_grant(state: &X11State) -> Option<ForegroundGrant> {
+    read_property(state, state.root, state.foreground_grant, XA_CARDINAL, 4, ForegroundGrant::read)
+        .flatten()
+}
+
+/// Share the caller's current X11 activation context with another Mead process.
+pub fn allow_guest_foreground(pid: u32) -> bool {
+    let Some(state) = state() else { return false };
+    let Some(owner) = focused_xid(state) else { return false };
+    let current_pid = std::process::id();
+    let delegated = if hwnd_for_xid(owner).is_some() {
+        None
+    } else {
+        let Some(grant) = foreground_grant(state).filter(|grant| grant.permits(owner, current_pid)) else {
+            return false;
+        };
+        Some(grant)
+    };
+    let timestamp = delegated.map_or_else(|| LAST_INPUT_TIME.load(Ordering::Relaxed), |grant| grant.timestamp);
+    let values = [owner, pid as usize, timestamp as usize];
+    unsafe {
+        (state.lib.XChangeProperty)(
+            state.display, state.root, state.foreground_grant, XA_CARDINAL, 32, 0,
+            values.as_ptr().cast(), values.len() as i32,
+        );
+        (state.lib.XFlush)(state.display);
+    }
+    if delegated.is_none() {
+        LOCAL_GRANTOR.store(owner, Ordering::Release);
+    }
+    true
+}
+
+fn expire_foreground_grant(state: &X11State, focus_lost: Option<usize>) {
+    let owner = LOCAL_GRANTOR.load(Ordering::Acquire);
+    if owner == 0 || focus_lost.is_some_and(|xid| xid != owner) {
+        return;
+    }
+    if let Some(grant) = foreground_grant(state).filter(|grant| grant.owner == owner) {
+        if focus_lost.is_none() && grant.pid == std::process::id() {
+            return;
+        }
+        unsafe {
+            (state.lib.XDeleteProperty)(state.display, state.root, state.foreground_grant);
+            (state.lib.XFlush)(state.display);
+        }
+    }
+    LOCAL_GRANTOR.store(0, Ordering::Release);
 }
 
 pub fn pointer_position() -> Option<[i32; 2]> {
@@ -799,13 +952,18 @@ pub fn pointer_position() -> Option<[i32; 2]> {
 pub fn request_guest_activation(hwnd: usize) -> bool {
     let Some(xid) = window_xid(hwnd) else { return false };
     let Some(state) = state() else { return false };
-    if focused_guest_window() == Some(hwnd) {
+    let focus = focused_xid(state);
+    if focus == Some(xid) {
         return true;
     }
+    let grant = focus.and_then(|focus| {
+        foreground_grant(state).filter(|grant| grant.permits(focus, std::process::id()))
+    });
     let atom = unsafe {
         (state.lib.XInternAtom)(state.display, c"_NET_ACTIVE_WINDOW".as_ptr().cast(), 1)
     };
-    send_wm_message(state, xid, atom, [1, 0, 0, 0, 0])
+    let (timestamp, active) = grant.map_or((0, 0), |grant| (grant.timestamp, grant.owner));
+    send_wm_message(state, xid, atom, [1, i64::from(timestamp), active as i64, 0, 0])
 }
 
 pub fn raise_guest_window(hwnd: usize) {
@@ -836,7 +994,67 @@ pub fn set_guest_window_attention(hwnd: usize, attention: bool) -> bool {
     )
 }
 
+/// Request docking of a small XEmbed window into the current X11 tray.
+pub fn create_tray_icon() -> Option<HostWindow> {
+    let state = state()?;
+    let selection = std::ffi::CString::new(format!("_NET_SYSTEM_TRAY_S{}", state.screen)).ok()?;
+    let atom = |name: &std::ffi::CStr| unsafe {
+        (state.lib.XInternAtom)(state.display, name.as_ptr().cast(), 0)
+    };
+    let manager = unsafe { (state.lib.XGetSelectionOwner)(state.display, atom(&selection)) };
+    if manager == 0 {
+        return None;
+    }
+    let window = create_window("", 24, 24, false)?;
+    let xembed = atom(c"_XEMBED_INFO");
+    let mapped = [0usize, 1]; // XEmbed version zero, XEMBED_MAPPED.
+    unsafe {
+        (state.lib.XChangeProperty)(state.display, window.xid, xembed, xembed, 32, 0,
+            mapped.as_ptr().cast(), 2);
+    }
+    if !send_client_message(state, manager, 0, manager, atom(c"_NET_SYSTEM_TRAY_OPCODE"),
+        [0, 0, window.xid as i64, 0, 0])
+    {
+        destroy_window(window);
+        return None;
+    }
+    Some(window)
+}
+
+pub fn set_tray_icon_visible(window: HostWindow, visible: bool) {
+    let Some(state) = state() else { return };
+    let xembed = unsafe { (state.lib.XInternAtom)(state.display, c"_XEMBED_INFO".as_ptr().cast(), 0) };
+    let mapped = [0usize, usize::from(visible)];
+    unsafe {
+        (state.lib.XChangeProperty)(state.display, window.xid, xembed, xembed, 32, 0,
+            mapped.as_ptr().cast(), 2);
+        (state.lib.XFlush)(state.display);
+    }
+}
+
+pub fn tray_icon_geometry(window: HostWindow) -> Option<[i32; 4]> {
+    let state = state()?;
+    let (mut root, mut x, mut y, mut width, mut height, mut border, mut depth) = (0, 0, 0, 0, 0, 0, 0);
+    let mut child = 0;
+    unsafe {
+        if (state.lib.XGetGeometry)(state.display, window.xid, &mut root, &mut x, &mut y,
+            &mut width, &mut height, &mut border, &mut depth) == 0
+            || (state.lib.XTranslateCoordinates)(state.display, window.xid, root, 0, 0, &mut x, &mut y,
+                &mut child) == 0
+        {
+            return None;
+        }
+    }
+    Some([x, y, x.saturating_add(width as i32), y.saturating_add(height as i32)])
+}
+
 fn send_wm_message(state: &X11State, xid: usize, message_type: usize, data: [i64; 5]) -> bool {
+    send_client_message(state, state.root, (1 << 19) | (1 << 20), xid, message_type, data)
+}
+
+fn send_client_message(
+    state: &X11State, target: usize, mask: i64, xid: usize, message_type: usize, data: [i64; 5],
+) -> bool {
     #[repr(C)]
     struct ClientMessage {
         kind: i32,
@@ -864,10 +1082,8 @@ fn send_wm_message(state: &X11State, xid: usize, message_type: usize, data: [i64
         data,
         padding: [0; 12],
     };
-    let root = unsafe { (state.lib.XRootWindow)(state.display, state.screen) };
     let sent = unsafe {
-        // SubstructureNotifyMask | SubstructureRedirectMask
-        let sent = (state.lib.XSendEvent)(state.display, root, 0, (1 << 19) | (1 << 20),
+        let sent = (state.lib.XSendEvent)(state.display, target, 0, mask,
             std::ptr::from_mut(&mut message).cast());
         (state.lib.XFlush)(state.display);
         sent
@@ -911,6 +1127,9 @@ pub fn restore_guest_frame(hwnd: usize) {
 /// Forget a guest HWND token (window destroyed).
 pub fn unregister_guest_window(hwnd: usize) {
     if let Some(window) = GUEST_WINDOWS.lock().unwrap().remove(&hwnd) {
+        if let Some(state) = state() {
+            expire_foreground_grant(state, Some(window.host.xid));
+        }
         destroy_window(window.host);
     }
 }
@@ -920,6 +1139,7 @@ pub fn unregister_guest_window(hwnd: usize) {
 pub enum HostEventKind {
     /// The user clicked the close button (WM_DELETE_WINDOW).
     CloseRequested,
+    Destroyed,
     MouseDown { timestamp: u32, screen: [i32; 2] },
     MouseUp { screen: [i32; 2] },
     MouseMove { screen: [i32; 2] },
@@ -1034,6 +1254,13 @@ fn read_guest_property<T>(
     if !windows.values().any(|window| window.host.xid == xid) {
         return None;
     }
+    read_property(state, xid, property, kind, limit, read)
+}
+
+fn read_property<T>(
+    state: &X11State, xid: usize, property: usize, kind: usize, limit: i64,
+    read: impl FnOnce(&[usize]) -> T,
+) -> Option<T> {
     let (mut actual, mut format, mut count, mut remaining) = (0, 0, 0, 0);
     let mut value = std::ptr::null_mut();
     let status = unsafe {
@@ -1075,6 +1302,13 @@ pub fn poll_events() -> Vec<HostEvent> {
             (state.lib.XNextEvent)(state.display, event.as_mut_ptr());
             let event_type = little_i32(&event, 0);
             let xid = little_usize(&event, 32);
+            // XKeyEvent, XButtonEvent and XMotionEvent share the Time field.
+            if little_i32(&event, 16) == 0
+                && matches!(event_type, X_KEY_PRESS | X_KEY_RELEASE | X_BUTTON_PRESS | X_BUTTON_RELEASE | X_MOTION_NOTIFY)
+            {
+                LAST_INPUT_TIME.store(little_u32(&event, 56), Ordering::Relaxed);
+                expire_foreground_grant(state, None);
+            }
             match event_type {
                 X_KEY_PRESS | X_KEY_RELEASE => {
                     let keysym = (state.lib.XLookupKeysym)(event.as_ptr(), 0);
@@ -1117,6 +1351,9 @@ pub fn poll_events() -> Vec<HostEvent> {
                     let mode = little_i32(&event, 40);
                     let detail = little_i32(&event, 44);
                     if matches!(mode, 0 | 3) && detail != 2 {
+                        if event_type == X_FOCUS_OUT {
+                            expire_foreground_grant(state, Some(xid));
+                        }
                         events.push(HostEvent {
                             kind: HostEventKind::Focus(event_type == X_FOCUS_IN),
                             xid,
@@ -1152,6 +1389,10 @@ pub fn poll_events() -> Vec<HostEvent> {
                     x: little_i32(&event, OFFSET_X),
                     y: little_i32(&event, OFFSET_Y),
                         modifiers: little_u32(&event, 80),
+                }),
+                17 => events.push(HostEvent { // DestroyNotify
+                    kind: HostEventKind::Destroyed, xid: little_usize(&event, 40), param: 0,
+                    x: 0, y: 0, modifiers: 0,
                 }),
                 X_VISIBILITY_NOTIFY | X_UNMAP_NOTIFY | X_MAP_NOTIFY => {
                     let xid = if event_type == X_VISIBILITY_NOTIFY { xid } else { little_usize(&event, 40) };
@@ -1502,4 +1743,18 @@ pub fn compose_guest_frames(
     frame.blit(state, target);
     windows.get_mut(&hwnd).unwrap().frame = Some(frame);
     true
+}
+
+
+#[test]
+fn foreground_grants_require_the_grantors_focus_and_target_process() {
+    let grant = ForegroundGrant::read(&[71, 12, 34]).unwrap();
+    assert!(grant.permits(71, 12));
+    assert!(!grant.permits(71, 13));
+    assert!(!grant.permits(70, 12));
+    assert_eq!(grant.timestamp, 34);
+    let any = ForegroundGrant::read(&[71, ASFW_ANY as usize, 34]).unwrap();
+    assert!(any.permits(71, 13));
+    assert!(!any.permits(70, 13));
+    assert!(ForegroundGrant::read(&[71, 12]).is_none());
 }

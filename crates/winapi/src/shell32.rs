@@ -6,6 +6,8 @@ use mead_rt as rt;
 #[cfg(target_os = "linux")]
 pub(crate) mod icons;
 #[cfg(target_os = "linux")]
+pub(crate) mod tray;
+#[cfg(target_os = "linux")]
 pub(crate) mod file_operation;
 #[cfg(target_os = "linux")]
 pub(crate) mod file_properties;

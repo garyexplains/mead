@@ -1857,6 +1857,7 @@ fn mead_module(name: &str) -> bool {
             | "imm32"
             | "shell32"
             | "advapi32"
+            | "authz"
             | "comctl32"
             | "comdlg32"
             | "version"
@@ -6491,7 +6492,15 @@ static THREAD_EXIT_CODES: std::sync::LazyLock<
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 #[cfg(target_os = "linux")]
-type ThreadStart = std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>;
+type ThreadStart = std::sync::Arc<(std::sync::Mutex<ThreadStartState>, std::sync::Condvar)>;
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ThreadStartState {
+    Suspended,
+    Running,
+    Terminated(u32),
+}
 
 #[cfg(target_os = "linux")]
 pub mod linux_apc;
@@ -6597,6 +6606,7 @@ pub(crate) fn open_child_thread(pid: usize, tid: usize, access: u32) -> Result<u
 struct CurrentThreadObject {
     signal: usize,
     exit_status: std::cell::Cell<u32>,
+    abrupt: std::cell::Cell<bool>,
     state: std::sync::Arc<ChildThread>,
 }
 
@@ -6609,8 +6619,8 @@ impl Drop for CurrentThreadObject {
         if let Some(times) = completed_thread_times(self.state.id) {
             *self.state.times.lock().unwrap() = Some(times);
         }
-        self.state.finished.store(true, std::sync::atomic::Ordering::Release);
         self.state.exit_code.store(self.exit_status.get(), std::sync::atomic::Ordering::Release);
+        self.state.finished.store(true, std::sync::atomic::Ordering::Release);
         crate::sync::SetEvent(self.signal);
         crate::storage::CloseHandle(self.signal);
     }
@@ -6632,6 +6642,7 @@ fn duplicate_current_thread(access: u32) -> Result<usize, u32> {
         let object = slot.get_or_insert_with(|| CurrentThreadObject {
             signal: unsafe { crate::sync::CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) },
             exit_status: std::cell::Cell::new(0),
+            abrupt: std::cell::Cell::new(false),
             state: std::sync::Arc::new(ChildThread {
                 process_id: GetCurrentProcessId(),
                 times: std::sync::Mutex::new(read_thread_times(GetCurrentThreadId())),
@@ -6805,7 +6816,9 @@ pub unsafe extern "win64" fn CreateThread(
 
     #[cfg(target_os = "linux")]
     let start_gate = if creation_flags & 4 != 0 { // CREATE_SUSPENDED
-        Some(ThreadStart::new((std::sync::Mutex::new(false), std::sync::Condvar::new())))
+        Some(ThreadStart::new((
+            std::sync::Mutex::new(ThreadStartState::Suspended), std::sync::Condvar::new(),
+        )))
     } else {
         None
     };
@@ -6872,6 +6885,7 @@ pub unsafe extern "win64" fn CreateThread(
                 *slot.borrow_mut() = Some(CurrentThreadObject {
                     signal,
                     exit_status: std::cell::Cell::new(0),
+                    abrupt: std::cell::Cell::new(false),
                     state,
                 });
             });
@@ -6881,14 +6895,29 @@ pub unsafe extern "win64" fn CreateThread(
         #[cfg(target_os = "linux")]
         if let Some(gate) = start_gate {
             let (ready, changed) = &*gate;
-            drop(changed.wait_while(ready.lock().unwrap(), |ready| !*ready).unwrap());
+            let state = *changed.wait_while(ready.lock().unwrap(), |ready| {
+                *ready == ThreadStartState::Suspended
+            }).unwrap();
+            if let ThreadStartState::Terminated(code) = state {
+                CURRENT_THREAD_OBJECT.with(|slot| {
+                    if let Some(object) = slot.borrow().as_ref() {
+                        object.exit_status.set(code);
+                    }
+                });
+                return;
+            }
         }
 
         #[cfg(target_os = "linux")]
         let code = {
             notify_linux_exe_tls(2);
             let code = unsafe { mead_host::linux::call_guest_worker(start_address, parameter) };
-            notify_linux_exe_tls(3);
+            let abrupt = CURRENT_THREAD_OBJECT.with(|slot| {
+                slot.borrow().as_ref().is_some_and(|object| object.abrupt.get())
+            });
+            if !abrupt {
+                notify_linux_exe_tls(3);
+            }
             code
         };
         #[cfg(not(target_os = "linux"))]
@@ -6962,6 +6991,54 @@ pub unsafe extern "win64" fn GetExitCodeThread(thread: usize, exit_code: *mut u3
         .unwrap_or(0);
     exit_code.write(code);
     1
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn TerminateThread(thread: usize, exit_code: u32) -> i32 {
+    let handle = child_thread_handle(thread);
+    if handle.as_ref().is_some_and(|handle| handle.access & 1 == 0) {
+        rt::set_guest_last_error(5); // ERROR_ACCESS_DENIED
+        return 0;
+    }
+    let current = handle.as_ref().is_some_and(|handle| {
+        handle.thread.process_id == GetCurrentProcessId() && handle.thread.id == GetCurrentThreadId()
+    });
+    if thread == GetCurrentThread() || current {
+        drop(handle);
+        CURRENT_THREAD_OBJECT.with(|slot| {
+            if let Some(object) = slot.borrow().as_ref() {
+                object.abrupt.set(true);
+            }
+        });
+        // This jumps to the worker entry boundary when called inside one.
+        mead_host::linux::exit_guest_worker(exit_code);
+        CURRENT_THREAD_OBJECT.with(|slot| {
+            if let Some(object) = slot.borrow().as_ref() {
+                object.abrupt.set(false);
+            }
+        });
+        rt::set_guest_last_error(50); // No managed worker boundary.
+        return 0;
+    }
+    let Some(handle) = handle else {
+        rt::set_guest_last_error(6); // ERROR_INVALID_HANDLE
+        return 0;
+    };
+    if handle.thread.finished.load(std::sync::atomic::Ordering::Acquire) {
+        rt::set_guest_last_error(5);
+        return 0;
+    }
+    if let Some((state, changed)) = handle.thread.local_start.as_deref() {
+        let mut state = state.lock().unwrap();
+        if *state == ThreadStartState::Suspended {
+            *state = ThreadStartState::Terminated(exit_code);
+            changed.notify_one();
+            return 1;
+        }
+    }
+    // Do not interrupt a different running host thread inside Rust or a host library.
+    rt::set_guest_last_error(50);
+    0
 }
 
 pub extern "win64" fn ExitThread(_exit_code: u32) {
@@ -7119,10 +7196,10 @@ pub extern "win64" fn ResumeThread(thread: usize) -> u32 {
             }
             if let Some((ready, changed)) = child.thread.local_start.as_deref() {
                 let mut ready = ready.lock().unwrap();
-                if *ready {
+                if *ready != ThreadStartState::Suspended {
                     return 0;
                 }
-                *ready = true;
+                *ready = ThreadStartState::Running;
                 changed.notify_one();
                 return 1;
             }
@@ -11626,4 +11703,46 @@ mod process_query_handle_tests {
         assert_eq!(GetProcessId(duplicate), GetCurrentProcessId());
         assert_eq!(crate::storage::CloseHandle(duplicate), 1);
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn terminate_thread_signals_suspended_and_self_terminated_workers() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static RAN: AtomicBool = AtomicBool::new(false);
+    extern "win64" fn suspended_entry(_: usize) -> u32 {
+        RAN.store(true, Ordering::Relaxed);
+        0
+    }
+
+    extern "win64" fn self_terminating_entry(_: usize) -> u32 {
+        TerminateThread(GetCurrentThread(), 83);
+        0
+    }
+
+    for (entry, flags, expected) in [
+        (suspended_entry as extern "win64" fn(usize) -> u32, 4, 42),
+        (self_terminating_entry as extern "win64" fn(usize) -> u32, 0, 83),
+    ] {
+        let mut tid = 0;
+        let handle = unsafe {
+            CreateThread(std::ptr::null(), 0, entry as *const () as usize, 0, flags, &mut tid)
+        };
+        assert_ne!(handle, 0);
+        if flags != 0 {
+            let query = unsafe { OpenThread(0x40, 0, tid) };
+            assert_ne!(query, 0);
+            assert_eq!(TerminateThread(query, expected), 0);
+            assert_eq!(rt::guest_last_error(), 5);
+            assert_eq!(crate::storage::CloseHandle(query), 1);
+            assert_eq!(TerminateThread(handle, expected), 1);
+        }
+        assert_eq!(crate::sync::WaitForSingleObject(handle, 5000), 0);
+        let mut code = 0;
+        assert_eq!(unsafe { GetExitCodeThread(handle, &mut code) }, 1);
+        assert_eq!(code, expected);
+        assert_eq!(crate::storage::CloseHandle(handle), 1);
+    }
+    assert!(!RAN.load(Ordering::Relaxed));
 }

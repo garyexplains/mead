@@ -58,6 +58,26 @@ impl Token {
     }
 }
 
+impl Token {
+    pub(crate) fn authorization_groups(&self) -> Vec<(Vec<u8>, u32)> {
+        self.groups.clone()
+    }
+}
+
+pub(crate) fn authorization_sids(handle: usize) -> Result<(Vec<(Vec<u8>, u32)>, Vec<Vec<u8>>), u32> {
+    let state = if handle == (-4isize) as usize {
+        primary()
+    } else {
+        let token = process_token(handle).ok_or(6u32)?;
+        if token.access & TOKEN_QUERY == 0 {
+            return Err(5);
+        }
+        token.state
+    };
+    let token = state.lock().unwrap();
+    Ok((token.authorization_groups(), token.restrictors.clone()))
+}
+
 pub(crate) fn effective_integrity() -> u32 {
     let token = IMPERSONATION.with(|token| token.borrow().clone()).unwrap_or_else(primary);
     let integrity = token.lock().unwrap().integrity;
