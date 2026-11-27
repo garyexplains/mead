@@ -302,6 +302,37 @@ pub extern "win64" fn free(_ptr: *mut u8) {
     crate::kernel32::HeapFree(crate::kernel32::PROCESS_HEAP, 0, _ptr as usize);
 }
 
+static ALIGNED_ALLOCATIONS: std::sync::LazyLock<Mutex<std::collections::HashMap<usize, usize>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+pub unsafe extern "win64" fn _aligned_malloc(size: usize, alignment: usize) -> *mut u8 {
+    if !alignment.is_power_of_two() {
+        unsafe { (_errno() as *mut i32).write(22) };
+        return std::ptr::null_mut();
+    }
+    let Some(capacity) = size.max(1).checked_add(alignment - 1) else {
+        unsafe { (_errno() as *mut i32).write(12) };
+        return std::ptr::null_mut();
+    };
+    let base = unsafe { malloc(capacity) };
+    if base.is_null() {
+        return base;
+    }
+    let aligned = base.addr().wrapping_add(alignment - 1) & !(alignment - 1);
+    ALIGNED_ALLOCATIONS.lock().unwrap().insert(aligned, base.addr());
+    base.with_addr(aligned)
+}
+
+pub extern "win64" fn _aligned_free(address: *mut u8) {
+    if address.is_null() {
+        return;
+    }
+    let base = ALIGNED_ALLOCATIONS.lock().unwrap().remove(&address.addr());
+    if let Some(base) = base {
+        free(base as *mut u8);
+    }
+}
+
 pub extern "win64" fn _msize(pointer: usize) -> usize {
     if let Some(size) = crate::kernel32::heap_block_size(pointer) {
         return size;
@@ -395,15 +426,35 @@ pub unsafe extern "win64" fn strtof(input: *const u8, end: *mut *const u8) -> f3
     unsafe extern "C" {
         #[link_name = "strtof"]
         fn host_strtof(input: *const u8, end: *mut *const u8) -> f32;
+    }
+    unsafe { parse_host_float(input, end, host_strtof) }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn strtod(input: *const u8, end: *mut *const u8) -> f64 {
+    unsafe extern "C" {
+        #[link_name = "strtod"]
+        fn host_strtod(input: *const u8, end: *mut *const u8) -> f64;
+    }
+    unsafe { parse_host_float(input, end, host_strtod) }
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn parse_host_float<T: Default>(
+    input: *const u8,
+    end: *mut *const u8,
+    parse: unsafe extern "C" fn(*const u8, *mut *const u8) -> T,
+) -> T {
+    unsafe extern "C" {
         fn __errno_location() -> *mut i32;
     }
     if input.is_null() {
         unsafe { (_errno() as *mut i32).write(22) };
-        return 0.0;
+        return T::default();
     }
     let errno = unsafe { __errno_location() };
     let old = unsafe { errno.replace(0) };
-    let result = unsafe { host_strtof(input, end) };
+    let result = unsafe { parse(input, end) };
     let error = unsafe { errno.replace(old) };
     if error != 0 {
         unsafe { (_errno() as *mut i32).write(error) };
@@ -411,8 +462,101 @@ pub unsafe extern "win64" fn strtof(input: *const u8, end: *mut *const u8) -> f3
     result
 }
 
+const SIGABRT: i32 = 22;
+const SIG_DFL: usize = 0;
+const SIG_IGN: usize = 1;
+
+static SIGNAL_HANDLERS: Mutex<[usize; 23]> = Mutex::new([SIG_DFL; 23]);
+
+thread_local! {
+    static EXCEPTION_HANDLERS: std::cell::Cell<[usize; 3]> =
+        const { std::cell::Cell::new([SIG_DFL; 3]) };
+}
+
+fn update_signal(signal: i32, replacement: impl FnOnce(usize) -> usize) -> Option<usize> {
+    let local_index = match signal {
+        4 => 0,  // SIGILL
+        8 => 1,  // SIGFPE
+        11 => 2, // SIGSEGV
+        2 | 15 | 21 | SIGABRT => {
+            let mut handlers = SIGNAL_HANDLERS.lock().unwrap();
+            let previous = handlers[signal as usize];
+            handlers[signal as usize] = replacement(previous);
+            return Some(previous);
+        }
+        _ => return None,
+    };
+    Some(EXCEPTION_HANDLERS.with(|handlers| {
+        let mut slots = handlers.get();
+        let previous = slots[local_index];
+        slots[local_index] = replacement(previous);
+        handlers.set(slots);
+        previous
+    }))
+}
+
+pub extern "win64" fn signal(number: i32, handler: usize) -> usize {
+    if matches!(handler, SIG_DFL | SIG_IGN | 5..) && handler != usize::MAX {
+        if let Some(previous) = update_signal(number, |_| handler) {
+            return previous;
+        }
+    }
+    unsafe { (_errno() as *mut i32).write(22) };
+    usize::MAX
+}
+
+fn take_signal(number: i32) -> Option<usize> {
+    update_signal(number, |handler| if handler == SIG_IGN { SIG_IGN } else { SIG_DFL })
+}
+
+fn call_signal_handler(number: i32, handler: usize) {
+    if handler > SIG_IGN {
+        if number == 8 {
+            let callback: unsafe extern "win64" fn(i32, i32) =
+                unsafe { std::mem::transmute(handler) };
+            unsafe { callback(number, 0x8c) }; // _FPE_EXPLICITGEN
+        } else {
+            let callback: unsafe extern "win64" fn(i32) =
+                unsafe { std::mem::transmute(handler) };
+            unsafe { callback(number) };
+        }
+    }
+}
+
+pub extern "win64" fn raise(number: i32) -> i32 {
+    let Some(handler) = take_signal(number) else {
+        unsafe { (_errno() as *mut i32).write(22) };
+        return -1;
+    };
+    if handler == SIG_DFL {
+        std::process::exit(3);
+    }
+    call_signal_handler(number, handler);
+    0
+}
+
+#[test]
+fn explicit_crt_signals_reset_handlers_and_preserve_ignore() {
+    use std::sync::atomic::{AtomicI32, Ordering};
+    static OBSERVED: AtomicI32 = AtomicI32::new(0);
+    extern "win64" fn handler(number: i32, reason: i32) {
+        OBSERVED.store(number * 256 + reason, Ordering::Relaxed);
+    }
+    assert_eq!(signal(8, handler as *const () as usize), SIG_DFL);
+    assert_eq!(raise(8), 0);
+    assert_eq!(OBSERVED.load(Ordering::Relaxed), 8 * 256 + 0x8c);
+    assert_eq!(signal(8, SIG_IGN), SIG_DFL);
+    assert_eq!(raise(8), 0);
+    assert_eq!(signal(8, SIG_DFL), SIG_IGN);
+    assert_eq!(signal(100, SIG_IGN), usize::MAX);
+    assert_eq!(raise(100), -1);
+}
+
 /// The UCRT default abort path terminates the process with exit status 3.
 pub extern "win64" fn abort() -> ! {
+    if let Some(handler) = take_signal(SIGABRT) {
+        call_signal_handler(SIGABRT, handler);
+    }
     rt::log(format_args!("msvcrt!abort -> exit(3)"));
     std::process::exit(3)
 }
@@ -427,6 +571,57 @@ pub unsafe extern "win64" fn setlocale(category: i32, locale: *const u8) -> *con
         return std::ptr::null();
     }
     c"C".as_ptr().cast()
+}
+
+#[repr(C)]
+struct LocaleConvention {
+    narrow: [&'static u8; 10],
+    monetary_flags: [u8; 8],
+    wide: [&'static u16; 8],
+}
+
+const fn c_locale_convention(unavailable: u8) -> LocaleConvention {
+    let mut narrow = [&b"\0"[0]; 10];
+    narrow[0] = &b".\0"[0];
+    let mut wide = [&[0u16][0]; 8];
+    wide[0] = &[46u16, 0][0];
+    LocaleConvention { narrow, monetary_flags: [unavailable; 8], wide }
+}
+
+static UNSIGNED_LCONV: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub extern "win64" fn localeconv() -> *const u8 {
+    static SIGNED: LocaleConvention = c_locale_convention(127);
+    static UNSIGNED: LocaleConvention = c_locale_convention(255);
+    let locale = if UNSIGNED_LCONV.load(std::sync::atomic::Ordering::Relaxed) {
+        &UNSIGNED
+    } else {
+        &SIGNED
+    };
+    std::ptr::from_ref(locale).cast()
+}
+
+pub extern "win64" fn initialize_lconv_for_unsigned_char() -> i32 {
+    UNSIGNED_LCONV.store(true, std::sync::atomic::Ordering::Relaxed);
+    0
+}
+
+pub extern "win64" fn mb_cur_max() -> i32 {
+    // setlocale currently accepts only the single-byte C locale.
+    1
+}
+
+#[test]
+fn c_locale_convention_has_windows_layout_and_stable_strings() {
+    let convention = unsafe { &*localeconv().cast::<LocaleConvention>() };
+    assert_eq!(std::mem::offset_of!(LocaleConvention, monetary_flags), 80);
+    assert_eq!(std::mem::offset_of!(LocaleConvention, wide), 88);
+    assert_eq!(*convention.narrow[0], b'.');
+    assert_eq!(*convention.narrow[1], 0);
+    assert_eq!(*convention.wide[0], 46);
+    assert_eq!(mb_cur_max(), 1);
+    assert_eq!(initialize_lconv_for_unsigned_char(), 0);
+    assert_eq!(unsafe { (*localeconv().cast::<LocaleConvention>()).monetary_flags }, [255; 8]);
 }
 
 pub extern "win64" fn setvbuf(_file: usize, _buffer: *mut u8, _mode: i32, _size: usize) -> i32 {
@@ -792,6 +987,10 @@ pub unsafe extern "win64" fn wcsspn(text: *const u16, chars: *const u16) -> usiz
 }
 
 // --- ctype ------------------------------------------------------------
+
+pub extern "win64" fn iswalnum(value: i32) -> i32 {
+    i32::from(iswalpha(value) != 0 || iswdigit(value) != 0)
+}
 
 pub extern "win64" fn iswalpha(c: i32) -> i32 {
     (c >= 0 && char::is_alphabetic(char::from_u32(c as u32).unwrap_or('\u{FFFD}'))) as i32
@@ -1767,6 +1966,18 @@ pub extern "win64" fn isspace(value: i32) -> i32 {
     i32::from(matches!(value, 9..=13 | 32))
 }
 
+pub extern "win64" fn isalnum(value: i32) -> i32 {
+    i32::from(u8::try_from(value).is_ok_and(|value| value.is_ascii_alphanumeric()))
+}
+
+pub extern "win64" fn islower(value: i32) -> i32 {
+    i32::from(matches!(value, 97..=122))
+}
+
+pub extern "win64" fn isupper(value: i32) -> i32 {
+    i32::from(matches!(value, 65..=90))
+}
+
 pub extern "win64" fn isalpha(value: i32) -> i32 {
     i32::from(u8::try_from(value).is_ok_and(|value| value.is_ascii_alphabetic()))
 }
@@ -1840,6 +2051,43 @@ pub unsafe extern "win64" fn strcspn(text: *const u8, reject: *const u8) -> usiz
     }
 }
 
+pub unsafe extern "win64" fn memchr(data: *const u8, value: i32, count: usize) -> *const u8 {
+    for index in 0..count {
+        let pointer = unsafe { data.add(index) };
+        if unsafe { pointer.read() } == value as u8 {
+            return pointer;
+        }
+    }
+    std::ptr::null()
+}
+
+pub unsafe extern "win64" fn strchr(mut text: *const u8, value: i32) -> *const u8 {
+    loop {
+        let byte = unsafe { text.read() };
+        if byte == value as u8 {
+            return text;
+        }
+        if byte == 0 {
+            return std::ptr::null();
+        }
+        text = unsafe { text.add(1) };
+    }
+}
+
+pub unsafe extern "win64" fn strrchr(mut text: *const u8, value: i32) -> *const u8 {
+    let mut last = std::ptr::null();
+    loop {
+        let byte = unsafe { text.read() };
+        if byte == value as u8 {
+            last = text;
+        }
+        if byte == 0 {
+            return last;
+        }
+        text = unsafe { text.add(1) };
+    }
+}
+
 pub unsafe extern "win64" fn strlen(mut text: *const u8) -> usize {
     let start = text;
     while unsafe { text.read() } != 0 {
@@ -1899,8 +2147,16 @@ pub unsafe extern "win64" fn wcscpy(dest: *mut u16, source: *const u16) -> *mut 
 }
 
 pub extern "win64" fn _dclass(value: f64) -> i16 {
+    float_class(value.classify())
+}
+
+pub extern "win64" fn _fdclass(value: f32) -> i16 {
+    float_class(value.classify())
+}
+
+fn float_class(category: std::num::FpCategory) -> i16 {
     use std::num::FpCategory;
-    match value.classify() {
+    match category {
         FpCategory::Nan => 2,
         FpCategory::Infinite => 1,
         FpCategory::Zero => 0,

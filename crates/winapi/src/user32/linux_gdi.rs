@@ -3037,6 +3037,26 @@ mod bitmap_tests {
     }
 
     #[test]
+    fn draw_icon_ex_blends_into_the_destination() {
+        let address = crate::resolve_function("DrawIconEx").unwrap();
+        let draw: extern "win64" fn(usize, i32, i32, usize, i32, i32, u32, usize, u32) -> i32 =
+            unsafe { std::mem::transmute(address) };
+        let dc = CreateCompatibleDC(0);
+        let bitmap = unsafe { CreateBitmap(2, 1, 1, 32, std::ptr::null()) };
+        let previous = SelectObject(dc, bitmap);
+        assert_ne!(SetPixel(dc, 0, 0, 0xff0000), u32::MAX);
+        assert_ne!(SetPixel(dc, 1, 0, 0x00ff00), u32::MAX);
+        let icon = super::super::linux_imagelist::store_icon(2, 1, vec![0x80ff0000, 0]);
+        assert_eq!(draw(dc, 0, 0, icon, 0, 0, 0, 0, 3), 1);
+        assert_eq!(GetPixel(dc, 0, 0), 0x7f0080);
+        assert_eq!(GetPixel(dc, 1, 0), 0x00ff00);
+        assert_eq!(super::super::DestroyIcon(icon), 1);
+        assert_eq!(SelectObject(dc, previous), bitmap);
+        assert_eq!(DeleteObject(bitmap), 1);
+        assert_eq!(DeleteDC(dc), 1);
+    }
+
+    #[test]
     fn compatible_dc_draws_into_the_selected_bitmap() {
         use crate::user32::{CreateCompatibleBitmap, CreateSolidBrush, FillRect, GetDIBits};
 
@@ -3134,6 +3154,72 @@ mod bitmap_tests {
             window_longs: Default::default(),
             properties: Default::default(),
         });
+    }
+
+    #[test]
+    fn monitor_power_subscription_delivers_initial_value_once() {
+        use crate::user32::{SetWindowLongPtrW, linux_power_notifications as notifications};
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static RECEIVED: AtomicU32 = AtomicU32::new(0);
+
+        unsafe extern "win64" fn procedure(_: usize, msg: usize, wp: usize, lp: usize) -> usize {
+            if msg == 0x0218 && wp == 0x8013 {
+                let data = unsafe { (lp as *const [u32; 6]).read_unaligned() };
+                if data[..5] == [0x02731015, 0x45264510, 0xa1e5e699, 0xea1abd7e, 4]
+                    && data[5] <= 1
+                {
+                    RECEIVED.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            0
+        }
+
+        let hwnd = usize::MAX - 87;
+        add_test_window(hwnd);
+        SetWindowLongPtrW(hwnd, -4, procedure as *const () as isize);
+        let setting = 0xea1abd7ea1e5e699_4526451002731015;
+        let handle = unsafe { notifications::RegisterPowerSettingNotification(hwnd, &setting, 0) };
+        assert_ne!(handle, 0);
+        notifications::pump();
+        notifications::pump();
+        assert_eq!(RECEIVED.load(Ordering::Relaxed), 1);
+        assert_eq!(notifications::UnregisterPowerSettingNotification(handle), 1);
+        assert_eq!(notifications::UnregisterPowerSettingNotification(handle), 0);
+        crate::user32::DestroyWindow(hwnd);
+    }
+
+    #[test]
+    fn window_shape_owns_the_region_and_layered_alpha_follows_the_style() {
+        use crate::user32::{
+            GetLayeredWindowAttributes, GetWindowRgn, SetLayeredWindowAttributes,
+            SetWindowLongPtrW, SetWindowRgn, WS_EX_LAYERED,
+        };
+
+        let hwnd = usize::MAX - 86;
+        add_test_window(hwnd);
+        let bounds = [1i32, 2, 30, 40];
+        let region = unsafe { CreateRectRgnIndirect(bounds.as_ptr().cast()) };
+        let copy = unsafe { CreateRectRgnIndirect(bounds.as_ptr().cast()) };
+        assert_eq!(SetWindowRgn(hwnd, region, 0), 1);
+        assert_eq!(DeleteObject(region), 0);
+        assert_eq!(GetWindowRgn(hwnd, copy), 2);
+        assert_eq!(SetWindowRgn(hwnd, 0, 0), 1);
+        assert_eq!(GetWindowRgn(hwnd, copy), 0);
+        assert_eq!(DeleteObject(copy), 1);
+
+        assert_eq!(SetLayeredWindowAttributes(hwnd, 0, 128, 2), 0);
+        assert_eq!(SetWindowLongPtrW(hwnd, -20, WS_EX_LAYERED), 0);
+        assert_eq!(SetLayeredWindowAttributes(hwnd, 0, 128, 2), 1);
+        let (mut alpha, mut flags) = (0, 0);
+        assert_eq!(unsafe {
+            GetLayeredWindowAttributes(hwnd, std::ptr::null_mut(), &mut alpha, &mut flags)
+        }, 1);
+        assert_eq!((alpha, flags), (128, 2));
+        assert_eq!(SetWindowLongPtrW(hwnd, -20, 0), WS_EX_LAYERED);
+        assert_eq!(unsafe {
+            GetLayeredWindowAttributes(hwnd, std::ptr::null_mut(), &mut alpha, &mut flags)
+        }, 0);
+        WINDOWS.lock().unwrap().retain(|window| window.hwnd != hwnd);
     }
 
     #[test]
@@ -3369,6 +3455,33 @@ pub extern "win64" fn IntersectClipRect(
     } else {
         1
     }
+}
+
+pub(super) fn with_window_region(
+    handle: usize,
+    apply: impl FnOnce(Option<Option<Rect>>) -> bool,
+) -> Result<(), u32> {
+    if handle == 0 {
+        return if apply(None) { Ok(()) } else { Err(50) };
+    }
+    let mut gdi = gdi().lock().unwrap();
+    let Some(Object::Region(bounds)) = gdi.objects.get(&handle) else {
+        return Err(6);
+    };
+    if !apply(Some(*bounds)) {
+        return Err(50);
+    }
+    gdi.objects.remove(&handle);
+    Ok(())
+}
+
+pub(super) fn copy_window_region(handle: usize, bounds: Option<Rect>) -> i32 {
+    let mut gdi = gdi().lock().unwrap();
+    let Some(Object::Region(destination)) = gdi.objects.get_mut(&handle) else {
+        return 0;
+    };
+    *destination = bounds;
+    if bounds.is_some() { 2 } else { 1 }
 }
 
 pub(crate) unsafe extern "win64" fn CreateRectRgnIndirect(rect: *const u8) -> usize {
@@ -3807,19 +3920,6 @@ pub(super) fn draw_image_list_entry(
                 canvas.fill_argb([left, top, left.saturating_add(1), top.saturating_add(1)], pixel);
             }
         }
-        Some(())
-    })
-    .is_some()
-}
-
-pub(super) fn draw_image(
-    dc: usize,
-    image: &super::linux_toolbar_bitmap::Image,
-    bounds: Rect,
-    size: (i32, i32),
-) -> bool {
-    with_canvas(dc, true, |canvas, dc, _| {
-        image.draw(canvas, bounds, size, to_rgb(dc.bk_color), true);
         Some(())
     })
     .is_some()

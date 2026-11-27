@@ -80,6 +80,8 @@ struct Xlib {
         usize, usize, usize, i64, i64, i32, usize, *mut usize, *mut i32,
         *mut usize, *mut usize, *mut *mut u8,
     ) -> i32,
+    XChangeProperty: unsafe extern "C" fn(usize, usize, usize, usize, i32, i32, *const u8, i32) -> i32,
+    XDeleteProperty: unsafe extern "C" fn(usize, usize, usize) -> i32,
     XSendEvent: unsafe extern "C" fn(usize, usize, i32, i64, *mut u8) -> i32,
     XCreateSimpleWindow: unsafe extern "C" fn(
         display: usize,
@@ -151,6 +153,8 @@ fn resolve() -> Option<Xlib> {
         XRootWindow: transmute_symbol(&library, "XRootWindow")?,
         XGetInputFocus: transmute_symbol(&library, "XGetInputFocus")?,
         XGetWindowProperty: transmute_symbol(&library, "XGetWindowProperty")?,
+        XChangeProperty: transmute_symbol(&library, "XChangeProperty")?,
+        XDeleteProperty: transmute_symbol(&library, "XDeleteProperty")?,
         XSendEvent: transmute_symbol(&library, "XSendEvent")?,
         XCreateSimpleWindow: transmute_symbol(&library, "XCreateSimpleWindow")?,
         XStoreName: transmute_symbol(&library, "XStoreName")?,
@@ -493,6 +497,107 @@ pub fn register_guest_window(hwnd: usize, host_window: HostWindow) {
 /// The X11 window id backing a guest HWND token, or `None`.
 pub fn window_xid(hwnd: usize) -> Option<usize> {
     GUEST_WINDOWS.lock().unwrap().get(&hwnd).map(|window| window.host.xid)
+}
+
+/// Request uniform opacity from the X11 compositor.
+pub fn set_guest_window_opacity(hwnd: usize, alpha: u8) {
+    let Some(state) = state() else { return };
+    let windows = GUEST_WINDOWS.lock().unwrap();
+    let Some(window) = windows.get(&hwnd) else { return };
+    let xid = window.host.xid;
+    unsafe {
+        let property = (state.lib.XInternAtom)(
+            state.display, c"_NET_WM_WINDOW_OPACITY".as_ptr().cast(), 0,
+        );
+        if alpha == 255 {
+            (state.lib.XDeleteProperty)(state.display, xid, property);
+        } else {
+            // Xlib expects a C long per element, even for format-32 properties.
+            let opacity = (u32::from(alpha) * 0x0101_0101) as std::ffi::c_ulong;
+            const XA_CARDINAL: usize = 6;
+            (state.lib.XChangeProperty)(
+                state.display, xid, property, XA_CARDINAL, 32, 0,
+                std::ptr::from_ref(&opacity).cast(), 1,
+            );
+        }
+        (state.lib.XFlush)(state.display);
+    }
+}
+
+/// Set the X11 bounding shape for a top-level guest window.
+pub fn set_guest_window_shape(hwnd: usize, shape: Option<Option<[i32; 4]>>) -> bool {
+    #[repr(C)]
+    struct Rectangle {
+        x: i16,
+        y: i16,
+        width: u16,
+        height: u16,
+    }
+    struct Shape {
+        query: unsafe extern "C" fn(usize, *mut i32, *mut i32) -> i32,
+        rectangles: unsafe extern "C" fn(usize, usize, i32, i32, i32, *const Rectangle, i32, i32, i32),
+        mask: unsafe extern "C" fn(usize, usize, i32, i32, i32, usize, i32),
+    }
+    static SHAPE: OnceLock<Option<Shape>> = OnceLock::new();
+
+    let Some(xid) = window_xid(hwnd) else { return true };
+    let Some(state) = state() else { return true };
+    let Some(extension) = SHAPE.get_or_init(|| {
+        let library = HostLibrary::load("libXext.so.6")?;
+        Some(Shape {
+            query: transmute_symbol(&library, "XShapeQueryExtension")?,
+            rectangles: transmute_symbol(&library, "XShapeCombineRectangles")?,
+            mask: transmute_symbol(&library, "XShapeCombineMask")?,
+        })
+    }) else { return false };
+    let (mut event, mut error) = (0, 0);
+    if unsafe { (extension.query)(state.display, &mut event, &mut error) } == 0 {
+        return false;
+    }
+    const BOUNDING: i32 = 0;
+    const SET: i32 = 0;
+    match shape {
+        None => unsafe { (extension.mask)(state.display, xid, BOUNDING, 0, 0, 0, SET) },
+        Some(rect) => {
+            let (mut x_offset, mut y_offset, mut count) = (0, 0, 0);
+            let mut rectangle = Rectangle { x: 0, y: 0, width: 0, height: 0 };
+            if let Some([left, top, right, bottom]) = rect {
+                let Ok(x) = i16::try_from(left) else { return false };
+                let Ok(y) = i16::try_from(top) else { return false };
+                let Ok(width) = u16::try_from(right.saturating_sub(left)) else { return false };
+                let Ok(height) = u16::try_from(bottom.saturating_sub(top)) else { return false };
+                (x_offset, y_offset, count) = (i32::from(x), i32::from(y), 1);
+                rectangle.width = width;
+                rectangle.height = height;
+            }
+            unsafe {
+                (extension.rectangles)(
+                    state.display, xid, BOUNDING, x_offset, y_offset, &rectangle, count, SET, 0,
+                )
+            };
+        }
+    }
+    unsafe { (state.lib.XFlush)(state.display) };
+    true
+}
+
+/// A display with no DPMS support is treated as powered on.
+pub fn monitor_power_on() -> bool {
+    type Info = unsafe extern "C" fn(usize, *mut u16, *mut u8) -> i32;
+    type Query = unsafe extern "C" fn(usize, *mut i32, *mut i32) -> i32;
+    static DPMS: OnceLock<Option<(Query, Info)>> = OnceLock::new();
+    let Some(state) = state() else { return true };
+    let Some((query, info)) = DPMS.get_or_init(|| {
+        let library = HostLibrary::load("libXext.so.6")?;
+        Some((transmute_symbol(&library, "DPMSQueryExtension")?, transmute_symbol(&library, "DPMSInfo")?))
+    }) else { return true };
+    let (mut event, mut error) = (0, 0);
+    let (mut level, mut enabled) = (0, 0);
+    unsafe {
+        query(state.display, &mut event, &mut error) == 0
+            || info(state.display, &mut level, &mut enabled) == 0
+            || enabled == 0 || level == 0
+    }
 }
 
 pub fn minimize_window(window: HostWindow) {

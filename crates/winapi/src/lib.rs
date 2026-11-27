@@ -13,6 +13,8 @@ mod winhttp;
 pub mod wtsapi32;
 #[cfg(target_os = "linux")]
 pub mod crypt32;
+#[cfg(target_os = "linux")]
+mod setupapi;
 pub mod host;
 pub mod kernel32;
 #[cfg(target_os = "linux")]
@@ -39,6 +41,8 @@ pub mod version;
 pub mod vulkan;
 #[cfg(target_os = "linux")]
 mod d3d12;
+#[cfg(target_os = "linux")]
+mod d3d9;
 #[cfg(target_os = "linux")]
 mod d3dcompiler;
 #[cfg(target_os = "linux")]
@@ -149,11 +153,17 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         #[cfg(target_os = "linux")]
         "waveOutOpen" => Some(fn_addr!(winmm::waveOutOpen)),
         #[cfg(target_os = "linux")]
+        "Direct3DCreate9" => Some(fn_addr!(d3d9::Direct3DCreate9)),
+        #[cfg(target_os = "linux")]
         "timeGetTime" => Some(fn_addr!(winmm::timeGetTime)),
         #[cfg(target_os = "linux")]
         "timeBeginPeriod" => Some(fn_addr!(winmm::timeBeginPeriod)),
         #[cfg(target_os = "linux")]
         "timeEndPeriod" => Some(fn_addr!(winmm::timeEndPeriod)),
+        #[cfg(target_os = "linux")]
+        "timeSetEvent" => Some(fn_addr!(winmm::timeSetEvent)),
+        #[cfg(target_os = "linux")]
+        "timeKillEvent" => Some(fn_addr!(winmm::timeKillEvent)),
         #[cfg(target_os = "linux")]
         "CreatePipe" => Some(fn_addr!(storage::anonymous_pipe::CreatePipe)),
         // --- kernel32 -----------------------------------------------------
@@ -637,9 +647,15 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "lstrcpynW" => Some(fn_addr!(kernel32::lstrcpynW)),
         #[cfg(target_os = "linux")]
         "strtof" => Some(fn_addr!(msvcrt::strtof)),
+        #[cfg(target_os = "linux")]
+        "strtod" | "strtold" => Some(fn_addr!(msvcrt::strtod)),
         "strtoul" => Some(fn_addr!(msvcrt::strtoul)),
         "strtol" => Some(fn_addr!(msvcrt::strtol)),
         "isspace" => Some(fn_addr!(msvcrt::isspace)),
+        "isalnum" => Some(fn_addr!(msvcrt::isalnum)),
+        "islower" => Some(fn_addr!(msvcrt::islower)),
+        "isupper" => Some(fn_addr!(msvcrt::isupper)),
+        "iswalnum" => Some(fn_addr!(msvcrt::iswalnum)),
         "isalpha" => Some(fn_addr!(msvcrt::isalpha)),
         "isdigit" => Some(fn_addr!(msvcrt::isdigit)),
         "isprint" => Some(fn_addr!(msvcrt::isprint)),
@@ -652,6 +668,9 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "strncpy" => Some(fn_addr!(msvcrt::strncpy)),
         "ispunct" => Some(fn_addr!(msvcrt::ispunct)),
         "strcspn" => Some(fn_addr!(msvcrt::strcspn)),
+        "memchr" => Some(fn_addr!(msvcrt::memchr)),
+        "strchr" => Some(fn_addr!(msvcrt::strchr)),
+        "strrchr" => Some(fn_addr!(msvcrt::strrchr)),
         "strlen" => Some(fn_addr!(msvcrt::strlen)),
         "strcpy" => Some(fn_addr!(msvcrt::strcpy)),
         "strcpy_s" => Some(fn_addr!(msvcrt::strcpy_s)),
@@ -659,6 +678,7 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "tolower" => Some(fn_addr!(msvcrt::tolower)),
         "toupper" => Some(fn_addr!(msvcrt::toupper)),
         "wcslen" => Some(fn_addr!(msvcrt::wcslen)),
+        "_fdclass" => Some(fn_addr!(msvcrt::_fdclass)),
         "_dclass" | "_ldclass" => Some(fn_addr!(msvcrt::_dclass)),
         "wcsncpy" => Some(fn_addr!(msvcrt::wcsncpy)),
         "wcscpy" => Some(fn_addr!(msvcrt::wcscpy)),
@@ -744,6 +764,10 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "PathIsNetworkPathW" => Some(fn_addr!(storage::PathIsNetworkPathW)),
         "PathIsRelativeA" => Some(fn_addr!(storage::PathIsRelativeA)),
         "PathIsRelativeW" => Some(fn_addr!(storage::PathIsRelativeW)),
+        #[cfg(target_os = "linux")]
+        "CoLockObjectExternal" => Some(fn_addr!(ole::CoLockObjectExternal)),
+        #[cfg(target_os = "linux")]
+        "OleGetClipboard" => Some(fn_addr!(ole::OleGetClipboard)),
         #[cfg(target_os = "linux")]
         "OleInitialize" => Some(fn_addr!(ole::OleInitialize)),
         #[cfg(target_os = "linux")]
@@ -929,6 +953,10 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         #[cfg(target_os = "linux")]
         "MapWindowPoints" => Some(fn_addr!(user32::MapWindowPoints)),
         #[cfg(target_os = "linux")]
+        "ChangeWindowMessageFilter" => Some(fn_addr!(user32::ChangeWindowMessageFilter)),
+        #[cfg(target_os = "linux")]
+        "IsTouchWindow" => Some(fn_addr!(user32::IsTouchWindow)),
+        #[cfg(target_os = "linux")]
         "ChangeWindowMessageFilterEx" => Some(fn_addr!(user32::ChangeWindowMessageFilterEx)),
         #[cfg(target_os = "linux")]
         "PathCanonicalizeA" => Some(fn_addr!(storage::PathCanonicalizeA)),
@@ -974,6 +1002,38 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "WinHttpGetIEProxyConfigForCurrentUser" => Some(fn_addr!(winhttp::WinHttpGetIEProxyConfigForCurrentUser)),
         #[cfg(target_os = "linux")]
         "InternetCrackUrlW" => Some(fn_addr!(wininet::InternetCrackUrlW)),
+        #[cfg(target_os = "linux")]
+        "RegisterPowerSettingNotification" => Some(fn_addr!(user32::linux_power_notifications::RegisterPowerSettingNotification)),
+        #[cfg(target_os = "linux")]
+        "UnregisterPowerSettingNotification" => Some(fn_addr!(user32::linux_power_notifications::UnregisterPowerSettingNotification)),
+        #[cfg(target_os = "linux")]
+        "SetWindowRgn" => Some(fn_addr!(user32::SetWindowRgn)),
+        #[cfg(target_os = "linux")]
+        "GetWindowRgn" => Some(fn_addr!(user32::GetWindowRgn)),
+        #[cfg(target_os = "linux")]
+        "SetLayeredWindowAttributes" => Some(fn_addr!(user32::SetLayeredWindowAttributes)),
+        #[cfg(target_os = "linux")]
+        "GetLayeredWindowAttributes" => Some(fn_addr!(user32::GetLayeredWindowAttributes)),
+        #[cfg(target_os = "linux")]
+        "IsThemeActive" => Some(fn_addr!(user32::IsThemeActive)),
+        #[cfg(target_os = "linux")]
+        "GetThemeColor" => Some(fn_addr!(user32::GetThemeColor)),
+        #[cfg(target_os = "linux")]
+        "SetupDiOpenDevRegKey" => Some(fn_addr!(setupapi::SetupDiOpenDevRegKey)),
+        #[cfg(target_os = "linux")]
+        "SetupDiGetClassDevsW" => Some(fn_addr!(setupapi::SetupDiGetClassDevsW)),
+        #[cfg(target_os = "linux")]
+        "SetupDiDestroyDeviceInfoList" => Some(fn_addr!(setupapi::SetupDiDestroyDeviceInfoList)),
+        #[cfg(target_os = "linux")]
+        "SetupDiOpenDeviceInterfaceW" => Some(fn_addr!(setupapi::SetupDiOpenDeviceInterfaceW)),
+        #[cfg(target_os = "linux")]
+        "SetupDiEnumDeviceInterfaces" => Some(fn_addr!(setupapi::SetupDiEnumDeviceInterfaces)),
+        #[cfg(target_os = "linux")]
+        "SetupDiGetDeviceInterfaceDetailW" => Some(fn_addr!(setupapi::SetupDiGetDeviceInterfaceDetailW)),
+        #[cfg(target_os = "linux")]
+        "GetICMProfileA" => Some(fn_addr!(user32::linux_color_profile::GetICMProfileA)),
+        #[cfg(target_os = "linux")]
+        "GetICMProfileW" => Some(fn_addr!(user32::linux_color_profile::GetICMProfileW)),
         #[cfg(target_os = "linux")]
         "EnableThemeDialogTexture" => Some(fn_addr!(user32::EnableThemeDialogTexture)),
         #[cfg(target_os = "linux")]
@@ -1150,6 +1210,8 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "CheckTokenMembership" => Some(fn_addr!(kernel32::linux_tokens::CheckTokenMembership)),
         #[cfg(target_os = "linux")]
         "AdjustTokenPrivileges" => Some(fn_addr!(kernel32::linux_tokens::AdjustTokenPrivileges)),
+        #[cfg(target_os = "linux")]
+        "DuplicateToken" => Some(fn_addr!(kernel32::linux_tokens::DuplicateToken)),
         #[cfg(target_os = "linux")]
         "DuplicateTokenEx" => Some(fn_addr!(kernel32::linux_tokens::DuplicateTokenEx)),
         #[cfg(target_os = "linux")]
@@ -1745,7 +1807,25 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "PathSearchAndQualifyW" => Some(fn_addr!(storage::PathSearchAndQualifyW)),
         "SearchPathW" => Some(fn_addr!(storage::SearchPathW)),
         #[cfg(target_os = "linux")]
-        "_wunlink" => Some(fn_addr!(msvcrt::linux_stdio::wunlink)),
+        "_lock_file" => Some(fn_addr!(msvcrt::linux_stdio::lock_file)),
+        #[cfg(target_os = "linux")]
+        "_unlock_file" => Some(fn_addr!(msvcrt::linux_stdio::unlock_file)),
+        #[cfg(target_os = "linux")]
+        "_wunlink" | "_wremove" => Some(fn_addr!(msvcrt::linux_stdio::wunlink)),
+        #[cfg(target_os = "linux")]
+        "_unlink" | "remove" => Some(fn_addr!(msvcrt::linux_stdio::unlink)),
+        #[cfg(target_os = "linux")]
+        "_wchdir" => Some(fn_addr!(msvcrt::linux_stdio::wchdir)),
+        #[cfg(target_os = "linux")]
+        "_wrename" => Some(fn_addr!(msvcrt::linux_stdio::wrename)),
+        #[cfg(target_os = "linux")]
+        "_wrmdir" => Some(fn_addr!(msvcrt::linux_stdio::wrmdir)),
+        #[cfg(target_os = "linux")]
+        "_getdrive" => Some(fn_addr!(msvcrt::linux_stdio::getdrive)),
+        #[cfg(target_os = "linux")]
+        "_stat64" => Some(fn_addr!(msvcrt::linux_stdio::stat64)),
+        #[cfg(target_os = "linux")]
+        "_wstat64" => Some(fn_addr!(msvcrt::linux_stdio::wstat64)),
         #[cfg(target_os = "linux")]
         "_wmkdir" => Some(fn_addr!(msvcrt::linux_stdio::wmkdir)),
         #[cfg(target_os = "linux")]
@@ -1787,6 +1867,54 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "memcmp" => Some(fn_addr!(msvcrt::memcmp)),
 
         // --- UCRT scalar math ---------------------------------------------
+        #[cfg(target_os = "linux")]
+        "atanh" => Some(fn_addr!(math::atanh)),
+        #[cfg(target_os = "linux")]
+        "expm1" => Some(fn_addr!(math::expm1)),
+        #[cfg(target_os = "linux")]
+        "fabs" => Some(fn_addr!(math::fabs)),
+        #[cfg(target_os = "linux")]
+        "fmaxf" => Some(fn_addr!(math::fmaxf)),
+        #[cfg(target_os = "linux")]
+        "fminf" => Some(fn_addr!(math::fminf)),
+        #[cfg(target_os = "linux")]
+        "frexp" => Some(fn_addr!(math::frexp)),
+        #[cfg(target_os = "linux")]
+        "ldexp" => Some(fn_addr!(math::ldexp)),
+        #[cfg(target_os = "linux")]
+        "llrint" => Some(fn_addr!(math::llrint)),
+        #[cfg(target_os = "linux")]
+        "llround" => Some(fn_addr!(math::llround)),
+        #[cfg(target_os = "linux")]
+        "llroundf" => Some(fn_addr!(math::llroundf)),
+        #[cfg(target_os = "linux")]
+        "log10f" => Some(fn_addr!(math::log10f)),
+        #[cfg(target_os = "linux")]
+        "lrint" => Some(fn_addr!(math::lrint)),
+        #[cfg(target_os = "linux")]
+        "lrintf" => Some(fn_addr!(math::lrintf)),
+        #[cfg(target_os = "linux")]
+        "lround" => Some(fn_addr!(math::lround)),
+        #[cfg(target_os = "linux")]
+        "nearbyint" => Some(fn_addr!(math::nearbyint)),
+        #[cfg(target_os = "linux")]
+        "nextafter" => Some(fn_addr!(math::nextafter)),
+        #[cfg(target_os = "linux")]
+        "nextafterf" => Some(fn_addr!(math::nextafterf)),
+        #[cfg(target_os = "linux")]
+        "remainder" => Some(fn_addr!(math::remainder)),
+        #[cfg(target_os = "linux")]
+        "rint" => Some(fn_addr!(math::rint)),
+        #[cfg(target_os = "linux")]
+        "rintf" => Some(fn_addr!(math::rintf)),
+        "copysign" => Some(fn_addr!(math::copysign)),
+        "copysignf" => Some(fn_addr!(math::copysignf)),
+        "_dsign" => Some(fn_addr!(math::_dsign)),
+        "_fdsign" => Some(fn_addr!(math::_fdsign)),
+        "modf" => Some(fn_addr!(math::modf)),
+        "modff" => Some(fn_addr!(math::modff)),
+        "sqrt" => Some(fn_addr!(math::sqrt)),
+        "sqrtf" => Some(fn_addr!(math::sqrtf)),
         "acos" => Some(fn_addr!(math::acos)),
         "acosf" => Some(fn_addr!(math::acosf)),
         "acosh" => Some(fn_addr!(math::acosh)),
@@ -1843,6 +1971,28 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "truncf" => Some(fn_addr!(math::truncf)),
 
         // --- USER32: the synthesized window surface -------------------------
+        #[cfg(target_os = "linux")]
+        "GetWindow" => Some(fn_addr!(user32::GetWindow)),
+        #[cfg(target_os = "linux")]
+        "GetClassInfoW" => Some(fn_addr!(user32::GetClassInfoW)),
+        #[cfg(target_os = "linux")]
+        "GetKeyboardLayoutList" => Some(fn_addr!(user32::GetKeyboardLayoutList)),
+        #[cfg(target_os = "linux")]
+        "GetThreadDpiAwarenessContext" => Some(fn_addr!(user32::GetThreadDpiAwarenessContext)),
+        #[cfg(target_os = "linux")]
+        "IsValidDpiAwarenessContext" => Some(fn_addr!(user32::IsValidDpiAwarenessContext)),
+        #[cfg(target_os = "linux")]
+        "GetIconInfo" => Some(fn_addr!(user32::GetIconInfo)),
+        #[cfg(target_os = "linux")]
+        "DrawIconEx" => Some(fn_addr!(user32::DrawIconEx)),
+        #[cfg(target_os = "linux")]
+        "SHGetFileInfoW" => Some(fn_addr!(shell32::icons::SHGetFileInfoW)),
+        #[cfg(target_os = "linux")]
+        "SHGetStockIconInfo" => Some(fn_addr!(shell32::icons::SHGetStockIconInfo)),
+        #[cfg(target_os = "linux")]
+        "SHGetImageList" => Some(fn_addr!(shell32::icons::SHGetImageList)),
+        #[cfg(target_os = "linux")]
+        "SHDefExtractIconW" => Some(fn_addr!(shell32::icons::SHDefExtractIconW)),
         "GetClassInfoExW" => Some(fn_addr!(user32::GetClassInfoExW)),
         "RegisterClassExW" => Some(fn_addr!(user32::RegisterClassExW)),
         "RegisterClassW" => Some(fn_addr!(user32::RegisterClassW)),
@@ -2154,6 +2304,8 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "CharPrevExA" => Some(fn_addr!(user32::CharPrevExA)),
         "CharNextW" => Some(fn_addr!(user32::CharNextW)),
         "CharUpperW" => Some(fn_addr!(user32::CharUpperW)),
+        #[cfg(target_os = "linux")]
+        "SetProcessDpiAwarenessContext" => Some(fn_addr!(user32::SetProcessDpiAwarenessContext)),
         "SetThreadDpiAwarenessContext" => Some(fn_addr!(user32::SetThreadDpiAwarenessContext)),
         #[cfg(target_os = "linux")]
         "SystemParametersInfoW" => Some(fn_addr!(user32::SystemParametersInfoW)),
@@ -2614,6 +2766,30 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "__stdio_common_vfprintf" => Some(fn_addr!(ucrt::stdio_common_vfprintf)),
         "__stdio_common_vswscanf" => Some(fn_addr!(ucrt::stdio_common_vswscanf)),
         #[cfg(target_os = "linux")]
+        "_gmtime64" => Some(fn_addr!(ucrt::linux_time::gmtime64)),
+        #[cfg(target_os = "linux")]
+        "_gmtime64_s" => Some(fn_addr!(ucrt::linux_time::gmtime64_s)),
+        #[cfg(target_os = "linux")]
+        "_difftime64" => Some(fn_addr!(ucrt::linux_time::difftime64)),
+        #[cfg(target_os = "linux")]
+        "_get_tzname" => Some(fn_addr!(ucrt::linux_time::get_tzname)),
+        #[cfg(target_os = "linux")]
+        "strftime" => Some(fn_addr!(ucrt::linux_time::strftime)),
+        #[cfg(target_os = "linux")]
+        "_Strftime" => Some(fn_addr!(ucrt::linux_time::locale_strftime)),
+        #[cfg(target_os = "linux")]
+        "_Wcsftime" => Some(fn_addr!(ucrt::linux_time::locale_wcsftime)),
+        #[cfg(target_os = "linux")]
+        "_Getdays" => Some(fn_addr!(ucrt::linux_time::get_days)),
+        #[cfg(target_os = "linux")]
+        "_Getmonths" => Some(fn_addr!(ucrt::linux_time::get_months)),
+        #[cfg(target_os = "linux")]
+        "_W_Getdays" => Some(fn_addr!(ucrt::linux_time::wide_get_days)),
+        #[cfg(target_os = "linux")]
+        "_Gettnames" | "_W_Gettnames" => Some(fn_addr!(ucrt::linux_time::get_time_names)),
+        #[cfg(target_os = "linux")]
+        "_W_Getmonths" => Some(fn_addr!(ucrt::linux_time::wide_get_months)),
+        #[cfg(target_os = "linux")]
         "_time64" => Some(fn_addr!(ucrt::linux_time::time64)),
         #[cfg(target_os = "linux")]
         "_ftime64" => Some(fn_addr!(ucrt::linux_time::ftime64)),
@@ -2673,6 +2849,8 @@ pub fn resolve_function(name: &str) -> Option<usize> {
 
         // diskpart msvcrt surface — heap/errno/locale/lock bookkeeping
         "malloc" => Some(fn_addr!(msvcrt::malloc)),
+        "_aligned_malloc" => Some(fn_addr!(msvcrt::_aligned_malloc)),
+        "_aligned_free" => Some(fn_addr!(msvcrt::_aligned_free)),
         "_msize" => Some(fn_addr!(msvcrt::_msize)),
         "calloc" => Some(fn_addr!(msvcrt::calloc)),
         "realloc" => Some(fn_addr!(msvcrt::realloc)),
@@ -2725,7 +2903,16 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "fgets" => Some(fn_addr!(msvcrt::fgets)),
         "??3@YAXPEAX@Z" => Some(fn_addr!(msvcrt::operator_delete)),
         "abort" => Some(fn_addr!(msvcrt::abort)),
+        "signal" => Some(fn_addr!(msvcrt::signal)),
+        "raise" => Some(fn_addr!(msvcrt::raise)),
         "_errno" => Some(fn_addr!(msvcrt::_errno)),
+        "localeconv" => Some(fn_addr!(msvcrt::localeconv)),
+        "__initialize_lconv_for_unsigned_char" => Some(fn_addr!(msvcrt::initialize_lconv_for_unsigned_char)),
+        "___mb_cur_max_func" => Some(fn_addr!(msvcrt::mb_cur_max)),
+        #[cfg(target_os = "linux")]
+        "_mktime64" => Some(fn_addr!(ucrt::linux_time::mktime64)),
+        #[cfg(target_os = "linux")]
+        "_tzset" => Some(fn_addr!(ucrt::linux_time::crt_tzset)),
         "setlocale" => Some(fn_addr!(msvcrt::setlocale)),
         "setvbuf" => Some(fn_addr!(msvcrt::setvbuf)),
         "_lock" => Some(fn_addr!(msvcrt::_lock)),
@@ -3780,6 +3967,10 @@ pub fn resolve_ordinal(dll: &str, ordinal: u16) -> Option<usize> {
         ("shcore", 172) => Some(fn_addr!(storage::PathBuildRootW)),
         ("shcore", 173) => Some(fn_addr!(storage::PathBuildRootA)),
         ("shcore", 175) => Some(fn_addr!(storage::IsNetDrive)),
+        #[cfg(target_os = "linux")]
+        ("shell32", 727) => Some(fn_addr!(shell32::icons::SHGetImageList)),
+        #[cfg(target_os = "linux")]
+        ("shell32", 6) => Some(fn_addr!(shell32::icons::SHDefExtractIconW)),
         ("shell32", 66) => Some(fn_addr!(storage::IsNetDrive)),
         ("api-ms-win-shcore-path-l1-1-0" | "shcore", 170) => Some(fn_addr!(storage::PathIsNetworkPathW)),
         #[cfg(any(target_os = "linux", windows))]
@@ -3807,6 +3998,10 @@ fn resolve_named_import(dll: &str, name: &str) -> Option<usize> {
     #[cfg(target_os = "linux")]
     if dll.eq_ignore_ascii_case("ws2_32.dll") || dll.eq_ignore_ascii_case("wsock32.dll") {
         return winsock::resolve(name);
+    }
+    #[cfg(target_os = "linux")]
+    if dll.eq_ignore_ascii_case("vulkan-1.dll") {
+        return vulkan::resolve_export(name);
     }
     #[cfg(target_os = "linux")]
     if dll.eq_ignore_ascii_case("opengl32.dll") {

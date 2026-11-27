@@ -76,7 +76,6 @@ mod linux {
     const PATH_ACTIVE: u32 = 1;
     const PATH_SUPPORT_VIRTUAL_MODE: u32 = 8;
     const TARGET_NAME: &str = "Mead monitor";
-    const TARGET_DEVICE_PATH: &str = r"\\?\DISPLAY#MEAD0001#1";
     const ADAPTER_DEVICE_PATH: &str = r"\\?\DISPLAY#MEAD#0";
 
     struct Query {
@@ -288,7 +287,7 @@ mod linux {
             2 => {
                 write(6, OUTPUT_OTHER);
                 wide(36, TARGET_NAME);
-                wide(164, TARGET_DEVICE_PATH);
+                wide(164, crate::setupapi::MONITOR_PATH);
             }
             3 => {
                 let (width, height) = extent();

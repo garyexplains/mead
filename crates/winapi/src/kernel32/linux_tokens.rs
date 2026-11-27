@@ -511,6 +511,17 @@ pub unsafe extern "win64" fn CreateRestrictedToken(
     1
 }
 
+pub unsafe extern "win64" fn DuplicateToken(
+    source: usize,
+    level: u32,
+    output: *mut usize,
+) -> i32 {
+    const TOKEN_IMPERSONATE: u32 = 4;
+    unsafe {
+        duplicate_token(source, Some(TOKEN_IMPERSONATE | TOKEN_QUERY), level, 2, output, 0)
+    }
+}
+
 pub unsafe extern "win64" fn DuplicateTokenEx(
     source: usize,
     access: u32,
@@ -522,22 +533,39 @@ pub unsafe extern "win64" fn DuplicateTokenEx(
     if output.is_null() || !matches!(kind, 1 | 2) || level > 3 {
         return fail(87);
     }
-    unsafe { output.write_unaligned(0) };
     if !attributes.is_null() {
+        unsafe { output.write_unaligned(0) };
         return fail(50);
     }
+    unsafe { duplicate_token(source, None, level, kind, output, access) }
+}
+
+unsafe fn duplicate_token(
+    source: usize,
+    legacy_access: Option<u32>,
+    level: u32,
+    kind: u32,
+    output: *mut usize,
+    access: u32,
+) -> i32 {
+    if output.is_null() || !matches!(kind, 1 | 2) || level > 3 {
+        return fail(87);
+    }
+    unsafe { output.write_unaligned(0) };
     let Some(source) = process_token(source) else {
         return fail(6);
     };
     if source.access & TOKEN_DUPLICATE == 0 {
         return fail(5);
     }
-    let access = if access == 0 || access == 0x0200_0000 {
+    let access = if let Some(legacy_access) = legacy_access {
+        legacy_access
+    } else if access == 0 || access == 0x0200_0000 {
         source.access
     } else {
         access
     };
-    if access & !source.access != 0 {
+    if legacy_access.is_none() && access & !source.access != 0 {
         return fail(5);
     }
     let mut token = source.state.lock().unwrap().clone();
@@ -781,6 +809,23 @@ pub(super) unsafe fn query_handle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_token_creates_a_queryable_impersonation_token() {
+        let source = store_process_token(ProcessTokenHandle {
+            access: TOKEN_DUPLICATE,
+            current_process: false,
+            state: Arc::new(Mutex::new(Token::default())),
+        });
+        let mut output = 0;
+        assert_eq!(unsafe { DuplicateToken(source, 2, &mut output) }, 1);
+        let duplicate = process_token(output).unwrap();
+        assert_eq!(duplicate.access, TOKEN_QUERY | 4);
+        let token = duplicate.state.lock().unwrap();
+        assert_eq!((token.kind, token.impersonation), (2, 2));
+        assert_eq!(super::super::close_process_token(output), Some(1));
+        assert_eq!(super::super::close_process_token(source), Some(1));
+    }
 
     #[test]
     fn removed_privilege_cannot_be_enabled_again() {

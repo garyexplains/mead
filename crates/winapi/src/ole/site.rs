@@ -21,7 +21,7 @@ unsafe fn invoke(object: usize, slot: usize, args: [usize; 3]) -> i32 {
     unsafe { crate::user32::call_guest_win64(method, object, args[0], args[1], args[2]) as i32 }
 }
 
-unsafe fn query(object: usize, iid: u128) -> Result<GuestObject, i32> {
+pub(super) unsafe fn query(object: usize, iid: u128) -> Result<GuestObject, i32> {
     let mut output = 0;
     let status = unsafe {
         invoke(

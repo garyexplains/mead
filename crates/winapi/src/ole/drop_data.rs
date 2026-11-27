@@ -1,4 +1,4 @@
-//! IDataObject for filesystem shell selections and associated HGLOBAL data.
+//! IDataObject for filesystem selections and clipboard HGLOBAL data.
 use std::{
     collections::BTreeMap,
     ptr,
@@ -21,8 +21,7 @@ const ADVISE_UNSUPPORTED: i32 = 0x8004_0003u32 as i32;
 struct DataObject {
     table: *const *const (),
     refs: AtomicU32,
-    drop_files: Vec<u8>,
-    additional: Mutex<BTreeMap<u16, Vec<u8>>>,
+    formats: Mutex<BTreeMap<u16, Vec<u8>>>,
 }
 
 #[repr(C)]
@@ -133,17 +132,16 @@ pub(crate) unsafe fn create(paths: &[String], iid: *const u8, out: *mut usize) -
     if !matches!(iid, UNKNOWN | DATA_OBJECT) {
         return NO_INTERFACE;
     }
-    let mut formats = shell_selection_formats(paths);
-    let drop_files = formats.remove(&DROP_FORMAT.format).unwrap();
-    let additional = formats;
-    let object = Box::new(DataObject {
+    unsafe { out.write_unaligned(create_data_object(shell_selection_formats(paths))) };
+    0
+}
+
+pub(super) fn create_data_object(formats: BTreeMap<u16, Vec<u8>>) -> usize {
+    Box::into_raw(Box::new(DataObject {
         table: TABLE.0.as_ptr(),
         refs: AtomicU32::new(1),
-        drop_files,
-        additional: Mutex::new(additional),
-    });
-    unsafe { out.write_unaligned(Box::into_raw(object) as usize) };
-    0
+        formats: Mutex::new(formats),
+    })) as usize
 }
 
 pub fn shell_selection_formats(paths: &[String]) -> BTreeMap<u16, Vec<u8>> {
@@ -348,9 +346,7 @@ unsafe extern "win64" fn query_data(this: &DataObject, format: *const Format) ->
         return POINTER;
     }
     let format = unsafe { format.read_unaligned() };
-    if format.format != DROP_FORMAT.format
-        && !this.additional.lock().unwrap().contains_key(&format.format)
-    {
+    if !this.formats.lock().unwrap().contains_key(&format.format) {
         return FORMAT_ERROR;
     }
     validate_format(&format)
@@ -376,8 +372,8 @@ unsafe extern "win64" fn get_data(
         return status;
     }
     let format = unsafe { format.read_unaligned() };
-    let additional = this.additional.lock().unwrap();
-    let bytes = additional.get(&format.format).unwrap_or(&this.drop_files);
+    let formats = this.formats.lock().unwrap();
+    let bytes = &formats[&format.format];
     let handle = crate::kernel32::GlobalAlloc(2, bytes.len());
     if handle == 0 {
         return 0x8007_000eu32 as i32;
@@ -411,8 +407,8 @@ unsafe extern "win64" fn get_here(
         return MEDIUM_ERROR;
     }
     let format = unsafe { format.read_unaligned() };
-    let additional = this.additional.lock().unwrap();
-    let bytes = additional.get(&format.format).unwrap_or(&this.drop_files);
+    let formats = this.formats.lock().unwrap();
+    let bytes = &formats[&format.format];
     if crate::kernel32::GlobalSize(provided.handle) < bytes.len() {
         return 0x8003_0070u32 as i32; // STG_E_MEDIUMFULL
     }
@@ -458,7 +454,7 @@ unsafe extern "win64" fn set(
     }
     bytes.extend_from_slice(unsafe { std::slice::from_raw_parts(data, len) });
     crate::kernel32::GlobalUnlock(value.handle);
-    this.additional.lock().unwrap().insert(format.format, bytes);
+    this.formats.lock().unwrap().insert(format.format, bytes);
     if release != 0 {
         unsafe { ReleaseStgMedium(ptr::from_mut(&mut value).cast()) };
     }
@@ -473,15 +469,11 @@ unsafe extern "win64" fn enumerate(this: &DataObject, direction: u32, out: *mut 
     if !matches!(direction, 1 | 2) {
         return 0x8007_0057u32 as i32;
     }
-    let mut formats = vec![DROP_FORMAT.format];
-    formats.extend(
-        this.additional
-            .lock()
-            .unwrap()
-            .keys()
-            .copied()
-            .filter(|id| *id != DROP_FORMAT.format),
-    );
+    let stored = this.formats.lock().unwrap();
+    let mut formats: Vec<_> = stored.keys().copied().collect();
+    if let Ok(index) = formats.binary_search(&DROP_FORMAT.format) {
+        formats[..=index].rotate_right(1);
+    }
     unsafe { out.write_unaligned(format_enumerator(formats, 0)) };
     0
 }
@@ -769,7 +761,7 @@ fn shell_array_drop_data_round_trips_unicode_paths() {
         assert_eq!(supplied.handle, small);
         assert_eq!((small as *const u8).read(), 0x7f);
         ReleaseStgMedium(ptr::from_mut(&mut supplied).cast());
-        let supplied_handle = crate::kernel32::GlobalAlloc(2, (*object).drop_files.len());
+        let supplied_handle = crate::kernel32::GlobalAlloc(2, (&*object).formats.lock().unwrap()[&DROP_FORMAT.format].len());
         assert_ne!(supplied_handle, 0);
         supplied = Medium {
             kind: 1,
@@ -818,7 +810,7 @@ fn shell_id_list_array_resolves_relative_child_and_rejects_truncation() {
     unsafe {
         assert_eq!(create(&[], DATA_OBJECT.to_le_bytes().as_ptr(), &mut object), 0);
         let format = crate::user32::RegisterClipboardFormatW(name.as_ptr()) as u16;
-        (&*(object as *const DataObject)).additional.lock().unwrap().insert(format, payload);
+        (&*(object as *const DataObject)).formats.lock().unwrap().insert(format, payload);
         assert_eq!(first_file_path(object, true, false).as_deref(), Some(r"C:\parent\λ.txt"));
         drop(super::bind_context::GuestObject(object));
     }

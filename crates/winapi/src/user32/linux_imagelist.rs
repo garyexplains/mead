@@ -133,6 +133,48 @@ pub(super) fn load_icon(module: usize, name: *const u16, width: i32, height: i32
     None
 }
 
+pub(crate) fn store_icon(width: usize, height: usize, pixels: Vec<u32>) -> usize {
+    let handle = NEXT.fetch_add(1, Ordering::Relaxed);
+    ICONS.lock().unwrap().insert(handle, Image { width, height, pixels });
+    handle
+}
+
+pub(crate) fn decode_file_icon(bytes: &[u8], index: i32, size: i32) -> Option<usize> {
+    fn best<'a>(entries: impl Iterator<Item = (i32, i32, &'a [u8])>, size: i32) -> Option<usize> {
+        let size = size.clamp(1, 256);
+        let mut entries: Vec<_> = entries.collect();
+        entries.sort_by_key(|&(width, height, _)| width.abs_diff(size) + height.abs_diff(size));
+        for (_, _, bytes) in entries {
+            if let Some(image) = Image::from_icon_dib(bytes).or_else(|| decode_png(bytes)) {
+                return Some(store_icon(image.width, image.height, image.pixels));
+            }
+        }
+        None
+    }
+    let dim = |value: u8| if value == 0 { 256 } else { i32::from(value) };
+    if bytes.starts_with(&[0, 0, 1, 0]) && index == 0 {
+        let count = u16::from_le_bytes(bytes.get(4..6)?.try_into().ok()?) as usize;
+        return best(bytes.get(6..6 + count * 16)?.chunks_exact(16).filter_map(|entry| {
+            let length = u32::from_le_bytes(entry[8..12].try_into().ok()?) as usize;
+            let offset = u32::from_le_bytes(entry[12..16].try_into().ok()?) as usize;
+            Some((dim(entry[0]), dim(entry[1]), bytes.get(offset..offset.checked_add(length)?)?))
+        }), size);
+    }
+
+    let pe = mead_pe::Image::parse(bytes).ok()?;
+    let resources = pe.resources()?;
+    let groups = resources.find_id(14)?.directory()?;
+    let group = if index < 0 { groups.find_id(index.unsigned_abs())? }
+        else { groups.entries.get(index as usize)? };
+    let group = group.directory()?.first_data()?.bytes;
+    let count = u16::from_le_bytes(group.get(4..6)?.try_into().ok()?) as usize;
+    best(group.get(6..6 + 14 * count)?.chunks_exact(14).filter_map(|entry| {
+        let id = u16::from_le_bytes(entry[12..14].try_into().ok()?);
+        let icon = resources.find_data_by_id_path(&[3, u32::from(id)])?;
+        Some((dim(entry[0]), dim(entry[1]), icon.bytes))
+    }), size)
+}
+
 pub(super) fn icon_image(handle: usize) -> Option<Image> {
     ICONS.lock().unwrap().get(&handle).cloned()
 }
@@ -701,6 +743,14 @@ pub unsafe extern "win64" fn ImageList_DrawIndirect(parameters: *const u8) -> i3
 /// # Safety
 /// The guest pointer must address a readable IMAGELISTDRAWPARAMS of the declared size.
 pub unsafe fn draw_indirect(parameters: *const u8, x86: bool) -> i32 {
+    unsafe { draw_indirect_with_list(parameters, x86, None) }
+}
+
+pub(crate) unsafe fn draw_indirect_with_list(
+    parameters: *const u8,
+    x86: bool,
+    list: Option<usize>,
+) -> i32 {
     if parameters.is_null() {
         return 0;
     }
@@ -732,7 +782,7 @@ pub unsafe fn draw_indirect(parameters: *const u8, x86: bool) -> i32 {
         255
     };
     draw_parameters(DrawParameters {
-        handle: handle(handle_offset),
+        handle: list.unwrap_or_else(|| handle(handle_offset)),
         index: read(index_offset) as i32,
         dc: handle(dc_offset),
         origin: [field(0) as i32, field(1) as i32],

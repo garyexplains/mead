@@ -7,6 +7,7 @@ use mead_loader::MappedImage;
 use mead_pe::{Image, Machine};
 use mead_rt as rt;
 use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Mutex,
@@ -18,6 +19,7 @@ static LOADER: Mutex<()> = Mutex::new(());
 static NEXT_TLS_INDEX: AtomicUsize = AtomicUsize::new(1); // Slot zero belongs to the executable.
 
 thread_local! {
+    static DEPENDENCY_DIRECTORY: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     static HAS_LOADER: Cell<bool> = const { Cell::new(false) };
     static PENDING: RefCell<Option<PendingModules>> = const { RefCell::new(None) };
 }
@@ -180,12 +182,28 @@ pub fn with_dll_initialization<T>(bind: impl FnOnce() -> Result<T, String>) -> R
     })
 }
 
-pub(super) fn load(name: &str, imported: bool) -> Option<usize> {
+pub(super) fn dependency_candidate(file: &std::path::Path) -> Option<PathBuf> {
+    DEPENDENCY_DIRECTORY.with(|directory| Some(directory.borrow().as_ref()?.join(file)))
+}
+
+fn with_dependency_directory<T>(directory: Option<PathBuf>, bind: impl FnOnce() -> T) -> T {
+    let Some(directory) = directory else { return bind() };
+    struct Restore(Option<PathBuf>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DEPENDENCY_DIRECTORY.with(|slot| slot.replace(self.0.take()));
+        }
+    }
+    let _restore = Restore(DEPENDENCY_DIRECTORY.with(|slot| slot.replace(Some(directory))));
+    bind()
+}
+
+pub(super) fn load(name: &str, imported: bool, flags: u32) -> Option<usize> {
     if !GuestThreadEnvironment::is_active() {
         // Import inspection in host tools must not execute guest code.
         return None;
     }
-    match with_dll_initialization(|| Ok(map(name, imported))) {
+    match with_dll_initialization(|| Ok(map(name, imported, flags))) {
         Ok(module) => module,
         Err(err) => {
             rt::log(format_args!("Cannot initialize guest DLL {name}: {err}"));
@@ -194,7 +212,7 @@ pub(super) fn load(name: &str, imported: bool) -> Option<usize> {
     }
 }
 
-fn map(name: &str, imported: bool) -> Option<usize> {
+fn map(name: &str, imported: bool, flags: u32) -> Option<usize> {
     let name = name.trim();
     if (name.contains(['/', '\\']) || name.as_bytes().get(1) == Some(&b':'))
         && crate::storage::host_path(name).is_ok_and(|path| !crate::storage::drives::external_dll_allowed(&path))
@@ -283,8 +301,16 @@ fn map(name: &str, imported: bool) -> Option<usize> {
             unsafe { ((base + rva as usize) as *mut u64).write_unaligned(value) };
         }
     };
-    let status = bind_image(&image, write);
-    let delay = bind_delay_imports(&image, write);
+    const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x8;
+    const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x100;
+    let directory = if flags & (LOAD_WITH_ALTERED_SEARCH_PATH | LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR) != 0 {
+        path.parent().map(std::path::Path::to_path_buf)
+    } else {
+        None
+    };
+    let (status, delay) = with_dependency_directory(directory, || {
+        (bind_image(&image, write), bind_delay_imports(&image, write))
+    });
     // Record the image before allocating its traps so a failure rolls back the
     // whole batch, including any circular imports already bound to this image.
     PENDING.with(|pending| pending.borrow_mut().as_mut().unwrap().modules.push(base));
@@ -314,6 +340,15 @@ fn map(name: &str, imported: bool) -> Option<usize> {
         "mapped guest DLL {} at 0x{base:X} (size 0x{size:X}, bound {} static + {} delay imports, {} missed)",
         path.display(), status.bound, delay.bound, status.missed.len() + delay.missed.len()
     ));
+    if std::env::var_os("MEAD_TRACE_IMPORTS").is_some() {
+        for (kind, bindings) in [("static", &status), ("delay", &delay)] {
+            for (dll, symbol) in &bindings.missed {
+                rt::log(format_args!(
+                    "unresolved {kind} import in {}: {dll}!{symbol}", path.display()
+                ));
+            }
+        }
+    }
     Some(base)
 }
 
@@ -477,4 +512,21 @@ pub(super) fn install_worker_tls(environment: &GuestThreadEnvironment) -> std::i
         tls.install(environment)?;
     }
     Ok(())
+}
+
+#[test]
+fn dependency_directory_is_inherited_only_during_binding() {
+    let dll = std::path::Path::new("codec.dll");
+    assert!(dependency_candidate(dll).is_none());
+    with_dependency_directory(Some(PathBuf::from("/plugins")), || {
+        assert_eq!(dependency_candidate(dll), Some(PathBuf::from("/plugins/codec.dll")));
+        with_dependency_directory(None, || {
+            assert_eq!(dependency_candidate(dll), Some(PathBuf::from("/plugins/codec.dll")));
+        });
+        with_dependency_directory(Some(PathBuf::from("/override")), || {
+            assert_eq!(dependency_candidate(dll), Some(PathBuf::from("/override/codec.dll")));
+        });
+        assert_eq!(dependency_candidate(dll), Some(PathBuf::from("/plugins/codec.dll")));
+    });
+    assert!(dependency_candidate(dll).is_none());
 }

@@ -32,3 +32,10 @@ pub unsafe extern "win64" fn waveOutOpen(
     }
     6 // MMSYSERR_NODRIVER
 }
+
+#[cfg(target_os = "linux")]
+#[path = "winmm/timers.rs"]
+mod timers;
+
+#[cfg(target_os = "linux")]
+pub use timers::{timeKillEvent, timeSetEvent};

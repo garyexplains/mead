@@ -3,6 +3,9 @@
 
 use mead_rt as rt;
 
+#[cfg(target_os = "linux")]
+pub(crate) mod icons;
+
 const RECENT_FOLDER: &str = r"C:\Users\Default\AppData\Roaming\Microsoft\Windows\Recent";
 #[cfg(target_os = "linux")]
 pub(crate) mod recent;

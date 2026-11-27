@@ -27,6 +27,8 @@ const TEXT: u32 = 0x202020;
 #[derive(Default)]
 pub(super) struct WindowUi {
     pub(super) clipboard_listener: bool,
+    pub(super) layered_alpha: Option<u8>,
+    pub(super) shape: Option<Option<[i32; 4]>>,
     pub(super) theme: (Option<String>, Option<String>),
     pub(super) theme_texture: u32,
     pub(super) scroll: HashMap<i32, super::linux_scroll::ScrollInfo>,

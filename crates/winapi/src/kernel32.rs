@@ -2055,6 +2055,12 @@ fn resolve_guest_dll_path(name: &str) -> Option<std::path::PathBuf> {
     } else {
         Vec::new()
     };
+    #[cfg(target_os = "linux")]
+    if !qualified {
+        if let Some(path) = linux_dll::dependency_candidate(&file_only) {
+            candidates.insert(0, path);
+        }
+    }
     if !qualified && (search == 0 || search & LOAD_LIBRARY_SEARCH_APPLICATION_DIR != 0) {
         if let Some(first) = rt::guest_args().first() {
             if let Some((parent, _)) = first.rsplit_once(['/', '\\']) {
@@ -2120,7 +2126,7 @@ fn resolve_guest_dll_path(name: &str) -> Option<std::path::PathBuf> {
 pub(crate) fn load_guest_dll_for_import(name: &str) -> Option<usize> {
     #[cfg(target_os = "linux")]
     {
-        linux_dll::load(name, true)
+        linux_dll::load(name, true, 0)
     }
     #[cfg(not(target_os = "linux"))]
     load_or_find_guest_dll(name)
@@ -2128,7 +2134,7 @@ pub(crate) fn load_guest_dll_for_import(name: &str) -> Option<usize> {
 
 #[cfg(target_os = "linux")]
 pub fn load_or_find_guest_dll(name: &str) -> Option<usize> {
-    linux_dll::load(name, false)
+    linux_dll::load(name, false, 0)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -2402,10 +2408,14 @@ pub unsafe extern "win64" fn LoadLibraryExW(name: *const u16, _file: usize, _fla
         return module;
     }
     if !mead_module(&text) {
-        if let Some(guest_dll) = load_or_find_guest_dll(&text) {
+        #[cfg(target_os = "linux")]
+        let module = linux_dll::load(&text, false, _flags);
+        #[cfg(not(target_os = "linux"))]
+        let module = load_or_find_guest_dll(&text);
+        if let Some(guest_dll) = module {
             rt::set_guest_last_error(0);
             rt::log(format_args!(
-                "LoadLibraryExW({text:?}) -> guest DLL 0x{guest_dll:X}"
+                "LoadLibraryExW({text:?}, flags={_flags:#x}) -> guest DLL 0x{guest_dll:X}"
             ));
             return guest_dll;
         }
@@ -2443,10 +2453,14 @@ pub unsafe extern "win64" fn LoadLibraryExA(name: *const u8, _file: usize, _flag
         return module;
     }
     if !mead_module(&text) {
-        if let Some(guest_dll) = load_or_find_guest_dll(&text) {
+        #[cfg(target_os = "linux")]
+        let module = linux_dll::load(&text, false, _flags);
+        #[cfg(not(target_os = "linux"))]
+        let module = load_or_find_guest_dll(&text);
+        if let Some(guest_dll) = module {
             rt::set_guest_last_error(0);
             rt::log(format_args!(
-                "LoadLibraryExA({text:?}) -> guest DLL 0x{guest_dll:X}"
+                "LoadLibraryExA({text:?}, flags={_flags:#x}) -> guest DLL 0x{guest_dll:X}"
             ));
             return guest_dll;
         }
@@ -2850,7 +2864,7 @@ pub unsafe extern "win64" fn GetProcAddress(module: usize, procedure: *const u8)
             return crate::opengl::resolve(&name).unwrap_or(0);
         }
         Some(dll) if normalize_dll_stem(&dll) == "vulkan-1" => {
-            if let Some(address) = crate::vulkan::resolve(&name, 0) {
+            if let Some(address) = crate::vulkan::resolve_export(&name) {
                 rt::log(format_args!("GetProcAddress(vulkan!{name}) -> translated"));
                 return address;
             }

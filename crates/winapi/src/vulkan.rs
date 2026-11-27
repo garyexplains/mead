@@ -6,8 +6,8 @@
 //! 2. Everything not in this module's custom table is answered with a
 //!    Win64→SysV trampoline (`crate::shims`) that forwards to the same
 //!    *name* resolved from the **host's** `libvulkan.so.1` via the host
-//!    `vkGetInstanceProcAddr`. Vulkan arguments are integer/handle class on
-//!    both ABIs, so the uniform trampoline is correct.
+//!    Vulkan proc-address and loader-export lookup functions. Core commands
+//!    with scalar floating-point parameters use typed ABI wrappers.
 //! 3. Three places need real translation because Windows-specific objects
 //!    cannot exist on the host:
 //!    - `vkCreateInstance`: the requested extension list is rewritten
@@ -100,6 +100,9 @@ fn host_vulkan() -> Option<&'static HostVulkan> {
 
 /// The guest's `vkGetInstanceProcAddr`: custom table first, then the host.
 unsafe extern "win64" fn guest_get_instance_proc_addr(instance: usize, name: *const u8) -> usize {
+    if name.is_null() {
+        return 0;
+    }
     let text = unsafe { crate::kernel32::ms_string(name) };
     resolve(&text, instance).unwrap_or(0)
 }
@@ -111,8 +114,7 @@ unsafe extern "win64" fn guest_get_device_proc_addr(device: usize, name: *const 
     }
     match unsafe { (host.get_device_proc_addr)(device, name) } {
         0 => 0,
-        address => presentation::export(&unsafe { crate::kernel32::ms_string(name) })
-            .unwrap_or_else(|| shim_for(address)),
+        address => guest_command(&unsafe { crate::kernel32::ms_string(name) }, address),
     }
 }
 
@@ -135,15 +137,87 @@ pub fn resolve(name: &str, instance: usize) -> Option<usize> {
         }
         _ => {
             // Everything else forwards to the host loader with the same name.
-            let narrow = crate::alloc_c_string(name.as_bytes());
-            let address = unsafe { (host.get_instance_proc_addr)(instance, narrow as *const u8) };
+            let narrow = std::ffi::CString::new(name).ok()?;
+            let address =
+                unsafe { (host.get_instance_proc_addr)(instance, narrow.as_ptr().cast()) };
             if address == 0 {
                 None
             } else {
-                Some(presentation::export(name).unwrap_or_else(|| shim_for(address)))
+                Some(guest_command(name, address))
             }
         }
     }
+}
+
+/// Resolve an entry exported by the loader DLL. Unlike a null-instance
+/// vkGetInstanceProcAddr query, this also includes core dispatch commands.
+pub fn resolve_export(name: &str) -> Option<usize> {
+    if let Some(address) = resolve(name, 0) {
+        return Some(address);
+    }
+    // Platform and extension dispatch still goes through Vulkan's proc-address APIs.
+    if !name.starts_with("vk") || name.ends_with("KHR") || name.ends_with("EXT") {
+        return None;
+    }
+    let host = host_vulkan()?;
+    let narrow = std::ffi::CString::new(name).ok()?;
+    let address = unsafe { dlsym(host.library, narrow.as_ptr().cast()) };
+    (address != 0).then(|| guest_command(name, address))
+}
+
+fn guest_command(name: &str, address: usize) -> usize {
+    // These core commands carry scalar floats in different registers on Win64 and SysV.
+    match name {
+        "vkCmdSetDepthBias" => cmd_set_depth_bias as *const () as usize,
+        "vkCmdSetDepthBounds" => cmd_set_depth_bounds as *const () as usize,
+        "vkCmdSetLineWidth" => cmd_set_line_width as *const () as usize,
+        _ => presentation::export(name).unwrap_or_else(|| shim_for(address)),
+    }
+}
+
+unsafe extern "win64" fn cmd_set_depth_bias(command: usize, constant: f32, clamp: f32, slope: f32) {
+    static HOST: OnceLock<unsafe extern "C" fn(usize, f32, f32, f32)> = OnceLock::new();
+    let host = HOST.get_or_init(|| unsafe {
+        std::mem::transmute(dlsym(
+            host_vulkan().unwrap().library,
+            c"vkCmdSetDepthBias".as_ptr().cast(),
+        ))
+    });
+    unsafe { host(command, constant, clamp, slope) };
+}
+
+unsafe extern "win64" fn cmd_set_depth_bounds(command: usize, minimum: f32, maximum: f32) {
+    static HOST: OnceLock<unsafe extern "C" fn(usize, f32, f32)> = OnceLock::new();
+    let host = HOST.get_or_init(|| unsafe {
+        std::mem::transmute(dlsym(
+            host_vulkan().unwrap().library,
+            c"vkCmdSetDepthBounds".as_ptr().cast(),
+        ))
+    });
+    unsafe { host(command, minimum, maximum) };
+}
+
+unsafe extern "win64" fn cmd_set_line_width(command: usize, width: f32) {
+    static HOST: OnceLock<unsafe extern "C" fn(usize, f32)> = OnceLock::new();
+    let host = HOST.get_or_init(|| unsafe {
+        std::mem::transmute(dlsym(
+            host_vulkan().unwrap().library,
+            c"vkCmdSetLineWidth".as_ptr().cast(),
+        ))
+    });
+    unsafe { host(command, width) };
+}
+
+#[test]
+fn loader_exports_include_core_dispatch_commands() {
+    if host_vulkan().is_none() {
+        return;
+    }
+    assert!(resolve("vkEnumeratePhysicalDevices", 0).is_none());
+    assert!(resolve_export("vkEnumeratePhysicalDevices").is_some());
+    assert!(resolve_export("vkCmdSetDepthBias").is_some());
+    assert!(resolve_export("vkCreateXlibSurfaceKHR").is_none());
+    assert!(resolve_export("vkDoesNotExistMEAD").is_none());
 }
 
 mod presentation;
@@ -242,7 +316,8 @@ pub unsafe extern "win64" fn vkCreateInstance(
     if result == 0 {
         rt::log(format_args!(
             "vkCreateInstance -> success ({} extensions, Win32 surface mapped to {:?})",
-            names.len(), win32_requested.then_some(surface_extension)
+            names.len(),
+            win32_requested.then_some(surface_extension)
         ));
     } else {
         rt::log(format_args!("vkCreateInstance -> {result}"));

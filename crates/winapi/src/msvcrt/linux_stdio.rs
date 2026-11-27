@@ -2,7 +2,51 @@
 
 use super::_errno;
 use std::ffi::{c_void, CStr, CString};
-use std::sync::Mutex;
+use std::collections::HashMap;
+use std::sync::{Condvar, LazyLock, Mutex};
+use std::thread::{self, ThreadId};
+
+static FILE_LOCKS: LazyLock<Mutex<HashMap<usize, (ThreadId, usize)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static FILE_UNLOCKED: Condvar = Condvar::new();
+
+pub extern "win64" fn lock_file(stream: usize) {
+    let thread = thread::current().id();
+    let mut locks = FILE_UNLOCKED.wait_while(FILE_LOCKS.lock().unwrap(), |locks| {
+        locks.get(&stream).is_some_and(|&(owner, _)| owner != thread)
+    }).unwrap();
+    locks.entry(stream).or_insert((thread, 0)).1 += 1;
+}
+
+pub extern "win64" fn unlock_file(stream: usize) {
+    let thread = thread::current().id();
+    let mut locks = FILE_LOCKS.lock().unwrap();
+    if let Some((owner, depth)) = locks.get_mut(&stream) {
+        if *owner == thread {
+            *depth -= 1;
+            if *depth == 0 {
+                locks.remove(&stream);
+                FILE_UNLOCKED.notify_all();
+            }
+        }
+    }
+}
+
+struct FileAccess(usize);
+
+impl FileAccess {
+    fn new(stream: usize) -> Self {
+        lock_file(stream);
+        Self(stream)
+    }
+}
+
+impl Drop for FileAccess {
+    fn drop(&mut self) {
+        unlock_file(self.0);
+    }
+}
+
 
 static STREAMS: Mutex<Vec<DiskStream>> = Mutex::new(Vec::new());
 
@@ -18,6 +62,7 @@ struct UnicodeStream {
 static UNICODE_STREAMS: Mutex<Vec<UnicodeStream>> = Mutex::new(Vec::new());
 
 fn with_unicode<T>(stream: usize, op: impl FnOnce(&mut UnicodeStream) -> T) -> Option<T> {
+    let _access = FileAccess::new(stream);
     UNICODE_STREAMS.lock().unwrap().iter_mut().find(|file| file.token == stream).map(op)
 }
 
@@ -462,6 +507,7 @@ pub unsafe extern "win64" fn wfsopen(path: *const u16, mode: *const u16, _share:
 }
 
 fn with_stream<T>(stream: usize, op: impl FnOnce(*mut c_void) -> T) -> Option<T> {
+    let _access = FileAccess::new(stream);
     if let Some(index) = super::std_files().iter().position(|&file| file == stream) {
         return Some(op(unsafe { [stdin, stdout, stderr][index] }));
     }
@@ -469,10 +515,12 @@ fn with_stream<T>(stream: usize, op: impl FnOnce(*mut c_void) -> T) -> Option<T>
 }
 
 fn with_disk_stream<T>(stream: usize, op: impl FnOnce(&mut DiskStream) -> T) -> Option<T> {
+    let _access = FileAccess::new(stream);
     STREAMS.lock().unwrap().iter_mut().find(|disk| disk.token == stream).map(op)
 }
 
 pub(super) fn close(stream: usize) -> Option<i32> {
+    let _access = FileAccess::new(stream);
     let unicode = {
         let mut streams = UNICODE_STREAMS.lock().unwrap();
         streams.iter().position(|file| file.token == stream).map(|index| streams.swap_remove(index))
@@ -804,7 +852,7 @@ pub extern "win64" fn ungetc(ch: i32, stream: usize) -> i32 {
 }
 
 #[repr(C)]
-struct Stat64i32 {
+struct Stat<Size> {
     dev: i32,
     ino: u16,
     mode: u16,
@@ -812,20 +860,36 @@ struct Stat64i32 {
     uid: i16,
     gid: i16,
     rdev: i32,
-    size: i32,
+    size: Size,
     atime: i64,
     mtime: i64,
     ctime: i64,
 }
 
-pub unsafe extern "win64" fn stat64i32(path: *const u8, output: *mut u8) -> i32 {
+fn drive_number(path: &str) -> Option<i32> {
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+    match path.as_bytes() {
+        [drive, b':', ..] if drive.is_ascii_alphabetic() => {
+            Some(i32::from(drive.to_ascii_uppercase() - b'A') + 1)
+        }
+        _ => None,
+    }
+}
+
+pub extern "win64" fn getdrive() -> i32 {
+    crate::storage::current_guest_directory()
+        .as_deref()
+        .and_then(drive_number)
+        .unwrap_or(3)
+}
+
+unsafe fn write_stat<Size: TryFrom<u64>>(path: Option<String>, output: *mut u8) -> i32 {
     use std::os::unix::fs::MetadataExt;
 
-    if path.is_null() || output.is_null() {
+    let Some(path) = path.filter(|_| !output.is_null()) else {
         set_errno(22);
         return -1;
-    }
-    let path = unsafe { CStr::from_ptr(path.cast()) }.to_string_lossy();
+    };
     let metadata = match crate::storage::host_path(&path).and_then(std::fs::metadata) {
         Ok(metadata) => metadata,
         Err(error) => {
@@ -833,31 +897,81 @@ pub unsafe extern "win64" fn stat64i32(path: *const u8, output: *mut u8) -> i32 
             return -1;
         }
     };
-    let Ok(size) = i32::try_from(if metadata.is_dir() { 0 } else { metadata.len() }) else {
+    let Ok(size) = Size::try_from(if metadata.is_dir() { 0 } else { metadata.len() }) else {
         set_errno(132); // EOVERFLOW
         return -1;
     };
     let kind = if metadata.is_dir() { 0x4000 } else { 0x8000 };
-    let value = Stat64i32 {
-        dev: 2, // C:
+    let drive = drive_number(&path).unwrap_or_else(|| getdrive()) - 1;
+    let value = Stat {
+        dev: drive,
         ino: 0,
         mode: kind | (metadata.mode() as u16 & 0o777),
         nlink: 1,
         uid: 0,
         gid: 0,
-        rdev: 2,
+        rdev: drive,
         size,
         atime: metadata.atime(),
         mtime: metadata.mtime(),
         ctime: metadata.ctime(),
     };
-    unsafe { output.cast::<Stat64i32>().write_unaligned(value) };
+    unsafe { output.cast::<Stat<Size>>().write_unaligned(value) };
     0
+}
+
+unsafe fn narrow_path(path: *const u8) -> Option<String> {
+    (!path.is_null()).then(|| unsafe { CStr::from_ptr(path.cast()) }.to_string_lossy().into_owned())
+}
+
+pub unsafe extern "win64" fn stat64i32(path: *const u8, output: *mut u8) -> i32 {
+    unsafe { write_stat::<i32>(narrow_path(path), output) }
+}
+
+pub unsafe extern "win64" fn stat64(path: *const u8, output: *mut u8) -> i32 {
+    unsafe { write_stat::<i64>(narrow_path(path), output) }
+}
+
+pub unsafe extern "win64" fn wstat64(path: *const u16, output: *mut u8) -> i32 {
+    unsafe { write_stat::<i64>(mead_rt::wide_to_string(path), output) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reentrant_file_lock_blocks_other_threads_until_final_unlock() {
+        use std::{sync::mpsc, time::Duration};
+        let stream = usize::MAX;
+        lock_file(stream);
+        lock_file(stream);
+        let (entered, entered_rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let _access = FileAccess::new(stream);
+            entered.send(()).unwrap();
+        });
+        unlock_file(stream);
+        assert_eq!(entered_rx.recv_timeout(Duration::from_millis(30)), Err(mpsc::RecvTimeoutError::Timeout));
+        unlock_file(stream);
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn stat64_preserves_sizes_above_the_32_bit_limit() {
+        let path = std::env::temp_dir().join(format!("mead-stat64-{}", std::process::id()));
+        let size = 5 * 1024 * 1024 * 1024;
+        std::fs::File::create(&path).unwrap().set_len(size).unwrap();
+        let wide: Vec<_> = path.to_str().unwrap().encode_utf16().chain([0]).collect();
+        let mut output = std::mem::MaybeUninit::<Stat<i64>>::uninit();
+        assert_eq!(unsafe { wstat64(wide.as_ptr(), output.as_mut_ptr().cast()) }, 0);
+        assert_eq!(unsafe { output.assume_init() }.size, size as i64);
+        assert_eq!(std::mem::offset_of!(Stat<i64>, size), 24);
+        assert_eq!(std::mem::offset_of!(Stat<i32>, size), 20);
+        assert_eq!(unsafe { wunlink(wide.as_ptr()) }, 0);
+        assert!(!path.exists());
+    }
 
     #[test]
     fn wide_line_io_uses_the_streams_encoding() {
@@ -987,8 +1101,51 @@ fn wide_filesystem(
     }
 }
 
-pub extern "win64" fn wunlink(path: *const u16) -> i32 {
-    wide_filesystem(path, true, |path| std::fs::remove_file(path))
+fn filesystem_result(success: i32) -> i32 {
+    if success != 0 {
+        return 0;
+    }
+    set_errno(match mead_rt::guest_last_error() {
+        2 | 3 | 15 | 53 => 2, // ENOENT
+        17 => 18, // EXDEV
+        32 | 33 | 5 => 13, // EACCES
+        80 | 183 => 17, // EEXIST
+        112 => 28, // ENOSPC
+        145 => 41, // ENOTEMPTY
+        206 => 38, // ENAMETOOLONG
+        267 => 20, // ENOTDIR
+        _ => 22, // EINVAL
+    });
+    -1
+}
+
+pub unsafe extern "win64" fn unlink(path: *const u8) -> i32 {
+    let Some(path) = (unsafe { narrow_path(path) }) else {
+        set_errno(22);
+        return -1;
+    };
+    let wide: Vec<_> = path.encode_utf16().chain([0]).collect();
+    unsafe { wunlink(wide.as_ptr()) }
+}
+
+pub unsafe extern "win64" fn wunlink(path: *const u16) -> i32 {
+    if path.is_null() {
+        set_errno(22);
+        return -1;
+    }
+    filesystem_result(unsafe { crate::storage::DeleteFileW(path) })
+}
+
+pub unsafe extern "win64" fn wchdir(path: *const u16) -> i32 {
+    filesystem_result(unsafe { crate::storage::SetCurrentDirectoryW(path) })
+}
+
+pub unsafe extern "win64" fn wrmdir(path: *const u16) -> i32 {
+    filesystem_result(unsafe { crate::storage::RemoveDirectoryW(path) })
+}
+
+pub unsafe extern "win64" fn wrename(from: *const u16, to: *const u16) -> i32 {
+    filesystem_result(unsafe { crate::storage::MoveFileW(from, to) })
 }
 
 pub extern "win64" fn wmkdir(path: *const u16) -> i32 {

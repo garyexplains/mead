@@ -3145,6 +3145,67 @@ pub unsafe extern "win64" fn FindMimeFromData(
 
 
 #[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn CoLockObjectExternal(
+    object: usize,
+    lock: i32,
+    _last_unlock_releases: i32,
+) -> i32 {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+
+    type ExternalLocks = HashMap<(usize, usize), Vec<bind_context::GuestObject>>;
+    static LOCKS: LazyLock<Mutex<ExternalLocks>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    let mut context = 0;
+    let status = unsafe { CoGetContextToken(&mut context) };
+    if status < 0 {
+        return status;
+    }
+    if object == 0 {
+        return 0x8007_0057u32 as i32;
+    }
+    const IUNKNOWN: u128 = 0x46000000000000c00000000000000000;
+    let identity = match unsafe { site::query(object, IUNKNOWN) } {
+        Ok(identity) => identity,
+        Err(error) => return error,
+    };
+    let key = (context, identity.0);
+    if lock != 0 {
+        LOCKS.lock().unwrap().entry(key).or_default().push(identity);
+    } else {
+        let previous = {
+            let mut locks = LOCKS.lock().unwrap();
+            let previous = locks.get_mut(&key).and_then(Vec::pop);
+            if locks.get(&key).is_some_and(Vec::is_empty) {
+                locks.remove(&key);
+            }
+            previous
+        };
+        // Release may reenter COM. Keep it outside the registry lock.
+        drop(previous);
+    }
+    0
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn OleGetClipboard(output: *mut usize) -> i32 {
+    if output.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    unsafe { output.write_unaligned(0) };
+    let mut context = 0;
+    let status = unsafe { CoGetContextToken(&mut context) };
+    if status < 0 {
+        return status;
+    }
+    let Some(formats) = crate::user32::clipboard_snapshot() else {
+        return 0x8007_0005u32 as i32; // E_ACCESSDENIED
+    };
+    unsafe { output.write_unaligned(drop_data::create_data_object(formats)) };
+    0
+}
+
+#[cfg(target_os = "linux")]
 pub extern "win64" fn OleInitialize(reserved: *mut u8) -> i32 {
     CoInitializeEx(reserved, 2)
 }
