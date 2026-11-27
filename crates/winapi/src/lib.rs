@@ -659,6 +659,8 @@ pub fn resolve_function(name: &str) -> Option<usize> {
         "tolower" => Some(fn_addr!(msvcrt::tolower)),
         "toupper" => Some(fn_addr!(msvcrt::toupper)),
         "wcslen" => Some(fn_addr!(msvcrt::wcslen)),
+        "_dclass" | "_ldclass" => Some(fn_addr!(msvcrt::_dclass)),
+        "wcsncpy" => Some(fn_addr!(msvcrt::wcsncpy)),
         "wcscpy" => Some(fn_addr!(msvcrt::wcscpy)),
         "strcmp" => Some(fn_addr!(msvcrt::strcmp)),
         "strncmp" => Some(fn_addr!(msvcrt::strncmp)),

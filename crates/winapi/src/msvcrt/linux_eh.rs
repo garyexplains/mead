@@ -1,7 +1,7 @@
-//! Dispatch synchronous C++ exceptions through Win64 EH3 metadata.
+//! Dispatch synchronous C++ exceptions through Win64 EH3 and FH4 metadata.
 //!
-//! Handles version-1 x64 unwind records and catches without a named exception
-//! object. Unsupported handlers and unwind records stop the search.
+//! Handles version-1 x64 unwind records. FH4 also supports a named reference
+//! to the exact thrown type. Unsupported handlers and unwind records stop the search.
 
 use std::arch::naked_asm;
 use std::ops::Range;
@@ -255,27 +255,56 @@ fn unwind_codes(
     None
 }
 
+#[derive(Clone, Copy)]
+enum Handler {
+    Eh3(usize),
+    Eh4(usize),
+}
+
+fn imported_handler(image: &Image, entry: usize) -> Option<usize> {
+    if image.read::<u16>(entry)? != 0x25ff {
+        return None;
+    }
+    let target = (entry + 6).checked_add_signed(image.read::<i32>(entry + 2)? as isize)?;
+    image.read::<usize>(target)
+}
+
 fn unwind(
     image: &Image, stack: &Range<usize>, context: &mut Context, pc: usize, function: [u32; 3],
-) -> Option<(usize, Option<usize>)> {
+) -> Option<(usize, Option<Handler>)> {
     let (establisher, flags, offset) = unwind_codes(image, stack, context, pc, function, &mut [0; 32])?;
-    let handler = if flags & 3 != 0 {
-        let entry = image.read::<u32>(offset)? as usize;
-        if image.read::<u16>(entry) == Some(0x25ff) {
-            let target = (entry + 6).checked_add_signed(image.read::<i32>(entry + 2)? as isize)?;
-            if image.read::<usize>(target) == Some(super::__CxxFrameHandler3 as *const () as usize)
-            {
-                Some(image.read::<u32>(offset + 4)? as usize)
-            } else {
+    if flags & 3 == 0 {
+        return Some((establisher, None));
+    }
+    let entry = image.read::<u32>(offset)? as usize;
+    let info = image.read::<u32>(offset + 4)? as usize;
+    let eh3 = super::__CxxFrameHandler3 as *const () as usize;
+    let eh4 = super::__CxxFrameHandler4 as *const () as usize;
+    let handler = match imported_handler(image, entry) {
+        Some(address) if address == eh3 => Handler::Eh3(info),
+        Some(address) if address == eh4 => Handler::Eh4(info),
+        _ => {
+            // MSVC's GS wrapper checks the saved cookie and forwards all four
+            // handler arguments to the imported FH4 implementation.
+            const FORWARD: [u8; 13] = [
+                0x4c, 0x8b, 0xcf, 0x4d, 0x8b, 0xc6, 0x48, 0x8b, 0xd6, 0x48, 0x8b, 0xcd, 0xe8,
+            ];
+            if image.read::<[u8; 3]>(entry)? != [0x48, 0x8b, 0xc4] {
                 return None;
             }
-        } else {
-            return None;
+            let forwards = (entry..entry + 96).any(|pc| {
+                image.read::<[u8; 13]>(pc) == Some(FORWARD)
+                    && image.read::<i32>(pc + 13)
+                        .and_then(|offset| (pc + 17).checked_add_signed(offset as isize))
+                        .and_then(|target| imported_handler(image, target)) == Some(eh4)
+            });
+            if !forwards {
+                return None;
+            }
+            Handler::Eh4(info)
         }
-    } else {
-        None
     };
-    Some((establisher, handler))
+    Some((establisher, Some(handler)))
 }
 
 fn unwind_epilogue(
@@ -548,6 +577,186 @@ fn find_catch(
     Some((catch, cleanup))
 }
 
+struct EhReader<'a> {
+    image: &'a Image,
+    offset: usize,
+}
+
+impl EhReader<'_> {
+    fn read<T: Copy>(&mut self) -> Option<T> {
+        let value = self.image.read(self.offset)?;
+        self.offset += size_of::<T>();
+        Some(value)
+    }
+
+    fn uint(&mut self) -> Option<u32> {
+        let first = self.image.read::<u8>(self.offset)?;
+        let prefix = first.trailing_ones();
+        if prefix == 4 {
+            self.offset += 1;
+            return self.read();
+        }
+        if prefix > 4 {
+            return None;
+        }
+        let mut value = 0u32;
+        for index in 0..=prefix {
+            value |= u32::from(self.read::<u8>()?) << (8 * index);
+        }
+        Some(value >> (prefix + 1))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Cleanup {
+    address: usize,
+    argument: usize,
+    frame: usize,
+}
+
+struct Catch {
+    address: usize,
+    reference: Option<usize>,
+    continuations: Vec<usize>,
+}
+
+fn find_catch4(
+    image: &Image, info: usize, function: u32, pc: usize, types: &[Vec<u8>],
+    frame: usize, stack: &Range<usize>,
+) -> Option<(Option<Catch>, Vec<Cleanup>)> {
+    let reader = |offset| EhReader { image, offset };
+    let mut info = reader(info);
+    let flags: u8 = info.read()?;
+    if flags & 0x81 != 0 {
+        return None;
+    }
+    if flags & 4 != 0 {
+        info.uint()?;
+    }
+    let unwind = if flags & 8 != 0 { info.read::<u32>()? } else { 0 };
+    let tries = if flags & 16 != 0 { info.read::<u32>()? } else { 0 };
+    let mut ip_map = info.read::<u32>()?;
+    if flags & 2 != 0 {
+        let mut separated = reader(ip_map as usize);
+        let count = separated.uint()?;
+        if count > 8192 { return None; }
+        ip_map = 0;
+        for _ in 0..count {
+            let start = separated.read::<u32>()?;
+            let map = separated.read::<u32>()?;
+            if start == function {
+                ip_map = map;
+                break;
+            }
+        }
+    }
+    let mut state = -1;
+    if ip_map != 0 {
+        let mut map = reader(ip_map as usize);
+        let count = map.uint()?;
+        if count > 8192 { return None; }
+        let mut ip = function;
+        for _ in 0..count {
+            ip = ip.checked_add(map.uint()?)?;
+            let entry = i32::try_from(map.uint()?).ok()? - 1;
+            if image.base + ip as usize > pc { break; }
+            state = entry;
+        }
+    }
+
+    let mut selected = None;
+    let mut target = -1;
+    if tries != 0 {
+        let mut map = reader(tries as usize);
+        let count = map.uint()?;
+        if count > 8192 { return None; }
+        'tries: for _ in 0..count {
+            let low = i32::try_from(map.uint()?).ok()?;
+            let high = i32::try_from(map.uint()?).ok()?;
+            map.uint()?;
+            let handlers = map.read::<u32>()?;
+            if !(low..=high).contains(&state) || handlers == 0 { continue; }
+            let mut handlers = reader(handlers as usize);
+            let count = handlers.uint()?;
+            if count > 256 { return None; }
+            for _ in 0..count {
+                let header = handlers.read::<u8>()?;
+                if header & 0xc0 != 0 || header & 0x30 == 0x30 { return None; }
+                let flags = if header & 1 != 0 { handlers.uint()? } else { 0 };
+                let ty = if header & 2 != 0 { handlers.read::<u32>()? } else { 0 };
+                let offset = if header & 4 != 0 { handlers.uint()? } else { 0 };
+                let address = handlers.read::<u32>()? as usize;
+                let mut continuations = Vec::new();
+                for _ in 0..((header >> 4) & 3) {
+                    let rva = if header & 8 != 0 { handlers.read::<u32>()? }
+                        else { function.checked_add(handlers.uint()?)? };
+                    if rva == 0 || rva as usize >= image.size { return None; }
+                    continuations.push(image.base + rva as usize);
+                }
+                let type_index = if ty != 0 {
+                    let name = image.name(ty as usize)?;
+                    let Some(index) = types.iter().position(|entry| *entry == name) else { continue };
+                    Some(index)
+                } else {
+                    None
+                };
+                if address == 0 || address >= image.size || flags & !0x0f != 0 {
+                    return None;
+                }
+                let reference = if offset != 0 {
+                    // The first catchable type is the thrown object's own type.
+                    if flags & 8 == 0 || type_index != Some(0) { return None; }
+                    let slot = frame.checked_add(offset as usize)?;
+                    stack_read::<usize>(stack, slot)?;
+                    Some(slot)
+                } else {
+                    None
+                };
+                selected = Some(Catch { address: image.base + address, reference, continuations });
+                target = low - 1;
+                break 'tries;
+            }
+        }
+    }
+
+    let mut cleanup = Vec::new();
+    if state > target {
+        if unwind == 0 { return None; }
+        let mut map = reader(unwind as usize);
+        let count = map.uint()?;
+        if count > 8192 || state >= count as i32 { return None; }
+        let mut entries = Vec::new();
+        for _ in 0..=state {
+            let start = map.offset;
+            let operation = map.uint()?;
+            let kind = operation & 3;
+            let previous = start.checked_sub((operation >> 2) as usize)?;
+            let address = if kind != 0 { map.read::<u32>()? as usize } else { 0 };
+            let object = if matches!(kind, 1 | 2) { map.uint()? as usize } else { 0 };
+            entries.push((start, previous, kind, address, object));
+        }
+        let first = entries.first()?.0;
+        while state > target {
+            let (start, previous, kind, address, object) = entries[state as usize];
+            if address != 0 {
+                if address >= image.size { return None; }
+                let slot = frame.checked_add(object)?;
+                let argument = match kind {
+                    1 => { stack_read::<u8>(stack, slot)?; slot }
+                    2 => stack_read::<usize>(stack, slot)?,
+                    _ => frame,
+                };
+                cleanup.push(Cleanup { address: image.base + address, argument, frame });
+            }
+            if previous >= start { return None; }
+            state = if previous < first { -1 } else {
+                entries.binary_search_by_key(&previous, |entry| entry.0).ok()? as i32
+            };
+        }
+    }
+    Some((selected, cleanup))
+}
+
 pub(crate) fn stack_mapping(pointer: usize) -> Option<Range<usize>> {
     memory_mapping(pointer, "rw")
 }
@@ -606,24 +815,49 @@ fn try_dispatch(object: *mut u8, info: *const u8, mut context: Context) -> Optio
         if let Some(entry) = frame_image.function_entry(lookup_pc)? {
             let function = frame_image.read::<[u32; 3]>(entry)?;
             let (frame, handler) = unwind(&frame_image, &stack, &mut caller, lookup_pc, function)?;
-            if let Some(info) = handler {
-                let (catch, actions) = find_catch(&frame_image, info, lookup_pc, &types)?;
-                cleanups.extend(actions.into_iter().map(|action| (action, frame)));
-                if let Some(catch) = catch {
-                    // Resuming bypasses the Rust frames on this stack.
-                    drop(types);
-                    for (action, frame) in cleanups {
-                        let cleanup: Funclet = unsafe { std::mem::transmute(action) };
-                        unsafe { cleanup(0, frame) };
+            if let Some(handler) = handler {
+                let (catch, actions) = match handler {
+                    Handler::Eh3(info) => {
+                        let (catch, actions) = find_catch(&frame_image, info, lookup_pc, &types)?;
+                        let catch = catch.map(|address| Catch {
+                            address, reference: None, continuations: Vec::new(),
+                        });
+                        let actions = actions.into_iter().map(|address| Cleanup {
+                            address, argument: 0, frame,
+                        }).collect();
+                        (catch, actions)
                     }
-                    let catch_func: Funclet = unsafe { std::mem::transmute(catch) };
-                    let continuation = unsafe { catch_func(0, frame) };
+                    Handler::Eh4(info) => find_catch4(
+                        &frame_image, info, function[0], lookup_pc, &types, frame, &stack,
+                    )?,
+                };
+                cleanups.extend(actions);
+                if let Some(catch) = catch {
+                    if trace {
+                        mead_rt::log(format_args!("C++ exception matched catch at RVA {:#x}", catch.address - frame_image.base));
+                    }
+                    if let Some(slot) = catch.reference {
+                        unsafe { (slot as *mut usize).write_unaligned(object as usize) };
+                    }
+                    drop(types);
+                    for cleanup in cleanups {
+                        let action: Funclet = unsafe { std::mem::transmute(cleanup.address) };
+                        unsafe { action(cleanup.argument, cleanup.frame) };
+                    }
+                    let catch_func: Funclet = unsafe { std::mem::transmute(catch.address) };
+                    let result = unsafe { catch_func(0, frame) };
+                    let continuation = match catch.continuations.as_slice() {
+                        [] => result,
+                        [address] => *address,
+                        addresses => *addresses.get(result)?,
+                    };
                     if !(frame_image.base + function[0] as usize
                         ..frame_image.base + function[1] as usize)
                         .contains(&continuation)
                     {
                         return None;
                     }
+                    drop(catch);
                     if destructor != 0 {
                         let destroy: unsafe extern "win64" fn(*mut u8) =
                             unsafe { std::mem::transmute(image.base + destructor as usize) };
@@ -730,4 +964,32 @@ mod tests {
             Some((None, vec![image.base + 408, image.base + 400])),
         );
     }
+}
+
+#[test]
+fn fh4_metadata_binds_a_const_reference_and_resolves_continuation() {
+    let mut bytes = [0u8; 256];
+    let mut put = |offset: usize, value: &[u8]| {
+        bytes[offset..offset + value.len()].copy_from_slice(value);
+    };
+    // Function info, unwind table, try table, and IP-to-state table.
+    put(0x20, &[0x38, 0x40, 0, 0, 0, 0x50, 0, 0, 0, 0x60, 0, 0, 0]);
+    put(0x40, &[2, 8]); // one state, no cleanup, previous is outside the map
+    put(0x50, &[2, 0, 0, 2, 0x70, 0, 0, 0]);
+    put(0x60, &[2, 0, 2]); // state 0 starting at the function entry
+    // One catch with flags 9 (const reference), object slot +8, and continuation +4.
+    put(0x70, &[2, 0x17, 18, 0x90, 0, 0, 0, 16, 0x80, 0, 0, 0, 8]);
+    put(0xa0, b".?AVExample@@\0");
+    let image = Image { base: bytes.as_ptr() as usize, size: bytes.len() };
+    let frame = [0usize; 2];
+    let start = frame.as_ptr() as usize;
+    let stack = start..start + size_of::<[usize; 2]>();
+    let (catch, cleanups) = find_catch4(
+        &image, 0x20, 0x10, image.base + 0x12, &[b".?AVExample@@".to_vec()], start, &stack,
+    ).unwrap();
+    let catch = catch.unwrap();
+    assert_eq!(catch.reference, Some(start + size_of::<usize>()));
+    assert_eq!(catch.address, image.base + 0x80);
+    assert_eq!(catch.continuations, [image.base + 0x14]);
+    assert!(cleanups.is_empty());
 }

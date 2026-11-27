@@ -1898,6 +1898,32 @@ pub unsafe extern "win64" fn wcscpy(dest: *mut u16, source: *const u16) -> *mut 
     dest
 }
 
+pub extern "win64" fn _dclass(value: f64) -> i16 {
+    use std::num::FpCategory;
+    match value.classify() {
+        FpCategory::Nan => 2,
+        FpCategory::Infinite => 1,
+        FpCategory::Zero => 0,
+        FpCategory::Normal => -1,
+        FpCategory::Subnormal => -2,
+    }
+}
+
+pub unsafe extern "win64" fn wcsncpy(
+    dest: *mut u16,
+    source: *const u16,
+    count: usize,
+) -> *mut u16 {
+    let copied = unsafe { wcsnlen(source, count) };
+    if copied != 0 {
+        unsafe { dest.cast::<u8>().copy_from_nonoverlapping(source.cast(), copied * 2) };
+    }
+    if copied < count {
+        unsafe { dest.add(copied).cast::<u8>().write_bytes(0, (count - copied) * 2) };
+    }
+    dest
+}
+
 unsafe fn compare_narrow(a: *const u8, b: *const u8, count: usize, fold_case: bool) -> i32 {
     for index in 0..count {
         let (mut left, mut right) = unsafe { (a.add(index).read(), b.add(index).read()) };
@@ -2093,4 +2119,16 @@ mod strtol_tests {
             }
         }
     }
+}
+
+#[test]
+fn xnview_crt_wide_copy_pads_and_float_classification_matches_ucrt() {
+    let mut wide = [u16::MAX; 5];
+    let text = [65, 66, 0];
+    assert_eq!(unsafe { wcsncpy(wide.as_mut_ptr(), text.as_ptr(), 4) }, wide.as_mut_ptr());
+    assert_eq!(wide, [65, 66, 0, 0, u16::MAX]);
+    assert_eq!(unsafe { wcsncpy(wide.as_mut_ptr(), text.as_ptr(), 1) }, wide.as_mut_ptr());
+    assert_eq!(wide[1], 66);
+    assert_eq!([_dclass(1.0), _dclass(-0.0), _dclass(f64::from_bits(1)), _dclass(f64::INFINITY), _dclass(f64::NAN)],
+        [-1, 0, -2, 1, 2]);
 }
