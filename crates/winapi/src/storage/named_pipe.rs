@@ -5,12 +5,13 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
-    Arc, LazyLock, Mutex, OnceLock, Weak,
+    Arc, LazyLock, Mutex, Weak,
 };
 
 pub(super) mod overlapped;
@@ -27,6 +28,7 @@ struct BoundListener {
     socket: UnixListener,
     path: PathBuf,
     instances: u32,
+    default_timeout: u32,
     overlapped: bool,
 }
 
@@ -52,11 +54,26 @@ struct Connection {
 
 struct Pipe {
     server: Option<Server>,
-    connection: OnceLock<Connection>,
+    connection: Mutex<Option<Arc<Connection>>>,
     messages: bool,
     read_messages: AtomicBool,
     nonblocking: AtomicBool,
     closed: AtomicBool,
+}
+
+impl Pipe {
+    fn connection(&self) -> Option<Arc<Connection>> {
+        self.connection.lock().unwrap().clone()
+    }
+
+    fn install_connection(&self, connection: Connection) -> io::Result<()> {
+        let mut current = self.connection.lock().unwrap();
+        if current.is_some() || self.closed.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        *current = Some(Arc::new(connection));
+        Ok(())
+    }
 }
 
 impl Connection {
@@ -127,7 +144,12 @@ fn socket_path(path: &str, messages: bool) -> io::Result<PathBuf> {
     Ok(crate::linux_named_objects::directory()?.join(name))
 }
 
-pub fn create(path: &str, open_mode: u32, mode: u32, instances: u32) -> usize {
+#[cfg(test)]
+pub(crate) fn create(path: &str, open_mode: u32, mode: u32, instances: u32) -> usize {
+    create_with_timeout(path, open_mode, mode, instances, 0)
+}
+
+pub fn create_with_timeout(path: &str, open_mode: u32, mode: u32, instances: u32, timeout: u32) -> usize {
     const OVERLAPPED: u32 = 0x4000_0000;
     if open_mode & 3 != 3 || instances == 0 || mode & 1 != 0 {
         rt::set_guest_last_error(50);
@@ -151,7 +173,11 @@ pub fn create(path: &str, open_mode: u32, mode: u32, instances: u32) -> usize {
         }
         listeners.retain(|_, listener| listener.strong_count() != 0);
         let socket = UnixListener::bind(&path)?;
-        let listener = Arc::new(BoundListener { socket, path: path.clone(), instances, overlapped });
+        let listener = Arc::new(BoundListener {
+            socket, path: path.clone(), instances,
+            default_timeout: if timeout == 0 { 50 } else { timeout },
+            overlapped,
+        });
         if overlapped {
             listener.socket.set_nonblocking(true)?;
         }
@@ -161,7 +187,7 @@ pub fn create(path: &str, open_mode: u32, mode: u32, instances: u32) -> usize {
     match socket {
         Ok(server) => push(Pipe {
             server: Some(server),
-            connection: OnceLock::new(),
+            connection: Mutex::new(None),
             messages,
             read_messages: AtomicBool::new(mode & 2 != 0),
             nonblocking: AtomicBool::new(false),
@@ -178,6 +204,87 @@ pub fn create(path: &str, open_mode: u32, mode: u32, instances: u32) -> usize {
     }
 }
 
+fn pipe_availability(paths: &[PathBuf; 2]) -> Result<(bool, u32), u32> {
+    let pipes = PIPES.lock().unwrap();
+    let mut timeout = None;
+    for pipe in pipes.values() {
+        let Some(server) = &pipe.server else { continue };
+        if !paths.contains(&server.listener.path) || pipe.closed.load(Ordering::Acquire) {
+            continue;
+        }
+        // An unaccepted connection already occupies the next accept slot.
+        let mut descriptor = libc::pollfd {
+            fd: server.listener.socket.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let queued = unsafe { libc::poll(&mut descriptor, 1, 0) } > 0
+            && descriptor.revents & libc::POLLIN != 0;
+        if pipe.connection.lock().unwrap().is_none() && !queued {
+            return Ok((true, server.listener.default_timeout));
+        }
+        timeout = Some(server.listener.default_timeout);
+    }
+    if let Some(timeout) = timeout {
+        Ok((false, timeout))
+    } else if paths.iter().any(|path| path.exists()) {
+        Err(50) // An external listener has no local instance state.
+    } else {
+        Err(2)
+    }
+}
+
+fn wait_for_availability(
+    timeout: u32,
+    mut availability: impl FnMut() -> Result<(bool, u32), u32>,
+) -> Result<(), u32> {
+    let (ready, default_timeout) = availability()?;
+    if ready { return Ok(()); }
+    let timeout = if timeout == 0 { default_timeout } else { timeout };
+    let deadline = (timeout != u32::MAX)
+        .then(|| Instant::now() + Duration::from_millis(u64::from(timeout)));
+    loop {
+        let interval = Duration::from_millis(5);
+        let delay = deadline.map_or(interval, |end| end.saturating_duration_since(Instant::now()).min(interval));
+        if delay.is_zero() {
+            return Err(121); // ERROR_SEM_TIMEOUT
+        }
+        std::thread::sleep(delay);
+        if availability()?.0 {
+            return Ok(());
+        }
+    }
+}
+
+pub unsafe extern "win64" fn WaitNamedPipeW(path: *const u16, timeout: u32) -> i32 {
+    let fail = |error| {
+        rt::set_guest_last_error(error);
+        0
+    };
+    let Some(path) = (unsafe { rt::wide_to_string(path) }) else { return fail(87) };
+    let paths = match socket_path(&path, false).and_then(|bytes| {
+        socket_path(&path, true).map(|messages| [bytes, messages])
+    }) {
+        Ok(paths) => paths,
+        Err(error) => return fail(super::file_error(&error)),
+    };
+    match wait_for_availability(timeout, || pipe_availability(&paths)) {
+        Ok(()) => 1,
+        Err(error) => fail(error),
+    }
+}
+
+#[test]
+fn named_pipe_wait_reports_busy_timeout_and_existing_availability() {
+    assert_eq!(wait_for_availability(0, || Ok((false, 1))), Err(121));
+    let mut observations = 0;
+    assert_eq!(wait_for_availability(50, || {
+        observations += 1;
+        Ok((observations == 2, 0))
+    }), Ok(()));
+    assert_eq!(wait_for_availability(u32::MAX, || Err(2)), Err(2));
+}
+
 pub fn open(path: &str) -> usize {
     for messages in [false, true] {
         let Some(stream) = socket_path(path, messages)
@@ -189,7 +296,7 @@ pub fn open(path: &str) -> usize {
         if let Ok(connection) = Connection::new(stream) {
             return push(Pipe {
                 server: None,
-                connection: OnceLock::from(connection),
+                connection: Mutex::new(Some(Arc::new(connection))),
                 messages,
                 read_messages: AtomicBool::new(false),
                 nonblocking: AtomicBool::new(false),
@@ -213,7 +320,7 @@ pub fn connect(handle: usize, overlapped: usize) -> i32 {
         rt::set_guest_last_error(6);
         return 0;
     };
-    if pipe.connection.get().is_some() {
+    if pipe.connection().is_some() {
         rt::set_guest_last_error(535);
         return 0;
     }
@@ -222,7 +329,7 @@ pub fn connect(handle: usize, overlapped: usize) -> i32 {
         Connection::new(stream)
     }) {
         Ok(connection) => {
-            if pipe.connection.set(connection).is_err() || server.overlapped {
+            if pipe.install_connection(connection).is_err() || server.overlapped {
                 rt::set_guest_last_error(535); // ERROR_PIPE_CONNECTED
                 0
             } else {
@@ -240,17 +347,42 @@ pub fn connect(handle: usize, overlapped: usize) -> i32 {
     }
 }
 
-pub fn set_mode(handle: usize, mode: u32) -> i32 {
+pub extern "win64" fn DisconnectNamedPipe(handle: usize) -> i32 {
+    let Some(pipe) = get(handle).filter(|pipe| pipe.server.is_some()) else {
+        rt::set_guest_last_error(6);
+        return 0;
+    };
+    if !overlapped::disconnect(handle, &pipe) {
+        rt::set_guest_last_error(233); // ERROR_PIPE_NOT_CONNECTED
+        return 0;
+    }
+    1
+}
+
+pub unsafe extern "win64" fn SetNamedPipeHandleState(
+    handle: usize,
+    mode: *const u32,
+    max_collection_count: *const u32,
+    collect_data_timeout: *const u32,
+) -> i32 {
     let Some(pipe) = get(handle) else {
         rt::set_guest_last_error(6);
         return 0;
     };
+    if !max_collection_count.is_null() || !collect_data_timeout.is_null() {
+        rt::set_guest_last_error(50); // Remote collection settings are unsupported by local pipes.
+        return 0;
+    }
+    if mode.is_null() {
+        return 1;
+    }
+    let mode = unsafe { mode.read_unaligned() };
     if mode & !3 != 0 || (mode & 2 != 0 && !pipe.messages) {
         rt::set_guest_last_error(87);
         return 0;
     }
     let nonblocking = mode & 1 != 0;
-    let result = if let Some(connection) = pipe.connection.get() {
+    let result = if let Some(connection) = pipe.connection() {
         connection.control.set_nonblocking(nonblocking)
     } else if let Some(server) = &pipe.server {
         server.listener.socket.set_nonblocking(nonblocking || server.overlapped)
@@ -272,7 +404,7 @@ pub fn contains(handle: usize) -> bool {
 
 pub(super) fn inheritable(handle: usize) -> bool {
     get(handle).is_some_and(|pipe| {
-        pipe.server.is_none() && !pipe.messages && pipe.connection.get().is_some()
+        pipe.server.is_none() && !pipe.messages && pipe.connection().is_some()
     })
 }
 
@@ -281,7 +413,7 @@ pub(super) fn export_client(handle: usize) -> io::Result<OwnedFd> {
     if pipe.server.is_some() || pipe.messages {
         return Err(io::ErrorKind::Unsupported.into());
     }
-    let connection = pipe.connection.get().ok_or(io::ErrorKind::NotConnected)?;
+    let connection = pipe.connection().ok_or(io::ErrorKind::NotConnected)?;
     Ok(connection.control.try_clone()?.into())
 }
 
@@ -290,7 +422,7 @@ pub(crate) fn export_connected(handle: usize) -> io::Result<OwnedFd> {
     if pipe.messages || pipe.nonblocking.load(Ordering::Relaxed) {
         return Err(io::ErrorKind::Unsupported.into());
     }
-    let connection = pipe.connection.get().ok_or(io::ErrorKind::NotConnected)?;
+    let connection = pipe.connection().ok_or(io::ErrorKind::NotConnected)?;
     Ok(connection.control.try_clone()?.into())
 }
 
@@ -299,7 +431,7 @@ pub(crate) fn receive_connected(fd: OwnedFd) -> io::Result<usize> {
     stream.peer_addr()?;
     Ok(push(Pipe {
         server: None,
-        connection: OnceLock::from(Connection::new(stream)?),
+        connection: Mutex::new(Some(Arc::new(Connection::new(stream)?))),
         messages: false,
         read_messages: AtomicBool::new(false),
         nonblocking: AtomicBool::new(false),
@@ -322,7 +454,7 @@ pub(super) fn restore_client(handle: usize, descriptor: OwnedFd) -> bool {
     }
     pipes.insert(handle, Arc::new(Pipe {
         server: None,
-        connection: OnceLock::from(connection),
+        connection: Mutex::new(Some(Arc::new(connection))),
         messages: false,
         read_messages: AtomicBool::new(false),
         nonblocking: AtomicBool::new(false),
@@ -374,14 +506,166 @@ pub extern "win64" fn CancelIoEx(handle: usize, overlapped: usize) -> i32 {
     }
 }
 
+pub(super) fn available_bytes(fd: i32) -> io::Result<usize> {
+    let mut bytes: i32 = 0;
+    if unsafe { libc::ioctl(fd, libc::FIONREAD, &mut bytes as *mut i32) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(bytes.max(0) as usize)
+}
+
+fn peek_socket(fd: i32, buffer: &mut [u8]) -> Result<usize, u32> {
+    if buffer.is_empty() {
+        return Ok(0);
+    }
+    let read = unsafe { libc::recv(fd, buffer.as_mut_ptr().cast(), buffer.len(), libc::MSG_PEEK | libc::MSG_DONTWAIT) };
+    match read {
+        0 => Err(109),
+        n if n > 0 => Ok(n as usize),
+        _ => {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::WouldBlock { Ok(0) } else { Err(super::file_error(&error)) }
+        }
+    }
+}
+
+fn peek_named(handle: usize, output: &mut [u8]) -> Option<Result<(usize, usize, usize), u32>> {
+    let pipe = get(handle)?;
+    Some((|| {
+        let connection = pipe.connection().ok_or(233u32)?;
+        let reader = connection.reader.lock().unwrap();
+        let fd = connection.control.as_raw_fd();
+        let available = available_bytes(fd).map_err(|error| super::file_error(&error))?;
+        if available == 0 {
+            peek_socket(fd, &mut [0])?; // Distinguish an idle connection from EOF.
+            return Ok((0, 0, reader.remaining));
+        }
+        if !pipe.messages {
+            let count = output.len().min(available);
+            let copied = peek_socket(fd, &mut output[..count])?;
+            return Ok((copied, available, 0));
+        }
+        let mut data = Vec::new();
+        data.try_reserve_exact(available).map_err(|_| 8u32)?;
+        data.resize(available, 0);
+        let count = peek_socket(fd, &mut data)?;
+        data.truncate(count);
+        let mut offset = 0;
+        let mut remaining = reader.remaining;
+        let mut total = 0;
+        let mut first = None;
+        while offset < data.len() {
+            if remaining == 0 {
+                let Some(header) = data.get(offset..offset + 4) else { break };
+                remaining = u32::from_le_bytes(header.try_into().unwrap()) as usize;
+                offset += 4;
+            }
+            let bytes = remaining.min(data.len() - offset);
+            first.get_or_insert((offset, bytes, remaining));
+            total += bytes;
+            offset += bytes;
+            remaining = 0;
+        }
+        let (start, bytes, length) = first.unwrap_or((0, 0, reader.remaining));
+        let copied = bytes.min(output.len());
+        output[..copied].copy_from_slice(&data[start..start + copied]);
+        Ok((copied, total, length.saturating_sub(copied)))
+    })())
+}
+
+pub unsafe extern "win64" fn PeekNamedPipe(
+    handle: usize, buffer: *mut u8, size: u32, read: *mut u32, available: *mut u32, remaining: *mut u32,
+) -> i32 {
+    let output = if buffer.is_null() || size == 0 {
+        &mut [][..]
+    } else {
+        unsafe { std::slice::from_raw_parts_mut(buffer, size as usize) }
+    };
+    let result = peek_named(handle, output).or_else(|| {
+        super::anonymous_pipe::peek(handle, output).map(|result| result.map(|(read, total)| (read, total, 0)))
+    });
+    match result.unwrap_or(Err(6)) {
+        Ok((copied, total, left)) => {
+            for (out, value) in [(read, copied), (available, total), (remaining, left)] {
+                if !out.is_null() {
+                    unsafe { out.write_unaligned(value.min(u32::MAX as usize) as u32) };
+                }
+            }
+            1
+        }
+        Err(error) => {
+            rt::set_guest_last_error(error);
+            0
+        }
+    }
+}
+
+pub unsafe extern "win64" fn TransactNamedPipe(
+    handle: usize,
+    input: *const u8,
+    input_size: u32,
+    output: *mut u8,
+    output_size: u32,
+    received: *mut u32,
+    overlapped: *mut u8,
+) -> i32 {
+    let result = (|| -> Result<bool, u32> {
+        if received.is_null() || (input.is_null() && input_size != 0)
+            || (output.is_null() && output_size != 0)
+        {
+            return Err(87);
+        }
+        unsafe { received.write_unaligned(0) };
+        let pipe = get(handle).ok_or(6u32)?;
+        if !pipe.messages || !pipe.read_messages.load(Ordering::Relaxed) {
+            return Err(87);
+        }
+        if !overlapped.is_null() || pipe.nonblocking.load(Ordering::Relaxed) {
+            return Err(50);
+        }
+        let connection = pipe.connection().ok_or(233u32)?;
+        let mut reader = connection.reader.lock().unwrap();
+        if reader.remaining != 0 {
+            return Err(234);
+        }
+        {
+            let mut writer = connection.writer.lock().unwrap();
+            writer.write_all(&input_size.to_le_bytes()).map_err(|_| 109u32)?;
+            if input_size != 0 {
+                let input = unsafe { std::slice::from_raw_parts(input, input_size as usize) };
+                writer.write_all(input).map_err(|_| 109u32)?;
+            }
+        }
+        let mut size = [0; 4];
+        reader.stream.read_exact(&mut size).map_err(|_| 109u32)?;
+        reader.remaining = u32::from_le_bytes(size) as usize;
+        let count = reader.remaining.min(output_size as usize);
+        if count != 0 {
+            let output = unsafe { std::slice::from_raw_parts_mut(output, count) };
+            reader.stream.read_exact(output).map_err(|_| 109u32)?;
+        }
+        reader.remaining -= count;
+        unsafe { received.write_unaligned(count as u32) };
+        Ok(reader.remaining == 0)
+    })();
+    match result {
+        Ok(true) => 1,
+        Ok(false) => {
+            rt::set_guest_last_error(234); // ERROR_MORE_DATA
+            0
+        }
+        Err(error) => {
+            rt::set_guest_last_error(error);
+            0
+        }
+    }
+}
+
 pub fn read(handle: usize, buffer: &mut [u8]) -> Option<Result<(usize, bool), u32>> {
     let pipe = get(handle)?;
     let mut read = || -> io::Result<_> {
-        let mut read = pipe
-            .connection
-            .get()
-            .ok_or(io::ErrorKind::NotConnected)?
-            .reader
+        let connection = pipe.connection().ok_or(io::ErrorKind::NotConnected)?;
+        let mut read = connection.reader
             .lock()
             .unwrap();
         if buffer.is_empty() {
@@ -409,11 +693,8 @@ pub fn read(handle: usize, buffer: &mut [u8]) -> Option<Result<(usize, bool), u3
 pub fn write(handle: usize, buffer: &[u8]) -> Option<Result<usize, u32>> {
     let pipe = get(handle)?;
     let write = || -> io::Result<usize> {
-        let mut stream = pipe
-            .connection
-            .get()
-            .ok_or(io::ErrorKind::NotConnected)?
-            .writer
+        let connection = pipe.connection().ok_or(io::ErrorKind::NotConnected)?;
+        let mut stream = connection.writer
             .lock()
             .unwrap();
         if pipe.messages {
@@ -570,26 +851,70 @@ mod tests {
     }
 
     #[test]
+    fn transaction_preserves_unread_reply_bytes() {
+        let (left, right) = UnixStream::pair().unwrap();
+        let linked = |stream| push(Pipe {
+            server: None,
+            connection: Mutex::new(Some(Arc::new(Connection::new(stream).unwrap()))),
+            messages: true,
+            read_messages: AtomicBool::new(true),
+            nonblocking: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+        });
+        let server = linked(left);
+        let client = linked(right);
+        let worker = std::thread::spawn(move || {
+            let mut request = [0; 16];
+            assert_eq!(read(server, &mut request), Some(Ok((4, false))));
+            assert_eq!(&request[..4], b"ping");
+            assert_eq!(write(server, b"reply"), Some(Ok(5)));
+            assert!(close(server));
+        });
+        let mut output = [0; 3];
+        let mut received = 0;
+        assert_eq!(unsafe {
+            TransactNamedPipe(client, b"ping".as_ptr(), 4, output.as_mut_ptr(), 3,
+                              &mut received, std::ptr::null_mut())
+        }, 0);
+        assert_eq!(rt::guest_last_error(), 234);
+        assert_eq!(received, 3);
+        assert_eq!(&output, b"rep");
+        assert_eq!(read(client, &mut output), Some(Ok((2, false))));
+        assert_eq!(&output[..2], b"ly");
+        assert!(close(client));
+        worker.join().unwrap();
+    }
+
+    #[test]
     fn message_pipe_reports_remaining_bytes() {
         let (left, right) = UnixStream::pair().unwrap();
         let linked = |stream| {
             push(Pipe {
                 server: None,
-                connection: OnceLock::from(Connection::new(stream).unwrap()),
+                connection: Mutex::new(Some(Arc::new(Connection::new(stream).unwrap()))),
                 messages: true,
-                read_messages: AtomicBool::new(true),
+                read_messages: AtomicBool::new(false),
                 nonblocking: AtomicBool::new(false),
                 closed: AtomicBool::new(false),
             })
         };
         let server = linked(left);
         let client = linked(right);
+        assert_eq!(unsafe {
+            SetNamedPipeHandleState(server, &2, std::ptr::null(), std::ptr::null())
+        }, 1);
         assert_eq!(write(client, b"hello"), Some(Ok(5)));
         let mut buffer = [0; 3];
         assert_eq!(read(server, &mut buffer), Some(Ok((3, true))));
         assert_eq!(&buffer, b"hel");
         assert_eq!(read(server, &mut buffer), Some(Ok((2, false))));
         assert_eq!(&buffer[..2], b"lo");
+        assert_eq!(unsafe {
+            SetNamedPipeHandleState(server, &0, std::ptr::null(), std::ptr::null())
+        }, 1);
+        assert_eq!(write(client, b"world"), Some(Ok(5)));
+        assert_eq!(read(server, &mut buffer), Some(Ok((3, false))));
+        assert_eq!(&buffer, b"wor");
         assert!(close(client));
         assert!(close(server));
     }
@@ -597,4 +922,65 @@ mod tests {
 
 pub(crate) fn append_handles(handles: &mut Vec<usize>) {
     handles.extend(PIPES.lock().unwrap().keys().copied());
+}
+
+#[test]
+fn peek_copies_without_consuming_and_counts_message_payload() {
+    let (server, client) = UnixStream::pair().unwrap();
+    let register = |stream| push(Pipe {
+        server: None,
+        connection: Mutex::new(Some(Arc::new(Connection::new(stream).unwrap()))),
+        messages: true,
+        read_messages: AtomicBool::new(true),
+        nonblocking: AtomicBool::new(false),
+        closed: AtomicBool::new(false),
+    });
+    let server = register(server);
+    let client = register(client);
+    assert_eq!(write(client, b"hello").unwrap(), Ok(5));
+    assert_eq!(write(client, b"world").unwrap(), Ok(5));
+    let mut bytes = [0; 2];
+    assert_eq!(peek_named(server, &mut bytes), Some(Ok((2, 10, 3))));
+    assert_eq!(&bytes, b"he");
+    let mut message = [0; 5];
+    assert_eq!(read(server, &mut message), Some(Ok((5, false))));
+    assert_eq!(&message, b"hello");
+    assert!(close(client));
+    assert!(close(server));
+
+    let (source, sink) = super::anonymous_pipe::create(false).unwrap();
+    assert_eq!(super::anonymous_pipe::write(sink, b"abc"), Some(Ok(3)));
+    assert_eq!(super::anonymous_pipe::peek(source, &mut bytes), Some(Ok((2, 3))));
+    assert_eq!(&bytes, b"ab");
+    assert_eq!(super::anonymous_pipe::read(source, &mut bytes), Some(Ok(2)));
+    assert_eq!(&bytes, b"ab");
+    super::CloseHandle(source);
+    super::CloseHandle(sink);
+}
+
+#[test]
+fn disconnect_drops_old_peer_and_allows_connection_replacement() {
+    let (server, peer) = UnixStream::pair().unwrap();
+    let handle = push(Pipe {
+        server: None,
+        connection: Mutex::new(Some(Arc::new(Connection::new(server).unwrap()))),
+        messages: false,
+        read_messages: AtomicBool::new(false),
+        nonblocking: AtomicBool::new(false),
+        closed: AtomicBool::new(false),
+    });
+    let pipe = get(handle).unwrap();
+    let old_connection = Arc::downgrade(&pipe.connection().unwrap());
+    assert!(overlapped::disconnect(handle, &pipe));
+    assert!(old_connection.upgrade().is_none());
+    assert!(!overlapped::disconnect(handle, &pipe));
+    let mut buffer = [0; 1];
+    peer.set_nonblocking(true).unwrap();
+    assert_eq!(File::from(OwnedFd::from(peer)).read(&mut buffer).unwrap(), 0);
+    let (server, replacement) = UnixStream::pair().unwrap();
+    pipe.install_connection(Connection::new(server).unwrap()).unwrap();
+    File::from(OwnedFd::from(replacement)).write_all(b"x").unwrap();
+    assert_eq!(read(handle, &mut buffer), Some(Ok((1, false))));
+    assert_eq!(&buffer, b"x");
+    assert!(close(handle));
 }

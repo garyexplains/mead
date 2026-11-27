@@ -1,4 +1,5 @@
 //! Linux-backed disk streams for the guest CRT.
+pub(crate) mod scan;
 
 use super::_errno;
 use std::ffi::{c_void, CStr, CString};
@@ -49,6 +50,17 @@ impl Drop for FileAccess {
 
 
 static STREAMS: Mutex<Vec<DiskStream>> = Mutex::new(Vec::new());
+static CLOSED_STANDARD_STREAMS: [std::sync::atomic::AtomicBool; 3] =
+    [const { std::sync::atomic::AtomicBool::new(false) }; 3];
+
+fn standard_index(stream: usize) -> Option<usize> {
+    super::std_files().iter().position(|&file| file == stream)
+}
+
+pub(super) fn is_console_stream(stream: usize, index: usize) -> bool {
+    super::std_files()[index] == stream
+        && !CLOSED_STANDARD_STREAMS[index].load(std::sync::atomic::Ordering::Relaxed)
+}
 
 struct UnicodeStream {
     token: usize,
@@ -57,6 +69,7 @@ struct UnicodeStream {
     error: bool,
     utf8: bool,
     high_surrogate: Option<u16>,
+    pushed_wide: Option<u16>,
 }
 
 static UNICODE_STREAMS: Mutex<Vec<UnicodeStream>> = Mutex::new(Vec::new());
@@ -102,6 +115,7 @@ fn open_unicode(path: &str, first: u8, mode: &str, encoding: &str) -> usize {
         error: false,
         utf8: crate::ucrt::descriptor_uses_utf8(fd),
         high_surrogate: None,
+        pushed_wide: None,
     });
     token
 }
@@ -176,6 +190,9 @@ impl UnicodeStream {
 
 pub(super) fn get_unicode_char(stream: usize) -> Option<i32> {
     with_unicode(stream, |file| {
+        if let Some(unit) = file.pushed_wide.take() {
+            return i32::from(unit);
+        }
         let mut unit = [0; 2];
         if file.read(unit.as_mut_ptr(), 2) == 2 {
             i32::from(u16::from_le_bytes(unit))
@@ -218,16 +235,17 @@ pub unsafe extern "win64" fn fputws(input: *const u16, stream: usize) -> i32 {
         set_errno(22);
         return -1;
     }
-    let raw: Vec<u8> = (0..).map(|index| unsafe { input.add(index).read_unaligned() })
-        .take_while(|&unit| unit != 0).flat_map(u16::to_le_bytes).collect();
+    let units: Vec<u16> = (0..).map(|index| unsafe { input.add(index).read_unaligned() })
+        .take_while(|&unit| unit != 0).collect();
+    write_wide_text(stream, &units)
+}
+
+pub(crate) fn write_wide_text(stream: usize, units: &[u16]) -> i32 {
+    let raw: Vec<u8> = units.iter().copied().flat_map(u16::to_le_bytes).collect();
     if let Some(written) = with_unicode(stream, |file| file.write(&raw)) {
         return if written == raw.len() { 0 } else { -1 };
     }
-    let text = || {
-        let units: Vec<u16> = raw.chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
-        String::from_utf16_lossy(&units)
-    };
+    let text = || String::from_utf16_lossy(units);
     if let Some(result) = with_disk_stream(stream, |file| {
         let encoded;
         let bytes = if file.text {
@@ -261,10 +279,12 @@ pub extern "win64" fn fputwc(unit: u16, stream: usize) -> u16 {
 
 struct DiskStream {
     token: usize,
+    descriptor: Option<(i32, usize)>,
     host: usize,
     text: bool,
     text_eof: bool,
     low_surrogate: Option<u16>,
+    pushed_wide: Option<u16>,
 }
 
 impl DiskStream {
@@ -299,6 +319,9 @@ impl DiskStream {
 
     fn read_wide(&mut self) -> i32 {
         const WEOF: i32 = 0xffff;
+        if let Some(unit) = self.pushed_wide.take() {
+            return i32::from(unit);
+        }
         if let Some(low) = self.low_surrogate.take() {
             return i32::from(low);
         }
@@ -369,6 +392,8 @@ unsafe extern "C" {
     static stderr: *mut c_void;
     #[link_name = "fopen"]
     fn host_open(path: *const std::ffi::c_char, mode: *const std::ffi::c_char) -> *mut c_void;
+    #[link_name = "tmpfile"]
+    fn host_tmpfile() -> *mut c_void;
     #[link_name = "fclose"]
     fn host_close(stream: *mut c_void) -> i32;
     #[link_name = "fread"]
@@ -438,7 +463,9 @@ pub(crate) fn open(path: &str, mode: &str) -> usize {
         return open_unicode(path, first, base, encoding);
     }
     let write = first != b'r' || mode.contains('+');
-    let path = match if write {
+    let path = match if path.eq_ignore_ascii_case("NUL") || path.eq_ignore_ascii_case(r"\\.\NUL") {
+        Ok(std::path::PathBuf::from("/dev/null"))
+    } else if write {
         crate::storage::writable_host_path(path)
     } else {
         crate::storage::host_path(path)
@@ -469,7 +496,7 @@ pub(crate) fn open(path: &str, mode: &str) -> usize {
         return 0;
     }
     let token = allocate_stream_token();
-    STREAMS.lock().unwrap().push(DiskStream { token, host: stream, text, text_eof: false, low_surrogate: None });
+    STREAMS.lock().unwrap().push(DiskStream { token, descriptor: None, host: stream, text, text_eof: false, low_surrogate: None, pushed_wide: None });
     mead_rt::log(format_args!("CRT open({path:?}) -> {token:#x}"));
     token
 }
@@ -482,6 +509,25 @@ pub unsafe extern "win64" fn fopen(path: *const u8, mode: *const u8) -> usize {
     let path = unsafe { CStr::from_ptr(path.cast()) }.to_string_lossy();
     let mode = unsafe { CStr::from_ptr(mode.cast()) }.to_string_lossy();
     open(&path, &mode)
+}
+
+pub extern "win64" fn tmpfile() -> usize {
+    let host = unsafe { host_tmpfile() };
+    if host.is_null() {
+        host_errno();
+        return 0;
+    }
+    let token = allocate_stream_token();
+    STREAMS.lock().unwrap().push(DiskStream {
+        descriptor: None,
+        token,
+        host: host as usize,
+        text: false,
+        text_eof: false,
+        low_surrogate: None,
+        pushed_wide: None,
+    });
+    token
 }
 
 pub unsafe extern "win64" fn fsopen(path: *const u8, mode: *const u8, _share: i32) -> usize {
@@ -502,13 +548,89 @@ pub unsafe extern "win64" fn fopen_s(output: *mut usize, path: *const u8, mode: 
     }
 }
 
+pub unsafe extern "win64" fn freopen(path: *const u8, mode: *const u8, stream: usize) -> usize {
+    if path.is_null() || mode.is_null() || stream == 0 {
+        set_errno(22);
+        return 0;
+    }
+    let _access = FileAccess::new(stream);
+    let standard = standard_index(stream);
+    let closed = close(stream);
+    if closed.is_none() && standard.is_none() {
+        set_errno(9);
+        return 0;
+    }
+    let opened = unsafe { fopen(path, mode) };
+    if opened == 0 {
+        return 0;
+    }
+    if with_disk_stream(opened, |file| file.token = stream).is_none() {
+        with_unicode(opened, |file| file.token = stream);
+    }
+    stream
+}
+
+pub unsafe extern "win64" fn freopen_s(
+    output: *mut usize, path: *const u8, mode: *const u8, stream: usize,
+) -> i32 {
+    if output.is_null() {
+        set_errno(22);
+        return 22;
+    }
+    let opened = unsafe { freopen(path, mode, stream) };
+    unsafe { output.write_unaligned(opened) };
+    if opened == 0 {
+        unsafe { (_errno() as *const i32).read() }
+    } else {
+        0
+    }
+}
+
+#[test]
+fn freopen_preserves_the_stream_token_and_replaces_its_backing_file() {
+    let stream = tmpfile();
+    assert_ne!(stream, 0);
+    let path = std::env::temp_dir().join(format!("mead-freopen-{}", std::process::id()));
+    let path_c = CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    let mut reopened = 0;
+    assert_eq!(unsafe {
+        freopen_s(&mut reopened, path_c.as_ptr().cast(), c"wb".as_ptr().cast(), stream)
+    }, 0);
+    assert_eq!(reopened, stream);
+    assert_eq!(write_text(stream, b"redirected"), Some(10));
+    assert_eq!(close(stream), Some(0));
+    assert_eq!(std::fs::read(&path).unwrap(), b"redirected");
+    std::fs::remove_file(path).unwrap();
+}
+
+pub unsafe extern "win64" fn wfopen_s(
+    output: *mut usize, path: *const u16, mode: *const u16,
+) -> i32 {
+    if output.is_null() {
+        set_errno(22);
+        return 22;
+    }
+    unsafe { output.write_unaligned(0) };
+    if path.is_null() || mode.is_null() {
+        set_errno(22);
+        return 22;
+    }
+    let stream = unsafe { super::_wfopen(path, mode) };
+    unsafe { output.write_unaligned(stream) };
+    if stream == 0 {
+        unsafe { (_errno() as *const i32).read() }
+    } else {
+        0
+    }
+}
+
 pub unsafe extern "win64" fn wfsopen(path: *const u16, mode: *const u16, _share: i32) -> usize {
     unsafe { super::_wfopen(path, mode) }
 }
 
 fn with_stream<T>(stream: usize, op: impl FnOnce(*mut c_void) -> T) -> Option<T> {
     let _access = FileAccess::new(stream);
-    if let Some(index) = super::std_files().iter().position(|&file| file == stream) {
+    if let Some(index) = standard_index(stream).filter(|&index| is_console_stream(stream, index)) {
         return Some(op(unsafe { [stdin, stdout, stderr][index] }));
     }
     with_disk_stream(stream, |disk| op(disk.host()))
@@ -519,8 +641,73 @@ fn with_disk_stream<T>(stream: usize, op: impl FnOnce(&mut DiskStream) -> T) -> 
     STREAMS.lock().unwrap().iter_mut().find(|disk| disk.token == stream).map(op)
 }
 
+pub extern "win64" fn fileno(stream: usize) -> i32 {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let _access = FileAccess::new(stream);
+    if let Some(index) = standard_index(stream).filter(|&index| is_console_stream(stream, index)) {
+        return index as i32;
+    }
+    if let Some(fd) = with_unicode(stream, |file| file.fd) {
+        return fd;
+    }
+    with_disk_stream(stream, |disk| {
+        if let Some((fd, _)) = disk.descriptor {
+            return fd;
+        }
+        if unsafe { host_flush(disk.host()) } != 0 {
+            host_errno();
+            return -1;
+        }
+        let native = unsafe { libc::fileno(disk.host().cast()) };
+        let duplicate = unsafe { libc::fcntl(native, libc::F_DUPFD_CLOEXEC, 0) };
+        if duplicate < 0 {
+            host_errno();
+            return -1;
+        }
+        let duplicate = unsafe { OwnedFd::from_raw_fd(duplicate) };
+        let handle = match crate::storage::receive_disk_file(duplicate, 0) {
+            Ok(handle) => handle,
+            Err(error) => {
+                set_io_errno(&error);
+                return -1;
+            }
+        };
+        let fd = crate::ucrt::open_osfhandle(handle, if disk.text { 0x4000 } else { 0x8000 });
+        if fd < 0 {
+            crate::storage::CloseHandle(handle);
+            return fd;
+        }
+        disk.descriptor = Some((fd, handle));
+        fd
+    }).unwrap_or_else(|| {
+        set_errno(9);
+        -1
+    })
+}
+
+#[test]
+fn stream_descriptor_is_stable_and_closed_with_the_stream() {
+    let stream = tmpfile();
+    assert_ne!(stream, 0);
+    assert_eq!(write_text(stream, b"mead"), Some(4));
+    assert_eq!(fseek(stream, 0, 0), 0);
+    let fd = fileno(stream);
+    assert!(fd >= 3);
+    assert_eq!(fileno(stream), fd);
+    let mut bytes = [0u8; 4];
+    assert_eq!(unsafe { crate::ucrt::read_fd(fd, bytes.as_mut_ptr(), 4) }, 4);
+    assert_eq!(&bytes, b"mead");
+    assert_eq!(close(stream), Some(0));
+    assert_eq!(crate::ucrt::get_osfhandle(fd), usize::MAX);
+}
+
 pub(super) fn close(stream: usize) -> Option<i32> {
     let _access = FileAccess::new(stream);
+    if let Some(index) = standard_index(stream) {
+        if !CLOSED_STANDARD_STREAMS[index].swap(true, std::sync::atomic::Ordering::Relaxed) {
+            return Some(unsafe { host_flush([stdin, stdout, stderr][index]) });
+        }
+    }
     let unicode = {
         let mut streams = UNICODE_STREAMS.lock().unwrap();
         streams.iter().position(|file| file.token == stream).map(|index| streams.swap_remove(index))
@@ -536,7 +723,12 @@ pub(super) fn close(stream: usize) -> Option<i32> {
     let mut streams = STREAMS.lock().unwrap();
     let index = streams.iter().position(|disk| disk.token == stream)?;
     let disk = streams.swap_remove(index);
-    Some(unsafe { host_close(disk.host()) })
+    drop(streams);
+    let result = unsafe { host_close(disk.host()) };
+    if let Some((fd, handle)) = disk.descriptor {
+        crate::ucrt::close_stream_descriptor(fd, handle);
+    }
+    Some(result)
 }
 
 pub(super) fn eof(stream: usize) -> Option<i32> {
@@ -712,6 +904,7 @@ pub extern "win64" fn fseeki64(stream: usize, offset: i64, origin: i32) -> i32 {
             return -1;
         }
         file.eof = false;
+        file.pushed_wide = None;
         0
     }) {
         return result;
@@ -721,6 +914,7 @@ pub extern "win64" fn fseeki64(stream: usize, offset: i64, origin: i32) -> i32 {
         if status == 0 {
             disk.text_eof = false;
             disk.low_surrogate = None;
+            disk.pushed_wide = None;
         }
         status
     }).or_else(|| with_stream(stream, |s| unsafe { host_seek(s, offset, origin) })).unwrap_or(-1)
@@ -744,12 +938,37 @@ pub extern "win64" fn ftell(stream: usize) -> i32 {
     })
 }
 
-pub unsafe extern "win64" fn getcwd(buffer: *mut u8, size: i32) -> *mut u8 {
-    let Some(path) = crate::storage::drives::current().or_else(|| {
+pub unsafe extern "win64" fn fgetpos(stream: usize, position: *mut i64) -> i32 {
+    if stream == 0 || position.is_null() {
+        set_errno(22);
+        return -1;
+    }
+    let offset = ftelli64(stream);
+    if offset < 0 {
+        return -1;
+    }
+    unsafe { position.write_unaligned(offset) };
+    0
+}
+
+pub unsafe extern "win64" fn fsetpos(stream: usize, position: *const i64) -> i32 {
+    if stream == 0 || position.is_null() {
+        set_errno(22);
+        return -1;
+    }
+    fseeki64(stream, unsafe { position.read_unaligned() }, 0)
+}
+
+fn current_guest_directory() -> Option<String> {
+    crate::storage::drives::current().or_else(|| {
         std::env::current_dir()
             .ok()
             .and_then(|path| crate::storage::dos_path(&path))
-    }) else {
+    })
+}
+
+pub unsafe extern "win64" fn getcwd(buffer: *mut u8, size: i32) -> *mut u8 {
+    let Some(path) = current_guest_directory() else {
         set_errno(2);
         return std::ptr::null_mut();
     };
@@ -767,6 +986,49 @@ pub unsafe extern "win64" fn getcwd(buffer: *mut u8, size: i32) -> *mut u8 {
             std::ptr::copy_nonoverlapping(path.as_ptr(), buffer, len - 1);
             buffer.add(len - 1).write(0);
         }
+    }
+    buffer
+}
+
+pub unsafe extern "win64" fn wgetcwd(buffer: *mut u16, size: i32) -> *mut u16 {
+    let Some(path) = current_guest_directory() else {
+        set_errno(2);
+        return std::ptr::null_mut();
+    };
+    unsafe { copy_wide_directory(&path, buffer, size) }
+}
+
+pub unsafe extern "win64" fn wgetdcwd(drive: i32, buffer: *mut u16, size: i32) -> *mut u16 {
+    if !(0..=26).contains(&drive) || size <= 0 {
+        crate::ucrt::invalid_parameter_noinfo();
+        set_errno(22);
+        return std::ptr::null_mut();
+    }
+    if drive == 0 {
+        return unsafe { wgetcwd(buffer, size) };
+    }
+    let letter = b'A' + (drive as u8 - 1);
+    let Some(path) = crate::storage::drives::current_on_drive(letter) else {
+        crate::ucrt::invalid_parameter_noinfo();
+        set_errno(13);
+        return std::ptr::null_mut();
+    };
+    unsafe { copy_wide_directory(&path, buffer, size) }
+}
+
+unsafe fn copy_wide_directory(path: &str, buffer: *mut u16, size: i32) -> *mut u16 {
+    let units: Vec<_> = path.encode_utf16().chain([0]).collect();
+    let buffer = if buffer.is_null() {
+        let capacity = units.len().max(size.max(0) as usize);
+        unsafe { super::malloc(capacity * size_of::<u16>()) }.cast()
+    } else if size < 0 || (size as usize) < units.len() {
+        set_errno(34);
+        return std::ptr::null_mut();
+    } else {
+        buffer
+    };
+    if !buffer.is_null() {
+        unsafe { std::ptr::copy_nonoverlapping(units.as_ptr(), buffer, units.len()) };
     }
     buffer
 }
@@ -849,6 +1111,41 @@ pub extern "win64" fn ungetc(ch: i32, stream: usize) -> i32 {
         }
         result
     }).or_else(|| with_stream(stream, |s| unsafe { host_ungetc(ch, s) })).unwrap_or(-1)
+}
+
+pub extern "win64" fn ungetwc(unit: u16, stream: usize) -> u16 {
+    const WEOF: u16 = 0xffff;
+    if unit == WEOF {
+        return WEOF;
+    }
+    if let Some(result) = with_unicode(stream, |file| {
+        if file.pushed_wide.is_some() {
+            return WEOF;
+        }
+        file.pushed_wide = Some(unit);
+        file.eof = false;
+        crate::ucrt::clear_descriptor_eof(file.fd);
+        unit
+    }) {
+        return result;
+    }
+    if let Some(result) = with_disk_stream(stream, |file| {
+        if file.pushed_wide.is_some() {
+            return WEOF;
+        }
+        file.pushed_wide = Some(unit);
+        file.text_eof = false;
+        unsafe { host_clearerr(file.host()) };
+        unit
+    }) {
+        return result;
+    }
+    if is_console_stream(stream, 0) {
+        super::push_console_wide_char(unit);
+        return unit;
+    }
+    set_errno(22);
+    WEOF
 }
 
 #[repr(C)]
@@ -971,6 +1268,39 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Stat<i32>, size), 20);
         assert_eq!(unsafe { wunlink(wide.as_ptr()) }, 0);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn wide_pushback_clears_eof_and_seek_discards_it() {
+        let stream = tmpfile();
+        assert_ne!(stream, 0);
+        assert_eq!(get_disk_wide_char(stream), Some(0xffff));
+        assert_eq!(eof(stream), Some(1));
+        assert_eq!(ungetwc(0x03a9, stream), 0x03a9);
+        assert_eq!(eof(stream), Some(0));
+        assert_eq!(get_disk_wide_char(stream), Some(0x03a9));
+        assert_eq!(ungetwc(0x03a9, stream), 0x03a9);
+        assert_eq!(fseeki64(stream, 0, 0), 0);
+        assert_eq!(get_disk_wide_char(stream), Some(0xffff));
+        assert_eq!(close(stream), Some(0));
+    }
+
+    #[test]
+    fn stream_positions_round_trip_beyond_the_32_bit_limit() {
+        let stream = tmpfile();
+        assert_ne!(stream, 0);
+        let offset = 5_i64 << 30;
+        let mut position = 0;
+        assert_eq!(fseeki64(stream, offset, 0), 0);
+        assert_eq!(unsafe { fgetpos(stream, &mut position) }, 0);
+        assert_eq!(position, offset);
+        assert_eq!(fseeki64(stream, 0, 0), 0);
+        assert_eq!(unsafe { fsetpos(stream, &position) }, 0);
+        assert_eq!(ftelli64(stream), offset);
+        assert_eq!(fputc(0x1a, stream), 0x1a);
+        assert_eq!(unsafe { fsetpos(stream, &position) }, 0);
+        assert_eq!(fgetc(stream), 0x1a);
+        assert_eq!(close(stream), Some(0));
     }
 
     #[test]
@@ -1198,11 +1528,13 @@ fn disk_stream_text_translation_preserves_binary_and_resets_eof_on_seek() {
     assert!(!host.is_null());
     let token = mead_rt::arena().alloc_usize_array(3) as usize;
     STREAMS.lock().unwrap().push(DiskStream {
+        descriptor: None,
         token,
         host: host as usize,
         text: true,
         text_eof: false,
         low_surrogate: None,
+        pushed_wide: None,
     });
     let input = b"a\nb\x1ac";
     assert_eq!(unsafe { fwrite(input.as_ptr(), 1, input.len(), token) }, input.len());

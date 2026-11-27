@@ -354,7 +354,7 @@ pub extern "win64" fn _errno() -> usize {
 /// Parse a Windows long, which is 32 bits even in a 64-bit process.
 pub unsafe extern "win64" fn strtol(input: *const u8, end: *mut *const u8, base: i32) -> i32 {
     let (value, negative) = unsafe { parse_long(input, end, base, 1 << 31) };
-    let limit = u64::from(i32::MAX as u32) + u64::from(negative);
+    let limit = i32::MAX as u128 + u128::from(negative);
     if value > limit {
         unsafe { (_errno() as *mut i32).write(34) }; // ERANGE
         return if negative { i32::MIN } else { i32::MAX };
@@ -363,15 +363,33 @@ pub unsafe extern "win64" fn strtol(input: *const u8, end: *mut *const u8, base:
 }
 
 pub unsafe extern "win64" fn strtoul(input: *const u8, end: *mut *const u8, base: i32) -> u32 {
-    let (value, negative) = unsafe { parse_long(input, end, base, u64::from(u32::MAX)) };
-    if value > u64::from(u32::MAX) {
+    let (value, negative) = unsafe { parse_long(input, end, base, u128::from(u32::MAX)) };
+    if value > u128::from(u32::MAX) {
         unsafe { (_errno() as *mut i32).write(34) }; // ERANGE
         return u32::MAX;
     }
     if negative { (value as u32).wrapping_neg() } else { value as u32 }
 }
 
-unsafe fn parse_long(input: *const u8, end: *mut *const u8, base: i32, limit: u64) -> (u64, bool) {
+pub unsafe extern "win64" fn strtoll(input: *const u8, end: *mut *const u8, base: i32) -> i64 {
+    let (value, negative) = unsafe { parse_long(input, end, base, 1 << 63) };
+    if value > i64::MAX as u128 + u128::from(negative) {
+        unsafe { (_errno() as *mut i32).write(34) };
+        return if negative { i64::MIN } else { i64::MAX };
+    }
+    if negative { (value as i64).wrapping_neg() } else { value as i64 }
+}
+
+pub unsafe extern "win64" fn strtoull(input: *const u8, end: *mut *const u8, base: i32) -> u64 {
+    let (value, negative) = unsafe { parse_long(input, end, base, u128::from(u64::MAX)) };
+    if value > u128::from(u64::MAX) {
+        unsafe { (_errno() as *mut i32).write(34) };
+        return u64::MAX;
+    }
+    if negative { (value as u64).wrapping_neg() } else { value as u64 }
+}
+
+unsafe fn parse_long(input: *const u8, end: *mut *const u8, base: i32, limit: u128) -> (u128, bool) {
     if !end.is_null() {
         unsafe { end.write_unaligned(input) };
     }
@@ -407,9 +425,9 @@ unsafe fn parse_long(input: *const u8, end: *mut *const u8, base: i32, limit: u6
     }
 
     let digits = cursor;
-    let mut value = 0_u64;
+    let mut value = 0_u128;
     while let Some(digit) = char::from(unsafe { cursor.read() }).to_digit(radix) {
-        value = (value * u64::from(radix) + u64::from(digit)).min(limit + 1);
+        value = (value * u128::from(radix) + u128::from(digit)).min(limit + 1);
         cursor = unsafe { cursor.add(1) };
     }
     if cursor == digits {
@@ -559,6 +577,36 @@ pub extern "win64" fn abort() -> ! {
     }
     rt::log(format_args!("msvcrt!abort -> exit(3)"));
     std::process::exit(3)
+}
+
+pub unsafe extern "win64" fn _wassert(expression: *const u16, file: *const u16, line: u32) -> ! {
+    use std::io::Write;
+
+    let expression = unsafe { rt::wide_to_string(expression) }.unwrap_or_else(|| "(null)".into());
+    let file = unsafe { rt::wide_to_string(file) }.unwrap_or_else(|| "(null)".into());
+    let _ = writeln!(
+        std::io::stderr(),
+        "Assertion failed: {expression}, file {file}, line {line}\n"
+    );
+    abort()
+}
+
+#[test]
+fn wide_assertion_reports_diagnostics_and_exits() {
+    const CHILD: &str = "MEAD_TEST_WIDE_ASSERT";
+    if std::env::var_os(CHILD).is_some() {
+        let expression: Vec<u16> = "é == 0".encode_utf16().chain([0]).collect();
+        let file: Vec<u16> = "sample.c".encode_utf16().chain([0]).collect();
+        unsafe { _wassert(expression.as_ptr(), file.as_ptr(), 17) };
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "msvcrt::wide_assertion_reports_diagnostics_and_exits"])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("Assertion failed: é == 0, file sample.c, line 17"));
 }
 
 pub unsafe extern "win64" fn setlocale(category: i32, locale: *const u8) -> *const u8 {
@@ -1280,6 +1328,11 @@ const WEOF: i32 = -1;
 static INPUT_QUEUE: Mutex<std::collections::VecDeque<i32>> =
     Mutex::new(std::collections::VecDeque::new());
 
+#[cfg(target_os = "linux")]
+pub(super) fn push_console_wide_char(unit: u16) {
+    INPUT_QUEUE.lock().unwrap().push_front(i32::from(unit));
+}
+
 pub unsafe extern "win64" fn fgetwc(_file: usize) -> i32 {
     #[cfg(target_os = "linux")]
     if let Some(unit) = linux_stdio::get_unicode_char(_file)
@@ -1288,7 +1341,7 @@ pub unsafe extern "win64" fn fgetwc(_file: usize) -> i32 {
         return unit;
     }
     #[cfg(target_os = "linux")]
-    if _file != std_files()[0] {
+    if !linux_stdio::is_console_stream(_file, 0) {
         linux_stdio::set_errno(22);
         return WEOF;
     }
@@ -1990,8 +2043,16 @@ pub extern "win64" fn isprint(value: i32) -> i32 {
     i32::from(matches!(value, 32..=126))
 }
 
+pub extern "win64" fn isgraph(value: i32) -> i32 {
+    i32::from(u8::try_from(value).is_ok_and(|byte| byte.is_ascii_graphic()))
+}
+
 pub unsafe extern "win64" fn atoi(text: *const u8) -> i32 {
     unsafe { strtol(text, std::ptr::null_mut(), 10) }
+}
+
+pub unsafe extern "win64" fn _atoi64(text: *const u8) -> i64 {
+    unsafe { strtoll(text, std::ptr::null_mut(), 10) }
 }
 
 pub unsafe extern "win64" fn strnlen(text: *const u8, max: usize) -> usize {
@@ -2037,6 +2098,70 @@ pub unsafe extern "win64" fn strncpy(dest: *mut u8, src: *const u8, count: usize
 
 pub extern "win64" fn ispunct(value: i32) -> i32 {
     i32::from(u8::try_from(value).is_ok_and(|value| value.is_ascii_punctuation()))
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn atof(input: *const u8) -> f64 {
+    unsafe { strtod(input, std::ptr::null_mut()) }
+}
+
+pub extern "win64" fn labs(value: i32) -> i32 {
+    value.wrapping_abs()
+}
+
+pub unsafe extern "win64" fn strspn(text: *const u8, accept: *const u8) -> usize {
+    let mut count = 0;
+    loop {
+        let byte = unsafe { text.add(count).read() };
+        if byte == 0 || unsafe { strchr(accept, byte.into()) }.is_null() {
+            return count;
+        }
+        count += 1;
+    }
+}
+
+thread_local! {
+    static STRTOK_NEXT: std::cell::Cell<*mut u8> = const { std::cell::Cell::new(std::ptr::null_mut()) };
+}
+
+pub unsafe extern "win64" fn strtok(text: *mut u8, delimiters: *const u8) -> *mut u8 {
+    STRTOK_NEXT.with(|next| {
+        let text = if text.is_null() { next.get() } else { text };
+        if text.is_null() || delimiters.is_null() {
+            return std::ptr::null_mut();
+        }
+        let token = unsafe { text.add(strspn(text, delimiters)) };
+        if unsafe { token.read() } == 0 {
+            next.set(std::ptr::null_mut());
+            return std::ptr::null_mut();
+        }
+        let end = unsafe { token.add(strcspn(token, delimiters)) };
+        if unsafe { end.read() } == 0 {
+            next.set(std::ptr::null_mut());
+        } else {
+            unsafe { end.write(0) };
+            next.set(unsafe { end.add(1) });
+        }
+        token
+    })
+}
+
+unsafe fn duplicate_string<T>(source: *const T, count: usize) -> *mut T {
+    let output = unsafe { malloc(count * size_of::<T>()) }.cast::<T>();
+    if !output.is_null() {
+        unsafe { std::ptr::copy_nonoverlapping(source, output, count) };
+    }
+    output
+}
+
+pub unsafe extern "win64" fn _strdup(source: *const u8) -> *mut u8 {
+    if source.is_null() { return std::ptr::null_mut(); }
+    unsafe { duplicate_string(source, strlen(source) + 1) }
+}
+
+pub unsafe extern "win64" fn _wcsdup(source: *const u16) -> *mut u16 {
+    if source.is_null() { return std::ptr::null_mut(); }
+    unsafe { duplicate_string(source, wcslen(source) + 1) }
 }
 
 pub unsafe extern "win64" fn strcspn(text: *const u8, reject: *const u8) -> usize {
@@ -2387,4 +2512,209 @@ fn xnview_crt_wide_copy_pads_and_float_classification_matches_ucrt() {
     assert_eq!(wide[1], 66);
     assert_eq!([_dclass(1.0), _dclass(-0.0), _dclass(f64::from_bits(1)), _dclass(f64::INFINITY), _dclass(f64::NAN)],
         [-1, 0, -2, 1, 2]);
+}
+
+#[test]
+fn crt_integer_conversion_preserves_boundaries_and_end_pointer() {
+    let text = c"18446744073709551615!";
+    let mut end = std::ptr::null();
+    unsafe {
+        assert_eq!(strtoull(text.as_ptr().cast(), &mut end, 10), u64::MAX);
+        assert_eq!(end.read(), b'!');
+        assert_eq!(strtoll(c"-9223372036854775808".as_ptr().cast(), &mut end, 10), i64::MIN);
+        assert_eq!(end.read(), 0);
+        assert_eq!(strtoll(c"9223372036854775808".as_ptr().cast(), &mut end, 10), i64::MAX);
+        assert_eq!((_errno() as *const i32).read(), 34);
+    }
+}
+
+pub extern "win64" fn btowc(byte: i32) -> u16 {
+    if byte == -1 { u16::MAX } else { u16::from(byte as u8) }
+}
+
+pub unsafe extern "win64" fn mbstowcs(dest: *mut u16, source: *const u8, count: usize) -> usize {
+    if source.is_null() {
+        unsafe { (_errno() as *mut i32).write(22) };
+        return usize::MAX;
+    }
+    if dest.is_null() {
+        return unsafe { strlen(source) };
+    }
+    for index in 0..count {
+        let byte = unsafe { source.add(index).read() };
+        unsafe { dest.add(index).write_unaligned(u16::from(byte)) };
+        if byte == 0 {
+            return index;
+        }
+    }
+    count
+}
+
+pub unsafe extern "win64" fn wcstombs(dest: *mut u8, source: *const u16, count: usize) -> usize {
+    if source.is_null() {
+        unsafe { (_errno() as *mut i32).write(22) };
+        return usize::MAX;
+    }
+    if dest.is_null() {
+        return unsafe { wcslen(source) };
+    }
+    for index in 0..count {
+        let unit = unsafe { source.add(index).read_unaligned() };
+        let Ok(byte) = u8::try_from(unit) else {
+            unsafe { (_errno() as *mut i32).write(42) }; // EILSEQ
+            return usize::MAX;
+        };
+        unsafe { dest.add(index).write(byte) };
+        if byte == 0 {
+            return index;
+        }
+    }
+    count
+}
+
+#[test]
+fn wcstombs_respects_the_c_locale_and_destination_limit() {
+    let source = [0x00e9, 0];
+    let mut output = [0xff; 2];
+    unsafe {
+        assert_eq!(wcstombs(std::ptr::null_mut(), source.as_ptr(), 0), 1);
+        assert_eq!(wcstombs(output.as_mut_ptr(), source.as_ptr(), 1), 1);
+        assert_eq!(output, [0xe9, 0xff]);
+        assert_eq!(wcstombs(output.as_mut_ptr(), source.as_ptr(), 2), 1);
+        assert_eq!(output, [0xe9, 0]);
+        assert_eq!(wcstombs(output.as_mut_ptr(), [0x0100, 0].as_ptr(), 2), usize::MAX);
+        assert_eq!((_errno() as *const i32).read(), 42);
+    }
+}
+
+pub unsafe extern "win64" fn _itoa(value: i32, output: *mut u8, radix: i32) -> *mut u8 {
+    if output.is_null() || !(2..=36).contains(&radix) {
+        unsafe { (_errno() as *mut i32).write(22) };
+        return std::ptr::null_mut();
+    }
+    let negative = value < 0 && radix == 10;
+    let mut magnitude = if negative { value.unsigned_abs() } else { value as u32 };
+    let radix = radix as u32;
+    let mut buffer = [0u8; 33];
+    let mut start = buffer.len();
+    loop {
+        start -= 1;
+        buffer[start] = b"0123456789abcdefghijklmnopqrstuvwxyz"[(magnitude % radix) as usize];
+        magnitude /= radix;
+        if magnitude == 0 {
+            break;
+        }
+    }
+    if negative {
+        start -= 1;
+        buffer[start] = b'-';
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(buffer[start..].as_ptr(), output, buffer.len() - start);
+        output.add(buffer.len() - start).write(0);
+    }
+    output
+}
+
+unsafe fn copy_string_bounded<Unit: Copy + Default + Eq>(
+    dest: *mut Unit,
+    capacity: usize,
+    source: *const Unit,
+    count: usize,
+    truncate: bool,
+) -> i32 {
+    let empty = Unit::default();
+    if count == 0 && dest.is_null() && capacity == 0 {
+        return 0;
+    }
+    if dest.is_null() || capacity == 0 {
+        unsafe { (_errno() as *mut i32).write(22) };
+        return 22;
+    }
+    if count == 0 {
+        unsafe { dest.write_unaligned(empty) };
+        return 0;
+    }
+    let error = if source.is_null() {
+        22
+    } else {
+        for index in 0..capacity {
+            let unit = if index == count { empty } else { unsafe { source.add(index).read_unaligned() } };
+            if unit == empty {
+                unsafe { dest.add(index).write_unaligned(empty) };
+                return 0;
+            }
+            if index == capacity - 1 && truncate {
+                unsafe { dest.add(index).write_unaligned(empty) };
+                return 80; // STRUNCATE
+            }
+            unsafe { dest.add(index).write_unaligned(unit) };
+        }
+        34
+    };
+    unsafe {
+        dest.write_unaligned(empty);
+        (_errno() as *mut i32).write(error);
+    }
+    error
+}
+
+pub unsafe extern "win64" fn strncpy_s(
+    dest: *mut u8, capacity: usize, source: *const u8, count: usize,
+) -> i32 {
+    unsafe { copy_string_bounded(dest, capacity, source, count, count == usize::MAX) }
+}
+
+pub unsafe extern "win64" fn wcscpy_s(dest: *mut u16, capacity: usize, source: *const u16) -> i32 {
+    unsafe { copy_string_bounded(dest, capacity, source, usize::MAX, false) }
+}
+
+pub unsafe extern "win64" fn _swab(source: *const u8, dest: *mut u8, length: i32) {
+    for offset in (0..(length.max(0) as usize & !1)).step_by(2) {
+        unsafe {
+            let first = source.add(offset).read();
+            let second = source.add(offset + 1).read();
+            dest.add(offset).write(second);
+            dest.add(offset + 1).write(first);
+        }
+    }
+}
+
+pub unsafe extern "win64" fn bsearch(
+    key: *const u8, base: *const u8, count: usize, width: usize, comparator: usize,
+) -> *const u8 {
+    if count == 0 {
+        return std::ptr::null();
+    }
+    if key.is_null() || base.is_null() || width == 0 || comparator == 0
+        || count.checked_mul(width).is_none_or(|size| size > isize::MAX as usize)
+    {
+        unsafe { (_errno() as *mut i32).write(22) };
+        return std::ptr::null();
+    }
+    let compare: unsafe extern "win64" fn(*const u8, *const u8) -> i32 =
+        unsafe { std::mem::transmute(comparator) };
+    let (mut first, mut end) = (0, count);
+    while first < end {
+        let middle = first + (end - first) / 2;
+        let item = unsafe { base.add(middle * width) };
+        match unsafe { compare(key, item) } {
+            0 => return item,
+            result if result < 0 => end = middle,
+            _ => first = middle + 1,
+        }
+    }
+    std::ptr::null()
+}
+
+#[test]
+fn bounded_crt_copy_distinguishes_truncation_and_range_errors() {
+    let source = c"abcd".as_ptr().cast();
+    let mut dest = [0u8; 3];
+    assert_eq!(unsafe { strncpy_s(dest.as_mut_ptr(), dest.len(), source, usize::MAX) }, 80);
+    assert_eq!(&dest, b"ab\0");
+    assert_eq!(unsafe { strncpy_s(dest.as_mut_ptr(), dest.len(), source, 3) }, 34);
+    assert_eq!(dest[0], 0);
+    assert_eq!(unsafe { strncpy_s(dest.as_mut_ptr(), dest.len(), source, 2) }, 0);
+    assert_eq!(&dest, b"ab\0");
 }

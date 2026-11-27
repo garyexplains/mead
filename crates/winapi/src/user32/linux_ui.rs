@@ -11,6 +11,9 @@ pub(super) const WS_DISABLED: u32 = 0x0800_0000;
 const WS_BORDER: u32 = 0x0080_0000;
 const MF_DISABLED: u32 = 0x0003;
 const MF_CHECKED: u32 = 0x0008;
+const MFS_DEFAULT: u32 = 0x1000;
+const MF_HILITE: u32 = 0x0080;
+const MENU_STATE_MASK: u32 = MF_DISABLED | MF_CHECKED | MF_HILITE | MFS_DEFAULT;
 const MFT_RADIOCHECK: u32 = 0x0200;
 const MF_BYPOSITION: u32 = 0x0400;
 const MF_POPUP: u32 = 0x0010;
@@ -28,6 +31,7 @@ const TEXT: u32 = 0x202020;
 pub(super) struct WindowUi {
     pub(super) clipboard_listener: bool,
     pub(super) layered_alpha: Option<u8>,
+    pub(super) touch_registration: Option<u32>,
     pub(super) shape: Option<Option<[i32; 4]>>,
     pub(super) theme: (Option<String>, Option<String>),
     pub(super) theme_texture: u32,
@@ -625,10 +629,10 @@ pub(crate) unsafe extern "win64" fn GetMenuItemInfoW(
     };
     let item = &items[index];
     if info.mask & 0x110 != 0 {
-        info.kind = item.flags & !0x1b;
+        info.kind = item.flags & !(MENU_STATE_MASK | MF_POPUP);
     }
     if info.mask & 1 != 0 {
-        info.state = item.flags & 0xb;
+        info.state = item.flags & MENU_STATE_MASK;
     }
     if info.mask & 2 != 0 {
         info.id = if item.flags & MF_POPUP != 0 {
@@ -669,10 +673,11 @@ pub(crate) unsafe extern "win64" fn GetMenuItemInfoW(
 
 fn apply_menu_info(item: &mut MenuItem, info: &MenuItemInfo) {
     if info.mask & 0x110 != 0 {
-        item.flags = (item.flags & 0x1b) | (info.kind & !0x1b);
+        let preserved = MENU_STATE_MASK | MF_POPUP;
+        item.flags = (item.flags & preserved) | (info.kind & !preserved);
     }
     if info.mask & 1 != 0 {
-        item.flags = (item.flags & !0xb) | (info.state & 0xb);
+        item.flags = (item.flags & !MENU_STATE_MASK) | (info.state & MENU_STATE_MASK);
     }
     if info.mask & 4 != 0 {
         item.flags = (item.flags & !MF_POPUP) | if info.submenu != 0 { MF_POPUP } else { 0 };
@@ -690,6 +695,38 @@ fn apply_menu_info(item: &mut MenuItem, info: &MenuItemInfo) {
     if info.mask & 0x50 != 0 && item.is_text() {
         item.text = unsafe { super::rt::wide_to_string(info.text) }.unwrap_or_default();
     }
+}
+
+pub(crate) extern "win64" fn SetMenuDefaultItem(menu: usize, item: u32, by_position: i32) -> i32 {
+    let mut menus = MENUS.lock().unwrap();
+    let Some(items) = menus.entries.get_mut(&menu) else {
+        super::rt::set_guest_last_error(1401); // ERROR_INVALID_MENU_HANDLE
+        return 0;
+    };
+    let mut found = item == u32::MAX;
+    for (index, entry) in items.iter_mut().enumerate() {
+        let id = if entry.flags & MF_POPUP != 0 { entry.popup_id } else { entry.id as u32 };
+        entry.flags &= !MFS_DEFAULT;
+        if item != u32::MAX && (if by_position != 0 { index as u32 } else { id }) == item {
+            entry.flags |= MFS_DEFAULT;
+            found = true;
+        }
+    }
+    drop(menus);
+    refresh_menus();
+    i32::from(found)
+}
+
+pub(crate) extern "win64" fn HiliteMenuItem(window: usize, menu: usize, item: u32, flags: u32) -> i32 {
+    if super::IsWindow(window) == 0 {
+        super::rt::set_guest_last_error(1400);
+        return 0;
+    }
+    if set_menu_item_state(menu, item, flags, MF_HILITE).is_none() {
+        return 0;
+    }
+    present_dirty();
+    1
 }
 
 fn refresh_menus() {
@@ -1028,6 +1065,17 @@ fn contains([left, top, right, bottom]: Bounds, x: i32, y: i32) -> bool {
     x >= left && x < right && y >= top && y < bottom
 }
 
+fn with_menu_item_font<T>(canvas: &Canvas<'_>, item: &MenuItem, render: impl FnOnce() -> T) -> T {
+    if item.flags & MFS_DEFAULT == 0 {
+        return render();
+    }
+    canvas.save();
+    canvas.set_font("sans-serif", 14, true, false);
+    let result = render();
+    canvas.restore();
+    result
+}
+
 fn layout_popup(
     canvas: &Canvas<'_>,
     items: &[MenuItem],
@@ -1039,7 +1087,7 @@ fn layout_popup(
     let text_width = items
         .iter()
         .filter(|item| item.is_text())
-        .map(|item| canvas.text_width(&menu_label(&item.text)))
+        .map(|item| with_menu_item_font(canvas, item, || canvas.text_width(&menu_label(&item.text))))
         .max()
         .unwrap_or(0);
     let popup_width = (text_width.saturating_add(46)).max(120).min(width);
@@ -1098,19 +1146,19 @@ fn draw_menu(
     for (index, item) in items.iter().enumerate().filter(|(_, item)| item.is_text()) {
         let label = menu_label(&item.text);
         let right = x
-            .saturating_add(canvas.text_width(&label))
+            .saturating_add(with_menu_item_font(canvas, item, || canvas.text_width(&label)))
             .saturating_add(18)
             .min(width);
         let bounds = [x, 0, right, MENU_HEIGHT - 1];
-        if ui.open_header == Some(index) {
+        if ui.open_header == Some(index) || item.flags & MF_HILITE != 0 {
             canvas.fill(bounds, MENU_HIGHLIGHT);
         }
-        canvas.text(
+        with_menu_item_font(canvas, item, || canvas.text(
             [x + 4, 0, right, MENU_HEIGHT - 1],
             &label,
             Less,
             item.color(),
-        );
+        ));
         headers.push(MenuHeader { index, bounds });
         x = right;
         if x >= width {
@@ -1141,9 +1189,10 @@ fn draw_menu(
                 let middle = (t + b) / 2;
                 canvas.fill([l + 5, middle, r - 5, middle + 1], 0xc0c0c0);
             } else if item.is_text() {
-                if (ui.hovered_row == Some((level, index))
-                    || ui.submenu_rows.get(level) == Some(&index))
-                    && item.enabled()
+                if item.flags & MF_HILITE != 0 || (
+                    (ui.hovered_row == Some((level, index)) || ui.submenu_rows.get(level) == Some(&index))
+                        && item.enabled()
+                )
                 {
                     canvas.fill([l, t, r, b], MENU_HIGHLIGHT);
                 }
@@ -1162,12 +1211,12 @@ fn draw_menu(
                 if item.flags & MF_POPUP != 0 {
                     canvas.text([r - 18, t, r - 4, b], "›", Equal, item.color());
                 }
-                canvas.text(
+                with_menu_item_font(canvas, item, || canvas.text(
                     [l + 24, t, r - 5, b],
                     &menu_label(&item.text),
                     Less,
                     item.color(),
-                );
+                ));
             }
         }
         let next = ui
@@ -1740,14 +1789,7 @@ pub(super) fn set_menu_item_state(menu: usize, item: u32, flags: u32, mask: u32)
     let previous = item.flags & mask;
     item.flags = (item.flags & !mask) | (flags & mask);
     drop(menus);
-    for window in WINDOWS
-        .lock()
-        .unwrap()
-        .iter_mut()
-        .filter(|window| window.ui.menu != 0)
-    {
-        window.ui.dirty = true;
-    }
+    refresh_menus();
     Some(previous)
 }
 
@@ -1826,6 +1868,28 @@ pub(super) fn mouse_button(hwnd: usize, x: i32, y: i32, down: bool) -> bool {
 #[cfg(test)]
 mod menu_edit_tests {
     use super::*;
+
+    #[test]
+    fn menu_default_item_can_move_between_commands_and_clear() {
+        let menu = create_menu();
+        let text = [65, 0];
+        unsafe {
+            assert_eq!(add_menu_item(menu, None, MF_CHECKED, 20, text.as_ptr()), 1);
+            assert_eq!(add_menu_item(menu, None, 0, 21, text.as_ptr()), 1);
+        }
+        assert_eq!(SetMenuDefaultItem(menu, 20, 0), 1);
+        assert_eq!(GetMenuState(menu, 20, 0), MF_CHECKED | MFS_DEFAULT);
+        assert_eq!(SetMenuDefaultItem(menu, 1, 1), 1);
+        assert_eq!(GetMenuState(menu, 20, 0), MF_CHECKED);
+        assert_eq!(GetMenuState(menu, 21, 0), MFS_DEFAULT);
+        assert_eq!(HiliteMenuItem(super::super::GetDesktopWindow(), menu, 1, MF_BYPOSITION | MF_HILITE), 1);
+        assert_eq!(GetMenuState(menu, 21, 0), MFS_DEFAULT | MF_HILITE);
+        assert_eq!(HiliteMenuItem(super::super::GetDesktopWindow(), menu, 21, 0), 1);
+        assert_eq!(GetMenuState(menu, 21, 0), MFS_DEFAULT);
+        assert_eq!(SetMenuDefaultItem(menu, u32::MAX, 0), 1);
+        assert_eq!(GetMenuState(menu, 21, 0), 0);
+        assert_eq!(destroy_menu(menu), 1);
+    }
 
     #[test]
     fn edits_nested_commands_and_preserves_detached_submenus() {

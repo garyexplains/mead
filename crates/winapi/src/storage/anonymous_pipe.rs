@@ -120,6 +120,32 @@ pub fn read(handle: usize, buffer: &mut [u8]) -> Option<Result<usize, u32>> {
     })
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn peek(handle: usize, output: &mut [u8]) -> Option<Result<(usize, usize), u32>> {
+    use std::os::fd::AsRawFd;
+    let end = get(handle)?;
+    let End::Reader(source) = end.as_ref() else { return Some(Err(5)); };
+    Some((|| {
+        let available = super::named_pipe::available_bytes(source.as_raw_fd())?;
+        let requested = available.min(output.len());
+        if requested == 0 {
+            return Ok((0, available));
+        }
+        let (mut reader, writer) = io::pipe()?;
+        let count = unsafe { libc::tee(source.as_raw_fd(), writer.as_raw_fd(), requested, libc::SPLICE_F_NONBLOCK) };
+        if count < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::WouldBlock {
+                return Ok((0, available));
+            }
+            return Err(error);
+        }
+        let count = count as usize;
+        reader.read_exact(&mut output[..count])?;
+        Ok((count, available))
+    })().map_err(|error| super::file_error(&error)))
+}
+
 pub fn write(handle: usize, buffer: &[u8]) -> Option<Result<usize, u32>> {
     let end = get(handle)?;
     Some(match end.as_ref() {

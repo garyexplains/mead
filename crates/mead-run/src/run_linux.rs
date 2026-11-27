@@ -208,6 +208,16 @@ pub fn run(image_path: &Path, guest_args: &[String]) -> i32 {
                     };
                     let status = mead_winapi::bind_image(&image, write);
                     let delay = mead_winapi::bind_delay_imports(&image, write);
+                    if std::env::var_os("MEAD_TRACE_IMPORTS").is_some() {
+                        for (kind, bindings) in [("static", &status), ("delay", &delay)] {
+                            for (dll, symbol) in &bindings.missed {
+                                rt::log(format_args!(
+                                    "unresolved {kind} import in {}: {dll}!{symbol}",
+                                    image_path.display()
+                                ));
+                            }
+                        }
+                    }
                     let pool = install_import_traps(size, &[&status, &delay], write)?;
                     rt::log(format_args!(
                         "bound {} implemented imports; installed {} diagnostic traps ({} total) at image 0x{actual_base:X}",

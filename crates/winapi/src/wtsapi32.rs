@@ -26,7 +26,7 @@ mod linux {
     });
     static CHANGED: Condvar = Condvar::new();
 
-    fn locked_hint() -> Option<bool> {
+    pub(super) fn locked_hint() -> Option<bool> {
         let output = Command::new("loginctl")
             .args(["show-session", "self", "--property=LockedHint", "--value"])
             .output()
@@ -124,6 +124,100 @@ pub(crate) use linux::forget;
 
 #[cfg(target_os = "linux")]
 pub(crate) const INTERACTIVE_SESSION: u32 = 1;
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn WTSGetActiveConsoleSessionId() -> u32 {
+    INTERACTIVE_SESSION
+}
+
+#[cfg(target_os = "linux")]
+fn session_text(value: &str) -> Vec<u8> {
+    value.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect()
+}
+
+#[cfg(target_os = "linux")]
+fn session_info_ex() -> Vec<u8> {
+    // WTSINFOEXW has an aligned level-1 payload after its DWORD level.
+    let mut bytes = vec![0; 232];
+    bytes[..4].copy_from_slice(&1u32.to_le_bytes());
+    bytes[8..12].copy_from_slice(&INTERACTIVE_SESSION.to_le_bytes());
+    let lock_state = linux::locked_hint().map_or(u32::MAX, |locked| u32::from(!locked));
+    bytes[16..20].copy_from_slice(&lock_state.to_le_bytes());
+    for (offset, value) in [(20, "Console"), (86, crate::kernel32::GUEST_PROFILE_USER), (128, "MEAD")] {
+        let value = session_text(value);
+        bytes[offset..offset + value.len()].copy_from_slice(&value);
+    }
+    let mut now = 0;
+    unsafe { crate::kernel32::GetSystemTimeAsFileTime(&mut now) };
+    bytes[200..208].copy_from_slice(&now.to_le_bytes());
+    bytes
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn WTSQuerySessionInformationW(
+    server: usize, session: u32, class: u32, output: *mut *mut u8, length: *mut u32,
+) -> i32 {
+    if output.is_null() || length.is_null() {
+        mead_rt::set_guest_last_error(1784); // ERROR_INVALID_USER_BUFFER
+        return 0;
+    }
+    unsafe {
+        output.write_unaligned(std::ptr::null_mut());
+        length.write_unaligned(0);
+    }
+    if server != 0 || !matches!(session, INTERACTIVE_SESSION | u32::MAX) {
+        mead_rt::set_guest_last_error(if server != 0 { 6 } else { 7022 }); // ERROR_CTX_WINSTATION_NOT_FOUND
+        return 0;
+    }
+    let bytes = match class {
+        4 => INTERACTIVE_SESSION.to_le_bytes().to_vec(),
+        5 => session_text(crate::kernel32::GUEST_PROFILE_USER),
+        6 => session_text("Console"),
+        7 => session_text("MEAD"),
+        8 | 29 => 0u32.to_le_bytes().to_vec(), // WTSActive / local session
+        16 => 0u16.to_le_bytes().to_vec(), // Console protocol
+        25 => session_info_ex(),
+        _ => {
+            mead_rt::set_guest_last_error(50);
+            return 0;
+        }
+    };
+    let buffer = unsafe { libc::malloc(bytes.len()) }.cast::<u8>();
+    if buffer.is_null() {
+        mead_rt::set_guest_last_error(8);
+        return 0;
+    }
+    unsafe {
+        buffer.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+        output.write_unaligned(buffer);
+        length.write_unaligned(bytes.len() as u32);
+    }
+    1
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn WTSFreeMemory(buffer: *mut u8) {
+    unsafe { libc::free(buffer.cast()) };
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn session_query_returns_level_one_data_and_owned_buffers() {
+    let mut buffer = std::ptr::null_mut();
+    let mut length = 0;
+    unsafe {
+        assert_eq!(WTSQuerySessionInformationW(0, u32::MAX, 25, &mut buffer, &mut length), 1);
+        assert_eq!(length, 232);
+        assert_eq!(buffer.cast::<u32>().read_unaligned(), 1);
+        assert_eq!(buffer.add(8).cast::<u32>().read_unaligned(), INTERACTIVE_SESSION);
+        assert!(matches!(buffer.add(16).cast::<u32>().read_unaligned(), 0 | 1 | u32::MAX));
+        assert_ne!(buffer.add(200).cast::<u64>().read_unaligned(), 0);
+        WTSFreeMemory(buffer);
+        assert_eq!(WTSQuerySessionInformationW(0, 999, 25, &mut buffer, &mut length), 0);
+        assert!(buffer.is_null());
+        assert_eq!(length, 0);
+    }
+}
 
 #[cfg(windows)]
 #[link(name = "wtsapi32")]

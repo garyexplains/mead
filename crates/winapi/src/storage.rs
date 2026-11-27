@@ -931,6 +931,10 @@ pub(crate) fn receive_disk_file(fd: std::os::fd::OwnedFd, mode: u32) -> std::io:
 /// `CloseHandle` — close a guest file handle.
 pub extern "win64" fn CloseHandle(handle: usize) -> i32 {
     #[cfg(target_os = "linux")]
+    if let Some(result) = directory_changes::close_notification(handle) {
+        return result;
+    }
+    #[cfg(target_os = "linux")]
     if let Some(result) = crate::d3d12::close_shared_handle(handle) {
         return result;
     }
@@ -1067,7 +1071,7 @@ pub unsafe extern "win64" fn CreateNamedPipeW(
         rt::set_guest_last_error(87);
         return usize::MAX;
     };
-    let handle = named_pipe::create(&path, open_mode, pipe_mode, max_instances);
+    let handle = named_pipe::create_with_timeout(&path, open_mode, pipe_mode, max_instances, _timeout);
     if std::env::var_os("MEAD_TRACE_ISOLATED_CHILD").is_some() {
         if handle == usize::MAX {
             let error = rt::guest_last_error();
@@ -1951,18 +1955,108 @@ unsafe fn rename_open_file(handle: usize, information: *const u8, size: u32) -> 
 
 #[cfg(target_os = "linux")]
 pub(crate) fn rename_without_replacement(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
-    use std::ffi::{CString, c_char, c_int};
-    unsafe extern "C" {
-        fn renameat2(fd_from: c_int, from: *const c_char, fd_to: c_int, to: *const c_char, flags: u32) -> c_int;
-    }
-    let from = CString::new(from.as_os_str().as_encoded_bytes())?;
-    let to = CString::new(to.as_os_str().as_encoded_bytes())?;
-    const AT_FDCWD: c_int = -100;
-    const RENAME_NOREPLACE: u32 = 1;
-    if unsafe { renameat2(AT_FDCWD, from.as_ptr(), AT_FDCWD, to.as_ptr(), RENAME_NOREPLACE) } != 0 {
+    rename_with_flags(from, to, libc::RENAME_NOREPLACE)
+}
+
+#[cfg(target_os = "linux")]
+fn rename_with_flags(from: &std::path::Path, to: &std::path::Path, flags: u32) -> std::io::Result<()> {
+    let from = std::ffi::CString::new(from.as_os_str().as_encoded_bytes())?;
+    let to = std::ffi::CString::new(to.as_os_str().as_encoded_bytes())?;
+    if unsafe { libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), flags) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn ReplaceFileW(
+    replaced: *const u16, replacement: *const u16, backup: *const u16, flags: u32,
+    exclude: *const u8, reserved: *const u8,
+) -> i32 {
+    static REPLACEMENTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _replacement_gate = REPLACEMENTS.lock().unwrap();
+    let operation = || -> Result<(), u32> {
+        if flags & !7 != 0 || !exclude.is_null() || !reserved.is_null() {
+            return Err(87);
+        }
+        let path = |name| -> Result<std::path::PathBuf, u32> {
+            let name = unsafe { rt::wide_to_string(name) }.ok_or(87u32)?;
+            writable_host_path(&name).map_err(|error| file_error(&error))
+        };
+        let replaced = path(replaced)?;
+        let replacement = path(replacement)?;
+        let backup = (!backup.is_null()).then(|| path(backup)).transpose()?;
+        if replaced == replacement || backup.as_ref().is_some_and(|name| *name == replacement || *name == replaced) {
+            return Err(87);
+        }
+        use std::os::unix::fs::MetadataExt;
+        let metadata = |path: &std::path::Path| -> Result<_, u32> {
+            let metadata = std::fs::symlink_metadata(path).map_err(|error| file_error(&error))?;
+            if !metadata.is_file() { return Err(5); }
+            Ok(metadata)
+        };
+        let original = metadata(&replaced)?;
+        let incoming = metadata(&replacement)?;
+        if original.dev() == incoming.dev() && original.ino() == incoming.ino() {
+            return Err(87);
+        }
+        file_attributes::reject_readonly(&replaced).map_err(|error| file_error(&error))?;
+        let Some(backup) = backup else {
+            return std::fs::rename(&replacement, &replaced).map_err(|error| file_error(&error));
+        };
+        if let Ok(existing) = metadata(&backup) {
+            if [(original.dev(), original.ino()), (incoming.dev(), incoming.ino())]
+                .contains(&(existing.dev(), existing.ino()))
+            {
+                return Err(87);
+            }
+            file_attributes::reject_readonly(&backup).map_err(|error| file_error(&error))?;
+        }
+        // Keep the original at the replacement path until the backup rename succeeds.
+        rename_with_flags(&replacement, &replaced, libc::RENAME_EXCHANGE)
+            .map_err(|error| file_error(&error))?;
+        if std::fs::rename(&replacement, &backup).is_err() {
+            return if rename_with_flags(&replacement, &replaced, libc::RENAME_EXCHANGE).is_ok() {
+                Err(1176) // ERROR_UNABLE_TO_MOVE_REPLACEMENT
+            } else {
+                Err(1177) // Original contents remain at the replacement path.
+            };
+        }
+        Ok(())
+    };
+    match operation() {
+        Ok(()) => 1,
+        Err(error) => {
+            rt::set_guest_last_error(error);
+            0
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn replace_file_preserves_backup_and_rolls_back_failed_backup_move() {
+    let dir = std::env::temp_dir().join(format!("mead-replace-backup-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let original = dir.join("original");
+    let replacement = dir.join("staged");
+    let backup = dir.join("backup");
+    let missing_parent = dir.join("missing").join("backup");
+    let wide = |path: &std::path::Path| path.to_str().unwrap().encode_utf16().chain([0]).collect::<Vec<_>>();
+    let replace = |backup: &std::path::Path| unsafe {
+        ReplaceFileW(wide(&original).as_ptr(), wide(&replacement).as_ptr(), wide(backup).as_ptr(), 0,
+            std::ptr::null(), std::ptr::null())
+    };
+    std::fs::write(&original, b"old").unwrap();
+    std::fs::write(&replacement, b"new").unwrap();
+    assert_eq!(replace(&missing_parent), 0);
+    assert_eq!(std::fs::read(&original).unwrap(), b"old");
+    assert_eq!(std::fs::read(&replacement).unwrap(), b"new");
+    assert_eq!(replace(&backup), 1);
+    assert_eq!(std::fs::read(&backup).unwrap(), b"old");
+    assert_eq!(std::fs::read(&original).unwrap(), b"new");
+    assert!(!replacement.exists());
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Set access and modification times on an open disk file.
@@ -2059,6 +2153,95 @@ fn disk_file_result(handle: usize, operation: impl FnOnce(&mut File) -> std::io:
 }
 
 /// `DeleteFileW` — delete a host path.
+fn temp_file_name(path: &str, prefix: &str, unique: u32, ansi: bool) -> Result<(u32, String), u32> {
+    let attributes = std::fs::metadata(host_path(path).map_err(|_| 267u32)?).map_err(|_| 267u32)?;
+    if !attributes.is_dir() {
+        return Err(267); // ERROR_DIRECTORY
+    }
+    let prefix: String = prefix.chars().take(3).collect();
+    if prefix.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) {
+        return Err(123); // ERROR_INVALID_NAME
+    }
+    let separator = if path.ends_with(['\\', '/']) { "" } else { "\\" };
+    let candidate = |id| {
+        let name = format!("{path}{separator}{prefix}{id:X}.tmp");
+        let length = if ansi { name.len() } else { name.encode_utf16().count() };
+        if length >= 260 { Err(206u32) } else { Ok(name) }
+    };
+    let unique = unique & 0xffff;
+    if unique != 0 {
+        return candidate(unique).map(|name| (unique, name));
+    }
+
+    static NEXT_TEMP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let first = NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 0xffff;
+    for index in 0..0xffff {
+        let id = (first + index) % 0xffff + 1;
+        let name = candidate(id)?;
+        let wide: Vec<_> = name.encode_utf16().chain([0]).collect();
+        let handle = unsafe { CreateFileW(wide.as_ptr(), 0x4000_0000, 0, std::ptr::null(), 1, 0x80, 0) };
+        if handle != usize::MAX {
+            CloseHandle(handle);
+            return Ok((id, name));
+        }
+        let error = rt::guest_last_error();
+        if !matches!(error, 32 | 80 | 183) {
+            return Err(error);
+        }
+    }
+    Err(80) // ERROR_FILE_EXISTS
+}
+
+pub unsafe extern "win64" fn GetTempFileNameW(
+    path: *const u16, prefix: *const u16, unique: u32, output: *mut u16,
+) -> u32 {
+    let Some(path) = (unsafe { rt::wide_to_string(path) }).filter(|_| !output.is_null()) else {
+        rt::set_guest_last_error(87);
+        return 0;
+    };
+    let prefix = unsafe { rt::wide_to_string(prefix) }.unwrap_or_default();
+    match temp_file_name(&path, &prefix, unique, false) {
+        Ok((id, name)) => {
+            for (index, unit) in name.encode_utf16().chain([0]).enumerate() {
+                unsafe { output.add(index).write_unaligned(unit) };
+            }
+            id
+        }
+        Err(error) => {
+            rt::set_guest_last_error(error);
+            0
+        }
+    }
+}
+
+pub unsafe extern "win64" fn GetTempFileNameA(
+    path: *const u8, prefix: *const u8, unique: u32, output: *mut u8,
+) -> u32 {
+    if path.is_null() || output.is_null() {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    let path = unsafe { std::ffi::CStr::from_ptr(path.cast()) }.to_string_lossy();
+    let prefix = if prefix.is_null() {
+        std::borrow::Cow::Borrowed("")
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(prefix.cast()) }.to_string_lossy()
+    };
+    match temp_file_name(&path, &prefix, unique, true) {
+        Ok((id, name)) => {
+            unsafe {
+                output.copy_from_nonoverlapping(name.as_ptr(), name.len());
+                output.add(name.len()).write(0);
+            }
+            id
+        }
+        Err(error) => {
+            rt::set_guest_last_error(error);
+            0
+        }
+    }
+}
+
 pub unsafe extern "win64" fn DeleteFileW(name: *const u16) -> i32 {
     let path = rt::wide_to_string(name).unwrap_or_default();
     match writable_host_path(&path).and_then(|host| {
@@ -2125,11 +2308,7 @@ pub unsafe extern "win64" fn GetLongPathNameW(
             rt::set_guest_last_error(87);
             return 0;
         };
-        let result = drives::long_path(&raw).unwrap_or_else(|| {
-            host_path(&raw)?.metadata()?;
-            Ok(raw)
-        });
-        let long = match result {
+        let long = match guest_path_without_short_alias(raw) {
             Ok(long) => long,
             Err(error) => {
                 rt::set_guest_last_error(file_error(&error));
@@ -2147,6 +2326,75 @@ pub unsafe extern "win64" fn GetLongPathNameW(
         unsafe { output.copy_from_nonoverlapping(units.as_ptr(), units.len()) };
         units.len() as u32 - 1
     }
+}
+
+#[cfg(target_os = "linux")]
+fn guest_path_without_short_alias(path: String) -> std::io::Result<String> {
+    drives::long_path(&path).unwrap_or_else(|| {
+        host_path(&path)?.metadata()?;
+        Ok(path)
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn GetShortPathNameW(
+    path: *const u16, output: *mut u16, capacity: u32,
+) -> u32 {
+    // Mead guest drives have no on-disk short aliases.
+    unsafe { GetLongPathNameW(path, output, capacity) }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn GetShortPathNameA(
+    path: *const u8, output: *mut u8, capacity: u32,
+) -> u32 {
+    if path.is_null() {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    let path = unsafe { std::ffi::CStr::from_ptr(path.cast()) }.to_string_lossy();
+    if path.is_empty() {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    let text = match guest_path_without_short_alias(path.into_owned()) {
+        Ok(text) => text,
+        Err(error) => {
+            rt::set_guest_last_error(file_error(&error));
+            return 0;
+        }
+    };
+    let needed = text.len() as u32 + 1;
+    if capacity < needed {
+        return needed;
+    }
+    if output.is_null() {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(text.as_ptr(), output, text.len());
+        output.add(text.len()).write(0);
+    }
+    needed - 1
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn short_path_fallback_uses_each_apis_buffer_units() {
+    let path = std::env::temp_dir().join(format!("mead-long name é-{}", std::process::id()));
+    std::fs::write(&path, b"").unwrap();
+    let text = path.to_str().unwrap();
+    let ansi = std::ffi::CString::new(text).unwrap();
+    let wide: Vec<_> = text.encode_utf16().chain([0]).collect();
+    let mut output = vec![0; text.len() + 1];
+    unsafe {
+        assert_eq!(GetShortPathNameA(ansi.as_ptr().cast(), std::ptr::null_mut(), 0), output.len() as u32);
+        assert_eq!(GetShortPathNameW(wide.as_ptr(), std::ptr::null_mut(), 0), wide.len() as u32);
+        assert_eq!(GetShortPathNameA(ansi.as_ptr().cast(), output.as_mut_ptr(), output.len() as u32), text.len() as u32);
+    }
+    assert_eq!(output, ansi.as_bytes_with_nul());
+    std::fs::remove_file(path).unwrap();
 }
 
 pub unsafe extern "win64" fn MoveFileW(existing: *const u16, new_name: *const u16) -> i32 {
@@ -2334,17 +2582,6 @@ fn crt_argument_patterns_preserve_prefix_and_sort_matches() {
     let actual = expand_argument_pattern(&format!("{path}/*.txt"));
     std::fs::remove_dir_all(&directory).unwrap();
     assert_eq!(actual, [format!("{path}/Alpha.TXT"), format!("{path}/zeta.txt")]);
-}
-
-#[cfg(target_os = "linux")]
-pub extern "win64" fn FindFirstChangeNotificationW(
-    _path: *const u16,
-    _subtree: i32,
-    _notify_filter: u32,
-) -> usize {
-    // Report the unavailable notification backend with the Win32 failure handle.
-    rt::set_guest_last_error(50); // ERROR_NOT_SUPPORTED
-    usize::MAX
 }
 
 /// `FindFirstFileExW` — enumerate matching directory entries.
@@ -2603,6 +2840,27 @@ pub unsafe extern "win64" fn FindFirstFileA(pattern: *const u8, data: *mut u8) -
     handle
 }
 
+pub unsafe extern "win64" fn FindFirstFileExA(
+    pattern: *const u8, info_class: u32, data: *mut u8, search_op: u32, filter: *mut u8, flags: u32,
+) -> usize {
+    let Some(pattern) = (unsafe { ansi_path(pattern) }) else {
+        rt::set_guest_last_error(87);
+        return usize::MAX;
+    };
+    if data.is_null() {
+        rt::set_guest_last_error(87);
+        return usize::MAX;
+    }
+    let mut result = [0u32; 148];
+    let handle = unsafe {
+        FindFirstFileExW(pattern.as_ptr(), info_class, result.as_mut_ptr().cast(), search_op, filter, flags)
+    };
+    if handle != usize::MAX {
+        unsafe { find_data_to_ansi(result.as_ptr().cast(), data) };
+    }
+    handle
+}
+
 pub unsafe extern "win64" fn FindNextFileA(handle: usize, data: *mut u8) -> i32 {
     if data.is_null() {
         rt::set_guest_last_error(87);
@@ -2767,8 +3025,7 @@ pub unsafe extern "win64" fn SetCurrentDirectoryW(path: *const u16) -> i32 {
     i32::from(std::env::set_current_dir(dir).is_ok())
 }
 
-/// Memory-mapped file backing: maps `file_handle` into an arena buffer so
-/// `MapViewOfFile` returns a direct pointer to the file's contents.
+/// Backing shared by the views of a file mapping.
 #[derive(Clone)]
 struct FileMapping {
     base: usize,
@@ -2922,6 +3179,16 @@ pub(crate) fn query_file_view(address: usize) -> Option<(usize, usize, u32)> {
 static NEXT_MAP_HANDLE: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0x6500_0000);
 
+pub unsafe extern "win64" fn CreateFileMappingA(
+    file: usize, attributes: *const u8, protect: u32, size_high: u32, size_low: u32, name: *const u8,
+) -> usize {
+    let name = unsafe { ansi_path(name) };
+    unsafe {
+        CreateFileMappingW(file, attributes, protect, size_high, size_low,
+            name.as_ref().map_or(std::ptr::null(), |name| name.as_ptr()))
+    }
+}
+
 pub unsafe extern "win64" fn CreateFileMappingW(
     file_handle: usize,
     _attributes: *const u8,
@@ -2963,31 +3230,73 @@ pub unsafe extern "win64" fn CreateFileMappingW(
         });
         return handle;
     }
-    let mut contents = Vec::new();
-    let _ = with_file(file_handle, |host| {
-        if let HostFile::Disk { file, .. } = host {
-            use std::io::Seek;
-            let _ = file.seek(std::io::SeekFrom::Start(0));
-            let _ = file.read_to_end(&mut contents);
-        }
-    });
-    let alloc_len = contents.len().max(requested).max(4096);
-    let ptr = rt::arena().alloc_tracked(alloc_len, if cfg!(target_os = "linux") { 65536 } else { 16 });
-    if !contents.is_empty() {
-        std::ptr::copy_nonoverlapping(contents.as_ptr(), ptr, contents.len());
+    #[cfg(target_os = "linux")]
+    {
+        let mapping = with_file(file_handle, |host| {
+            let HostFile::Disk { file, granted_access, .. } = host else { return Err(6) };
+            let writable = matches!(_protect & 0xff, 4 | 0x40);
+            if *granted_access & 1 == 0 || (writable && *granted_access & 2 == 0) {
+                return Err(5);
+            }
+            let metadata = file.metadata().map_err(|error| file_error(&error))?;
+            if !metadata.is_file() {
+                return Err(6);
+            }
+            let size = if requested == 0 {
+                usize::try_from(metadata.len()).map_err(|_| 87u32)?
+            } else {
+                requested
+            };
+            if size == 0 {
+                return Err(1006); // ERROR_FILE_INVALID
+            }
+            if size as u64 > metadata.len() {
+                if !writable {
+                    return Err(5);
+                }
+                file.set_len(size as u64).map_err(|error| file_error(&error))?;
+            }
+            let backing = file.try_clone().map_err(|error| file_error(&error))?;
+            Ok(FileMapping { base: 0, size, access, backing: Some(backing.into()) })
+        }).unwrap_or(Err(6));
+        return match mapping {
+            Ok(mapping) => {
+                let handle = NEXT_MAP_HANDLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                FILE_MAPPINGS.lock().unwrap().insert(handle, mapping);
+                handle
+            }
+            Err(error) => {
+                rt::set_guest_last_error(error);
+                0
+            }
+        };
     }
-    let map_handle = NEXT_MAP_HANDLE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    FILE_MAPPINGS
-        .lock()
-        .unwrap()
-        .insert(map_handle, FileMapping {
-            base: ptr as usize,
-            size: alloc_len,
-            access,
-            #[cfg(target_os = "linux")]
-            backing: None,
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut contents = Vec::new();
+        let _ = with_file(file_handle, |host| {
+            if let HostFile::Disk { file, .. } = host {
+                use std::io::Seek;
+                let _ = file.seek(std::io::SeekFrom::Start(0));
+                let _ = file.read_to_end(&mut contents);
+            }
         });
-    map_handle
+        let alloc_len = contents.len().max(requested).max(4096);
+        let ptr = rt::arena().alloc_tracked(alloc_len, 16);
+        if !contents.is_empty() {
+            std::ptr::copy_nonoverlapping(contents.as_ptr(), ptr, contents.len());
+        }
+        let map_handle = NEXT_MAP_HANDLE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        FILE_MAPPINGS
+            .lock()
+            .unwrap()
+            .insert(map_handle, FileMapping {
+                base: ptr as usize,
+                size: alloc_len,
+                access,
+            });
+        map_handle
+    }
 }
 
 pub extern "win64" fn MapViewOfFile(
@@ -3071,6 +3380,21 @@ pub unsafe extern "win64" fn ImageNtHeader(base: *const u8) -> *const u8 {
         return std::ptr::null();
     }
     header
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn FlushViewOfFile(address: usize, bytes: usize) -> i32 {
+    if let Some(status) = named_mapping::flush(address, bytes) {
+        return status;
+    }
+    let views = FILE_VIEWS.lock().unwrap();
+    let Some((&base, &(size, _, _))) = views.iter().find(|&(&base, &(size, _, _))| {
+        address.checked_sub(base).is_some_and(|offset| offset < size)
+    }) else {
+        rt::set_guest_last_error(487);
+        return 0;
+    };
+    anonymous_mapping::flush(base, size, address, bytes)
 }
 
 pub extern "win64" fn UnmapViewOfFile(_base_address: usize) -> i32 {
@@ -8019,6 +8343,125 @@ pub unsafe extern "win64" fn GetVolumeInformationByHandleW(
     }
 }
 
+#[cfg(target_os = "linux")]
+fn guest_volume_name(drive: u8) -> String {
+    format!(r"\\?\Volume{{5a7d34ab-cceb-4563-9dfa-0000000000{drive:02x}}}\")
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn GetVolumeNameForVolumeMountPointW(
+    mount: *const u16, output: *mut u16, capacity: u32,
+) -> i32 {
+    let fail = |error| { rt::set_guest_last_error(error); 0 };
+    if output.is_null() {
+        return fail(87);
+    }
+    let Some(mount) = (unsafe { rt::wide_to_string(mount) }) else {
+        return fail(87);
+    };
+    let mount = mount.strip_prefix(r"\\?\").unwrap_or(&mount);
+    let drive = match mount.as_bytes() {
+        [letter, b':', b'\\'] if letter.is_ascii_alphabetic() => letter.to_ascii_uppercase() - b'A',
+        _ => return fail(123),
+    };
+    if GetLogicalDrives() & (1 << drive) == 0 {
+        return fail(3);
+    }
+    let units: Vec<_> = guest_volume_name(drive).encode_utf16().chain([0]).collect();
+    if (capacity as usize) < units.len() {
+        return fail(206);
+    }
+    for (index, unit) in units.into_iter().enumerate() {
+        unsafe { output.add(index).write_unaligned(unit) };
+    }
+    1
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn GetVolumePathNamesForVolumeNameW(
+    volume: *const u16, output: *mut u16, capacity: u32, required: *mut u32,
+) -> i32 {
+    let fail = |error| { rt::set_guest_last_error(error); 0 };
+    if required.is_null() || (output.is_null() && capacity != 0) {
+        return fail(87);
+    }
+    let Some(volume) = (unsafe { rt::wide_to_string(volume) }) else {
+        return fail(87);
+    };
+    let drives = GetLogicalDrives();
+    let Some(drive) = (0..26).find(|&drive| {
+        drives & (1 << drive) != 0 && guest_volume_name(drive).eq_ignore_ascii_case(&volume)
+    }) else {
+        return fail(3);
+    };
+    let paths = [u16::from(b'A' + drive), b':' as u16, b'\\' as u16, 0, 0];
+    unsafe { required.write_unaligned(paths.len() as u32) };
+    if (capacity as usize) < paths.len() {
+        return fail(234); // ERROR_MORE_DATA
+    }
+    for (index, unit) in paths.into_iter().enumerate() {
+        unsafe { output.add(index).write_unaligned(unit) };
+    }
+    1
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn CreateDirectoryExW(
+    template: *const u16, destination: *const u16, security: *const u8,
+) -> i32 {
+    let fail = |error| { rt::set_guest_last_error(error); 0 };
+    if template.is_null() {
+        return crate::kernel32::CreateDirectoryW(destination, security);
+    }
+    let Some(template) = (unsafe { rt::wide_to_string(template) }) else {
+        return fail(87);
+    };
+    let Some(destination) = (unsafe { rt::wide_to_string(destination) }) else {
+        return fail(87);
+    };
+    let result = (|| {
+        let template = host_path(&template)?;
+        let metadata = std::fs::metadata(&template)?;
+        if !metadata.is_dir() {
+            return Err(std::io::ErrorKind::NotADirectory.into());
+        }
+        let attributes = file_attributes::for_path(&template, &metadata);
+        let destination = writable_host_path(&destination)?;
+        std::fs::create_dir(&destination)?;
+        if attributes & !0x10 != 0 {
+            if let Err(error) = file_attributes::set(&destination, attributes) {
+                let _ = std::fs::remove_dir(&destination);
+                return Err(error);
+            }
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => 1,
+        Err(error) => fail(file_error(&error)),
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn guest_volume_guid_round_trips_to_a_multistring_drive_root() {
+    let drive = GetLogicalDrives().trailing_zeros();
+    assert!(drive < 26);
+    let root = [u16::from(b'A' + drive as u8), 58, 92, 0];
+    let mut volume = [0u16; 50];
+    let mut needed = 0;
+    let mut output = [0xffffu16; 6];
+    unsafe {
+        assert_eq!(GetVolumeNameForVolumeMountPointW(root.as_ptr(), volume.as_mut_ptr(), 50), 1);
+        assert_eq!(GetVolumePathNamesForVolumeNameW(volume.as_ptr(), std::ptr::null_mut(), 0, &mut needed), 0);
+        assert_eq!(rt::guest_last_error(), 234);
+        assert_eq!(needed, 5);
+        assert_eq!(GetVolumePathNamesForVolumeNameW(volume.as_ptr(), output.as_mut_ptr(), 5, &mut needed), 1);
+    }
+    assert_eq!(output[..4], root);
+    assert_eq!(output[4..], [0, 0xffff]);
+}
+
 pub unsafe extern "win64" fn GetVolumePathNameW(
     _file_name: *const u16,
     volume_path_name: *mut u16,
@@ -8633,6 +9076,17 @@ pub fn lookup_guest_env(name: &str) -> Option<String> {
         .map(|(_, v)| v.clone())
 }
 
+pub unsafe extern "win64" fn SetEnvironmentVariableA(name: *const u8, value: *const u8) -> i32 {
+    let name = unsafe { ansi_path(name) };
+    let value = unsafe { ansi_path(value) };
+    unsafe {
+        SetEnvironmentVariableW(
+            name.as_ref().map_or(std::ptr::null(), |name| name.as_ptr()),
+            value.as_ref().map_or(std::ptr::null(), |value| value.as_ptr()),
+        )
+    }
+}
+
 pub unsafe extern "win64" fn SetEnvironmentVariableW(name: *const u16, value: *const u16) -> i32 {
     let Some(key) = rt::wide_to_string(name) else {
         return 0;
@@ -8970,6 +9424,77 @@ pub unsafe extern "win64" fn GetCurrentDirectoryW(size: u32, buffer: *mut u16) -
     units.len() as u32
 }
 
+pub unsafe extern "win64" fn GetWindowsDirectoryA(buffer: *mut u8, size: u32) -> u32 {
+    let path = b"C:\\Windows\0";
+    if buffer.is_null() || size < path.len() as u32 {
+        return path.len() as u32;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(path.as_ptr(), buffer, path.len()) };
+    (path.len() - 1) as u32
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn GetProfileIntW(
+    section: *const u16, key: *const u16, default_value: i32,
+) -> u32 {
+    let (Some(section), Some(key)) = (
+        unsafe { rt::wide_to_string(section) }, unsafe { rt::wide_to_string(key) },
+    ) else {
+        return default_value as u32;
+    };
+    let Ok(bytes) = host_path(r"C:\Windows\win.ini").and_then(std::fs::read) else {
+        return default_value as u32;
+    };
+    let text = if let Some((encoding, skip)) = encoding_rs::Encoding::for_bom(&bytes) {
+        encoding.decode_without_bom_handling(&bytes[skip..]).0
+    } else {
+        crate::kernel32::decode_code_page(&bytes, crate::kernel32::GetACP()).0
+    };
+    profile_integer(&text, &section, &key, default_value as u32)
+}
+
+#[cfg(target_os = "linux")]
+fn profile_integer(text: &str, section: &str, key: &str, default_value: u32) -> u32 {
+    let equal = |left: &str, right: &str| {
+        let fold = crate::kernel32::ordinal_uppercase_unit;
+        left.encode_utf16().map(fold).eq(right.encode_utf16().map(fold))
+    };
+    let mut in_section = false;
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with(';') {
+            continue;
+        }
+        if let Some(name) = line.strip_prefix('[').and_then(|line| line.rsplit_once(']')) {
+            in_section = equal(name.0.trim(), section.trim());
+        } else if in_section {
+            if let Some((name, value)) = line.split_once('=') {
+                if equal(name.trim(), key.trim()) {
+                    let value = value.trim();
+                    let value = value.strip_prefix('"').and_then(|value| value.strip_suffix('"'))
+                        .or_else(|| value.strip_prefix('\'').and_then(|value| value.strip_suffix('\'')))
+                        .unwrap_or(value);
+                    return if value.is_empty() {
+                        default_value
+                    } else {
+                        crate::ntdll::parse_integer(value.encode_utf16().take(29), 0)
+                    };
+                }
+            }
+        }
+    }
+    default_value
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn profile_integer_reads_case_insensitive_sections_and_signed_values() {
+    let sample = "[other]\nCount=10\n[Settings]\n Count = \"-21\"\nZero=none\nEmpty=\n";
+    assert_eq!(profile_integer(sample, "settings", "COUNT", 42), (-21i32) as u32);
+    assert_eq!(profile_integer(sample, "settings", "zero", 42), 0);
+    assert_eq!(profile_integer(sample, "settings", "empty", 42), 42);
+    assert_eq!(profile_integer(sample, "settings", "missing", 42), 42);
+}
+
 /// `GetWindowsDirectoryW` — a Windows-shaped path for guests that need one.
 pub unsafe extern "win64" fn GetWindowsDirectoryW(buffer: *mut u16, size: u32) -> u32 {
     const WINDOWS_DIR: &str = "C:\\Windows";
@@ -9261,6 +9786,55 @@ mod tests {
         assert_eq!(u32::from_le_bytes(information[40..44].try_into().unwrap()), 0x40000);
         assert_eq!(UnmapViewOfFile(view), 1);
         assert_eq!(CloseHandle(duplicate), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn temp_file_names_create_unique_files_only_for_zero_id() {
+        let path = std::env::temp_dir().join(format!("mead-temp-name-{}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        let directory = path.to_str().unwrap();
+        let (id, candidate) = temp_file_name(directory, "prefix", 0x1_00ab, true).unwrap();
+        assert_eq!(id, 0xab);
+        assert!(candidate.ends_with(r"\preAB.tmp"));
+        assert!(!host_path(&candidate).unwrap().exists());
+        let (first, first_name) = temp_file_name(directory, "prefix", 0, false).unwrap();
+        let (second, second_name) = temp_file_name(directory, "prefix", 0, false).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(std::fs::metadata(host_path(&first_name).unwrap()).unwrap().len(), 0);
+        assert_eq!(std::fs::metadata(host_path(&second_name).unwrap()).unwrap().len(), 0);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn flush_file_view_writes_shared_changes_and_leaves_copy_private() {
+        let path = std::env::temp_dir().join(format!("mead-flush-view-{}", std::process::id()));
+        std::fs::write(&path, b"abcdef").unwrap();
+        let wide: Vec<_> = path.to_string_lossy().encode_utf16().chain([0]).collect();
+        let mapping = unsafe {
+            let file = CreateFileW(wide.as_ptr(), 0xc000_0000, 7, std::ptr::null(), 3, 0, 0);
+            assert_ne!(file, usize::MAX);
+            let mapping = CreateFileMappingW(file, std::ptr::null(), 4, 0, 0, std::ptr::null());
+            assert_eq!(CloseHandle(file), 1);
+            mapping
+        };
+        assert_ne!(mapping, 0);
+        let shared = MapViewOfFile(mapping, 2, 0, 0, 0);
+        let private = MapViewOfFile(mapping, 1, 0, 0, 0);
+        assert_ne!(shared, 0);
+        assert_ne!(private, 0);
+        assert_eq!(CloseHandle(mapping), 1);
+        unsafe { ((shared + 1) as *mut u8).write(b'X') };
+        assert_eq!(FlushViewOfFile(shared + 1, 0), 1);
+        unsafe { ((private + 2) as *mut u8).write(b'Y') };
+        assert_eq!(FlushViewOfFile(private + 2, 1), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), b"aXcdef");
+        assert_eq!(FlushViewOfFile(shared + 1, 6), 0);
+        assert_eq!(UnmapViewOfFile(shared), 1);
+        assert_eq!(FlushViewOfFile(shared, 0), 0);
+        assert_eq!(UnmapViewOfFile(private), 1);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[cfg(target_os = "linux")]

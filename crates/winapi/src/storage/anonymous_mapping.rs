@@ -19,6 +19,7 @@ unsafe extern "C" {
         offset: i64,
     ) -> *mut c_void;
     fn munmap(address: *mut c_void, length: usize) -> i32;
+    fn msync(address: *mut c_void, length: usize, flags: i32) -> i32;
 }
 
 pub(super) fn create(length: usize) -> io::Result<File> {
@@ -100,4 +101,24 @@ pub(super) fn view(
 
 pub(super) fn unmap(address: usize, size: usize) -> bool {
     unsafe { munmap(address as *mut c_void, size) == 0 }
+}
+
+pub(super) fn flush(base: usize, size: usize, address: usize, bytes: usize) -> i32 {
+    let remaining = size - (address - base);
+    let length = if bytes == 0 { remaining } else { bytes };
+    if length > remaining {
+        mead_rt::set_guest_last_error(487); // ERROR_INVALID_ADDRESS
+        return 0;
+    }
+    let aligned = address & !4095;
+    if unsafe { msync(aligned as *mut c_void, length + (address - aligned), 4) } == 0 {
+        return 1;
+    }
+    let error = io::Error::last_os_error();
+    mead_rt::set_guest_last_error(match error.raw_os_error() {
+        Some(5) => 1117, // ERROR_IO_DEVICE
+        Some(12 | 22) => 487,
+        _ => super::file_error(&error),
+    });
+    0
 }

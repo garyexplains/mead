@@ -135,6 +135,25 @@ pub(super) unsafe fn translate(key: u32, state: *const u8, output: *mut u16, siz
     units.len() as i32
 }
 
+pub(crate) unsafe extern "win64" fn ToAscii(
+    key: u32, scan: u32, state: *const u8, output: *mut u16, flags: u32,
+) -> i32 {
+    unsafe { ToAsciiEx(key, scan, state, output, flags, super::GetKeyboardLayout(0)) }
+}
+
+#[test]
+fn keyboard_translation_wrappers_use_the_supplied_modifier_state() {
+    let mut state = [0u8; 256];
+    let mut output = 0u16;
+    unsafe {
+        assert_eq!(ToAscii(0x41, 0, state.as_ptr(), &mut output, 0), 1);
+        assert_eq!(output, u16::from(b'a'));
+        state[0x10] = 0x80;
+        assert_eq!(super::ToUnicode(0x41, 0, state.as_ptr(), &mut output, 1, 0), 1);
+        assert_eq!(output, u16::from(b'A'));
+    }
+}
+
 pub(crate) unsafe extern "win64" fn ToAsciiEx(
     key: u32,
     _scan: u32,

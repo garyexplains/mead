@@ -181,6 +181,36 @@ struct Backend {
     adapters: Vec<Adapter>,
 }
 
+const VALIDATION_LAYER: &std::ffi::CStr = c"VK_LAYER_KHRONOS_validation";
+
+pub(super) fn validation_available() -> bool {
+    #[repr(C)]
+    struct Layer {
+        name: [u8; 256],
+        versions: [u32; 2],
+        description: [u8; 256],
+    }
+    type Enumerate = unsafe extern "C" fn(*mut u32, *mut Layer) -> i32;
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        let Some(symbol) = HostLibrary::load("libvulkan.so.1")
+            .and_then(|library| library.symbol("vkEnumerateInstanceLayerProperties"))
+        else { return false };
+        let enumerate = unsafe { std::mem::transmute::<usize, Enumerate>(symbol) };
+        let mut count = 0;
+        if unsafe { enumerate(&mut count, ptr::null_mut()) } != 0 || count == 0 {
+            return false;
+        }
+        let mut layers = Vec::with_capacity(count as usize);
+        let status = unsafe { enumerate(&mut count, layers.as_mut_ptr()) };
+        if status != 0 {
+            return false;
+        }
+        unsafe { layers.set_len(count as usize) };
+        layers.iter().any(|layer| layer.name.starts_with(VALIDATION_LAYER.to_bytes_with_nul()))
+    })
+}
+
 fn backend() -> Option<&'static Backend> {
     static BACKEND: OnceLock<Option<Backend>> = OnceLock::new();
     BACKEND
@@ -220,6 +250,11 @@ fn backend() -> Option<&'static Backend> {
                 application: (&application as *const ApplicationInfo).cast(),
                 ..unsafe { std::mem::zeroed() }
             };
+            let layer = VALIDATION_LAYER.as_ptr();
+            if super::debug::requested() {
+                info.layer_count = 1;
+                info.layers = std::ptr::from_ref(&layer).cast();
+            }
             let indexed = unsafe { (vk.create_instance)(&info, ptr::null(), &mut instance) } == 0;
             if !indexed {
                 info.application = ptr::null();

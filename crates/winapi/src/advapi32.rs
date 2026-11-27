@@ -701,6 +701,85 @@ pub unsafe extern "win64" fn RegQueryValueExW(
     unsafe { write_registry_value(&val, kind_out, data_out, size_inout) }
 }
 
+pub unsafe extern "win64" fn RegSetValueW(
+    key: usize, subkey: *const u16, kind: u32, data: *const u16, _size: u32,
+) -> i32 {
+    if kind != 1 || data.is_null() {
+        return 87;
+    }
+    // The legacy API measures the terminated UTF-16 string itself.
+    let mut units = 0;
+    while unsafe { data.add(units).read_unaligned() } != 0 {
+        units += 1;
+    }
+    let Ok(bytes) = u32::try_from((units + 1) * size_of::<u16>()) else {
+        return 87;
+    };
+    unsafe { SHSetValueW(key, subkey, std::ptr::null(), kind, data.cast(), bytes) }
+}
+
+pub unsafe extern "win64" fn RegQueryValueW(
+    key: usize, subkey: *const u16, data: *mut u16, size: *mut i32,
+) -> i32 {
+    if open_key_path(key).is_none() {
+        return 6;
+    }
+    if !data.is_null() && (size.is_null() || unsafe { size.read_unaligned() } < 0) {
+        return 87;
+    }
+    let path = resolve_key_path(key, subkey);
+    let value = with_registry(false, |store| {
+        if !matches!(path.as_str(), "HKLM" | "HKCU" | "HKCR" | "HKU")
+            && !store.contains_key(&path)
+        {
+            return Err(2);
+        }
+        match registry_value_in(store, &path, "") {
+            Err(2) => Ok(RegValue { kind: 1, bytes: vec![0, 0] }),
+            result => result,
+        }
+    });
+    match value {
+        Ok(value) => unsafe { write_registry_value(&value, std::ptr::null_mut(), data.cast(), size.cast()) },
+        Err(status) => status,
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn legacy_registry_values_use_the_unnamed_utf16_value() {
+    const CHILD: &str = "MEAD_TEST_LEGACY_REGISTRY_VALUE";
+    if std::env::var_os(CHILD).is_none() {
+        let directory = std::env::temp_dir().join(format!("mead-legacy-registry-{}", std::process::id()));
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "advapi32::legacy_registry_values_use_the_unnamed_utf16_value"])
+            .env(CHILD, "1")
+            .env("MEAD_CONFIG_DIR", &directory)
+            .status()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(directory);
+        assert!(status.success());
+        return;
+    }
+
+    let subkey: Vec<u16> = "Software\\LegacyValue".encode_utf16().chain([0]).collect();
+    let value = [0x00e9u16, 0];
+    let mut data = [0u16; 2];
+    let mut size = 0;
+    let key = 0x8000_0001;
+    unsafe {
+        assert_eq!(RegQueryValueW(key, subkey.as_ptr(), std::ptr::null_mut(), &mut size), 2);
+        assert_eq!(RegSetValueW(key, subkey.as_ptr(), 1, value.as_ptr(), 0), 0);
+        assert_eq!(RegQueryValueW(key, subkey.as_ptr(), std::ptr::null_mut(), &mut size), 0);
+        assert_eq!(size, 4);
+        size = 2;
+        assert_eq!(RegQueryValueW(key, subkey.as_ptr(), data.as_mut_ptr(), &mut size), 234);
+        assert_eq!(size, 4);
+        assert_eq!(RegQueryValueW(key, subkey.as_ptr(), data.as_mut_ptr(), &mut size), 0);
+        assert_eq!(data, value);
+    }
+}
+
 fn query_registry_value(path: &str, name: &str) -> Result<RegValue, i32> {
     with_registry(false, |store| registry_value_in(store, path, name))
 }

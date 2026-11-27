@@ -37,6 +37,90 @@ pub unsafe extern "win64" fn SystemFunction036(buffer: *mut u8, length: u32) -> 
     u8::from(unsafe { system_random(buffer, length as usize) })
 }
 
+#[cfg(target_os = "linux")]
+mod cryptoapi {
+    use std::collections::HashSet;
+    use std::sync::{LazyLock, Mutex, atomic::{AtomicUsize, Ordering}};
+
+    static CONTEXTS: LazyLock<Mutex<HashSet<usize>>> = LazyLock::new(Default::default);
+    static NEXT_CONTEXT: AtomicUsize = AtomicUsize::new(0x6700_0000);
+
+    fn fail(error: u32) -> i32 {
+        mead_rt::set_guest_last_error(error);
+        0
+    }
+
+    pub unsafe extern "win64" fn CryptAcquireContextW(
+        output: *mut usize, container: *const u16, provider: *const u16, kind: u32, flags: u32,
+    ) -> i32 {
+        const VERIFY_CONTEXT: u32 = 0xf000_0000;
+        const SILENT: u32 = 0x40;
+        if output.is_null() {
+            return fail(87);
+        }
+        let access = flags & !SILENT;
+        if !matches!(access, 0 | VERIFY_CONTEXT) {
+            return fail(0x8009_0009); // NTE_BAD_FLAGS
+        }
+        if unsafe { mead_rt::wide_to_string(container) }.is_some_and(|name| !name.is_empty()) {
+            return fail(0x8009_0016); // NTE_BAD_KEYSET
+        }
+        let providers: &[&str] = match kind {
+            1 => &[
+                "Microsoft Base Cryptographic Provider v1.0",
+                "Microsoft Enhanced Cryptographic Provider v1.0",
+                "Microsoft Strong Cryptographic Provider",
+            ],
+            24 => &["Microsoft Enhanced RSA and AES Cryptographic Provider"],
+            0 | 1000.. => return fail(0x8009_0014), // NTE_BAD_PROV_TYPE
+            _ => return fail(0x8009_0017), // NTE_PROV_TYPE_NOT_DEF
+        };
+        if let Some(name) = unsafe { mead_rt::wide_to_string(provider) } {
+            if !name.is_empty() && !providers.iter().any(|provider| provider.eq_ignore_ascii_case(&name)) {
+                return fail(0x8009_0017);
+            }
+        }
+
+        let handle = NEXT_CONTEXT.fetch_add(1, Ordering::Relaxed);
+        CONTEXTS.lock().unwrap().insert(handle);
+        unsafe { output.write_unaligned(handle) };
+        1
+    }
+
+    pub unsafe extern "win64" fn CryptGenRandom(
+        context: usize, length: u32, output: *mut u8,
+    ) -> i32 {
+        if !CONTEXTS.lock().unwrap().contains(&context) {
+            return fail(0x8009_0001); // NTE_BAD_UID
+        }
+        if length == 0 {
+            return 1;
+        }
+        if output.is_null() {
+            return fail(87);
+        }
+        if unsafe { super::system_random(output, length as usize) } {
+            1
+        } else {
+            fail(0x8009_0020) // NTE_FAIL
+        }
+    }
+
+    pub extern "win64" fn CryptReleaseContext(context: usize, flags: u32) -> i32 {
+        if flags != 0 {
+            return fail(0x8009_0009);
+        }
+        if CONTEXTS.lock().unwrap().remove(&context) {
+            1
+        } else {
+            fail(0x8009_0001)
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub use cryptoapi::{CryptAcquireContextW, CryptGenRandom, CryptReleaseContext};
+
 /// `ProcessPrng(buffer, bytes)` — fill with host-produced randomness.
 ///
 /// Return convention: nonzero on success (the guest checks `!= 0`).
@@ -83,6 +167,24 @@ fn next(state: &mut u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cryptoapi_default_context_generates_entropy_and_can_be_released() {
+        let mut context = 0;
+        let mut bytes = [0u8; 64];
+        unsafe {
+            assert_eq!(CryptAcquireContextW(
+                &mut context, std::ptr::null(), std::ptr::null(), 1, 0,
+            ), 1);
+            assert_ne!(context, 0);
+            assert_eq!(CryptGenRandom(context, bytes.len() as u32, bytes.as_mut_ptr()), 1);
+            assert!(bytes.iter().any(|&byte| byte != 0));
+            assert_eq!(CryptReleaseContext(context, 0), 1);
+            assert_eq!(CryptGenRandom(context, bytes.len() as u32, bytes.as_mut_ptr()), 0);
+            assert_eq!(mead_rt::guest_last_error(), 0x8009_0001);
+        }
+    }
 
     #[test]
     fn fills_differently_between_calls() {

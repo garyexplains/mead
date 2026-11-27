@@ -230,7 +230,7 @@ fn map(name: &str, imported: bool, flags: u32) -> Option<usize> {
         return Some(base);
     }
 
-    let path = resolve_guest_dll_path(name)?;
+    let path = resolve_guest_dll_path(name, flags)?;
     if super::BINARY_SIGNATURE.load(Ordering::Acquire) & 1 != 0 {
         rt::log(format_args!("Binary signature policy blocked DLL {}", path.display()));
         return None;

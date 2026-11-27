@@ -41,6 +41,11 @@ native_imm! {
     ImmGetCompositionFontW(context: usize, font: *mut [u8; 92]) -> i32;
     ImmSetCompositionFontW(context: usize, font: *const [u8; 92]) -> i32;
     ImmIsIME(layout: usize) -> i32;
+    ImmGetVirtualKey(window: usize) -> u32;
+    ImmGetDefaultIMEWnd(window: usize) -> usize;
+    ImmGetCompositionStringW(context: usize, index: u32, output: *mut u8, capacity: u32) -> i32;
+    ImmSetCompositionStringW(context: usize, index: u32, composition: *const u8, composition_size: u32, reading: *const u8, reading_size: u32) -> i32;
+    ImmNotifyIME(context: usize, action: u32, index: u32, value: u32) -> i32;
 }
 
 #[cfg(target_os = "linux")]
@@ -71,6 +76,10 @@ mod linux {
         conversion: u32,
         sentence: u32,
         composition: Option<[u32; 7]>,
+        composing_text: Option<Vec<u8>>,
+        composing_reading: Option<Vec<u8>>,
+        result_text: Option<Vec<u8>>,
+        result_reading: Option<Vec<u8>>,
         font: Option<[u8; 92]>,
         candidates: [Option<[u32; 8]>; 4],
         status_position: Option<[i32; 2]>,
@@ -80,6 +89,7 @@ mod linux {
     struct State {
         contexts: HashMap<usize, Context>,
         defaults: HashMap<u32, usize>,
+        default_windows: HashMap<u32, usize>,
         associations: HashMap<usize, (u32, usize)>,
     }
 
@@ -94,6 +104,17 @@ mod linux {
             state.defaults.remove(&self.0);
             state.associations.retain(|_, (owner, _)| *owner != self.0);
             state.contexts.retain(|_, context| context.thread != self.0);
+            let ime = state.default_windows.remove(&self.0);
+            drop(state);
+            if let Some(ime) = ime {
+                // A thread-local destructor cannot dispatch Win32 messages,
+                // which may touch other thread-local state already destroyed.
+                WINDOWS.lock().unwrap().retain(|window| window.hwnd != ime);
+                super::super::GUEST_WINDOW_PROCS.lock().unwrap()
+                    .retain(|(window, _)| *window != ime);
+                super::super::MESSAGE_QUEUE.lock().unwrap()
+                    .retain(|message| message.hwnd != ime);
+            }
         }
     }
 
@@ -112,7 +133,9 @@ mod linux {
     }
 
     pub(crate) fn forget(window: usize) {
-        CONTEXTS.lock().unwrap().associations.remove(&window);
+        let mut state = CONTEXTS.lock().unwrap();
+        state.associations.remove(&window);
+        state.default_windows.retain(|_, ime| *ime != window);
     }
 
     impl State {
@@ -172,6 +195,68 @@ mod linux {
             .find(|entry| entry.hwnd == window)?
             .owner_thread;
         Some(CONTEXTS.lock().unwrap().get(window, owner))
+    }
+
+    unsafe extern "win64" fn ime_window_proc(
+        window: usize, message: u32, command: usize, data: isize,
+    ) -> isize {
+        if message == 0x0283 { // WM_IME_CONTROL
+            let focus = GetFocus();
+            let context = window_context(focus).filter(|&context| context != 0)
+                .or_else(|| CONTEXTS.lock().unwrap().defaults.get(&GetCurrentThreadId()).copied())
+                .unwrap_or(0);
+            let result = unsafe {
+                match command {
+                    7 => {
+                        let form = data as *mut [u32; 8];
+                        if form.is_null() { return 1; }
+                        let index = form.cast::<u32>().read_unaligned();
+                        ImmGetCandidateWindow(context, index, form)
+                    }
+                    8 => ImmSetCandidateWindow(context, data as *const [u32; 8]),
+                    9 => ImmGetCompositionFontW(context, data as *mut [u8; 92]),
+                    10 => ImmSetCompositionFontW(context, data as *const [u8; 92]),
+                    11 => ImmGetCompositionWindow(context, data as *mut [u32; 7]),
+                    12 => ImmSetCompositionWindow(context, data as *const [u32; 7]),
+                    15 => ImmGetStatusWindowPos(context, data as *mut [i32; 2]),
+                    16 => ImmSetStatusWindowPos(context, data as *const [i32; 2]),
+                    _ => 0,
+                }
+            };
+            return isize::from(result == 0);
+        }
+        super::super::DefWindowProcW(window, message, command, data)
+    }
+
+    pub extern "win64" fn ImmGetDefaultIMEWnd(window: usize) -> usize {
+        use super::super::{CreateWindowExW, SetWindowLongPtrW, HWND_MESSAGE};
+
+        let thread = GetCurrentThreadId();
+        let owner = if window == 0 {
+            thread
+        } else {
+            let windows = WINDOWS.lock().unwrap();
+            let Some(entry) = windows.iter().find(|entry| entry.hwnd == window) else {
+                return fail(INVALID_WINDOW);
+            };
+            entry.owner_thread
+        };
+        if let Some(ime) = CONTEXTS.lock().unwrap().default_windows.get(&owner).copied() {
+            return ime;
+        }
+        if owner != thread {
+            return 0;
+        }
+        let class = [83u16, 84, 65, 84, 73, 67, 0]; // STATIC
+        let ime = unsafe {
+            CreateWindowExW(0, class.as_ptr(), std::ptr::null(), 0, 0, 0, 0, 0,
+                            HWND_MESSAGE, 0, 0, 0)
+        };
+        if ime != 0 {
+            SetWindowLongPtrW(ime, -4, ime_window_proc as *const () as isize);
+            CONTEXTS.lock().unwrap().default_windows.insert(thread, ime);
+        }
+        ime
     }
 
     pub extern "win64" fn ImmGetContext(window: usize) -> usize {
@@ -532,6 +617,116 @@ mod linux {
         set_context_value(context, |entry| entry.font = Some(wide), 0x0a, 0)
     }
 
+    const COMP_STRING: u32 = 0x8;
+    const COMP_READING: u32 = 0x1;
+    const RESULT_STRING: u32 = 0x800;
+    const RESULT_READING: u32 = 0x200;
+
+    pub unsafe extern "win64" fn ImmGetCompositionStringW(
+        context: usize, index: u32, output: *mut u8, capacity: u32,
+    ) -> i32 {
+        let state = CONTEXTS.lock().unwrap();
+        let Some(entry) = state.contexts.get(&context) else { return -2 };
+        let data = match index {
+            COMP_STRING => entry.composing_text.as_deref(),
+            COMP_READING => entry.composing_reading.as_deref(),
+            RESULT_STRING => entry.result_text.as_deref(),
+            RESULT_READING => entry.result_reading.as_deref(),
+            0x80 => return entry.composing_text.as_ref().map_or(-1, |text| (text.len() / 2) as i32),
+            0x100 => return if entry.composing_text.is_some() { 0 } else { -1 },
+            _ => return -1,
+        };
+        let Some(data) = data else { return -1 };
+        if capacity == 0 {
+            return data.len() as i32;
+        }
+        if output.is_null() {
+            return -2;
+        }
+        let count = data.len().min((capacity as usize) & !1);
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), output, count) };
+        count as i32
+    }
+
+    fn deliver_composition(context: usize, message: u32, flags: u32) {
+        let focus = GetFocus();
+        if focus != 0 && window_context(focus) == Some(context) {
+            SendMessageW(focus, message, 0, flags as isize);
+        }
+    }
+
+    pub unsafe extern "win64" fn ImmSetCompositionStringW(
+        context: usize, index: u32, composition: *const u8, composition_size: u32,
+        reading: *const u8, reading_size: u32,
+    ) -> i32 {
+        if index != (COMP_STRING | COMP_READING)
+            || (composition.is_null() && reading.is_null())
+            || (composition.is_null() && composition_size != 0)
+            || (reading.is_null() && reading_size != 0)
+            || (composition_size | reading_size) & 1 != 0
+            || composition_size > i32::MAX as u32 || reading_size > i32::MAX as u32
+        {
+            return fail(INVALID_PARAMETER) as i32;
+        }
+        let mut state = CONTEXTS.lock().unwrap();
+        let Some(entry) = state.contexts.get_mut(&context)
+            .filter(|entry| entry.thread == GetCurrentThreadId()) else {
+            return fail(INVALID_HANDLE) as i32;
+        };
+        let start = entry.composing_text.is_none() && entry.composing_reading.is_none();
+        let mut flags = 0;
+        for (pointer, length, slot, flag) in [
+            (composition, composition_size, &mut entry.composing_text, COMP_STRING),
+            (reading, reading_size, &mut entry.composing_reading, COMP_READING),
+        ] {
+            if !pointer.is_null() {
+                *slot = Some(unsafe { std::slice::from_raw_parts(pointer, length as usize) }.to_vec());
+                flags |= flag;
+            }
+        }
+        entry.result_text = None;
+        entry.result_reading = None;
+        drop(state);
+        if start {
+            deliver_composition(context, 0x010d, 0); // WM_IME_STARTCOMPOSITION
+        }
+        deliver_composition(context, 0x010f, flags); // WM_IME_COMPOSITION
+        1
+    }
+
+    pub extern "win64" fn ImmNotifyIME(context: usize, action: u32, index: u32, _value: u32) -> i32 {
+        if action != 0x15 || !matches!(index, 1 | 4) { // NI_COMPOSITIONSTR, CPS_COMPLETE/CANCEL
+            return fail(INVALID_PARAMETER) as i32;
+        }
+        let mut state = CONTEXTS.lock().unwrap();
+        let Some(entry) = state.contexts.get_mut(&context)
+            .filter(|entry| entry.thread == GetCurrentThreadId()) else {
+            return fail(INVALID_HANDLE) as i32;
+        };
+        let text = entry.composing_text.take();
+        let reading = entry.composing_reading.take();
+        if text.is_none() && reading.is_none() {
+            return 1;
+        }
+        let mut flags = 0;
+        if index == 1 {
+            entry.result_text = text;
+            entry.result_reading = reading;
+            if entry.result_text.is_some() { flags |= RESULT_STRING; }
+            if entry.result_reading.is_some() { flags |= RESULT_READING; }
+        }
+        drop(state);
+        deliver_composition(context, 0x010f, flags);
+        deliver_composition(context, 0x010e, 0); // WM_IME_ENDCOMPOSITION
+        1
+    }
+
+    pub extern "win64" fn ImmGetVirtualKey(_window: usize) -> u32 {
+        // Guest-supplied composition does not intercept key input. There is no
+        // original key to recover from the host keyboard message stream.
+        0xe5 // VK_PROCESSKEY
+    }
+
     pub extern "win64" fn ImmIsIME(_layout: usize) -> i32 {
         // The Linux backend has no registered Windows IME keyboard layouts.
         0
@@ -542,6 +737,42 @@ mod linux {
 mod tests {
     use super::*;
     use crate::user32::{CreateWindowExW, DestroyWindow};
+
+    #[test]
+    fn default_ime_window_routes_composition_form_messages() {
+        std::thread::spawn(|| {
+            let target = window(0);
+            let ime = ImmGetDefaultIMEWnd(target);
+            assert_ne!(ime, 0);
+            assert_eq!(ime, ImmGetDefaultIMEWnd(0));
+            assert_eq!(crate::user32::IsWindowVisible(ime), 0);
+            let form = [2u32, 10, 20, 0, 0, 200, 100];
+            assert_eq!(crate::user32::SendMessageW(ime, 0x0283, 12, form.as_ptr() as isize), 0);
+            let mut result = [0; 7];
+            assert_eq!(crate::user32::SendMessageW(ime, 0x0283, 11, result.as_mut_ptr() as isize), 0);
+            assert_eq!(result, form);
+            assert_eq!(DestroyWindow(target), 1);
+            ime
+        }).join().map(|ime| assert_eq!(crate::user32::IsWindow(ime), 0)).unwrap();
+    }
+
+    #[test]
+    fn composition_result_preserves_utf16_bytes_without_a_terminator() {
+        let context = ImmCreateContext();
+        let text: Vec<_> = "日本".encode_utf16().collect();
+        let mut out = [0u16; 3];
+        unsafe {
+            assert_eq!(ImmGetCompositionStringW(context, 8, std::ptr::null_mut(), 0), -1);
+            assert_eq!(ImmSetCompositionStringW(context, 9, text.as_ptr().cast(), 4,
+                                                std::ptr::null(), 0), 1);
+            assert_eq!(ImmGetCompositionStringW(context, 0x80, std::ptr::null_mut(), 0), 2);
+            assert_eq!(ImmNotifyIME(context, 0x15, 1, 0), 1);
+            assert_eq!(ImmGetCompositionStringW(context, 8, std::ptr::null_mut(), 0), -1);
+            assert_eq!(ImmGetCompositionStringW(context, 0x800, out.as_mut_ptr().cast(), 6), 4);
+        }
+        assert_eq!(&out[..2], &text);
+        assert_eq!(ImmDestroyContext(context), 1);
+    }
 
     fn window(parent: usize) -> usize {
         let class: Vec<u16> = "STATIC".encode_utf16().chain([0]).collect();

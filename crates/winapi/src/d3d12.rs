@@ -2,6 +2,7 @@
 mod budget;
 mod command;
 mod descriptors;
+pub(crate) mod debug;
 mod fence;
 pub(crate) use fence::{close_shared_handle, contains_shared_handle, duplicate_shared_handle, is_shared_handle};
 mod graphics;

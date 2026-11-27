@@ -139,6 +139,92 @@ pub(crate) fn store_icon(width: usize, height: usize, pixels: Vec<u32>) -> usize
     handle
 }
 
+pub(crate) unsafe extern "win64" fn CreateIconFromResource(
+    data: *const u8, length: u32, icon: i32, version: u32,
+) -> usize {
+    unsafe { CreateIconFromResourceEx(data, length, icon, version, 0, 0, 0x8040) }
+}
+
+pub(crate) unsafe extern "win64" fn CreateIconFromResourceEx(
+    data: *const u8, length: u32, icon: i32, version: u32,
+    width: i32, height: i32, flags: u32,
+) -> usize {
+    if data.is_null() || length == 0 || version != 0x0003_0000 || width < 0 || height < 0 {
+        mead_rt::set_guest_last_error(87);
+        return 0;
+    }
+    if icon == 0 || flags & 1 != 0 {
+        mead_rt::set_guest_last_error(50); // Cursor resources and monochrome conversion need separate handling.
+        return 0;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(data, length as usize) };
+    let Some(image) = Image::from_icon_dib(bytes).or_else(|| decode_png(bytes)) else {
+        mead_rt::set_guest_last_error(13);
+        return 0;
+    };
+    let default_size = flags & 0x40 != 0;
+    let width = if width > 0 { width as usize } else if default_size { 32 } else { image.width };
+    let height = if height > 0 { height as usize } else if default_size { 32 } else { image.height };
+    if linux_gdi::pixel_count((width as u32, height as u32)).is_none() {
+        mead_rt::set_guest_last_error(87);
+        return 0;
+    }
+    store_sized_icon(image, width, height).unwrap_or_else(|| {
+        mead_rt::set_guest_last_error(8);
+        0
+    })
+}
+
+fn store_sized_icon(image: Image, width: usize, height: usize) -> Option<usize> {
+    if (width, height) == (image.width, image.height) {
+        return Some(store_icon(width, height, image.pixels));
+    }
+    let count = linux_gdi::pixel_count((width as u32, height as u32))?;
+    let mut pixels = Vec::new();
+    pixels.try_reserve_exact(count).ok()?;
+    for y in 0..height {
+        let row = (y * image.height / height) * image.width;
+        for x in 0..width {
+            pixels.push(image.pixels[row + x * image.width / width]);
+        }
+    }
+    Some(store_icon(width, height, pixels))
+}
+
+#[test]
+fn icon_resource_decodes_dib_and_honors_requested_dimensions() {
+    let mut dib = [0u8; 48];
+    dib[..4].copy_from_slice(&40u32.to_le_bytes());
+    dib[4..8].copy_from_slice(&1u32.to_le_bytes());
+    dib[8..12].copy_from_slice(&2u32.to_le_bytes());
+    dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+    dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+    dib[40..44].copy_from_slice(&[0, 0, 255, 255]);
+    let handle = unsafe {
+        CreateIconFromResourceEx(dib.as_ptr(), dib.len() as u32, 1, 0x30000, 2, 3, 0)
+    };
+    assert_ne!(handle, 0);
+    {
+        let icons = ICONS.lock().unwrap();
+        let icon = &icons[&handle];
+        assert_eq!((icon.width, icon.height), (2, 3));
+        assert_eq!(icon.pixels, [0xffff_0000; 6]);
+    }
+    assert!(destroy_icon(handle));
+}
+
+pub(crate) fn file_icon_count(bytes: &[u8]) -> usize {
+    if bytes.starts_with(&[0, 0, 1, 0]) {
+        let Some(count) = bytes.get(4..6) else { return 0 };
+        let count = u16::from_le_bytes([count[0], count[1]]) as usize;
+        return usize::from(count != 0 && bytes.get(6..6 + count * 16).is_some());
+    }
+    let Ok(image) = mead_pe::Image::parse(bytes) else { return 0 };
+    image.resources()
+        .and_then(|resources| resources.find_id(14)?.directory())
+        .map_or(0, |directory| directory.entries.len())
+}
+
 pub(crate) fn decode_file_icon(bytes: &[u8], index: i32, size: i32) -> Option<usize> {
     fn best<'a>(entries: impl Iterator<Item = (i32, i32, &'a [u8])>, size: i32) -> Option<usize> {
         let size = size.clamp(1, 256);
@@ -146,7 +232,7 @@ pub(crate) fn decode_file_icon(bytes: &[u8], index: i32, size: i32) -> Option<us
         entries.sort_by_key(|&(width, height, _)| width.abs_diff(size) + height.abs_diff(size));
         for (_, _, bytes) in entries {
             if let Some(image) = Image::from_icon_dib(bytes).or_else(|| decode_png(bytes)) {
-                return Some(store_icon(image.width, image.height, image.pixels));
+                return store_sized_icon(image, size as usize, size as usize);
             }
         }
         None

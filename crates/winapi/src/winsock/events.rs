@@ -47,10 +47,144 @@ struct PollFd {
 
 unsafe extern "C" {
     fn poll(fds: *mut PollFd, count: usize, timeout: i32) -> i32;
+    fn ppoll(
+        fds: *mut PollFd,
+        count: usize,
+        timeout: *const [i64; 2],
+        signal_mask: *const std::ffi::c_void,
+    ) -> i32;
+}
+
+pub(super) unsafe extern "win64" fn select(
+    _nfds: i32,
+    read: *mut u8,
+    write: *mut u8,
+    except: *mut u8,
+    timeout: *const [i32; 2],
+) -> i32 {
+    use std::time::{Duration, Instant};
+    const POLL_IN: i16 = 1;
+    const POLL_PRI: i16 = 2;
+    const POLL_OUT: i16 = 4;
+    const POLL_ERR: i16 = 8;
+    const POLL_HUP: i16 = 16;
+    const POLL_NVAL: i16 = 32;
+
+    let duration = if timeout.is_null() {
+        None
+    } else {
+        let [seconds, micros] = unsafe { timeout.read_unaligned() };
+        if seconds < 0 || !(0..1_000_000).contains(&micros) {
+            return super::failed(10022);
+        }
+        Some(Duration::new(seconds as u64, micros as u32 * 1000))
+    };
+    let mut sets = [(read, POLL_IN, 0..0), (write, POLL_OUT, 0..0), (except, POLL_PRI, 0..0)];
+    let mut entries = Vec::new();
+    for (set, events, range) in &mut sets {
+        if set.is_null() {
+            continue;
+        }
+        let count = unsafe { set.cast::<u32>().read_unaligned() } as usize;
+        if count > 64 {
+            return super::failed(10022);
+        }
+        let start = entries.len();
+        for index in 0..count {
+            let socket = unsafe { set.add(8 + index * 8).cast::<usize>().read_unaligned() };
+            if !known(socket) {
+                return super::failed(10038);
+            }
+            entries.push(PollFd { fd: socket as i32, events: *events, ready: 0 });
+        }
+        *range = start..entries.len();
+    }
+    if entries.is_empty() {
+        return super::failed(10022);
+    }
+
+    let started = Instant::now();
+    let ready = loop {
+        let remaining = duration.map(|duration| {
+            let duration = duration.saturating_sub(started.elapsed());
+            [duration.as_secs() as i64, i64::from(duration.subsec_nanos())]
+        });
+        let timeout_ptr = remaining.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
+        let result = unsafe { ppoll(entries.as_mut_ptr(), entries.len(), timeout_ptr, std::ptr::null()) };
+        if result < 0 {
+            return super::result(result);
+        }
+        let mut ready = 0;
+        for entry in &mut entries {
+            if entry.ready & POLL_NVAL != 0 {
+                return super::failed(10038);
+            }
+            let failed_connect = entry.ready & (POLL_ERR | POLL_HUP) != 0
+                && SOCKETS.lock().unwrap().get(&(entry.fd as usize))
+                    .is_some_and(|socket| matches!(socket.status, Status::Connecting));
+            let matches = match entry.events {
+                POLL_IN => !failed_connect && entry.ready & (POLL_IN | POLL_HUP | POLL_ERR) != 0,
+                POLL_OUT => !failed_connect && entry.ready & (POLL_OUT | POLL_ERR) != 0,
+                _ => failed_connect || entry.ready & POLL_PRI != 0,
+            };
+            if matches {
+                entry.ready = entry.events;
+                ready += 1;
+            } else if entry.ready != 0 {
+                // poll always reports terminal events. Ignore this descriptor
+                // for the rest of the wait when none applies to this set.
+                entry.ready = 0;
+                entry.fd = -1;
+            }
+        }
+        if ready != 0 || result == 0 {
+            break ready;
+        }
+    };
+    for (set, _, range) in sets {
+        if set.is_null() {
+            continue;
+        }
+        let mut count = 0;
+        for entry in &entries[range] {
+            if entry.ready != 0 {
+                unsafe { set.add(8 + count * 8).cast::<usize>().write_unaligned(entry.fd as usize) };
+                count += 1;
+            }
+        }
+        unsafe { set.cast::<u32>().write_unaligned(count as u32) };
+    }
+    ready
 }
 
 pub(super) fn connected(fd: usize) {
     set_status(fd, Status::Connected);
+}
+
+#[test]
+fn select_filters_win64_sets_and_counts_ready_entries() {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::ptr::null_mut;
+
+    let (reader, mut writer) = UnixStream::pair().unwrap();
+    let reader_fd = reader.as_raw_fd() as usize;
+    let writer_fd = writer.as_raw_fd() as usize;
+    track(reader_fd);
+    track(writer_fd);
+    writer.write_all(b"x").unwrap();
+    let mut read = [2usize, reader_fd, writer_fd];
+    let mut write = [1usize, writer_fd];
+    let timeout = [0, 0];
+    let ready = unsafe {
+        select(0, read.as_mut_ptr().cast(), write.as_mut_ptr().cast(), null_mut(), &timeout)
+    };
+    forget(reader_fd);
+    forget(writer_fd);
+    assert_eq!(ready, 2);
+    assert_eq!(&read[..2], &[1, reader_fd]);
+    assert_eq!(write, [1, writer_fd]);
 }
 pub(super) fn connecting(fd: usize) {
     set_status(fd, Status::Connecting);

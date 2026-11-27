@@ -5,8 +5,144 @@ use mead_rt as rt;
 
 #[cfg(target_os = "linux")]
 pub(crate) mod icons;
+#[cfg(target_os = "linux")]
+pub(crate) mod file_operation;
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+pub(crate) struct BrowseInfo {
+    owner: usize,
+    root: *const u16,
+    display_name: *mut u16,
+    title: *const u16,
+    flags: u32,
+    callback: usize,
+    callback_data: isize,
+    image: i32,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) unsafe extern "win64" fn SHBrowseForFolderW(info: *mut BrowseInfo) -> *mut u16 {
+    use std::ptr::null_mut;
+    if info.is_null() {
+        rt::set_guest_last_error(87);
+        return null_mut();
+    }
+    let request = unsafe { info.read_unaligned() };
+    if request.callback != 0 || request.flags & !(0x01 | 0x10 | 0x40) != 0 {
+        rt::set_guest_last_error(50);
+        return null_mut();
+    }
+    let root = if request.root.is_null() {
+        None
+    } else {
+        let root = unsafe { item_id::item_path(request.root) }
+            .and_then(|path| crate::storage::host_path(&path).ok())
+            .and_then(|path| path.canonicalize().ok())
+            .filter(|path| path.is_dir());
+        let Some(root) = root else {
+            rt::set_guest_last_error(87);
+            return null_mut();
+        };
+        Some(root)
+    };
+    let initial = root.clone().or_else(|| crate::storage::host_path("C:\\").ok());
+    let title = unsafe { rt::wide_to_string(request.title) }
+        .filter(|title| !title.is_empty())
+        .unwrap_or_else(|| "Select Folder".into());
+    let initial = initial.as_deref().and_then(std::path::Path::to_str).unwrap_or("");
+    let Some(path) = mead_host::linux_dialogs::choose_paths(
+        false, true, false, &title, initial, &[], "", "", None, &[], None,
+    ).and_then(|paths| paths.into_iter().next())
+     .and_then(|path| path.canonicalize().ok())
+     .filter(|path| path.is_dir() && root.as_ref().is_none_or(|root| path.starts_with(root)))
+    else {
+        return null_mut();
+    };
+    let Some(guest_path) = crate::user32::dialog_guest_path(&path, false) else {
+        return null_mut();
+    };
+    let item = item_id::path_item(&guest_path);
+    if item.is_null() {
+        return null_mut();
+    }
+    unsafe {
+        std::ptr::addr_of_mut!((*info).image).write_unaligned(0);
+        if !request.display_name.is_null() {
+            let name = guest_path.trim_end_matches('\\').rsplit('\\').next().unwrap_or("");
+            let units = name.encode_utf16().take(259).chain([0]);
+            for (index, unit) in units.enumerate() {
+                request.display_name.add(index).write_unaligned(unit);
+            }
+        }
+    }
+    item
+}
 
 const RECENT_FOLDER: &str = r"C:\Users\Default\AppData\Roaming\Microsoft\Windows\Recent";
+
+#[cfg(target_os = "linux")]
+const SHELL_SETTINGS: &[(u32, u32, &str, u32, u32)] = &[
+    // Request flag, bitfield position, Explorer value, default, enabled value.
+    (0x0001, 0, "Hidden", 2, 1),
+    (0x0002, 1, "HideFileExt", 1, 0),
+    (0x8000, 2, "NoConfirmRecycle", 0, 1),
+    (0x0020, 3, "ShowSuperHidden", 0, 1),
+    (0x0008, 4, "ShowCompColor", 1, 1),
+    (0x0080, 5, "DoubleClickInWebView", 0, 1),
+    (0x0200, 6, "DesktopHTML", 0, 1),
+    (0x0400, 7, "Win95Classic", 0, 1),
+    (0x0800, 8, "DontPrettyPath", 0, 1),
+    (0x0100, 9, "ShowAttribCol", 0, 1),
+    (0x1000, 10, "MapNetDrvBtn", 0, 1),
+    (0x2000, 11, "ShowInfoTip", 1, 1),
+    (0x4000, 12, "HideIcons", 0, 1),
+];
+
+#[cfg(target_os = "linux")]
+fn update_shell_settings(
+    mut output: u32, mask: u32, mut value_for: impl FnMut(usize) -> Option<u32>,
+) -> u32 {
+    for (index, &(flag, shift, _, default, enabled)) in SHELL_SETTINGS.iter().enumerate() {
+        if mask & flag != 0 {
+            let on = value_for(index).unwrap_or(default) == enabled;
+            output = (output & !(1 << shift)) | (u32::from(on) << shift);
+        }
+    }
+    output
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn SHGetSettings(output: *mut u32, mask: u32) {
+    if output.is_null() || mask == 0 {
+        return;
+    }
+    let names: Vec<_> = SHELL_SETTINGS.iter().map(|entry| entry.2).collect();
+    let values = crate::advapi32::registry_values(
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", &names,
+    ).unwrap_or_default();
+    let settings = update_shell_settings(unsafe { output.read_unaligned() }, mask, |index| {
+        let (kind, bytes) = values.get(index)?.as_ref()?;
+        if *kind != 4 {
+            return None;
+        }
+        Some(u32::from_le_bytes(bytes.as_slice().try_into().ok()?))
+    });
+    unsafe { output.write_unaligned(settings) };
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn shell_settings_apply_requested_bits_without_touching_the_rest() {
+    let mask = 0x0001 | 0x0002 | 0x0020 | 0x2000;
+    let bits = update_shell_settings(u32::MAX, mask, |index| match index {
+        0 => Some(2),
+        1 => Some(0),
+        _ => None,
+    });
+    assert_eq!(bits, u32::MAX & !0x0009);
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) mod recent;
 

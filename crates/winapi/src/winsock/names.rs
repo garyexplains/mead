@@ -4,6 +4,67 @@ use super::{failed, family};
 use std::ffi::CStr;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 
+unsafe extern "C" {
+    #[link_name = "getnameinfo"]
+    fn host_getnameinfo(
+        address: *const u8, length: u32, host: *mut u8, host_length: u32,
+        service: *mut u8, service_length: u32, flags: i32,
+    ) -> i32;
+}
+
+pub(super) unsafe extern "win64" fn getnameinfo(
+    address: *const u8,
+    length: i32,
+    host: *mut u8,
+    host_length: u32,
+    service: *mut u8,
+    service_length: u32,
+    flags: i32,
+) -> i32 {
+    let code = if flags & !0x1f != 0 {
+        10022
+    } else if let Some(address) = super::input_address(address, length) {
+        // Winsock and glibc assign different bit positions to the first four flags.
+        let native_flags = ((flags & 1) << 2) | ((flags & 2) >> 1)
+            | ((flags & 4) << 1) | ((flags & 8) >> 2) | (flags & 16);
+        let result = unsafe {
+            host_getnameinfo(
+                address.as_ptr(), length as u32, host, host_length,
+                service, service_length, native_flags,
+            )
+        };
+        match result {
+            0 => return 0,
+            -2 | -5 => 11001,
+            -3 => 11002,
+            -4 => 11003,
+            -6 | -9 => 10047,
+            -7 => 10044,
+            -8 => 10109,
+            -10 => 8,
+            -11 => super::error(std::io::Error::last_os_error().raw_os_error().unwrap_or(22)),
+            -12 => 10014,
+            _ => 10022,
+        }
+    } else {
+        10014
+    };
+    failed(code);
+    code
+}
+
+#[test]
+fn getnameinfo_formats_numeric_ipv6_host_and_service() {
+    let address = sockaddr("[2001:db8::1]:443".parse().unwrap());
+    let mut host = [0; 64];
+    let mut service = [0; 8];
+    assert_eq!(unsafe {
+        getnameinfo(address.as_ptr(), 28, host.as_mut_ptr(), 64, service.as_mut_ptr(), 8, 0xa)
+    }, 0);
+    assert_eq!(unsafe { CStr::from_ptr(host.as_ptr().cast()) }.to_bytes(), b"2001:db8::1");
+    assert_eq!(unsafe { CStr::from_ptr(service.as_ptr().cast()) }.to_bytes(), b"443");
+}
+
 #[repr(C)]
 pub(super) struct AddrInfo {
     flags: i32,

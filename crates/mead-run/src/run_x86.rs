@@ -9325,13 +9325,14 @@ unsafe fn dispatch(
             "SetHandleInformation" => (3, f::SetHandleInformation(a[0] as usize, a[1], a[2]) as u32),
             "CreateNamedPipeW" => {
                 let path = unsafe { mead_rt::wide_to_string(a[0] as *const u16) }.unwrap_or_default();
-                (8, f::named_pipe::create(&path, a[1], a[2], a[3]) as u32)
+                (8, f::named_pipe::create_with_timeout(&path, a[1], a[2], a[3], a[6]) as u32)
             }
             "ConnectNamedPipe" => (2, f::named_pipe::connect(a[0] as usize, a[1] as usize) as u32),
-            "SetNamedPipeHandleState" if a[1] != 0 && a[2] == 0 && a[3] == 0 => {
-                let mode = unsafe { (a[1] as *const u32).read_unaligned() };
-                (4, f::named_pipe::set_mode(a[0] as usize, mode) as u32)
-            }
+            "SetNamedPipeHandleState" => (4, unsafe {
+                f::named_pipe::SetNamedPipeHandleState(
+                    a[0] as usize, a[1] as *const u32, a[2] as *const u32, a[3] as *const u32,
+                )
+            } as u32),
             "CreateFileA" | "CreateFileW" => {
                 let inherit = if a[3] == 0 {
                     false

@@ -486,6 +486,101 @@ pub unsafe extern "win64" fn SHDefExtractIconW(
     i32::from(!found)
 }
 
+pub unsafe extern "win64" fn ExtractIconW(
+    _instance: usize, path: *const u16, index: u32,
+) -> usize {
+    let mut handle = 0;
+    let count_query = index == u32::MAX;
+    let large = if count_query { std::ptr::null_mut() } else { &mut handle };
+    let count = unsafe { ExtractIconExW(path, index as i32, large, std::ptr::null_mut(), 1) };
+    if count_query && count != u32::MAX { count as usize } else { handle }
+}
+
+pub unsafe extern "win64" fn ExtractIconExW(
+    path: *const u16, index: i32, large: *mut usize, small: *mut usize, requested: u32,
+) -> u32 {
+    let Some(path) = (unsafe { mead_rt::wide_to_string(path) }).filter(|path| !path.is_empty()) else {
+        mead_rt::set_guest_last_error(87);
+        return u32::MAX;
+    };
+    let shell = path.eq_ignore_ascii_case(SHELL_MODULE) || path.eq_ignore_ascii_case("shell32.dll");
+    let bytes = if shell {
+        Vec::new()
+    } else {
+        match crate::storage::host_path(&path).and_then(std::fs::read) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                mead_rt::set_guest_last_error(crate::storage::file_error(&error));
+                return u32::MAX;
+            }
+        }
+    };
+    let available = if shell { 181 } else { images::file_icon_count(&bytes) };
+    if index == -1 && large.is_null() && small.is_null() {
+        return available as u32;
+    }
+    if large.is_null() && small.is_null() {
+        return 0;
+    }
+    let limit = if index < 0 {
+        requested.min(1) as usize
+    } else {
+        (requested as usize).min(available.saturating_sub(index as usize))
+    };
+    let extract = |index: i32, size| {
+        if shell {
+            let id = if index < 0 { index.unsigned_abs() - 1 } else { index as u32 };
+            (id < 181).then(|| icon(stock_kind(id as i32), size as usize))
+        } else {
+            images::decode_file_icon(&bytes, index, size)
+        }
+    };
+    let mut extracted = 0;
+    for offset in 0..limit {
+        let Some(index) = index.checked_add(offset as i32) else { break };
+        let big = if large.is_null() { None } else { extract(index, 32) };
+        let little = if small.is_null() { None } else { extract(index, 16) };
+        if !large.is_null() {
+            unsafe { large.add(extracted).write_unaligned(big.unwrap_or(0)) };
+        }
+        if !small.is_null() {
+            unsafe { small.add(extracted).write_unaligned(little.unwrap_or(0)) };
+        }
+        if big.is_some() || little.is_some() {
+            extracted += 1;
+        }
+    }
+    extracted as u32
+}
+
+#[test]
+fn extract_icon_counts_an_ico_and_returns_owned_handles() {
+    let path = std::env::temp_dir().join(format!("mead-extract-icon-{}.ico", std::process::id()));
+    let mut bytes = [0u8; 70];
+    bytes[..8].copy_from_slice(&[0, 0, 1, 0, 1, 0, 1, 1]);
+    bytes[14..18].copy_from_slice(&48u32.to_le_bytes());
+    bytes[18..22].copy_from_slice(&22u32.to_le_bytes());
+    bytes[22..26].copy_from_slice(&40u32.to_le_bytes());
+    bytes[26..30].copy_from_slice(&1u32.to_le_bytes());
+    bytes[30..34].copy_from_slice(&2u32.to_le_bytes());
+    bytes[34..38].copy_from_slice(&[1, 0, 32, 0]);
+    bytes[62..66].copy_from_slice(&[0, 0, 255, 255]);
+    std::fs::write(&path, bytes).unwrap();
+    let wide: Vec<u16> = path.to_str().unwrap().encode_utf16().chain([0]).collect();
+    let mut large = 0;
+    let mut small = 0;
+    unsafe {
+        assert_eq!(ExtractIconW(0, wide.as_ptr(), u32::MAX), 1);
+        assert_eq!(ExtractIconExW(wide.as_ptr(), 0, &mut large, &mut small, 1), 1);
+    }
+    assert_ne!(large, 0);
+    assert_ne!(small, 0);
+    assert_ne!(large, small);
+    assert_eq!(user32::DestroyIcon(large), 1);
+    assert_eq!(user32::DestroyIcon(small), 1);
+    std::fs::remove_file(path).unwrap();
+}
+
 #[test]
 fn folder_icon_query_provides_a_valid_image_list_slot_and_icon_info() {
     let name = wide::<32>(r"C:\photos demo");

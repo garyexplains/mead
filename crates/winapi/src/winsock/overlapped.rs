@@ -1,6 +1,6 @@
 //! Scatter/gather socket I/O and Win64 overlapped completion.
 use super::{error, events, failed, rearm};
-use crate::linux_socket::{recvmsg, sendmsg, IoVec, MsgHdr};
+use crate::linux_socket::{IoVec, MsgHdr, recvmsg, sendmsg};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr;
@@ -32,6 +32,16 @@ enum Direction {
     Receive,
 }
 
+enum Address {
+    None,
+    Target([u8; 28], u32),
+    Source {
+        buffer: usize,
+        length: usize,
+        capacity: u32,
+    },
+}
+
 struct Request {
     vectors: Vec<IoVec>,
     direction: Direction,
@@ -39,6 +49,7 @@ struct Request {
     overlapped: usize,
     owner: u32,
     wait_readable: bool,
+    address: Address,
 }
 
 type Requests = HashMap<(usize, usize), Arc<Request>>;
@@ -72,6 +83,18 @@ impl Request {
             control_len: 0,
             flags: 0,
         };
+        let mut source = [0u8; 28];
+        match &self.address {
+            Address::None => {}
+            Address::Target(address, length) => {
+                message.name = address.as_ptr().cast_mut().cast();
+                message.name_len = *length;
+            }
+            Address::Source { .. } => {
+                message.name = source.as_mut_ptr().cast();
+                message.name_len = source.len() as u32;
+            }
+        }
         let mut flags = self.flags | if nonblocking { 0x40 } else { 0 }; // MSG_DONTWAIT
         if self.wait_readable {
             // Windows overlapped zero-byte stream reads signal readiness.
@@ -88,6 +111,22 @@ impl Request {
                 }
             };
             if result >= 0 {
+                if let Address::Source {
+                    buffer,
+                    length,
+                    capacity,
+                } = self.address
+                {
+                    let mut size = message.name_len;
+                    if size > capacity || size as usize > source.len() {
+                        return Err(10014);
+                    }
+                    unsafe {
+                        super::output_address(source.as_mut_ptr(), &mut size);
+                        ptr::copy_nonoverlapping(source.as_ptr(), buffer as *mut u8, size as usize);
+                        (length as *mut u32).write_unaligned(size);
+                    }
+                }
                 let flags = if message.flags & 0x20 != 0 { 0x8000 } else { 0 }; // MSG_PARTIAL
                 return Ok((
                     if self.wait_readable {
@@ -205,6 +244,7 @@ unsafe fn submit(
     overlapped: usize,
     completion: usize,
     direction: Direction,
+    address: Address,
 ) -> i32 {
     if buffers.is_null() || !(1..=1024).contains(&count) || (bytes.is_null() && overlapped == 0) {
         return failed(10014);
@@ -254,6 +294,7 @@ unsafe fn submit(
         overlapped,
         owner: crate::kernel32::GetCurrentThreadId(),
         wait_readable,
+        address,
     };
     if overlapped == 0 {
         drop(requests);
@@ -342,6 +383,7 @@ pub(super) unsafe extern "win64" fn WSASend(
             overlapped,
             completion,
             Direction::Send,
+            Address::None,
         )
     }
 }
@@ -374,6 +416,92 @@ pub(super) unsafe extern "win64" fn WSARecv(
             overlapped,
             completion,
             Direction::Receive,
+            Address::None,
+        )
+    }
+}
+
+pub(super) unsafe extern "win64" fn WSASendTo(
+    fd: usize,
+    buffers: *const Buffer,
+    count: u32,
+    bytes: *mut u32,
+    flags: u32,
+    target: *const u8,
+    target_length: i32,
+    overlapped: usize,
+    completion: usize,
+) -> i32 {
+    if flags & !1 != 0 {
+        return failed(10045);
+    }
+    let address = if target.is_null() && target_length == 0 {
+        Address::None
+    } else if let Some(target) = super::input_address(target, target_length) {
+        Address::Target(target, target_length as u32)
+    } else {
+        return failed(10014);
+    };
+    unsafe {
+        submit(
+            fd,
+            buffers,
+            count,
+            bytes,
+            flags as i32,
+            ptr::null_mut(),
+            overlapped,
+            completion,
+            Direction::Send,
+            address,
+        )
+    }
+}
+
+pub(super) unsafe extern "win64" fn WSARecvFrom(
+    fd: usize,
+    buffers: *const Buffer,
+    count: u32,
+    bytes: *mut u32,
+    flags: *mut u32,
+    source: *mut u8,
+    source_length: *mut u32,
+    overlapped: usize,
+    completion: usize,
+) -> i32 {
+    if flags.is_null() || (!source.is_null() && source_length.is_null()) {
+        return failed(10014);
+    }
+    let value = unsafe { flags.read_unaligned() };
+    if value & !0xb != 0 {
+        return failed(10045);
+    }
+    let host_flags = (value & 3) | if value & 8 != 0 { 0x100 } else { 0 };
+    let address = if source.is_null() {
+        Address::None
+    } else {
+        let capacity = unsafe { source_length.read_unaligned() };
+        if capacity < 16 {
+            return failed(10014);
+        }
+        Address::Source {
+            buffer: source as usize,
+            length: source_length as usize,
+            capacity,
+        }
+    };
+    unsafe {
+        submit(
+            fd,
+            buffers,
+            count,
+            bytes,
+            host_flags as i32,
+            flags,
+            overlapped,
+            completion,
+            Direction::Receive,
+            address,
         )
     }
 }
@@ -502,6 +630,63 @@ mod tests {
     use super::*;
     use crate::sync::io_completion::{CreateIoCompletionPort, GetQueuedCompletionStatus};
     use std::io::{Read, Write};
+
+    #[test]
+    fn datagram_scatter_gather_returns_the_sender_address() {
+        let sender = super::super::socket(2, 2, 0);
+        let receiver = super::super::socket(2, 2, 0);
+        assert_ne!(sender, usize::MAX);
+        assert_ne!(receiver, usize::MAX);
+        let mut target = [0u8; 16];
+        target[0] = 2;
+        target[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        assert_eq!(super::super::bind(receiver, target.as_ptr(), 16), 0);
+        assert_eq!(
+            unsafe { super::super::getsockname(receiver, target.as_mut_ptr(), &mut 16) },
+            0
+        );
+        let mut message = *b"abc";
+        let mut received = [0u8; 3];
+        let mut bytes = 0;
+        let mut flags = 0;
+        let mut source = [0u8; 16];
+        let mut source_length = 16;
+        unsafe {
+            let output = Buffer {
+                length: 3,
+                data: message.as_mut_ptr().cast(),
+            };
+            let input = Buffer {
+                length: 3,
+                data: received.as_mut_ptr().cast(),
+            };
+            assert_eq!(
+                WSASendTo(sender, &output, 1, &mut bytes, 0, target.as_ptr(), 16, 0, 0),
+                0
+            );
+            assert_eq!(bytes, 3);
+            assert_eq!(
+                WSARecvFrom(
+                    receiver,
+                    &input,
+                    1,
+                    &mut bytes,
+                    &mut flags,
+                    source.as_mut_ptr(),
+                    &mut source_length,
+                    0,
+                    0
+                ),
+                0
+            );
+        }
+        assert_eq!(super::super::closesocket(sender), 0);
+        assert_eq!(super::super::closesocket(receiver), 0);
+        assert_eq!(received, message);
+        assert_eq!(source_length, 16);
+        assert_eq!(&source[4..8], &[127, 0, 0, 1]);
+        assert_ne!(&source[2..4], &[0, 0]);
+    }
 
     #[test]
     fn winsock_scatter_gather_http_posts_io_completion() {

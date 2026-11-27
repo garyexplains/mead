@@ -117,6 +117,16 @@ pub(crate) fn clear_descriptor_eof(fd: i32) {
     }
 }
 
+pub(crate) fn close_stream_descriptor(fd: i32, handle: usize) {
+    let mut table = DESCRIPTORS.lock().unwrap();
+    let Some(slot) = table.get_mut(fd as usize) else { return };
+    if slot.as_ref().is_some_and(|entry| entry.handle == handle) {
+        *slot = None;
+        drop(table);
+        storage::CloseHandle(handle);
+    }
+}
+
 pub extern "win64" fn get_osfhandle(fd: i32) -> usize {
     lookup(&DESCRIPTORS.lock().unwrap(), fd).map_or_else(
         |error| {

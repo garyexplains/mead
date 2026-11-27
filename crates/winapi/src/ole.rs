@@ -98,7 +98,9 @@ pub use bind_context::CreateBindCtx;
 #[cfg(target_os = "linux")]
 mod running_objects;
 #[cfg(target_os = "linux")]
-pub use running_objects::GetRunningObjectTable;
+pub(crate) mod font;
+#[cfg(target_os = "linux")]
+pub use running_objects::{GetActiveObject, GetRunningObjectTable, RegisterActiveObject, RevokeActiveObject};
 
 mod error_info;
 pub use error_info::{
@@ -321,6 +323,7 @@ pub extern "win64" fn CoUninitialize() {
         }
         #[cfg(target_os = "linux")]
         if count == 1 {
+            release_ole_clipboard_owner();
             running_objects::clear();
         }
     });
@@ -3104,6 +3107,7 @@ fn propvariant_string_vectors_are_independent_copies() {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 pub extern "win64" fn OpenPrinterW(
     _printer_name: *mut u16,
     _ph_printer: *mut usize,
@@ -3123,6 +3127,7 @@ pub extern "win64" fn GetPrinterDriverW(
     0
 }
 
+#[cfg(not(target_os = "linux"))]
 pub extern "win64" fn ClosePrinter(_hprinter: usize) -> i32 {
     1
 }
@@ -3206,8 +3211,256 @@ pub unsafe extern "win64" fn OleGetClipboard(output: *mut usize) -> i32 {
 }
 
 #[cfg(target_os = "linux")]
+thread_local! {
+    // Keep the reference in its publishing apartment. Explicit COM teardown
+    // releases it before the host thread destroys its local runtime state.
+    static OLE_CLIPBOARD_OWNER: std::cell::Cell<Option<(u64, usize)>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
+#[cfg(target_os = "linux")]
+fn release_ole_clipboard_owner() {
+    if let Some((_, identity)) = OLE_CLIPBOARD_OWNER.with(std::cell::Cell::take) {
+        drop(bind_context::GuestObject(identity));
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn OleSetClipboard(object: usize) -> i32 {
+    let mut context = 0;
+    let status = unsafe { CoGetContextToken(&mut context) };
+    if status < 0 {
+        return status;
+    }
+    if crate::kernel32::linux_jobs::restricts_ui(crate::kernel32::linux_jobs::UI_WRITE_CLIPBOARD) {
+        return 0x8007_0005u32 as i32;
+    }
+    let formats = if object == 0 {
+        Default::default()
+    } else {
+        match unsafe { drop_data::snapshot_global_formats(object) } {
+            Ok(formats) => formats,
+            Err(error) => return error,
+        }
+    };
+    const IUNKNOWN: u128 = 0x46000000000000c00000000000000000;
+    let identity = if object == 0 {
+        None
+    } else {
+        match unsafe { query_guest_interface(object, IUNKNOWN) } {
+            Ok(identity) => Some(identity),
+            Err(error) => return error,
+        }
+    };
+    let generation = crate::user32::replace_clipboard(formats);
+    let owner = identity.map(|identity| {
+        let identity = std::mem::ManuallyDrop::new(identity);
+        (generation, identity.0)
+    });
+    let previous = OLE_CLIPBOARD_OWNER.with(|slot| slot.replace(owner));
+    if let Some((_, identity)) = previous {
+        drop(bind_context::GuestObject(identity));
+    }
+    0
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn OleFlushClipboard() -> i32 {
+    let mut context = 0;
+    // OleSetClipboard already renders the supported formats into owned storage.
+    let status = unsafe { CoGetContextToken(&mut context) };
+    if status >= 0 {
+        release_ole_clipboard_owner();
+    }
+    status
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn OleIsCurrentClipboard(object: usize) -> i32 {
+    let mut context = 0;
+    let status = unsafe { CoGetContextToken(&mut context) };
+    if status < 0 {
+        return status;
+    }
+    let Some((generation, owner)) = OLE_CLIPBOARD_OWNER.with(std::cell::Cell::get) else {
+        return 1; // S_FALSE
+    };
+    if crate::user32::clipboard_generation() != generation {
+        release_ole_clipboard_owner();
+        return 1;
+    }
+    if object == 0 {
+        return 1;
+    }
+    const IUNKNOWN: u128 = 0x46000000000000c00000000000000000;
+    let Ok(identity) = (unsafe { query_guest_interface(object, IUNKNOWN) }) else {
+        return 1;
+    };
+    i32::from(identity.0 != owner || crate::user32::clipboard_generation() != generation)
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn query_guest_interface(object: usize, iid: u128) -> Result<bind_context::GuestObject, i32> {
+    let table = unsafe { (object as *const *const usize).read() };
+    let mut interface = 0usize;
+    let status = unsafe {
+        crate::user32::call_guest_win64(
+            table.read(), object, &iid as *const u128 as usize,
+            &mut interface as *mut usize as usize, 0,
+        )
+    } as i32;
+    if status < 0 {
+        return Err(status);
+    }
+    if interface == 0 {
+        return Err(0x8000_4003u32 as i32);
+    }
+    Ok(bind_context::GuestObject(interface))
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn with_runnable_object(
+    object: usize,
+    operation: impl FnOnce(&bind_context::GuestObject) -> i32,
+) -> i32 {
+    if object == 0 {
+        return 0x8000_4003u32 as i32; // E_POINTER
+    }
+    const IID: u128 = 0x46000000000000c00000000000000126;
+    match unsafe { query_guest_interface(object, IID) } {
+        Ok(runnable) => operation(&runnable),
+        Err(_) => 0, // Objects without IRunnableObject require no activation.
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn MFGetService(
+    object: usize,
+    service: *const u128,
+    iid: *const u128,
+    output: *mut usize,
+) -> i32 {
+    const POINTER: i32 = 0x8000_4003u32 as i32;
+    if output.is_null() {
+        return POINTER;
+    }
+    unsafe { output.write_unaligned(0) };
+    if object == 0 || service.is_null() || iid.is_null() {
+        return POINTER;
+    }
+    const IMF_GET_SERVICE: u128 = 0xf7f68c2a47dd30a9415a4383fa993888;
+    let provider = match unsafe { query_guest_interface(object, IMF_GET_SERVICE) } {
+        Ok(provider) => provider,
+        Err(error) => return error,
+    };
+    let vtable = unsafe { (provider.0 as *const *const usize).read() };
+    unsafe {
+        crate::user32::call_guest_win64(
+            vtable.add(3).read(),
+            provider.0,
+            service as usize,
+            iid as usize,
+            output as usize,
+        ) as i32
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn CoDisconnectObject(object: usize, reserved: u32) -> i32 {
+    if object == 0 {
+        return 0x8007_0057u32 as i32; // E_INVALIDARG
+    }
+    const IMARSHAL: u128 = 0x46000000000000c00000000000000003;
+    if let Ok(marshal) = unsafe { query_guest_interface(object, IMARSHAL) } {
+        return unsafe { marshal.call(8, reserved as usize) as i32 };
+    }
+    if COM_STATE.with(|state| state.get().0 == 0) {
+        return 0x8004_01f0u32 as i32; // CO_E_NOTINITIALIZED
+    }
+    // Standard cross-apartment proxies are not created by this backend.
+    0
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn OleRun(object: usize) -> i32 {
+    unsafe { with_runnable_object(object, |runnable| runnable.call(4, 0) as i32) }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn OleLockRunning(object: usize, lock: i32, last_unlock_closes: i32) -> i32 {
+    unsafe {
+        with_runnable_object(object, |runnable| {
+            let table = (runnable.0 as *const *const usize).read();
+            crate::user32::call_guest_win64(
+                table.add(6).read(), runnable.0, lock as usize, last_unlock_closes as usize, 0,
+            ) as i32
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
 pub extern "win64" fn OleInitialize(reserved: *mut u8) -> i32 {
     CoInitializeEx(reserved, 2)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn ole_runnable_calls_and_releases_the_queried_interface() {
+    #[repr(C)]
+    struct Runnable {
+        table: *const usize,
+        references_released: u32,
+    }
+    unsafe extern "win64" fn query(
+        object: usize, iid: *const u128, output: *mut usize,
+    ) -> i32 {
+        if !matches!(unsafe { iid.read_unaligned() },
+            0x46000000000000c00000000000000126 | 0x46000000000000c00000000000000003
+                | 0xf7f68c2a47dd30a9415a4383fa993888) {
+            return 0x8000_4002u32 as i32;
+        }
+        unsafe { output.write(object) };
+        0
+    }
+    unsafe extern "win64" fn release(object: *mut Runnable) -> u32 {
+        unsafe { (*object).references_released += 1 };
+        1
+    }
+    extern "win64" fn run(_: usize, bind_context: usize) -> i32 {
+        if bind_context == 0 { 42 } else { -1 }
+    }
+    extern "win64" fn lock(_: usize, lock: i32, close: i32) -> i32 {
+        if lock == 1 && close == 0 { 43 } else { -1 }
+    }
+    extern "win64" fn disconnect(_: usize, reserved: u32) -> i32 {
+        if reserved == 0 { 44 } else { -1 }
+    }
+    unsafe extern "win64" fn service(
+        _: usize, service: *const u128, iid: *const u128, output: *mut usize,
+    ) -> i32 {
+        if unsafe { service.read_unaligned() == 25 && iid.read_unaligned() == 32 } {
+            unsafe { output.write_unaligned(1234) };
+            return 0;
+        }
+        -1
+    }
+    let mut table = [0; 9];
+    table[0] = query as *const () as usize;
+    table[2] = release as *const () as usize;
+    table[3] = service as *const () as usize;
+    table[4] = run as *const () as usize;
+    table[6] = lock as *const () as usize;
+    table[8] = disconnect as *const () as usize;
+    let mut object = Runnable { table: table.as_ptr(), references_released: 0 };
+    let pointer = &mut object as *mut Runnable as usize;
+    assert_eq!(unsafe { OleRun(pointer) }, 42);
+    assert_eq!(unsafe { OleLockRunning(pointer, 1, 0) }, 43);
+    assert_eq!(unsafe { CoDisconnectObject(pointer, 0) }, 44);
+    let mut output = 0;
+    assert_eq!(unsafe { MFGetService(pointer, &25, &32, &mut output) }, 0);
+    assert_eq!(output, 1234);
+    assert_eq!(object.references_released, 4);
 }
 
 #[cfg(target_os = "linux")]

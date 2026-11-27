@@ -115,6 +115,13 @@ macro_rules! cairo {
 }
 
 #[repr(C)]
+struct Glyph {
+    index: std::ffi::c_ulong,
+    x: f64,
+    y: f64,
+}
+
+#[repr(C)]
 #[derive(Default)]
 struct TextExtents {
     x_bearing: f64,
@@ -135,6 +142,14 @@ struct FontExtents {
     max_y_advance: f64,
 }
 
+#[derive(Clone, Copy)]
+pub enum PathElement {
+    Move([i32; 2]),
+    Line([i32; 2]),
+    Curve([[i32; 2]; 3]),
+    Close,
+}
+
 cairo! {
     image_surface_create_for_data: unsafe extern "C" fn(*mut u8, i32, i32, i32, i32) -> Handle,
     surface_status: unsafe extern "C" fn(Handle) -> i32,
@@ -150,16 +165,27 @@ cairo! {
     restore: Unary,
     clip: Unary,
     translate: unsafe extern "C" fn(Handle, f64, f64),
+    transform: unsafe extern "C" fn(Handle, *const [f64; 6]),
     move_to: unsafe extern "C" fn(Handle, f64, f64),
     line_to: unsafe extern "C" fn(Handle, f64, f64),
+    curve_to: unsafe extern "C" fn(Handle, f64, f64, f64, f64, f64, f64),
+    close_path: Unary,
+    set_fill_rule: unsafe extern "C" fn(Handle, i32),
     set_line_width: unsafe extern "C" fn(Handle, f64),
+    set_antialias: unsafe extern "C" fn(Handle, i32),
+    set_line_cap: unsafe extern "C" fn(Handle, i32),
+    set_line_join: unsafe extern "C" fn(Handle, i32),
+    set_dash: unsafe extern "C" fn(Handle, *const f64, i32, f64),
     stroke: unsafe extern "C" fn(Handle),
     select_font_face: unsafe extern "C" fn(Handle, *const u8, i32, i32),
     set_font_face: unsafe extern "C" fn(Handle, Handle),
     font_face_status: unsafe extern "C" fn(Handle) -> i32,
     font_face_destroy: Unary,
+    font_face_set_user_data: unsafe extern "C" fn(Handle, *const i32, Handle, unsafe extern "C" fn(Handle)) -> i32,
     set_font_size: unsafe extern "C" fn(Handle, f64),
     font_extents: unsafe extern "C" fn(Handle, *mut FontExtents),
+    glyph_extents: unsafe extern "C" fn(Handle, *const Glyph, i32, *mut TextExtents),
+    show_glyphs: unsafe extern "C" fn(Handle, *const Glyph, i32),
     text_extents: unsafe extern "C" fn(Handle, *const u8, *mut TextExtents),
     show_text: unsafe extern "C" fn(Handle, *const u8),
 }
@@ -250,6 +276,49 @@ impl<'a> Canvas<'a> {
         unsafe { (self.cairo.translate)(self.context, f64::from(x), f64::from(y)) };
     }
 
+    pub fn transform(&self, matrix: [f32; 6]) {
+        let matrix = matrix.map(f64::from);
+        unsafe { (self.cairo.transform)(self.context, &matrix) };
+    }
+
+    pub fn draw_path(
+        &self, path: &[PathElement], fill: Option<(u32, bool)>, stroke: Option<(u32, i32)>,
+    ) {
+        unsafe {
+            for element in path {
+                match *element {
+                    PathElement::Move([x, y]) => (self.cairo.move_to)(self.context, x.into(), y.into()),
+                    PathElement::Line([x, y]) => (self.cairo.line_to)(self.context, x.into(), y.into()),
+                    PathElement::Curve([[x1,y1], [x2,y2], [x3,y3]]) => (self.cairo.curve_to)(
+                        self.context, x1.into(), y1.into(), x2.into(), y2.into(), x3.into(), y3.into(),
+                    ),
+                    PathElement::Close => (self.cairo.close_path)(self.context),
+                }
+            }
+            if let Some((color, winding)) = fill {
+                self.color(color);
+                (self.cairo.set_fill_rule)(self.context, i32::from(!winding));
+                (self.cairo.fill)(self.context);
+            } else if let Some((color, width)) = stroke {
+                self.color(color);
+                (self.cairo.set_line_width)(self.context, f64::from(width.max(1)));
+                (self.cairo.stroke)(self.context);
+            }
+        }
+    }
+
+    pub fn set_stroke_geometry(&self, cap: i32, join: i32, dashes: &[f64]) {
+        unsafe {
+            (self.cairo.set_line_cap)(self.context, cap);
+            (self.cairo.set_line_join)(self.context, join);
+            (self.cairo.set_dash)(self.context, dashes.as_ptr(), dashes.len() as i32, 0.0);
+        }
+    }
+
+    pub fn disable_antialiasing(&self) {
+        unsafe { (self.cairo.set_antialias)(self.context, 1) }; // CAIRO_ANTIALIAS_NONE
+    }
+
     pub fn line(&self, start: [i32; 2], end: [i32; 2], width: i32, rgb: u32) {
         self.color(rgb);
         unsafe {
@@ -317,6 +386,58 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// Select an application font by file and collection index. Cairo owns a
+    /// reference to the descriptor for as long as it caches the face.
+    pub fn set_font_file(&self, file: std::sync::Arc<std::fs::File>, index: i32, size: i32) -> bool {
+        use std::os::fd::AsRawFd;
+        use std::sync::Arc;
+
+        static FONTS: OnceLock<Option<BitmapFonts>> = OnceLock::new();
+        static FILE_KEY: i32 = 0;
+        static FACE_DATA: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        unsafe extern "C" fn release_file(data: Handle) {
+            drop(unsafe { Arc::from_raw(data.cast::<std::fs::File>()) });
+        }
+
+        let Some(api) = FONTS.get_or_init(BitmapFonts::load).as_ref() else { return false };
+        let path = CString::new(format!("/proc/self/fd/{}", file.as_raw_fd())).unwrap();
+        unsafe {
+            let pattern = (api.create_pattern)();
+            if pattern.is_null() {
+                return false;
+            }
+            let mut face = std::ptr::null_mut();
+            if (api.add_string)(pattern, c"file".as_ptr().cast(), path.as_ptr().cast()) != 0
+                && (api.add_integer)(pattern, c"index".as_ptr().cast(), index) != 0
+            {
+                face = (api.create_face)(pattern);
+            }
+            (api.destroy_pattern)(pattern);
+            if face.is_null() {
+                return false;
+            }
+            let success = if (self.cairo.font_face_status)(face) == 0 {
+                let owned = Arc::into_raw(file).cast_mut().cast();
+                let status = {
+                    let _guard = FACE_DATA.lock().unwrap();
+                    (self.cairo.font_face_set_user_data)(face, &FILE_KEY, owned, release_file)
+                };
+                if status == 0 {
+                    (self.cairo.set_font_face)(self.context, face);
+                    (self.cairo.set_font_size)(self.context, f64::from(size));
+                    true
+                } else {
+                    release_file(owned);
+                    false
+                }
+            } else {
+                false
+            };
+            (self.cairo.font_face_destroy)(face);
+            success
+        }
+    }
+
     fn font_extents(&self) -> FontExtents {
         let mut extents = FontExtents::default();
         unsafe { (self.cairo.font_extents)(self.context, &mut extents) };
@@ -350,6 +471,56 @@ impl<'a> Canvas<'a> {
         let mut extents = TextExtents::default();
         unsafe { (self.cairo.text_extents)(self.context, text.as_ptr().cast(), &mut extents) };
         extents.x_advance.ceil() as i32
+    }
+
+    pub fn character_abc(&self, character: char) -> [f64; 3] {
+        let mut buffer = [0u8; 5];
+        character.encode_utf8(&mut buffer[..4]);
+        let mut extents = TextExtents::default();
+        unsafe { (self.cairo.text_extents)(self.context, buffer.as_ptr(), &mut extents) };
+        [extents.x_bearing, extents.width, extents.x_advance - extents.x_bearing - extents.width]
+    }
+
+    pub fn glyph_abc(&self, index: u16) -> [f64; 3] {
+        let glyph = Glyph { index: index.into(), x: 0.0, y: 0.0 };
+        let mut extents = TextExtents::default();
+        unsafe { (self.cairo.glyph_extents)(self.context, &glyph, 1, &mut extents) };
+        [extents.x_bearing, extents.width, extents.x_advance - extents.x_bearing - extents.width]
+    }
+
+    pub fn glyph_bounds(&self, value: u16, indexed: bool) -> Option<([i32; 4], [i32; 2])> {
+        let mut extents = TextExtents::default();
+        unsafe {
+            if indexed {
+                let glyph = Glyph { index: value.into(), x: 0.0, y: 0.0 };
+                (self.cairo.glyph_extents)(self.context, &glyph, 1, &mut extents);
+            } else {
+                let mut text = [0u8; 5];
+                char::from_u32(u32::from(value))?.encode_utf8(&mut text[..4]);
+                (self.cairo.text_extents)(self.context, text.as_ptr(), &mut extents);
+            }
+        }
+        let left = extents.x_bearing.floor() as i32;
+        let top = extents.y_bearing.floor() as i32;
+        let right = (extents.x_bearing + extents.width).ceil() as i32;
+        let bottom = (extents.y_bearing + extents.height).ceil() as i32;
+        Some(([left, top, right, bottom],
+              [extents.x_advance.round() as i32, -extents.y_advance.round() as i32]))
+    }
+
+    pub fn draw_glyph_mask(&self, value: u16, indexed: bool, x: i32, y: i32) {
+        self.color(0xffffff);
+        unsafe {
+            if indexed {
+                let glyph = Glyph { index: value.into(), x: x.into(), y: y.into() };
+                (self.cairo.show_glyphs)(self.context, &glyph, 1);
+            } else if let Some(character) = char::from_u32(u32::from(value)) {
+                let mut text = [0u8; 5];
+                character.encode_utf8(&mut text[..4]);
+                (self.cairo.move_to)(self.context, x.into(), y.into());
+                (self.cairo.show_text)(self.context, text.as_ptr());
+            }
+        }
     }
 
     /// Draw a vertically centered line. Alignment is left, center, or right.
@@ -387,6 +558,7 @@ impl Drop for Canvas<'_> {
 }
 
 /// Fontconfig metadata for one installed SFNT font.
+#[derive(Clone)]
 pub struct InstalledFont {
     pub family: String,
     pub full_name: String,
@@ -396,6 +568,10 @@ pub struct InstalledFont {
 }
 
 pub fn installed_font(path: &std::path::Path) -> Option<InstalledFont> {
+    installed_font_face(path, 0).map(|(font, _)| font)
+}
+
+pub fn installed_font_face(path: &std::path::Path, index: u32) -> Option<(InstalledFont, u32)> {
     type Query = unsafe extern "C" fn(*const u8, u32, Handle, *mut i32) -> Handle;
     type GetString = unsafe extern "C" fn(Handle, *const u8, i32, *mut *const u8) -> i32;
     type GetInteger = unsafe extern "C" fn(Handle, *const u8, i32, *mut i32) -> i32;
@@ -407,7 +583,7 @@ pub fn installed_font(path: &std::path::Path) -> Option<InstalledFont> {
     let destroy: Unary = unsafe { std::mem::transmute(library.symbol("FcPatternDestroy")?) };
     let path = CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
     let mut count = 0;
-    let pattern = unsafe { query(path.as_ptr().cast(), 0, std::ptr::null_mut(), &mut count) };
+    let pattern = unsafe { query(path.as_ptr().cast(), index, std::ptr::null_mut(), &mut count) };
     if pattern.is_null() {
         return None;
     }
@@ -429,7 +605,7 @@ pub fn installed_font(path: &std::path::Path) -> Option<InstalledFont> {
         italic: int(c"slant", 0) != 0,
     });
     unsafe { destroy(pattern) };
-    font
+    font.map(|font| (font, count.max(1) as u32))
 }
 
 /// Select the host's configured sans-serif font file.

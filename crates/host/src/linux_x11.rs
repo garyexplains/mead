@@ -65,6 +65,10 @@ struct Xlib {
     XPutPixel: unsafe extern "C" fn(*mut XImage, i32, i32, usize) -> i32,
     XCreatePixmap: unsafe extern "C" fn(usize, usize, u32, u32, u32) -> usize,
     XFreePixmap: unsafe extern "C" fn(usize, usize) -> i32,
+    XCreateBitmapFromData: unsafe extern "C" fn(usize, usize, *const u8, u32, u32) -> usize,
+    XCreatePixmapCursor: unsafe extern "C" fn(usize, usize, usize, *const XColor, *const XColor, u32, u32) -> usize,
+    XDefineCursor: unsafe extern "C" fn(usize, usize, usize) -> i32,
+    XFreeCursor: unsafe extern "C" fn(usize, usize) -> i32,
     XFillRectangle: unsafe extern "C" fn(usize, usize, usize, i32, i32, u32, u32) -> i32,
     XCopyArea: unsafe extern "C" fn(usize, usize, usize, usize, i32, i32, u32, u32, i32, i32) -> i32,
     XPutImage: unsafe extern "C" fn(usize, usize, usize, *mut XImage, i32, i32, i32, i32, u32, u32) -> i32,
@@ -76,6 +80,9 @@ struct Xlib {
     XDisplayHeight: unsafe extern "C" fn(usize, i32) -> i32,
     XRootWindow: unsafe extern "C" fn(display: usize, screen: i32) -> usize,
     XGetInputFocus: unsafe extern "C" fn(usize, *mut usize, *mut i32) -> i32,
+    XQueryPointer: unsafe extern "C" fn(
+        usize, usize, *mut usize, *mut usize, *mut i32, *mut i32, *mut i32, *mut i32, *mut u32,
+    ) -> i32,
     XGetWindowProperty: unsafe extern "C" fn(
         usize, usize, usize, i64, i64, i32, usize, *mut usize, *mut i32,
         *mut usize, *mut usize, *mut *mut u8,
@@ -97,6 +104,7 @@ struct Xlib {
     XStoreName: unsafe extern "C" fn(display: usize, window: usize, name: *const u8) -> i32,
     XMoveResizeWindow: unsafe extern "C" fn(usize, usize, i32, i32, u32, u32) -> i32,
     XMapWindow: unsafe extern "C" fn(display: usize, window: usize) -> i32,
+    XRaiseWindow: unsafe extern "C" fn(display: usize, window: usize) -> i32,
     XUnmapWindow: unsafe extern "C" fn(display: usize, window: usize) -> i32,
     XIconifyWindow: unsafe extern "C" fn(usize, usize, i32) -> i32,
     XBell: unsafe extern "C" fn(display: usize, percent: i32) -> i32,
@@ -142,6 +150,10 @@ fn resolve() -> Option<Xlib> {
         XPutPixel: transmute_symbol(&library, "XPutPixel")?,
         XCreatePixmap: transmute_symbol(&library, "XCreatePixmap")?,
         XFreePixmap: transmute_symbol(&library, "XFreePixmap")?,
+        XCreateBitmapFromData: transmute_symbol(&library, "XCreateBitmapFromData")?,
+        XCreatePixmapCursor: transmute_symbol(&library, "XCreatePixmapCursor")?,
+        XDefineCursor: transmute_symbol(&library, "XDefineCursor")?,
+        XFreeCursor: transmute_symbol(&library, "XFreeCursor")?,
         XFillRectangle: transmute_symbol(&library, "XFillRectangle")?,
         XCopyArea: transmute_symbol(&library, "XCopyArea")?,
         XPutImage: transmute_symbol(&library, "XPutImage")?,
@@ -152,6 +164,7 @@ fn resolve() -> Option<Xlib> {
         XDisplayHeight: transmute_symbol(&library, "XDisplayHeight")?,
         XRootWindow: transmute_symbol(&library, "XRootWindow")?,
         XGetInputFocus: transmute_symbol(&library, "XGetInputFocus")?,
+        XQueryPointer: transmute_symbol(&library, "XQueryPointer")?,
         XGetWindowProperty: transmute_symbol(&library, "XGetWindowProperty")?,
         XChangeProperty: transmute_symbol(&library, "XChangeProperty")?,
         XDeleteProperty: transmute_symbol(&library, "XDeleteProperty")?,
@@ -160,6 +173,7 @@ fn resolve() -> Option<Xlib> {
         XStoreName: transmute_symbol(&library, "XStoreName")?,
         XMoveResizeWindow: transmute_symbol(&library, "XMoveResizeWindow")?,
         XMapWindow: transmute_symbol(&library, "XMapWindow")?,
+        XRaiseWindow: transmute_symbol(&library, "XRaiseWindow")?,
         XUnmapWindow: transmute_symbol(&library, "XUnmapWindow")?,
         XIconifyWindow: transmute_symbol(&library, "XIconifyWindow")?,
         XBell: transmute_symbol(&library, "XBell")?,
@@ -187,6 +201,7 @@ struct X11State {
     wm_delete_window: usize,
     wm_state: usize,
     net_wm_state: usize,
+    demands_attention: usize,
     maximize_atoms: [usize; 2],
 }
 
@@ -212,6 +227,7 @@ fn state() -> Option<&'static X11State> {
             let wm_state = unsafe { (lib.XInternAtom)(display, c"WM_STATE".as_ptr().cast(), 0) };
             let atom = |name: &std::ffi::CStr| unsafe { (lib.XInternAtom)(display, name.as_ptr().cast(), 0) };
             let net_wm_state = atom(c"_NET_WM_STATE");
+            let demands_attention = atom(c"_NET_WM_STATE_DEMANDS_ATTENTION");
             let maximize_atoms = [
                 atom(c"_NET_WM_STATE_MAXIMIZED_VERT"),
                 atom(c"_NET_WM_STATE_MAXIMIZED_HORZ"),
@@ -225,6 +241,7 @@ fn state() -> Option<&'static X11State> {
                 wm_delete_window,
                 wm_state,
                 net_wm_state,
+                demands_attention,
                 maximize_atoms,
             })
         })
@@ -499,6 +516,65 @@ pub fn window_xid(hwnd: usize) -> Option<usize> {
     GUEST_WINDOWS.lock().unwrap().get(&hwnd).map(|window| window.host.xid)
 }
 
+#[repr(C)]
+struct XColor {
+    pixel: usize,
+    rgb: [u16; 3],
+    flags: u8,
+    pad: u8,
+}
+
+/// Set the pointer for the specified guest top-level windows. A missing
+/// bitmap restores the cursor inherited from the X11 parent.
+pub fn set_guest_cursor(
+    handles: &[usize],
+    bitmap: Option<([u32; 2], [u32; 2], &[u8], &[u8])>,
+) {
+    let Some(state) = state() else { return };
+    let windows = GUEST_WINDOWS.lock().unwrap();
+    let lib = &state.lib;
+    let display = state.display;
+    let cursor = if let Some(([width, height], [x, y], source, mask)) = bitmap {
+        let length = (width as usize).div_ceil(8).checked_mul(height as usize);
+        if length != Some(source.len()) || length != Some(mask.len())
+            || x >= width || y >= height || width > u16::MAX.into() || height > u16::MAX.into()
+        {
+            return;
+        }
+        let source = unsafe { (lib.XCreateBitmapFromData)(display, state.root, source.as_ptr(), width, height) };
+        if source == 0 {
+            return;
+        }
+        let mask = unsafe { (lib.XCreateBitmapFromData)(display, state.root, mask.as_ptr(), width, height) };
+        let cursor = if mask == 0 {
+            0
+        } else {
+            let white = XColor { pixel: 0, rgb: [u16::MAX; 3], flags: 0, pad: 0 };
+            let black = XColor { pixel: 0, rgb: [0; 3], flags: 0, pad: 0 };
+            let cursor = unsafe { (lib.XCreatePixmapCursor)(display, source, mask, &white, &black, x, y) };
+            unsafe { (lib.XFreePixmap)(display, mask) };
+            cursor
+        };
+        unsafe { (lib.XFreePixmap)(display, source) };
+        if cursor == 0 {
+            return;
+        }
+        cursor
+    } else {
+        0
+    };
+    for handle in handles {
+        if let Some(window) = windows.get(handle) {
+            unsafe { (lib.XDefineCursor)(display, window.host.xid, cursor) };
+        }
+    }
+    if cursor != 0 {
+        // The server retains the cursor for every window that references it.
+        unsafe { (lib.XFreeCursor)(display, cursor) };
+    }
+    unsafe { (lib.XFlush)(display) };
+}
+
 /// Request uniform opacity from the X11 compositor.
 pub fn set_guest_window_opacity(hwnd: usize, alpha: u8) {
     let Some(state) = state() else { return };
@@ -522,6 +598,59 @@ pub fn set_guest_window_opacity(hwnd: usize, alpha: u8) {
         }
         (state.lib.XFlush)(state.display);
     }
+}
+
+/// Request a dark window frame from window managers that honor GTK theme hints.
+pub fn set_guest_window_dark_frame(hwnd: usize, dark: bool) {
+    let Some(state) = state() else { return };
+    let windows = GUEST_WINDOWS.lock().unwrap();
+    let Some(window) = windows.get(&hwnd) else { return };
+    let xid = window.host.xid;
+    unsafe {
+        let atom = |name: &std::ffi::CStr| {
+            (state.lib.XInternAtom)(state.display, name.as_ptr().cast(), 0)
+        };
+        let property = atom(c"_GTK_THEME_VARIANT");
+        if dark {
+            (state.lib.XChangeProperty)(
+                state.display, xid, property, atom(c"UTF8_STRING"), 8, 0,
+                b"dark".as_ptr(), 4,
+            );
+        } else {
+            (state.lib.XDeleteProperty)(state.display, xid, property);
+        }
+        (state.lib.XFlush)(state.display);
+    }
+}
+
+pub fn set_guest_window_blur(hwnd: usize, region: Option<&[[i32; 4]]>) -> bool {
+    let Some(state) = state() else { return false };
+    let windows = GUEST_WINDOWS.lock().unwrap();
+    let Some(window) = windows.get(&hwnd) else { return false };
+    let xid = window.host.xid;
+    unsafe {
+        let property = (state.lib.XInternAtom)(
+            state.display, c"_KDE_NET_WM_BLUR_BEHIND_REGION".as_ptr().cast(), 0,
+        );
+        if let Some(rectangles) = region {
+            let coordinates: Vec<std::ffi::c_long> = rectangles.iter()
+                .flat_map(|&[left, top, right, bottom]| {
+                    [left, top, right.saturating_sub(left), bottom.saturating_sub(top)]
+                        .map(std::ffi::c_long::from)
+                }).collect();
+            let Ok(count) = i32::try_from(coordinates.len()) else { return false };
+            const XA_CARDINAL: usize = 6;
+            // An empty property requests blur for the entire window.
+            (state.lib.XChangeProperty)(
+                state.display, xid, property, XA_CARDINAL, 32, 0,
+                coordinates.as_ptr().cast(), count,
+            );
+        } else {
+            (state.lib.XDeleteProperty)(state.display, xid, property);
+        }
+        (state.lib.XFlush)(state.display);
+    }
+    true
 }
 
 /// Set the X11 bounding shape for a top-level guest window.
@@ -621,6 +750,17 @@ pub fn focused_guest_window() -> Option<usize> {
     hwnd_for_xid(xid)
 }
 
+pub fn pointer_position() -> Option<[i32; 2]> {
+    let state = state()?;
+    let (mut root, mut child, mut x, mut y, mut window_x, mut window_y, mut mask) =
+        (0, 0, 0, 0, 0, 0, 0);
+    let on_screen = unsafe {
+        (state.lib.XQueryPointer)(state.display, state.root, &mut root, &mut child,
+            &mut x, &mut y, &mut window_x, &mut window_y, &mut mask)
+    };
+    (on_screen != 0).then_some([x, y])
+}
+
 pub fn request_guest_activation(hwnd: usize) -> bool {
     let Some(xid) = window_xid(hwnd) else { return false };
     let Some(state) = state() else { return false };
@@ -633,11 +773,32 @@ pub fn request_guest_activation(hwnd: usize) -> bool {
     send_wm_message(state, xid, atom, [1, 0, 0, 0, 0])
 }
 
+pub fn raise_guest_window(hwnd: usize) {
+    let Some(state) = state() else { return };
+    let windows = GUEST_WINDOWS.lock().unwrap();
+    let Some(window) = windows.get(&hwnd) else { return };
+    unsafe {
+        (state.lib.XRaiseWindow)(state.display, window.host.xid);
+        (state.lib.XFlush)(state.display);
+    }
+}
+
 pub fn set_guest_maximized(window: HostWindow, maximized: bool) -> bool {
     let Some(state) = state() else { return false };
     let [vertical, horizontal] = state.maximize_atoms;
     send_wm_message(state, window.xid, state.net_wm_state,
         [i64::from(maximized), vertical as i64, horizontal as i64, 1, 0])
+}
+
+pub fn set_guest_window_attention(hwnd: usize, attention: bool) -> bool {
+    let Some(xid) = window_xid(hwnd) else { return false };
+    let Some(state) = state() else { return false };
+    send_wm_message(
+        state,
+        xid,
+        state.net_wm_state,
+        [i64::from(attention), state.demands_attention as i64, 0, 1, 0],
+    )
 }
 
 fn send_wm_message(state: &X11State, xid: usize, message_type: usize, data: [i64; 5]) -> bool {
@@ -724,9 +885,9 @@ pub fn unregister_guest_window(hwnd: usize) {
 pub enum HostEventKind {
     /// The user clicked the close button (WM_DELETE_WINDOW).
     CloseRequested,
-    MouseDown { timestamp: u32 },
-    MouseUp,
-    MouseMove,
+    MouseDown { timestamp: u32, screen: [i32; 2] },
+    MouseUp { screen: [i32; 2] },
+    MouseMove { screen: [i32; 2] },
     KeyDown { text: Option<char>, shift: bool, control: bool, alt: bool },
     KeyUp { alt: bool },
     Focus(bool),
@@ -772,6 +933,8 @@ const X_CLIENT_MESSAGE: i32 = 33;
 /// `XKeyEvent`/`XButtonEvent` field offsets inside a 192-byte `XEvent` (x86-64).
 const OFFSET_X: usize = 64;
 const OFFSET_Y: usize = 68;
+const OFFSET_X_ROOT: usize = 72;
+const OFFSET_Y_ROOT: usize = 76;
 const OFFSET_STATE_BUTTON: usize = 84;
 
 fn little_i32(bytes: &[u8], offset: usize) -> i32 {
@@ -930,10 +1093,11 @@ pub fn poll_events() -> Vec<HostEvent> {
                     }
                 }
                 X_BUTTON_PRESS | X_BUTTON_RELEASE => {
+                    let screen = [little_i32(&event, OFFSET_X_ROOT), little_i32(&event, OFFSET_Y_ROOT)];
                     let kind = if event_type == X_BUTTON_PRESS {
-                        HostEventKind::MouseDown { timestamp: little_u32(&event, 56) }
+                        HostEventKind::MouseDown { timestamp: little_u32(&event, 56), screen }
                     } else {
-                        HostEventKind::MouseUp
+                        HostEventKind::MouseUp { screen }
                     };
                     events.push(HostEvent {
                         kind,
@@ -945,7 +1109,9 @@ pub fn poll_events() -> Vec<HostEvent> {
                     });
                 }
                 X_MOTION_NOTIFY => events.push(HostEvent {
-                    kind: HostEventKind::MouseMove,
+                    kind: HostEventKind::MouseMove {
+                        screen: [little_i32(&event, OFFSET_X_ROOT), little_i32(&event, OFFSET_Y_ROOT)],
+                    },
                     xid,
                     param: 0,
                     x: little_i32(&event, OFFSET_X),

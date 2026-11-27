@@ -1106,6 +1106,19 @@ fn counted_text(input: *const u16, length: i32) -> Option<String> {
     Some(String::from_utf16_lossy(&units))
 }
 
+pub unsafe extern "win64" fn CompareStringW(
+    locale_id: u32, flags: u32, left: *const u16, left_len: i32, right: *const u16, right_len: i32,
+) -> i32 {
+    let Some(name) = locale_name_for_lcid(locale_id) else {
+        rt::set_guest_last_error(87);
+        return 0;
+    };
+    unsafe {
+        CompareStringEx(name.as_ptr(), flags, left, left_len, right, right_len,
+            std::ptr::null(), std::ptr::null(), 0)
+    }
+}
+
 pub unsafe extern "win64" fn CompareStringEx(
     name: *const u16,
     flags: u32,

@@ -427,7 +427,7 @@ fn paste() -> Vec<u16> {
     super::CLIPBOARD_STORE
         .lock()
         .unwrap()
-        .get(&CF_UNICODETEXT)
+        .get(CF_UNICODETEXT)
         .map(|bytes| {
             bytes
                 .chunks_exact(2)

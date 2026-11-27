@@ -62,6 +62,7 @@ unsafe extern "C" {
 
 thread_local! {
     static TM_BUFFER: UnsafeCell<CrtTm> = const { UnsafeCell::new(INVALID_TM) };
+    static CTIME_BUFFER: UnsafeCell<[u8; 26]> = const { UnsafeCell::new([0; 26]) };
 }
 
 fn local_time(seconds: i64) -> Option<HostTm> {
@@ -231,9 +232,49 @@ pub unsafe extern "win64" fn localtime64(input: *const i64) -> *mut CrtTm {
     })
 }
 
+pub unsafe extern "win64" fn ctime64(input: *const i64) -> *mut u8 {
+    let mut tm = INVALID_TM;
+    if unsafe { localtime64_s(&mut tm, input) } != 0 {
+        return std::ptr::null_mut();
+    }
+    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let text = format!(
+        "{} {} {:2} {:02}:{:02}:{:02} {:04}\n",
+        DAYS[tm.weekday as usize], MONTHS[tm.month as usize], tm.day,
+        tm.hour, tm.minute, tm.second, tm.year + 1900,
+    );
+    CTIME_BUFFER.with(|buffer| {
+        let output = buffer.get().cast::<u8>();
+        unsafe {
+            output.copy_from_nonoverlapping(text.as_ptr(), 25);
+            output.add(25).write(0);
+        }
+        output
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ctime64_formats_local_time_and_reuses_the_thread_buffer() {
+        let input = 4 * 86_400;
+        unsafe {
+            let result = ctime64(&input);
+            assert!(!result.is_null());
+            let text = std::ffi::CStr::from_ptr(result.cast()).to_bytes();
+            let local = local_time(input).unwrap().tm;
+            assert_eq!(text.len(), 25);
+            assert_eq!(&text[8..10], format!("{:2}", local.day).as_bytes());
+            assert_eq!(text[24], b'\n');
+            assert_eq!(ctime64(&(input + 86_400)), result);
+            assert!(ctime64(&-1).is_null());
+        }
+    }
 
     #[test]
     fn utc_calendar_and_wide_format_use_guest_layouts() {

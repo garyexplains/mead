@@ -148,11 +148,11 @@ pub(in crate::storage) unsafe fn result(
     0
 }
 
-fn worker(key: Key, id: usize, pipe: Arc<Pipe>) {
+fn worker(key: Key, id: usize, pipe: Arc<Pipe>, connection: Option<Arc<Connection>>) {
     let fd = if key.1 == Direction::Connect {
         pipe.server.as_ref().unwrap().listener.socket.as_raw_fd()
     } else {
-        pipe.connection.get().unwrap().control.as_raw_fd()
+        connection.as_ref().unwrap().control.as_raw_fd()
     };
     let mut poll_fd = PollFd {
         fd,
@@ -193,8 +193,7 @@ fn accept(pipe: &Pipe) -> io::Result<()> {
         match server.listener.socket.accept() {
             Ok((stream, _)) => {
                 stream.set_nonblocking(pipe.nonblocking.load(Ordering::Relaxed))?;
-                return pipe.connection.set(Connection::new(stream)?)
-                    .map_err(|_| io::ErrorKind::AlreadyExists.into());
+                return pipe.install_connection(Connection::new(stream)?);
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
@@ -219,7 +218,7 @@ pub(super) unsafe fn connect(handle: usize, overlapped: *mut u8) -> i32 {
         rt::set_guest_last_error(170);
         return 0;
     }
-    if pipe.connection.get().is_some() {
+    if pipe.connection().is_some() {
         rt::set_guest_last_error(535);
         return 0;
     }
@@ -252,7 +251,7 @@ pub(super) unsafe fn connect(handle: usize, overlapped: *mut u8) -> i32 {
         overlapped.add(8).cast::<usize>().write_unaligned(0);
     }
     requests.insert(key, request);
-    if std::thread::Builder::new().spawn(move || worker(key, id, pipe)).is_err() {
+    if std::thread::Builder::new().spawn(move || worker(key, id, pipe, None)).is_err() {
         requests.remove(&key);
         unsafe { overlapped.cast::<usize>().write_unaligned(STATUS_INSUFFICIENT_RESOURCES) };
         rt::set_guest_last_error(8);
@@ -279,7 +278,7 @@ unsafe fn submit(
         rt::set_guest_last_error(6);
         return 0;
     }
-    let Some(connection) = pipe.connection.get().filter(|_| !pipe.messages) else {
+    let Some(connection) = pipe.connection().filter(|_| !pipe.messages) else {
         rt::set_guest_last_error(if pipe.messages { 50 } else { 233 });
         return 0;
     };
@@ -333,7 +332,7 @@ unsafe fn submit(
     let id = request.id;
     requests.insert(key, request);
     if std::thread::Builder::new()
-        .spawn(move || worker(key, id, pipe))
+        .spawn(move || worker(key, id, pipe, Some(connection)))
         .is_err()
     {
         let request = requests.remove(&key).unwrap();
@@ -393,6 +392,19 @@ pub(in crate::storage) unsafe fn write(
     }
 }
 
+pub(super) fn disconnect(handle: usize, pipe: &Pipe) -> bool {
+    let mut requests = REQUESTS.lock().unwrap();
+    let mut current = pipe.connection.lock().unwrap();
+    let Some(connection) = current.take() else { return false };
+    let _ = connection.control.shutdown(std::net::Shutdown::Both);
+    for direction in [Direction::Read, Direction::Write] {
+        if let Some(request) = requests.remove(&(handle, direction)) {
+            unsafe { finish(handle, request, STATUS_PIPE_BROKEN) };
+        }
+    }
+    true
+}
+
 pub(super) fn cancel(handle: usize, overlapped: usize, thread: Option<u32>) -> bool {
     let mut requests = REQUESTS.lock().unwrap();
     let mut cancelled = false;
@@ -416,7 +428,7 @@ mod tests {
     use std::{
         io::Write,
         os::unix::net::UnixStream,
-        sync::{atomic::AtomicBool, OnceLock},
+        sync::atomic::AtomicBool,
     };
 
     #[test]
@@ -424,7 +436,7 @@ mod tests {
         let (reader, mut writer) = UnixStream::pair().unwrap();
         let pipe = super::super::push(Pipe {
             server: None,
-            connection: OnceLock::from(super::super::Connection::new(reader).unwrap()),
+            connection: Mutex::new(Some(Arc::new(super::super::Connection::new(reader).unwrap()))),
             messages: false,
             read_messages: AtomicBool::new(false),
             nonblocking: AtomicBool::new(false),

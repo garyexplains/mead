@@ -116,6 +116,40 @@ pub unsafe extern "win64" fn getenv(name: *const c_char) -> *mut c_char {
     pointer.cast()
 }
 
+pub unsafe extern "win64" fn putenv_s(name: *const u8, value: *const u8) -> i32 {
+    if name.is_null() || value.is_null() {
+        invalid_parameter_noinfo();
+        set_crt_errno(22);
+        return 22;
+    }
+    let key = unsafe { std::ffi::CStr::from_ptr(name.cast()) }.to_bytes();
+    if key.is_empty() || key.contains(&b'=') {
+        invalid_parameter_noinfo();
+        set_crt_errno(22);
+        return 22;
+    }
+    let value = if unsafe { value.read() } == 0 { std::ptr::null() } else { value };
+    if unsafe { crate::storage::SetEnvironmentVariableA(name, value) } != 0 {
+        0
+    } else {
+        set_crt_errno(22);
+        22
+    }
+}
+
+#[test]
+fn putenv_s_replaces_and_removes_guest_environment_values() {
+    let name = c"MEAD_TEST_CRT_PUTENV";
+    unsafe {
+        assert_eq!(putenv_s(name.as_ptr().cast(), c"first".as_ptr().cast()), 0);
+        assert_eq!(std::ffi::CStr::from_ptr(getenv(name.as_ptr())), c"first");
+        assert_eq!(putenv_s(c"mead_test_crt_putenv".as_ptr().cast(), c"second".as_ptr().cast()), 0);
+        assert_eq!(std::ffi::CStr::from_ptr(getenv(name.as_ptr())), c"second");
+        assert_eq!(putenv_s(name.as_ptr().cast(), c"".as_ptr().cast()), 0);
+        assert!(getenv(name.as_ptr()).is_null());
+    }
+}
+
 pub unsafe extern "win64" fn getenv_s(
     required: *mut usize,
     output: *mut c_char,
@@ -521,6 +555,77 @@ pub unsafe extern "win64" fn stdio_common_vswprintf_s(
     crate::msvcrt::_vsnwprintf(dst, count, fmt, va)
 }
 
+pub unsafe extern "win64" fn stdio_common_vsnwprintf_s(
+    _options: u64, dst: *mut u16, capacity: usize, max_count: usize,
+    fmt: *const u16, _locale: usize, va: usize,
+) -> i32 {
+    if dst.is_null() && capacity == 0 && max_count == 0 && !fmt.is_null() {
+        return 0;
+    }
+    if dst.is_null() || capacity == 0 {
+        set_crt_errno(22);
+        invalid_parameter_noinfo();
+        return -1;
+    }
+    unsafe { dst.write_unaligned(0) };
+    let Some(format) = (unsafe { rt::wide_to_string(fmt) }) else {
+        set_crt_errno(22);
+        invalid_parameter_noinfo();
+        return -1;
+    };
+    let Some(text) = (unsafe { crate::msvcrt::format_printf(&format, va, true) }) else {
+        return -1;
+    };
+    let units: Vec<_> = text.encode_utf16().collect();
+    let limit = (capacity - 1).min(max_count);
+    if units.len() > limit && max_count != usize::MAX && max_count >= capacity {
+        set_crt_errno(34);
+        invalid_parameter_noinfo();
+        return -1;
+    }
+    let written = units.len().min(limit);
+    unsafe {
+        std::ptr::copy_nonoverlapping(units.as_ptr(), dst, written);
+        dst.add(written).write_unaligned(0);
+    }
+    if written == units.len() { i32::try_from(written).unwrap_or(-1) } else { -1 }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn stdio_common_vfwprintf(
+    _options: u64, stream: usize, fmt: *const u16, _locale: usize, va: usize,
+) -> i32 {
+    let Some(format) = (unsafe { rt::wide_to_string(fmt) }) else {
+        set_crt_errno(22);
+        return -1;
+    };
+    let Some(text) = (unsafe { crate::msvcrt::format_printf(&format, va, true) }) else {
+        return -1;
+    };
+    let units: Vec<_> = text.encode_utf16().collect();
+    if crate::msvcrt::linux_stdio::write_wide_text(stream, &units) == 0 {
+        i32::try_from(units.len()).unwrap_or(-1)
+    } else {
+        -1
+    }
+}
+
+#[test]
+fn secure_wide_printf_distinguishes_truncation_from_capacity_failure() {
+    let format: Vec<_> = "abc%d".encode_utf16().chain([0]).collect();
+    let args = [7usize];
+    let mut buffer = [0xffffu16; 5];
+    let va = args.as_ptr() as usize;
+    unsafe {
+        assert_eq!(stdio_common_vsnwprintf_s(0, buffer.as_mut_ptr(), 5, 4, format.as_ptr(), 0, va), 4);
+        assert_eq!(buffer, [97, 98, 99, 55, 0]);
+        assert_eq!(stdio_common_vsnwprintf_s(0, buffer.as_mut_ptr(), 4, usize::MAX, format.as_ptr(), 0, va), -1);
+        assert_eq!(&buffer[..4], &[97, 98, 99, 0]);
+        assert_eq!(stdio_common_vsnwprintf_s(0, buffer.as_mut_ptr(), 4, 4, format.as_ptr(), 0, va), -1);
+        assert_eq!(buffer[0], 0);
+    }
+}
+
 /// Format a Win64 va_list into a narrow buffer.
 pub unsafe extern "win64" fn stdio_common_vsprintf(
     options: u64,
@@ -660,7 +765,9 @@ pub extern "win64" fn acrt_iob_func(index: u32) -> usize {
 
 mod descriptors;
 #[cfg(target_os = "linux")]
-pub(crate) use descriptors::{clear_descriptor_eof, descriptor_uses_utf8};
+pub(crate) mod linux_spawn;
+#[cfg(target_os = "linux")]
+pub(crate) use descriptors::{clear_descriptor_eof, close_stream_descriptor, descriptor_uses_utf8};
 pub use descriptors::{close_fd, commit_fd, dup, dup2, eof_fd, get_osfhandle, length_fd, length_fd64, open_osfhandle, open_fd, open_wide_fd, pipe_fds, read_fd, write_fd, resize_fd, resize_fd64, seek_fd, seek_fd64, setmode, tell_fd, tell_fd64};
 
 pub extern "win64" fn wpopen(_command: *const u16, _mode: *const u16) -> usize {
@@ -1056,22 +1163,45 @@ pub extern "win64" fn config_thread_locale(mode: i32) -> i32 {
     mode
 }
 
-/// `_seh_filter_exe`: do not claim exceptions the runtime cannot translate.
+/// The CRT filters leave exception dispatch to the guest unwind machinery.
 pub extern "win64" fn seh_filter_exe(_code: u32, _exception_info: *mut u8) -> i32 {
     0 // EXCEPTION_CONTINUE_SEARCH
 }
 
-/// Minimal stable C error text. The returned string is arena-owned.
-pub extern "win64" fn strerror(error: i32) -> *mut c_char {
+fn crt_error_text(error: i32) -> std::borrow::Cow<'static, str> {
     let message = match error {
         0 => "No error",
         2 => "No such file or directory",
         5 => "Access denied",
         12 => "Not enough memory",
+        13 => "Permission denied",
         22 => "Invalid argument",
-        _ => return alloc_c_string(format!("Unknown error {error}").as_bytes()) as *mut c_char,
+        34 => "Result too large",
+        42 => "Illegal byte sequence",
+        _ => return format!("Unknown error {error}").into(),
     };
-    alloc_c_string(message.as_bytes()) as *mut c_char
+    message.into()
+}
+
+/// Minimal stable C error text. The returned string is arena-owned.
+pub extern "win64" fn strerror(error: i32) -> *mut c_char {
+    alloc_c_string(crt_error_text(error).as_bytes()) as *mut c_char
+}
+
+pub unsafe extern "win64" fn perror(prefix: *const c_char) {
+    use std::io::Write;
+
+    let errno = unsafe { (crate::msvcrt::_errno() as *const i32).read() };
+    let message = crt_error_text(errno);
+    let mut stderr = std::io::stderr().lock();
+    if !prefix.is_null() {
+        let prefix = unsafe { std::ffi::CStr::from_ptr(prefix) }.to_bytes();
+        if !prefix.is_empty() {
+            let _ = stderr.write_all(prefix);
+            let _ = stderr.write_all(b": ");
+        }
+    }
+    let _ = writeln!(stderr, "{message}");
 }
 
 const CTYPE_BIAS: usize = 128;
@@ -1112,6 +1242,10 @@ pub extern "win64" fn lc_locale_name_func() -> *const *const u16 {
 
 pub extern "win64" fn lc_codepage_func() -> u32 {
     0 // CP_ACP
+}
+
+pub extern "win64" fn lc_collate_cp_func() -> i32 {
+    0 // The runtime supports the C locale, with no collating code page.
 }
 
 pub extern "win64" fn lock_locales() {

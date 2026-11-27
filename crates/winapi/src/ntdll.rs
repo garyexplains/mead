@@ -855,7 +855,7 @@ pub unsafe extern "win64" fn RtlLargeIntegerToChar(
     unsafe { integer_to_char(value.read_unaligned(), base, capacity, output) }
 }
 
-fn parse_integer(units: impl Iterator<Item = u16>, mut base: u32) -> u32 {
+pub(crate) fn parse_integer(units: impl Iterator<Item = u16>, mut base: u32) -> u32 {
     let mut units = units.skip_while(|&unit| unit <= 32).peekable();
     let negative = units.peek() == Some(&u16::from(b'-'));
     if negative || units.peek() == Some(&u16::from(b'+')) {
@@ -2674,6 +2674,25 @@ unsafe fn write_volume_identity(output: *mut u8, capacity: usize, volume: bool) 
         size += 2;
     }
     (STATUS_SUCCESS, size)
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn NtFlushProcessWriteBuffers() -> NtStatus {
+    static PRIVATE_REGISTERED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    fn barrier(command: libc::c_int) -> bool {
+        unsafe { libc::syscall(libc::SYS_membarrier, command, 0, 0) == 0 }
+    }
+
+    let registered = *PRIVATE_REGISTERED.get_or_init(|| {
+        barrier(libc::MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED)
+    });
+    if (registered && barrier(libc::MEMBARRIER_CMD_PRIVATE_EXPEDITED))
+        || barrier(libc::MEMBARRIER_CMD_GLOBAL)
+    {
+        0 // STATUS_SUCCESS
+    } else {
+        0xc000_00bbu32 as i32 // STATUS_NOT_SUPPORTED
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -4794,6 +4813,7 @@ pub unsafe fn query_system_information(
         0 if x86 => 44, // SystemBasicInformation with 32-bit pointers
         0 => 64, // SystemBasicInformation
         1 => 12, // SystemProcessorInformation
+        28 => 12, // SystemTimeAdjustmentInformation
         _ => return 0xc000_0003_u32 as i32, // STATUS_INVALID_INFO_CLASS
     };
     if !returned.is_null() {
@@ -4804,6 +4824,13 @@ pub unsafe fn query_system_information(
     }
     if information.is_null() {
         return STATUS_INVALID_PARAMETER;
+    }
+    if class == 28 {
+        let output = information.cast::<u32>();
+        unsafe {
+            crate::kernel32::GetSystemTimeAdjustment(output, output.add(1), output.add(2).cast());
+        }
+        return STATUS_SUCCESS;
     }
     let mut system = [0u8; 48];
     unsafe { crate::kernel32::GetSystemInfo(system.as_mut_ptr()) };
@@ -4816,7 +4843,7 @@ pub unsafe fn query_system_information(
             .map_or(0, |info| crate::kernel32::linux_memory_bytes(&info, "MemTotal"))
             / u64::from(page_size);
         let pages = pages.min(u64::from(u32::MAX)) as u32;
-        output[4..8].copy_from_slice(&156250u32.to_le_bytes());
+        output[4..8].copy_from_slice(&crate::kernel32::SYSTEM_TIME_INCREMENT.to_le_bytes());
         output[8..12].copy_from_slice(&page_size.to_le_bytes());
         output[12..16].copy_from_slice(&pages.to_le_bytes());
         output[20..24].copy_from_slice(&pages.saturating_sub(1).to_le_bytes());
@@ -4840,6 +4867,26 @@ pub unsafe fn query_system_information(
         output[6..8].copy_from_slice(&(count as u16).to_le_bytes());
     }
     STATUS_SUCCESS
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn time_adjustment_query_agrees_with_win32_and_basic_information() {
+    let mut time = [0u32; 3];
+    let mut basic = [0u8; 64];
+    let mut returned = 0;
+    unsafe {
+        assert_eq!(NtQuerySystemInformation(28, time.as_mut_ptr().cast(), 12, &mut returned), 0);
+        assert_eq!(returned, 12);
+        assert_eq!(NtQuerySystemInformation(0, basic.as_mut_ptr(), 64, &mut returned), 0);
+        let mut adjustment = 0;
+        let mut increment = 0;
+        let mut disabled = 0;
+        assert_eq!(crate::kernel32::GetSystemTimeAdjustment(&mut adjustment, &mut increment, &mut disabled), 1);
+        assert_eq!(time, [adjustment, increment, disabled as u32]);
+        assert_eq!(increment, u32::from_le_bytes(basic[4..8].try_into().unwrap()));
+        assert_eq!(disabled, 1);
+    }
 }
 
 #[cfg(target_os = "linux")]

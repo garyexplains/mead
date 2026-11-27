@@ -234,6 +234,26 @@ extern "win64" fn bind(fd: usize, addr: *const u8, len: i32) -> i32 {
     result(unsafe { host_bind(fd as i32, addr.as_ptr(), len as u32) })
 }
 
+extern "win64" fn WSAConnect(
+    fd: usize,
+    address: *const u8,
+    length: i32,
+    caller_data: *const c_void,
+    callee_data: *mut c_void,
+    socket_qos: *const c_void,
+    group_qos: *const c_void,
+) -> i32 {
+    if !events::known(fd) {
+        return failed(10038);
+    }
+    if !caller_data.is_null() || !callee_data.is_null()
+        || !socket_qos.is_null() || !group_qos.is_null()
+    {
+        return failed(10045); // No connect data or Winsock QoS provider for Linux TCP/IP.
+    }
+    connect(fd, address, length)
+}
+
 extern "win64" fn listen(fd: usize, backlog: i32) -> i32 {
     let result = result(unsafe { host_listen(fd as i32, backlog) });
     if result == 0 {
@@ -262,6 +282,79 @@ unsafe extern "win64" fn accept(fd: usize, addr: *mut u8, len: *mut u32) -> usiz
         connected(value as usize);
     }
     value as isize as usize
+}
+
+type ConditionProc = unsafe extern "win64" fn(
+    *const AcceptBuffer, *const AcceptBuffer, *mut c_void, *mut c_void,
+    *const AcceptBuffer, *mut AcceptBuffer, *mut u32, usize,
+) -> i32;
+
+#[repr(C)]
+struct AcceptBuffer {
+    length: u32,
+    data: *mut u8,
+}
+
+unsafe extern "win64" fn WSAAccept(
+    fd: usize,
+    address: *mut u8,
+    length: *mut u32,
+    condition: Option<ConditionProc>,
+    context: usize,
+) -> usize {
+    if !events::known(fd) {
+        failed(10038);
+        return usize::MAX;
+    }
+    if !address.is_null() && (length.is_null() || unsafe { length.read_unaligned() } < 2) {
+        failed(10014);
+        return usize::MAX;
+    }
+    let Some(condition) = condition else {
+        return unsafe { accept(fd, address, length) };
+    };
+    let mut peer = [0u8; 28];
+    let mut peer_length = peer.len() as u32;
+    let accepted = unsafe { accept(fd, peer.as_mut_ptr(), &mut peer_length) };
+    if accepted == usize::MAX {
+        return accepted;
+    }
+    let mut local = [0u8; 28];
+    let mut local_length = local.len() as u32;
+    if unsafe { getsockname(accepted, local.as_mut_ptr(), &mut local_length) } != 0 {
+        closesocket(accepted);
+        return usize::MAX;
+    }
+    let caller = AcceptBuffer { length: peer_length, data: peer.as_mut_ptr() };
+    let callee = AcceptBuffer { length: local_length, data: local.as_mut_ptr() };
+    let no_data = AcceptBuffer { length: 0, data: std::ptr::null_mut() };
+    let mut reply = AcceptBuffer { length: 0, data: std::ptr::null_mut() };
+    let mut group = 0;
+    let decision = unsafe {
+        condition(&caller, &no_data, std::ptr::null_mut(), std::ptr::null_mut(),
+                  &callee, &mut reply, &mut group, context)
+    };
+    let error = match decision {
+        0 if group == 0 && reply.length == 0 => {
+            if address.is_null() {
+                return accepted;
+            }
+            if unsafe { length.read_unaligned() } >= peer_length {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(peer.as_ptr(), address, peer_length as usize);
+                    length.write_unaligned(peer_length);
+                }
+                return accepted;
+            }
+            10014
+        }
+        1 => 10061, // CF_REJECT
+        0 | 2 => 10045, // Grouping, reply data and deferred acceptance require provider support.
+        _ => 10022,
+    };
+    closesocket(accepted);
+    failed(error);
+    usize::MAX
 }
 
 unsafe extern "win64" fn getpeername(fd: usize, addr: *mut u8, len: *mut u32) -> i32 {
@@ -403,6 +496,56 @@ extern "win64" fn htonl(n: u32) -> u32 {
 extern "win64" fn htons(n: u16) -> u16 {
     n.to_be()
 }
+
+fn write_byte_order_result<T>(socket: usize, output: *mut T, value: T) -> i32 {
+    if output.is_null() {
+        return failed(10014); // WSAEFAULT
+    }
+    if !is_socket(socket) {
+        return failed(10038); // WSAENOTSOCK
+    }
+    unsafe { output.write_unaligned(value) };
+    0
+}
+
+extern "win64" fn WSAHtonl(socket: usize, value: u32, output: *mut u32) -> i32 {
+    write_byte_order_result(socket, output, value.to_be())
+}
+
+extern "win64" fn WSAHtons(socket: usize, value: u16, output: *mut u16) -> i32 {
+    write_byte_order_result(socket, output, value.to_be())
+}
+
+extern "win64" fn WSANtohl(socket: usize, value: u32, output: *mut u32) -> i32 {
+    write_byte_order_result(socket, output, u32::from_be(value))
+}
+
+extern "win64" fn WSANtohs(socket: usize, value: u16, output: *mut u16) -> i32 {
+    write_byte_order_result(socket, output, u16::from_be(value))
+}
+
+#[test]
+fn winsock_byte_order_converts_both_widths_and_rejects_bad_arguments() {
+    // These APIs use the tracked socket identity without performing socket I/O.
+    let fd = usize::MAX - 1;
+    events::track(fd);
+    let mut long = 0;
+    let mut short = 0;
+    assert_eq!(WSAHtonl(fd, 0x1234_5678, &mut long), 0);
+    assert_eq!(long.to_ne_bytes(), [0x12, 0x34, 0x56, 0x78]);
+    assert_eq!(WSANtohl(fd, long, &mut long), 0);
+    assert_eq!(long, 0x1234_5678);
+    assert_eq!(WSAHtons(fd, 0x1234, &mut short), 0);
+    assert_eq!(short.to_ne_bytes(), [0x12, 0x34]);
+    assert_eq!(WSANtohs(fd, short, &mut short), 0);
+    assert_eq!(short, 0x1234);
+    assert_eq!(WSANtohs(fd, short, std::ptr::null_mut()), -1);
+    assert_eq!(WSAGetLastError(), 10014);
+    assert!(events::forget(fd));
+    assert_eq!(WSANtohs(fd, short, &mut short), -1);
+    assert_eq!(WSAGetLastError(), 10038);
+}
+
 unsafe extern "win64" fn gethostname(name: *mut u8, length: i32) -> i32 {
     if length <= 0 {
         return failed(10014);
@@ -448,7 +591,7 @@ extern "win64" fn inet_ntoa(address: u32) -> *const u8 {
 mod events;
 mod names;
 pub(crate) mod overlapped;
-use overlapped::{WSAGetOverlappedResult, WSAIoctl, WSARecv, WSASend};
+use overlapped::{WSAGetOverlappedResult, WSAIoctl, WSARecv, WSARecvFrom, WSASend, WSASendTo};
 
 pub(crate) fn is_socket(fd: usize) -> bool {
     events::known(fd)
@@ -456,10 +599,24 @@ pub(crate) fn is_socket(fd: usize) -> bool {
 
 pub(crate) use events::pump;
 use events::{
-    connected, connecting, listening, rearm, WSAAsyncSelect, WSAEnumNetworkEvents,
+    connected, connecting, listening, rearm, select, WSAAsyncSelect, WSAEnumNetworkEvents,
     WSAEventSelect,
 };
-use names::{freeaddrinfo, getaddrinfo, inet_ntop, WSAAddressToStringA};
+use names::{freeaddrinfo, getaddrinfo, getnameinfo, inet_ntop, WSAAddressToStringA};
+
+pub(crate) unsafe extern "win64" fn __WSAFDIsSet(socket: usize, set: *const u8) -> i32 {
+    if set.is_null() {
+        return 0;
+    }
+    let count = unsafe { set.cast::<u32>().read_unaligned() }.min(64);
+    for index in 0..count as usize {
+        let candidate = unsafe { set.add(8 + index * 8).cast::<usize>().read_unaligned() };
+        if socket == candidate {
+            return 1;
+        }
+    }
+    0
+}
 
 pub(crate) fn resolve(name: &str) -> Option<usize> {
     macro_rules! adapters {
@@ -477,9 +634,15 @@ pub(crate) fn resolve(name: &str) -> Option<usize> {
         WSAStartup,
         WSACleanup,
         WSAGetLastError,
+        WSAHtonl,
+        WSAHtons,
+        WSANtohl,
+        WSANtohs,
         WSASocketW,
         WSASend,
         WSARecv,
+        WSARecvFrom,
+        WSASendTo,
         WSAIoctl,
         WSAGetOverlappedResult,
         WSACreateEvent,
@@ -491,9 +654,11 @@ pub(crate) fn resolve(name: &str) -> Option<usize> {
         socket,
         closesocket,
         connect,
+        WSAConnect,
         bind,
         listen,
         accept,
+        WSAAccept,
         getpeername,
         getsockname,
         send,
@@ -511,6 +676,9 @@ pub(crate) fn resolve(name: &str) -> Option<usize> {
         inet_addr,
         inet_ntoa,
         getaddrinfo,
+        getnameinfo,
+        __WSAFDIsSet,
+        select,
         freeaddrinfo,
         inet_ntop,
         WSAAddressToStringA

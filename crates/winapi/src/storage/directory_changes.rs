@@ -1,5 +1,5 @@
 //! Directory change notification buffers backed by Linux inotify.
-use super::{file_error, with_file, HostFile};
+use super::{HostFile, file_error, with_file};
 use mead_rt as rt;
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -140,7 +140,7 @@ impl Watch {
                                 io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
                             ) =>
                         {
-                            continue
+                            continue;
                         }
                         Err(error) => return Err(error),
                     };
@@ -172,7 +172,7 @@ impl Watch {
                     io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
                 ) =>
             {
-                return Ok(None)
+                return Ok(None);
             }
             Err(error) => return Err(error),
         };
@@ -307,7 +307,7 @@ fn worker(handle: usize, watch: Arc<Mutex<Watch>>, request: Arc<Request>) {
                     events: 1,
                     ready: 0,
                 }; // POLLIN
-                   // Bound the wait so an idle worker can notice cancellation.
+                // Bound the wait so an idle worker can notice cancellation.
                 unsafe { poll(&mut descriptor, 1, 100) };
             }
             result => {
@@ -489,7 +489,7 @@ pub unsafe extern "win64" fn ReadDirectoryChangesW(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::{push_file, CloseHandle, FileDisposition};
+    use crate::storage::{CloseHandle, FileDisposition, push_file};
     use crate::sync::io_completion::{CreateIoCompletionPort, GetQueuedCompletionStatus};
 
     #[test]
@@ -569,4 +569,161 @@ mod tests {
         assert_eq!(CloseHandle(port), 1);
         std::fs::remove_dir_all(path).unwrap();
     }
+}
+
+#[derive(Clone, Copy)]
+enum NotificationState {
+    Armed,
+    Signaled,
+    Failed(u32),
+    Closed,
+}
+
+struct Notification {
+    handle: usize,
+    state: Mutex<NotificationState>,
+    changed: Condvar,
+}
+
+static NOTIFICATIONS: LazyLock<Mutex<HashMap<usize, Arc<Notification>>>> =
+    LazyLock::new(Default::default);
+
+pub unsafe extern "win64" fn FindFirstChangeNotificationW(
+    path: *const u16,
+    subtree: i32,
+    filter: u32,
+) -> usize {
+    let fail = |error| {
+        rt::set_guest_last_error(error);
+        usize::MAX
+    };
+    if filter == 0 || filter & !0x17f != 0 {
+        return fail(87);
+    }
+    let Some(path) = (unsafe { rt::wide_to_string(path) }) else {
+        return fail(87);
+    };
+    let watch = super::host_path(&path)
+        .and_then(|path| {
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(0x10000)
+                .open(path)
+        })
+        .and_then(|directory| Watch::new(directory, subtree != 0, filter));
+    let watch = match watch {
+        Ok(watch) => watch,
+        Err(error) => return fail(file_error(&error)),
+    };
+    let handle = unsafe { crate::sync::CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+    if handle == 0 {
+        return usize::MAX;
+    }
+    let notification = Arc::new(Notification {
+        handle,
+        state: Mutex::new(NotificationState::Armed),
+        changed: Condvar::new(),
+    });
+    NOTIFICATIONS
+        .lock()
+        .unwrap()
+        .insert(handle, notification.clone());
+    let worker = std::thread::Builder::new()
+        .name("mead-find-changes".into())
+        .spawn(move || notify_changes(notification, watch));
+    if worker.is_err() {
+        close_notification(handle);
+        return fail(8);
+    }
+    handle
+}
+
+fn notify_changes(notification: Arc<Notification>, mut watch: Watch) {
+    let mut descriptor = PollFd {
+        fd: watch.queue.as_raw_fd(),
+        events: 1,
+        ready: 0,
+    };
+    loop {
+        let mut state = notification
+            .changed
+            .wait_while(notification.state.lock().unwrap(), |state| {
+                matches!(state, NotificationState::Signaled)
+            })
+            .unwrap();
+        if !matches!(*state, NotificationState::Armed) {
+            return;
+        }
+        match watch.read(65536) {
+            Ok(None) => {
+                drop(state);
+                unsafe { poll(&mut descriptor, 1, 100) };
+            }
+            Ok(Some(_)) => {
+                *state = NotificationState::Signaled;
+                crate::sync::SetEvent(notification.handle);
+            }
+            Err(error) => {
+                *state = NotificationState::Failed(file_error(&error));
+                crate::sync::SetEvent(notification.handle);
+                return;
+            }
+        }
+    }
+}
+
+pub extern "win64" fn FindNextChangeNotification(handle: usize) -> i32 {
+    let notification = NOTIFICATIONS.lock().unwrap().get(&handle).cloned();
+    if let Some(notification) = notification {
+        let mut state = notification.state.lock().unwrap();
+        match *state {
+            NotificationState::Signaled => {
+                crate::sync::ResetEvent(handle);
+                *state = NotificationState::Armed;
+                notification.changed.notify_one();
+                return 1;
+            }
+            NotificationState::Armed => return 1,
+            NotificationState::Failed(error) => {
+                rt::set_guest_last_error(error);
+                return 0;
+            }
+            NotificationState::Closed => {}
+        }
+    }
+    rt::set_guest_last_error(6);
+    0
+}
+
+pub(super) fn close_notification(handle: usize) -> Option<i32> {
+    let notification = NOTIFICATIONS.lock().unwrap().remove(&handle)?;
+    let mut state = notification.state.lock().unwrap();
+    *state = NotificationState::Closed;
+    notification.changed.notify_one();
+    crate::sync::close_sync_handle(handle)
+}
+
+pub extern "win64" fn FindCloseChangeNotification(handle: usize) -> i32 {
+    close_notification(handle).unwrap_or_else(|| {
+        rt::set_guest_last_error(6);
+        0
+    })
+}
+
+#[test]
+fn find_change_notification_signals_and_rearms() {
+    let dir = std::env::temp_dir().join(format!("mead-find-notification-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path: Vec<_> = dir.to_str().unwrap().encode_utf16().chain([0]).collect();
+    let handle = unsafe { FindFirstChangeNotificationW(path.as_ptr(), 0, 1) };
+    assert_ne!(handle, usize::MAX);
+    std::fs::write(dir.join("first"), []).unwrap();
+    assert_eq!(crate::sync::WaitForSingleObject(handle, 2000), 0);
+    assert_eq!(FindNextChangeNotification(handle), 1);
+    assert_eq!(crate::sync::WaitForSingleObject(handle, 0), 258);
+    std::fs::write(dir.join("second"), []).unwrap();
+    assert_eq!(crate::sync::WaitForSingleObject(handle, 2000), 0);
+    assert_eq!(FindCloseChangeNotification(handle), 1);
+    assert_eq!(FindNextChangeNotification(handle), 0);
+    std::fs::remove_dir_all(dir).unwrap();
 }

@@ -184,6 +184,61 @@ unsafe fn with_global_data<T>(
     value
 }
 
+pub(super) unsafe fn snapshot_global_formats(object: usize) -> Result<BTreeMap<u16, Vec<u8>>, i32> {
+    let table = unsafe { (object as *const *const usize).read() };
+    let mut enumerator = 0usize;
+    let status = unsafe {
+        crate::user32::call_guest_win64(
+            table.add(8).read(), object, 1, &mut enumerator as *mut usize as usize, 0,
+        )
+    } as i32;
+    if status < 0 {
+        return Err(status);
+    }
+    if enumerator == 0 {
+        return Err(POINTER);
+    }
+    let enumerator = super::bind_context::GuestObject(enumerator);
+    let table = unsafe { (enumerator.0 as *const *const usize).read() };
+    let mut formats = BTreeMap::new();
+    loop {
+        let mut format = DROP_FORMAT;
+        let status = unsafe {
+            crate::user32::call_guest_win64(
+                table.add(3).read(), enumerator.0, 1, &mut format as *mut Format as usize, 0,
+            )
+        } as i32;
+        if status != 0 {
+            return if status < 0 { Err(status) } else { Ok(formats) };
+        }
+        if !format.target.is_null() {
+            super::CoTaskMemFree(format.target.cast_mut());
+            continue;
+        }
+        if format.medium & 1 == 0 || format.aspect != 1 || format.index != -1 {
+            continue;
+        }
+        format.medium = 1;
+        if let Some(bytes) = unsafe {
+            with_global_data(object, &format, |handle| {
+                let size = crate::kernel32::GlobalSize(handle);
+                (size != 0).then(|| std::slice::from_raw_parts(handle as *const u8, size).to_vec())
+            })
+        } {
+            formats.insert(format.format, bytes);
+        }
+    }
+}
+
+#[test]
+fn clipboard_snapshot_copies_global_data_before_releasing_the_object() {
+    let expected = BTreeMap::from([(13, vec![65, 0, 0, 0]), (1, vec![65, 0])]);
+    let source = super::bind_context::GuestObject(create_data_object(expected.clone()));
+    let actual = unsafe { snapshot_global_formats(source.0) }.unwrap();
+    drop(source);
+    assert_eq!(actual, expected);
+}
+
 fn cida_items(block: &[u8], only_one: bool, limit: usize) -> Option<(&[u8], Vec<&[u8]>)> {
     let word = |offset: usize| {
         Some(u32::from_le_bytes(block.get(offset..offset + 4)?.try_into().ok()?) as usize)

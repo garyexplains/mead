@@ -7,6 +7,8 @@
 use crate::host;
 use mead_rt as rt;
 
+pub(crate) mod atoms;
+
 /// Reserve a separate range from current host static TLS indices for the
 /// manually-mapped guest's PE TLS block.
 pub const GUEST_STATIC_TLS_INDEX_GAP: u32 = 1024;
@@ -288,6 +290,14 @@ pub unsafe extern "win64" fn IsWow64Process2(
 
 pub extern "win64" fn GetCurrentProcessId() -> u32 {
     unsafe { host::GetCurrentProcessId() }
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn FlushProcessWriteBuffers() {
+    if crate::ntdll::NtFlushProcessWriteBuffers() != 0 {
+        static REPORT: std::sync::Once = std::sync::Once::new();
+        REPORT.call_once(|| rt::log(format_args!("FlushProcessWriteBuffers: host memory barrier unavailable")));
+    }
 }
 
 pub extern "win64" fn GetCurrentThreadId() -> u32 {
@@ -594,6 +604,26 @@ pub unsafe extern "win64" fn GetSystemTimeAsFileTime(out: *mut u64) {
         unsafe { out.write_unaligned(guest_filetime_now()) };
     }
     rt::log(format_args!("GetSystemTimeAsFileTime"));
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) const SYSTEM_TIME_INCREMENT: u32 = 156_250;
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn GetSystemTimeAdjustment(
+    adjustment: *mut u32, increment: *mut u32, disabled: *mut i32,
+) -> i32 {
+    if adjustment.is_null() || increment.is_null() || disabled.is_null() {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    // Guest wall time follows Linux rather than a guest-controlled clock slew.
+    unsafe {
+        adjustment.write_unaligned(SYSTEM_TIME_INCREMENT);
+        increment.write_unaligned(SYSTEM_TIME_INCREMENT);
+        disabled.write_unaligned(1);
+    }
+    1
 }
 
 pub extern "win64" fn GetTickCount() -> u32 {
@@ -1264,8 +1294,20 @@ pub unsafe fn format_message_wide(
     message_id: u32,
     mut argument: impl FnMut(usize) -> Option<usize>,
 ) -> Vec<u16> {
+    unsafe { render_format_message(flags, source, message_id, false, &mut argument) }
+        .encode_utf16().collect()
+}
+
+unsafe fn render_format_message(
+    flags: u32, source: *const u8, message_id: u32, ansi: bool,
+    argument: &mut impl FnMut(usize) -> Option<usize>,
+) -> String {
     let pattern = if (flags & FORMAT_MESSAGE_FROM_STRING != 0) && !source.is_null() {
-        rt::wide_to_string(source as *const u16).unwrap_or_default()
+        if ansi {
+            unsafe { ms_string(source) }
+        } else {
+            unsafe { rt::wide_to_string(source.cast()) }.unwrap_or_default()
+        }
     } else if let Some(msg) = crate::resources::lookup_message_table(message_id) {
         msg
     } else {
@@ -1320,7 +1362,7 @@ pub unsafe fn format_message_wide(
                             }
                         }
                         if let Some(value) = argument(number - 1) {
-                            rendered.push_str(&unsafe { format_message_insert(value, &format) });
+                            rendered.push_str(&unsafe { format_message_insert(value, &format, ansi) });
                         }
                         continue;
                     }
@@ -1331,10 +1373,10 @@ pub unsafe fn format_message_wide(
         }
         rendered
     };
-    text.encode_utf16().collect()
+    text
 }
 
-unsafe fn format_message_insert(value: usize, format: &str) -> String {
+unsafe fn format_message_insert(value: usize, format: &str, ansi: bool) -> String {
     let conversion = format.chars().last().unwrap_or('s');
     let modifiers = if format.is_empty() { "" } else { &format[..format.len() - conversion.len_utf8()] };
     let flags = modifiers.trim_end_matches(['h', 'l', 'w']);
@@ -1353,7 +1395,7 @@ unsafe fn format_message_insert(value: usize, format: &str) -> String {
         'p' => format!("{value:X}"),
         'c' | 'C' => char::from_u32(value as u16 as u32).unwrap_or(char::REPLACEMENT_CHARACTER).to_string(),
         's' | 'S' if value > 0x1_0000 => {
-            if modifiers.ends_with('h') || (conversion == 'S' && !modifiers.ends_with(['l', 'w'])) {
+            if modifiers.ends_with('h') || (!modifiers.ends_with(['l', 'w']) && (ansi == (conversion == 's'))) {
                 unsafe { std::ffi::CStr::from_ptr(value as *const i8) }.to_string_lossy().into_owned()
             } else {
                 unsafe { rt::wide_to_string(value as *const u16) }.unwrap_or_default()
@@ -1392,14 +1434,7 @@ pub unsafe extern "win64" fn FormatMessageW(
         rt::set_guest_last_error(87);
         return 0;
     }
-    let arg_array = if args == 0 || flags & FORMAT_MESSAGE_IGNORE_INSERTS != 0 {
-        std::ptr::null()
-    } else if flags & FORMAT_MESSAGE_ARGUMENT_ARRAY != 0 {
-        args as *const usize
-    } else {
-        let candidate = unsafe { (args as *const usize).read_unaligned() };
-        if candidate > 0x1_0000 { candidate as *const usize } else { args as *const usize }
-    };
+    let arg_array = unsafe { format_argument_array(flags, args) };
     let flags_for_render = if args == 0 { flags | FORMAT_MESSAGE_IGNORE_INSERTS } else { flags };
     let units = unsafe { format_message_wide(flags_for_render, source, message_id, |index| {
         (!arg_array.is_null()).then(|| arg_array.add(index).read_unaligned())
@@ -1423,6 +1458,55 @@ pub unsafe extern "win64" fn FormatMessageW(
         return 0;
     }
     unsafe { write_wide_zero_terminated(buffer, &units).unwrap_or(0) }
+}
+
+unsafe fn format_argument_array(flags: u32, args: usize) -> *const usize {
+    if args == 0 || flags & FORMAT_MESSAGE_IGNORE_INSERTS != 0 {
+        std::ptr::null()
+    } else if flags & FORMAT_MESSAGE_ARGUMENT_ARRAY != 0 {
+        args as *const usize
+    } else {
+        let candidate = unsafe { (args as *const usize).read_unaligned() };
+        if candidate > 0x1_0000 { candidate as *const usize } else { args as *const usize }
+    }
+}
+
+pub unsafe extern "win64" fn FormatMessageA(
+    flags: u32, source: *const u8, message_id: u32, _lang: u32,
+    buffer: *mut u8, count: u32, args: usize,
+) -> u32 {
+    if buffer.is_null() {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    let arg_array = unsafe { format_argument_array(flags, args) };
+    let render_flags = if args == 0 { flags | FORMAT_MESSAGE_IGNORE_INSERTS } else { flags };
+    let text = unsafe {
+        render_format_message(render_flags, source, message_id, true, &mut |index| {
+            (!arg_array.is_null()).then(|| arg_array.add(index).read_unaligned())
+        })
+    };
+    let needed = text.len() + 1;
+    let output = if flags & FORMAT_MESSAGE_ALLOCATE_BUFFER != 0 {
+        let address = LocalAlloc(0x40, needed.max(count as usize)) as *mut u8;
+        if address.is_null() {
+            rt::set_guest_last_error(8);
+            return 0;
+        }
+        unsafe { buffer.cast::<usize>().write_unaligned(address as usize) };
+        address
+    } else {
+        if (count as usize) < needed {
+            rt::set_guest_last_error(122);
+            return 0;
+        }
+        buffer
+    };
+    unsafe {
+        std::ptr::copy_nonoverlapping(text.as_ptr(), output, text.len());
+        output.add(text.len()).write(0);
+    }
+    text.len() as u32
 }
 
 /// Write a wide zero-terminated copy into `buffer`, returning chars written.
@@ -1966,6 +2050,43 @@ static USER_DLL_DIRS: std::sync::Mutex<std::collections::BTreeMap<usize, String>
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 #[cfg(target_os = "linux")]
+static DLL_DIRECTORY: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn SetDllDirectoryW(directory: *const u16) -> i32 {
+    let path = unsafe { rt::wide_to_string(directory) };
+    if path.as_ref().is_some_and(|path| path.encode_utf16().count() > 32766) {
+        rt::set_guest_last_error(206);
+        return 0;
+    }
+    *DLL_DIRECTORY.lock().unwrap() = path;
+    1
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn dll_directory_respects_explicit_search_flags() {
+    let directory = std::env::temp_dir().join(format!("mead-dll-directory-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let name = "mead-dll-directory-fixture.dll";
+    let file = directory.join(name);
+    std::fs::write(&file, []).unwrap();
+    let wide: Vec<_> = directory.to_str().unwrap().encode_utf16().chain([0]).collect();
+    assert_eq!(unsafe { SetDllDirectoryW(wide.as_ptr()) }, 1);
+    let legacy = resolve_guest_dll_path(name, 0);
+    let user = resolve_guest_dll_path(name, LOAD_LIBRARY_SEARCH_USER_DIRS);
+    let system = resolve_guest_dll_path(name, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    assert_eq!(unsafe { SetDllDirectoryW([0].as_ptr()) }, 1);
+    let empty = resolve_guest_dll_path(name, 0);
+    assert_eq!(unsafe { SetDllDirectoryW(std::ptr::null()) }, 1);
+    std::fs::remove_dir_all(directory).unwrap();
+    assert_eq!(legacy.as_ref(), Some(&file));
+    assert_eq!(user.as_ref(), Some(&file));
+    assert_eq!(system, None);
+    assert_eq!(empty, None);
+}
+
+#[cfg(target_os = "linux")]
 pub unsafe extern "win64" fn AddDllDirectory(directory: *const u16) -> usize {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static NEXT_COOKIE: AtomicUsize = AtomicUsize::new(1);
@@ -2027,7 +2148,7 @@ pub extern "win64" fn SetDefaultDllDirectories(flags: u32) -> i32 {
     1
 }
 
-fn resolve_guest_dll_path(name: &str) -> Option<std::path::PathBuf> {
+fn resolve_guest_dll_path(name: &str, _flags: u32) -> Option<std::path::PathBuf> {
     #[cfg(target_os = "linux")]
     let clean = name.trim().replace('\\', "/");
     #[cfg(not(target_os = "linux"))]
@@ -2046,17 +2167,33 @@ fn resolve_guest_dll_path(name: &str) -> Option<std::path::PathBuf> {
 
     let qualified = clean.contains('/') || clean.contains('\\') || clean.as_bytes().get(1) == Some(&b':');
     #[cfg(target_os = "linux")]
-    let search = DEFAULT_DLL_DIRS.load(std::sync::atomic::Ordering::Relaxed);
+    let search = {
+        let explicit = _flags & 0x1f00;
+        if explicit == 0 {
+            DEFAULT_DLL_DIRS.load(std::sync::atomic::Ordering::Relaxed)
+        } else if explicit & LOAD_LIBRARY_SEARCH_DEFAULT_DIRS != 0 {
+            explicit | LOAD_LIBRARY_SEARCH_APPLICATION_DIR
+                | LOAD_LIBRARY_SEARCH_USER_DIRS | LOAD_LIBRARY_SEARCH_SYSTEM32
+        } else {
+            explicit
+        }
+    };
+    #[cfg(target_os = "linux")]
+    let dll_directory = DLL_DIRECTORY.lock().unwrap().clone();
+    #[cfg(target_os = "linux")]
+    let search_current_directory = search == 0 && dll_directory.is_none();
     #[cfg(not(target_os = "linux"))]
     let search = 0;
-    let mut candidates: Vec<_> = if qualified || search == 0 {
+    #[cfg(not(target_os = "linux"))]
+    let search_current_directory = true;
+    let mut candidates: Vec<_> = if qualified || search_current_directory {
         [clean.as_str(), with_ext.as_str()].into_iter()
             .filter_map(|name| crate::storage::host_path(name).ok()).collect()
     } else {
         Vec::new()
     };
     #[cfg(target_os = "linux")]
-    if !qualified {
+    if !qualified && (_flags & 0x1f00 == 0 || _flags & 0x0100 != 0) {
         if let Some(path) = linux_dll::dependency_candidate(&file_only) {
             candidates.insert(0, path);
         }
@@ -2068,6 +2205,15 @@ fn resolve_guest_dll_path(name: &str) -> Option<std::path::PathBuf> {
                 if let Ok(path) = crate::storage::host_path(&candidate) {
                     candidates.push(path);
                 }
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if !qualified && (search == 0 || search & LOAD_LIBRARY_SEARCH_USER_DIRS != 0) {
+        if let Some(directory) = dll_directory.filter(|directory| !directory.is_empty()) {
+            let name = format!("{directory}\\{}", file_only.display());
+            if let Ok(path) = crate::storage::host_path(&name) {
+                candidates.push(path);
             }
         }
     }
@@ -2146,7 +2292,7 @@ pub fn load_or_find_guest_dll(name: &str) -> Option<usize> {
         return Some(existing_base);
     }
 
-    let path = resolve_guest_dll_path(name)?;
+    let path = resolve_guest_dll_path(name, 0)?;
     let bytes = std::fs::read(&path).ok()?;
     let img = mead_pe::Image::parse(&bytes).ok()?;
     let size = img.optional.size_of_image as usize;
@@ -2727,6 +2873,15 @@ pub unsafe extern "win64" fn lstrcpynA(dst: *mut u8, src: *const u8, count: i32)
 }
 
 /// `lstrlenW` — count UTF-16 units.
+pub unsafe extern "win64" fn lstrlenA(text: *const u8) -> i32 {
+    if text.is_null() { return 0; }
+    unsafe { std::ffi::CStr::from_ptr(text.cast()) }.to_bytes().len() as i32
+}
+
+pub extern "win64" fn GetCurrentPackageFullName(_length: *mut u32, _name: *mut u16) -> i32 {
+    15700 // APPMODEL_ERROR_NO_PACKAGE
+}
+
 pub unsafe extern "win64" fn lstrlenW(string: *const u16) -> i32 {
     if string.is_null() {
         return 0;
@@ -3234,9 +3389,24 @@ pub unsafe extern "win64" fn GetEnvironmentVariableW(
 }
 
 /// `GetTempPathW` — a stable temporary directory for the guest.
+const GUEST_TEMP_PATH: &str = "C:\\Windows\\Temp\\";
+
+pub unsafe extern "win64" fn GetTempPathA(size: u32, buffer: *mut u8) -> u32 {
+    let bytes = GUEST_TEMP_PATH.as_bytes();
+    if buffer.is_null() || (size as usize) <= bytes.len() {
+        rt::set_guest_last_error(122);
+        return bytes.len() as u32 + 1;
+    }
+    unsafe {
+        buffer.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+        buffer.add(bytes.len()).write(0);
+    }
+    rt::set_guest_last_error(0);
+    bytes.len() as u32
+}
+
 pub unsafe extern "win64" fn GetTempPathW(size: u32, buffer: *mut u16) -> u32 {
-    const TEMP_PATH: &str = "C:\\Windows\\Temp\\";
-    let units: Vec<u16> = TEMP_PATH.encode_utf16().collect();
+    let units: Vec<u16> = GUEST_TEMP_PATH.encode_utf16().collect();
     let needed = units.len() as u32 + 1;
     rt::log(format_args!(
         "GetTempPathW(size={size}, buffer=0x{:X}, needed={needed})",
@@ -3516,6 +3686,12 @@ pub extern "win64" fn HeapValidate(heap: usize, _flags: u32, pointer: usize) -> 
         private_heap::validate(heap, pointer)
     };
     i32::from(valid)
+}
+
+pub extern "win64" fn HeapCompact(heap: usize, _flags: u32) -> usize {
+    // Mead's heaps allocate individual blocks and keep no committed free blocks.
+    rt::set_guest_last_error(if HeapValidate(heap, 0, 0) != 0 { 0 } else { 6 });
+    0
 }
 
 pub(crate) fn heap_block_size(pointer: usize) -> Option<usize> {
@@ -5498,6 +5674,12 @@ pub unsafe extern "win64" fn GetTokenInformation(
 }
 
 mod threadpool_timer;
+#[cfg(target_os = "linux")]
+pub(crate) mod threadpool_callback;
+#[cfg(target_os = "linux")]
+pub(crate) mod threadpool_work;
+#[cfg(target_os = "linux")]
+pub(crate) mod threadpool_wait;
 pub use threadpool_timer::{
     CloseThreadpoolTimer, CreateThreadpoolTimer, IsThreadpoolTimerSet, SetThreadpoolTimer,
     SetThreadpoolTimerEx, WaitForThreadpoolTimerCallbacks, create_threadpool_timer,
@@ -9111,6 +9293,60 @@ pub extern "win64" fn GetConsoleWindow() -> usize {
     0
 }
 
+#[cfg(target_os = "linux")]
+static CONSOLE_ATTACHED: std::sync::Mutex<bool> = std::sync::Mutex::new(true);
+
+#[cfg(target_os = "linux")]
+const CONSOLE_STD_HANDLES: [(i32, usize); 3] = [
+    (-10, mead_console::HSTD_INPUT),
+    (-11, mead_console::HSTD_OUTPUT),
+    (-12, mead_console::HSTD_ERROR),
+];
+
+#[cfg(target_os = "linux")]
+fn attach_guest_console() -> i32 {
+    use std::sync::atomic::Ordering;
+    let mut attached = CONSOLE_ATTACHED.lock().unwrap();
+    if *attached {
+        rt::set_guest_last_error(5);
+        return 0;
+    }
+    for (which, handle) in CONSOLE_STD_HANDLES {
+        standard_handle(which).unwrap().store(handle, Ordering::Relaxed);
+    }
+    *attached = true;
+    1
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn AllocConsole() -> i32 {
+    attach_guest_console()
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn AttachConsole(process_id: u32) -> i32 {
+    if process_id != u32::MAX && process_id != unsafe { libc::getppid() } as u32 {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    attach_guest_console()
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn FreeConsole() -> i32 {
+    use std::sync::atomic::Ordering;
+    let mut attached = CONSOLE_ATTACHED.lock().unwrap();
+    if *attached {
+        for (which, handle) in CONSOLE_STD_HANDLES {
+            let _ = standard_handle(which).unwrap().compare_exchange(
+                handle, 0, Ordering::Relaxed, Ordering::Relaxed,
+            );
+        }
+        *attached = false;
+    }
+    1
+}
+
 pub unsafe extern "win64" fn NeedCurrentDirectoryForExePathW(exe_name: *const u16) -> i32 {
     let Some(name) = (unsafe { rt::wide_to_string(exe_name) }) else {
         rt::set_guest_last_error(87);
@@ -9427,6 +9663,23 @@ fn processor_feature_queries_reflect_the_available_x86_instruction_sets() {
 /// `IsDebuggerPresent` — guest runs without a guest-attached debugger.
 pub extern "win64" fn IsDebuggerPresent() -> i32 {
     0
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn CheckRemoteDebuggerPresent(
+    process: usize,
+    debugger_present: *mut i32,
+) -> i32 {
+    if debugger_present.is_null() {
+        rt::set_guest_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    if GetProcessId(process) == 0 {
+        return 0;
+    }
+    // Mead guest processes have no Win32 debug port.
+    unsafe { debugger_present.write_unaligned(0) };
+    1
 }
 
 fn build_command_line_string() -> String {
@@ -10117,6 +10370,28 @@ pub unsafe extern "win64" fn VirtualQuery(address: usize, buffer: *mut u8, lengt
     MBI_SIZE
 }
 
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn VirtualQueryEx(
+    process: usize,
+    address: usize,
+    buffer: *mut u8,
+    length: usize,
+) -> usize {
+    let pid = GetProcessId(process);
+    if pid == 0 {
+        return 0;
+    }
+    if pid != GetCurrentProcessId() {
+        rt::set_guest_last_error(50); // ERROR_NOT_SUPPORTED
+        return 0;
+    }
+    if buffer.is_null() || length < 48 || address > 0x0000_7fff_fffe_ffff {
+        rt::set_guest_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    unsafe { VirtualQuery(address, buffer, length) }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 #[test]
 fn virtual_query_reports_live_guest_stack_as_private_memory() {
@@ -10129,6 +10404,14 @@ fn virtual_query_reports_live_guest_stack_as_private_memory() {
     assert!(info[1] < info[0]);
     assert!(info[3] > 0x1000);
     assert_eq!(info[5] as u32, 0x20000);
+    let mut queried = [0usize; 6];
+    assert_eq!(
+        unsafe { VirtualQueryEx(GetCurrentProcess(), address, queried.as_mut_ptr().cast(), 48) },
+        48
+    );
+    assert_eq!(queried, info);
+    assert_eq!(unsafe { VirtualQueryEx(0, address, queried.as_mut_ptr().cast(), 48) }, 0);
+    assert_eq!(rt::guest_last_error(), 6);
 }
 
 /// `GetSystemInfo` — fill a 48-byte x64 `SYSTEM_INFO` structure.

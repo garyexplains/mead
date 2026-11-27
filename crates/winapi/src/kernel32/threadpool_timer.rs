@@ -77,7 +77,7 @@ pub unsafe extern "win64" fn CreateThreadpoolTimer(
     }
 }
 
-unsafe fn validate_environment(environment: *const u8, pe32: bool) -> Result<(), u32> {
+pub(super) unsafe fn validate_environment(environment: *const u8, pe32: bool) -> Result<(), u32> {
     if environment.is_null() {
         return Ok(());
     }
@@ -139,7 +139,7 @@ pub unsafe fn create_threadpool_timer(
     handle
 }
 
-fn delay(file_time: i64) -> Duration {
+pub(super) fn delay(file_time: i64) -> Duration {
     let ticks = if file_time < 0 {
         file_time.unsigned_abs()
     } else {
@@ -300,7 +300,7 @@ unsafe extern "win64" fn invoke(parameter: usize) -> u32 {
         };
         *started = true;
     }
-    (timer.callback)(parameter, timer.handle);
+    super::threadpool_callback::invoke(parameter, || (timer.callback)(parameter, timer.handle));
     timer
         .state
         .lock()

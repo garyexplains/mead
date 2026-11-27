@@ -25,12 +25,79 @@ thread_local! {
     // Until COM proxies exist, only the registering guest thread can invoke
     // these interfaces directly.
     static ENTRIES: RefCell<BTreeMap<u32, Entry>> = const { RefCell::new(BTreeMap::new()) };
+    static ACTIVE_OBJECTS: RefCell<BTreeMap<u32, (u128, Arc<GuestObject>)>> =
+        const { RefCell::new(BTreeMap::new()) };
 }
 static COOKIE: AtomicU32 = AtomicU32::new(1);
 
 pub(super) fn clear() {
     let entries = ENTRIES.with(|entries| std::mem::take(&mut *entries.borrow_mut()));
+    let active = ACTIVE_OBJECTS.with(|entries| std::mem::take(&mut *entries.borrow_mut()));
     drop(entries);
+    drop(active);
+}
+
+pub unsafe extern "win64" fn RegisterActiveObject(
+    object: usize,
+    class: *const u128,
+    flags: u32,
+    cookie: *mut u32,
+) -> i32 {
+    if object == 0 || class.is_null() || cookie.is_null() || flags > 1 {
+        return INVALID;
+    }
+    unsafe { cookie.write_unaligned(0) };
+    if !super::COM_STATE.with(|state| state.get().0 != 0) {
+        return 0x8004_01f0u32 as i32;
+    }
+    if flags == 1 {
+        return 0x8000_4001u32 as i32; // Weak registrations require COM weak references.
+    }
+    let class = unsafe { class.read_unaligned() };
+    let object = match unsafe { super::query_guest_interface(object, UNKNOWN) } {
+        Ok(object) => Arc::new(object),
+        Err(error) => return error,
+    };
+    let id = COOKIE.fetch_add(1, Ordering::Relaxed);
+    ACTIVE_OBJECTS.with(|entries| entries.borrow_mut().insert(id, (class, object)));
+    unsafe { cookie.write_unaligned(id) };
+    0
+}
+
+pub extern "win64" fn RevokeActiveObject(cookie: u32, reserved: usize) -> i32 {
+    if reserved != 0 {
+        return INVALID;
+    }
+    let removed = ACTIVE_OBJECTS.with(|entries| entries.borrow_mut().remove(&cookie));
+    if removed.is_some() { 0 } else { UNAVAILABLE }
+}
+
+pub unsafe extern "win64" fn GetActiveObject(
+    class: *const u128,
+    reserved: usize,
+    output: *mut usize,
+) -> i32 {
+    if output.is_null() {
+        return POINTER;
+    }
+    unsafe { output.write_unaligned(0) };
+    if class.is_null() || reserved != 0 {
+        return INVALID;
+    }
+    if !super::COM_STATE.with(|state| state.get().0 != 0) {
+        return 0x8004_01f0u32 as i32;
+    }
+    let class = unsafe { class.read_unaligned() };
+    let active = ACTIVE_OBJECTS.with(|entries| {
+        entries.borrow().values().find(|(registered, _)| *registered == class)
+            .map(|(_, object)| Arc::clone(object))
+    });
+    let Some(active) = active else { return UNAVAILABLE };
+    unsafe {
+        active.call(1, 0);
+        output.write_unaligned(active.0);
+    }
+    0
 }
 
 #[repr(C)]
@@ -363,17 +430,48 @@ mod tests {
         this.references.fetch_sub(1, Ordering::Relaxed) - 1
     }
 
+    unsafe extern "win64" fn query_mock(this: &Mock, iid: *const u128, output: *mut usize) -> i32 {
+        if unsafe { iid.read_unaligned() } != UNKNOWN {
+            return 0x8000_4002u32 as i32;
+        }
+        retain(this);
+        unsafe { output.write_unaligned(this as *const Mock as usize) };
+        0
+    }
+
     extern "win64" fn equal(this: &Mock, other: &Mock) -> i32 {
         i32::from(this.key != other.key)
     }
 
     static MOCK_TABLE: Table<14> = {
         let mut slots = [std::ptr::null(); 14];
+        slots[0] = query_mock as _;
         slots[1] = retain as _;
         slots[2] = drop_ref as _;
         slots[13] = equal as _;
         Table(slots)
     };
+
+    #[test]
+    fn active_object_lookup_retains_and_revokes_the_registration() {
+        assert_eq!(super::super::CoInitializeEx(std::ptr::null_mut(), 2), 0);
+        let object = Mock {
+            table: &MOCK_TABLE,
+            references: AtomicU32::new(1),
+            key: 0,
+        };
+        let pointer = &object as *const Mock as usize;
+        let mut cookie = 0;
+        let mut output = 0;
+        assert_eq!(unsafe { RegisterActiveObject(pointer, &42, 0, &mut cookie) }, 0);
+        assert_eq!(unsafe { GetActiveObject(&42, 0, &mut output) }, 0);
+        assert_eq!(output, pointer);
+        assert_eq!(drop_ref(&object), 2);
+        assert_eq!(RevokeActiveObject(cookie, 0), 0);
+        assert_eq!(unsafe { GetActiveObject(&42, 0, &mut output) }, UNAVAILABLE);
+        assert_eq!(object.references.load(Ordering::Relaxed), 1);
+        super::super::CoUninitialize();
+    }
 
     #[test]
     fn running_object_table_retains_objects_and_enumerates_monikers() {

@@ -580,6 +580,12 @@ pub(crate) fn current() -> Option<String> {
     Some(DRIVES.get()?.lock().unwrap().current().name())
 }
 
+pub(crate) fn current_on_drive(drive: u8) -> Option<String> {
+    let drives = DRIVES.get()?.lock().unwrap();
+    let mount = drives.mounts.get(&drive)?;
+    Some(DosPath { drive, parts: mount.current.clone() }.name())
+}
+
 pub(crate) fn network_connection(letter: u8) -> Result<String, u32> {
     let drives = DRIVES.get().ok_or(1200u32)?;
     let mount = drives.lock().unwrap().mounts.get(&letter)

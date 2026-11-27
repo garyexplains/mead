@@ -49,6 +49,11 @@ fn open(name: &str, initialize: Option<impl FnOnce(&File) -> std::io::Result<()>
     }
 }
 
+pub(crate) unsafe extern "win64" fn OpenFileMappingA(access: u32, inherit: i32, name: *const u8) -> usize {
+    let name = unsafe { super::ansi_path(name) };
+    unsafe { OpenFileMappingW(access, inherit, name.as_ref().map_or(std::ptr::null(), |name| name.as_ptr())) }
+}
+
 pub(crate) unsafe extern "win64" fn OpenFileMappingW(
     _desired_access: u32,
     _inherit_handle: i32,
@@ -112,6 +117,14 @@ pub(super) fn unmap(address: usize) -> Option<i32> {
     Some(i32::from(
         unsafe { munmap(address as *mut c_void, length) } == 0,
     ))
+}
+
+pub(super) fn flush(address: usize, bytes: usize) -> Option<i32> {
+    let views = VIEWS.lock().unwrap();
+    let (&base, &(size, _)) = views.iter().find(|&(&base, &(size, _))| {
+        address.checked_sub(base).is_some_and(|offset| offset < size)
+    })?;
+    Some(super::anonymous_mapping::flush(base, size, address, bytes))
 }
 
 pub(crate) fn append_handles(handles: &mut Vec<usize>) {

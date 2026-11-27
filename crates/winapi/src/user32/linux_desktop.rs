@@ -117,6 +117,17 @@ pub(super) fn current() -> usize {
     DESKTOP.with(|desktop| desktop.0.get())
 }
 
+pub(super) fn window_owner_is_on_current_desktop(thread: u32) -> bool {
+    let desktop = OBJECTS
+        .lock()
+        .unwrap()
+        .threads
+        .get(&thread)
+        .copied()
+        .unwrap_or(DEFAULT_DESKTOP);
+    desktop == current()
+}
+
 pub(crate) fn interactive() -> bool {
     OBJECTS
         .lock()

@@ -36,6 +36,154 @@ struct Interface {
     addresses: Vec<Address>,
 }
 
+impl Interface {
+    fn if_type(&self) -> u16 {
+        if self.flags & 8 != 0 { 24 } else { 6 }
+    }
+}
+
+fn interface_luid(index: u32, if_type: u16) -> u64 {
+    (u64::from(if_type) << 48) | (u64::from(index) << 24)
+}
+
+const INTERFACE_NAME_PREFIXES: [(u16, &str); 9] = [
+    (1, "other"),
+    (6, "ethernet"),
+    (9, "tokenring"),
+    (23, "ppp"),
+    (24, "loopback"),
+    (37, "atm"),
+    (71, "wireless"),
+    (131, "tunnel"),
+    (144, "ieee1394"),
+];
+
+pub unsafe extern "win64" fn ConvertInterfaceIndexToLuid(index: u32, luid: *mut u64) -> u32 {
+    if luid.is_null() {
+        return 87;
+    }
+    unsafe { luid.write_unaligned(0) };
+    if index == 0 || index > 0xff_ffff {
+        return 87;
+    }
+    match interfaces() {
+        Ok(interfaces) => match interfaces.get(&index) {
+            Some(interface) => {
+                unsafe { luid.write_unaligned(interface_luid(index, interface.if_type())) };
+                0
+            }
+            None => 2,
+        },
+        Err(error) => error,
+    }
+}
+
+pub unsafe extern "win64" fn ConvertInterfaceLuidToIndex(luid: *const u64, index: *mut u32) -> u32 {
+    if luid.is_null() || index.is_null() {
+        return 87;
+    }
+    let luid = unsafe { luid.read_unaligned() };
+    unsafe { index.write_unaligned(0) };
+    let candidate = ((luid >> 24) & 0xff_ffff) as u32;
+    let mut canonical = 0;
+    let error = unsafe { ConvertInterfaceIndexToLuid(candidate, &mut canonical) };
+    if error != 0 {
+        return error;
+    }
+    if canonical != luid {
+        return 2;
+    }
+    unsafe { index.write_unaligned(candidate) };
+    0
+}
+
+pub unsafe extern "win64" fn ConvertInterfaceLuidToGuid(
+    luid: *const u64,
+    guid: *mut [u8; 16],
+) -> u32 {
+    if luid.is_null() || guid.is_null() {
+        return 87;
+    }
+    let mut index = 0;
+    let error = unsafe { ConvertInterfaceLuidToIndex(luid, &mut index) };
+    let mut bytes = [0; 16];
+    if error == 0 {
+        // Linux exposes an index instead of a Windows interface GUID. Assign
+        // each index a deterministic GUID within Mead's adapter namespace.
+        bytes = [0x00, 0x00, 0x00, 0x00, 0x79, 0x4b, 0x07, 0x8c,
+                 0x9e, 0x13, 0x30, 0x62, 0x5c, 0x86, 0xd8, 0x51];
+        bytes[..4].copy_from_slice(&index.to_le_bytes());
+    }
+    unsafe { guid.write_unaligned(bytes) };
+    error
+}
+
+pub unsafe extern "win64" fn ConvertInterfaceLuidToNameW(
+    luid: *const u64,
+    name: *mut u16,
+    capacity: usize,
+) -> u32 {
+    if luid.is_null() || name.is_null() {
+        return 87;
+    }
+    let luid = unsafe { luid.read_unaligned() };
+    let index = (luid >> 24) & 0xff_ffff;
+    let kind = (luid >> 48) as u16;
+    let text = INTERFACE_NAME_PREFIXES
+        .iter()
+        .find(|(value, _)| *value == kind)
+        .map_or_else(
+            || format!("iftype{kind}_{index}"),
+            |(_, prefix)| format!("{prefix}_{index}"),
+        );
+    if text.len() >= capacity {
+        return 8;
+    }
+    for (offset, unit) in text.encode_utf16().chain([0]).enumerate() {
+        unsafe { name.add(offset).write_unaligned(unit) };
+    }
+    0
+}
+
+pub unsafe extern "win64" fn ConvertInterfaceNameToLuidW(name: *const u16, luid: *mut u64) -> u32 {
+    if luid.is_null() {
+        return 87;
+    }
+    unsafe { luid.write_unaligned(0) };
+    if name.is_null() {
+        return 123;
+    }
+    let mut units = Vec::new();
+    for offset in 0..=256 {
+        let unit = unsafe { name.add(offset).read_unaligned() };
+        if unit == 0 {
+            break;
+        }
+        if offset == 256 {
+            return 123;
+        }
+        units.push(unit);
+    }
+    let Ok(name) = String::from_utf16(&units) else {
+        return 123;
+    };
+    let Some((prefix, index)) = name.split_once('_') else {
+        return 123;
+    };
+    let if_type = INTERFACE_NAME_PREFIXES
+        .iter()
+        .find_map(|(kind, name)| (*name == prefix).then_some(*kind))
+        .or_else(|| prefix.strip_prefix("iftype")?.parse().ok());
+    let (Some(if_type), Ok(index)) = (if_type, index.parse::<u32>()) else {
+        return 123;
+    };
+    if index > 0xff_ffff {
+        return 123;
+    }
+    unsafe { luid.write_unaligned(interface_luid(index, if_type)) };
+    0
+}
+
 struct Address {
     bytes: [u8; 28],
     family: u16,
@@ -165,6 +313,105 @@ fn resolver_addresses(family: u32) -> Vec<Address> {
     addresses
 }
 
+#[repr(C)]
+struct IpAddressString {
+    next: *mut IpAddressString,
+    address: [u8; 16],
+    mask: [u8; 16],
+    context: u32,
+}
+
+#[repr(C)]
+struct FixedInfo {
+    hostname: [u8; 132],
+    domain: [u8; 132],
+    current_dns_server: *mut IpAddressString,
+    dns_server_list: IpAddressString,
+    node_type: u32,
+    scope: [u8; 260],
+    enable_routing: u32,
+    enable_proxy: u32,
+    enable_dns: u32,
+}
+
+pub unsafe extern "win64" fn GetNetworkParams(output: *mut u8, size: *mut u32) -> u32 {
+    if size.is_null() {
+        return 87;
+    }
+    let servers = resolver_addresses(u32::from(AF_INET));
+    let fixed_size = std::mem::size_of::<FixedInfo>();
+    let entry_size = std::mem::size_of::<IpAddressString>();
+    let Ok(needed) = u32::try_from(fixed_size + servers.len().saturating_sub(1) * entry_size)
+    else {
+        return 8;
+    };
+    let capacity = unsafe { size.read_unaligned() };
+    unsafe { size.write_unaligned(needed) };
+    if output.is_null() || capacity < needed {
+        return 111;
+    }
+
+    let forwarding = std::fs::read_to_string("/proc/sys/net/ipv4/ip_forward")
+        .is_ok_and(|value| value.trim() == "1");
+    let first = unsafe { output.add(std::mem::offset_of!(FixedInfo, dns_server_list)) };
+    unsafe {
+        output.write_bytes(0, needed as usize);
+        // Keep the Win32 hostname consistent with GetComputerNameExW.
+        put(output, std::mem::offset_of!(FixedInfo, hostname), *b"MEAD");
+        put(output, std::mem::offset_of!(FixedInfo, current_dns_server), first);
+        put(output, std::mem::offset_of!(FixedInfo, node_type), 8u32); // HYBRID_NODETYPE
+        put(
+            output,
+            std::mem::offset_of!(FixedInfo, enable_routing),
+            u32::from(forwarding),
+        );
+    }
+    let mut entry = first;
+    for (index, server) in servers.iter().enumerate() {
+        let bytes = &server.bytes;
+        let address = std::net::Ipv4Addr::new(bytes[4], bytes[5], bytes[6], bytes[7]).to_string();
+        unsafe {
+            let address_field = entry.add(std::mem::offset_of!(IpAddressString, address));
+            std::ptr::copy_nonoverlapping(address.as_ptr(), address_field, address.len());
+            if index + 1 < servers.len() {
+                let next = output.add(fixed_size + index * entry_size);
+                put(entry, 0, next);
+                entry = next;
+            }
+        }
+    }
+    0
+}
+
+#[test]
+fn network_params_contains_the_ipv4_resolver_list() {
+    assert_eq!(std::mem::size_of::<FixedInfo>(), 600);
+    assert_eq!(std::mem::size_of::<IpAddressString>(), 48);
+    let mut size = 0;
+    assert_eq!(unsafe { GetNetworkParams(null_mut(), &mut size) }, 111);
+    let mut buffer = vec![0u8; size as usize];
+    assert_eq!(unsafe { GetNetworkParams(buffer.as_mut_ptr(), &mut size) }, 0);
+    assert_eq!(&buffer[..5], b"MEAD\0");
+    let expected = resolver_addresses(u32::from(AF_INET));
+    let first = unsafe { buffer.as_ptr().add(272) };
+    let current = unsafe { buffer.as_ptr().add(264).cast::<*const u8>().read_unaligned() };
+    assert_eq!(current, first);
+    let mut entry = first;
+    for server in &expected {
+        assert!(buffer.as_ptr_range().contains(&entry));
+        let text = unsafe { CStr::from_ptr(entry.add(8).cast()) };
+        let bytes = &server.bytes;
+        let ip = std::net::Ipv4Addr::new(bytes[4], bytes[5], bytes[6], bytes[7]);
+        assert_eq!(text.to_bytes(), ip.to_string().as_bytes());
+        entry = unsafe { entry.cast::<*const u8>().read_unaligned() };
+    }
+    if expected.is_empty() {
+        assert_eq!(unsafe { first.add(8).read() }, 0);
+        entry = unsafe { first.cast::<*const u8>().read_unaligned() };
+    }
+    assert!(entry.is_null());
+}
+
 // A Win64 IP_ADAPTER_ADDRESSES_LH followed by inline storage for its names.
 const ADAPTER_SIZE: usize = 448;
 const NAME_SPACE: usize = 16;
@@ -260,11 +507,8 @@ pub unsafe extern "win64" fn GetAdaptersAddresses(
             }
             put(adapter, 80, interface.mac);
             put(adapter, 88, interface.mac_length);
-            put(
-                adapter,
-                100,
-                if interface.flags & 8 != 0 { 24u32 } else { 6 },
-            );
+            put(adapter, 100, u32::from(interface.if_type()));
+            put(adapter, 224, interface_luid(index, interface.if_type()));
             put(
                 adapter,
                 104,
@@ -355,9 +599,29 @@ fn adapter_buffer_contains_linked_unicast_addresses() {
     let range = buffer.as_ptr_range();
     let mut adapter = buffer.as_ptr();
     let mut found = false;
+    let mut interface_guids = std::collections::HashSet::new();
     let mut dns_addresses = Vec::new();
     while !adapter.is_null() {
         assert!(range.contains(&adapter));
+        let index = unsafe { adapter.add(4).cast::<u32>().read_unaligned() };
+        let luid = unsafe { adapter.add(224).cast::<u64>().read_unaligned() };
+        let mut converted = 0;
+        assert_eq!(unsafe { ConvertInterfaceIndexToLuid(index, &mut converted) }, 0);
+        assert_eq!(converted, luid);
+        let mut converted_index = 0;
+        assert_eq!(unsafe { ConvertInterfaceLuidToIndex(&luid, &mut converted_index) }, 0);
+        assert_eq!(converted_index, index);
+        let mut guid = [0; 16];
+        assert_eq!(unsafe { ConvertInterfaceLuidToGuid(&luid, &mut guid) }, 0);
+        assert_ne!(guid, [0; 16]);
+        assert!(interface_guids.insert(guid));
+        let mut name = [0; 32];
+        assert_eq!(
+            unsafe { ConvertInterfaceLuidToNameW(&luid, name.as_mut_ptr(), name.len()) },
+            0
+        );
+        assert_eq!(unsafe { ConvertInterfaceNameToLuidW(name.as_ptr(), &mut converted) }, 0);
+        assert_eq!(converted, luid);
         let unicast = unsafe { adapter.add(24).cast::<*const u8>().read_unaligned() };
         assert!(range.contains(&unicast));
         let socket = unsafe { unicast.add(16).cast::<*const u8>().read_unaligned() };
