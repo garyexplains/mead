@@ -1,7 +1,8 @@
-//! Media Foundation video capture on Linux V4L2 read-capable devices.
+//! Media Foundation capture from Linux V4L2 cameras and PulseAudio microphones.
 
 use super::{
     INVALID, POINTER, Unknown,
+    audio_capture::{self, Recording},
     clock::MFGetSystemTime,
     descriptors::{self, Presentation, Stream as Descriptor},
     events::{self, Queue},
@@ -18,18 +19,84 @@ const SOURCE: u128 = 0x668ac792b4a66b9c40c8aec7279a808d;
 const STREAM: u128 = 0x5f82ec0611a742aa443f4ec6d182108f;
 pub(super) const SOURCE_TYPE: u128 = 0xd3caf7a58fbcefa0478f252ac60ac5fe;
 pub(super) const VIDEO_CAPTURE: u128 = 0x0ff9ee13600ae09942d84ae78ac3587a;
+pub(super) const AUDIO_CAPTURE: u128 = 0x71b5ecc61abab9b141be7cff14dd9a1c;
+pub(super) const AUDIO_ENDPOINT: u128 = 0x5f1c8e7a3a7653a447a7feb930da9258;
+pub(super) const AUDIO_LINK: u128 = 0x785a35f900f6a1b54614593098d24b5e;
 pub(super) const SYMBOLIC_LINK: u128 = 0x2f6e8c97c4d23dbb4f8a22bf58f0aad8;
 pub(super) const FRIENDLY_NAME: u128 = 0x01eca834dbaccebb4fa252f860d0e559;
 const INVALID_REQUEST: i32 = 0xc00d36b2u32 as i32;
 const SHUTDOWN: i32 = 0xc00d3e85u32 as i32;
+const NO_AUDIO_DEVICE: i32 = 0xc00d3e9fu32 as i32;
+const AUDIO_LOST: i32 = 0xc00d3ea1u32 as i32;
+const NO_ATTRIBUTE: i32 = 0xc00d36e6u32 as i32;
+const AUDIO_DURATION: i64 = 10_000_000 * audio_capture::FRAMES as i64 / audio_capture::RATE as i64;
 const NO_DEVICE: i32 = 0xc00dabe0u32 as i32;
 const DEVICE_INVALIDATED: i32 = 0xc00d3ea2u32 as i32;
+
+enum Capture {
+    Video(MediaCapture),
+    Audio {
+        endpoint: String,
+        recording: Mutex<Option<(u64, Recording)>>,
+    },
+}
+
+impl Capture {
+    fn is_audio(&self) -> bool {
+        matches!(self, Self::Audio { .. })
+    }
+
+    fn read(&self, generation: u64) -> Result<Vec<u8>, i32> {
+        match self {
+            Self::Video(camera) => camera.read(generation).ok_or(DEVICE_INVALIDATED),
+            Self::Audio {
+                endpoint,
+                recording,
+            } => {
+                let mut recording = recording.lock().unwrap();
+                if recording
+                    .as_ref()
+                    .is_none_or(|(current, _)| *current != generation)
+                {
+                    recording.take();
+                    *recording = Some((
+                        generation,
+                        Recording::open(endpoint).ok_or(NO_AUDIO_DEVICE)?,
+                    ));
+                }
+                match recording.as_mut().unwrap().1.read() {
+                    Some(packet) => Ok(packet),
+                    None => {
+                        recording.take();
+                        Err(AUDIO_LOST)
+                    }
+                }
+            }
+        }
+    }
+
+    fn stop(&self, generation: u64) {
+        match self {
+            Self::Video(camera) => camera.stop(generation),
+            Self::Audio { recording, .. } => {
+                if let Ok(mut recording) = recording.try_lock() {
+                    if recording
+                        .as_ref()
+                        .is_some_and(|(current, _)| *current == generation)
+                    {
+                        recording.take();
+                    }
+                }
+            }
+        }
+    }
+}
 
 #[repr(C)]
 struct Source {
     table: &'static [usize; 13],
     events: CaptureEvents,
-    capture: Mutex<Option<MediaCapture>>,
+    capture: Mutex<Option<Arc<Capture>>>,
     state: Mutex<State>,
     presentation: Unknown,
     stream: Arc<Stream>,
@@ -75,6 +142,7 @@ struct State {
     pending: bool,
     generation: u64,
     origin: i64,
+    audio_time: i64,
 }
 
 trait HasEvents {
@@ -212,12 +280,16 @@ pub unsafe extern "win64" fn MFEnumDeviceSources(
     }
     write_output(output, 0);
     write_output(count, 0);
-    match unsafe { capture_kind(attributes) } {
-        Ok(VIDEO_CAPTURE) => {}
-        Ok(_) => return 0x80004001u32 as i32,
-        Err(status) => return status,
-    }
-    let devices = MediaCapture::enumerate();
+    let (devices, activation): (_, fn(&str, &str) -> usize) =
+        match unsafe { capture_kind(attributes) } {
+            Ok(VIDEO_CAPTURE) => (MediaCapture::enumerate(), media_type::camera_activation),
+            Ok(AUDIO_CAPTURE) => (
+                audio_capture::enumerate(),
+                media_type::microphone_activation,
+            ),
+            Ok(_) => return 0x80004001u32 as i32,
+            Err(status) => return status,
+        };
     if devices.is_empty() {
         return 0;
     }
@@ -229,17 +301,14 @@ pub unsafe extern "win64" fn MFEnumDeviceSources(
         unsafe {
             (entries as *mut usize)
                 .add(index)
-                .write(media_type::camera_activation(link, name))
+                .write(activation(link, name))
         };
     }
     write_output(count, devices.len() as u32);
     write_output(output, entries)
 }
 
-unsafe fn symbolic_link(attributes: usize) -> Result<String, i32> {
-    if unsafe { capture_kind(attributes) }? != VIDEO_CAPTURE {
-        return Err(0x80004001u32 as i32);
-    }
+unsafe fn attribute_string(attributes: usize, key: &u128) -> Result<String, i32> {
     let table = unsafe { *(attributes as *const *const usize) };
     let mut link = std::ptr::null_mut::<u16>();
     let mut length = 0u32;
@@ -247,7 +316,7 @@ unsafe fn symbolic_link(attributes: usize) -> Result<String, i32> {
         crate::user32::call_guest_win64(
             table.add(13).read(),
             attributes,
-            &SYMBOLIC_LINK as *const u128 as usize,
+            key as *const u128 as usize,
             &mut link as *mut *mut u16 as usize,
             &mut length as *mut u32 as usize,
         ) as i32
@@ -261,7 +330,7 @@ unsafe fn symbolic_link(attributes: usize) -> Result<String, i32> {
 }
 
 fn descriptors(capture: &CaptureFormat) -> Result<(Unknown, Unknown), i32> {
-    let (mut media, mut stream, mut presentation) = (0, 0, 0);
+    let mut media = 0;
     unsafe {
         let code = media_type::MFCreateMediaType(&mut media);
         if code < 0 {
@@ -283,6 +352,51 @@ fn descriptors(capture: &CaptureFormat) -> Result<(Unknown, Unknown), i32> {
         );
         media_type::set_u32_value(ty, &0x10ccda73a6ebe2bc408b1990dad3ab78, capture.capacity);
         media_type::set_u32_value(ty, &0xc69ad4a91cc0ebb045161e02644b4e48, capture.stride);
+        stream_descriptors(&media)
+    }
+}
+
+fn audio_descriptors() -> Result<(Unknown, Unknown), i32> {
+    let mut output = 0;
+    let status = unsafe { media_type::MFCreateMediaType(&mut output) };
+    if status < 0 {
+        return Err(status);
+    }
+    let media = Unknown(output);
+    let ty = unsafe { &*(media.0 as *const MediaType) };
+    unsafe {
+        media_type::set_guid(
+            ty,
+            &0x8f6af9c9740a11bf4687f8c948eba18e,
+            &0x719b3800aa0000800010000064756161,
+        );
+        media_type::set_guid(
+            ty,
+            &0xe5352cd729cb4bb7471442e8f7e34c9a,
+            &0x719b3800aa0000800010000000000001,
+        );
+        for (key, value) in [
+            (0x6a699be2a9adde894c5b645e37e48bf5, audio_capture::CHANNELS),
+            (0xba9d8df634c58a9e4c3102905faeeae7, audio_capture::RATE),
+            (0x69f61f2d4fed33aa476440faf2deb57f, 16),
+            (
+                0x1d54512241ff7aab43bd9eeb322de230,
+                audio_capture::FRAME_BYTES,
+            ),
+            (
+                0x31178e4b03ac95ab451ccfef1aab75c8,
+                audio_capture::RATE * audio_capture::FRAME_BYTES,
+            ),
+        ] {
+            media_type::set_u32_value(ty, &key, value);
+        }
+        stream_descriptors(&media)
+    }
+}
+
+unsafe fn stream_descriptors(media: &Unknown) -> Result<(Unknown, Unknown), i32> {
+    let (mut stream, mut presentation) = (0, 0);
+    unsafe {
         let code = descriptors::MFCreateStreamDescriptor(0, 1, &media.0, &mut stream);
         if code < 0 {
             return Err(code);
@@ -307,20 +421,43 @@ pub unsafe extern "win64" fn MFCreateDeviceSource(attributes: usize, output: *mu
         return POINTER;
     }
     write_output(output, 0);
-    let link = match unsafe { symbolic_link(attributes) } {
-        Ok(link) => link,
-        Err(status) => return status,
+    let prepare = || match unsafe { capture_kind(attributes) }? {
+        VIDEO_CAPTURE => {
+            let link = unsafe { attribute_string(attributes, &SYMBOLIC_LINK) }?;
+            let camera = MediaCapture::open(&link).ok_or(NO_DEVICE)?;
+            let (descriptor, presentation) = descriptors(&camera.format)?;
+            Ok((Capture::Video(camera), descriptor, presentation))
+        }
+        AUDIO_CAPTURE => {
+            let endpoint = match unsafe { attribute_string(attributes, &AUDIO_ENDPOINT) } {
+                Err(NO_ATTRIBUTE) => match unsafe { attribute_string(attributes, &AUDIO_LINK) } {
+                    Err(NO_ATTRIBUTE) => String::new(),
+                    value => value?,
+                },
+                value => value?,
+            };
+            if !audio_capture::valid_endpoint(&endpoint) {
+                return Err(NO_AUDIO_DEVICE);
+            }
+            let (descriptor, presentation) = audio_descriptors()?;
+            Ok((
+                Capture::Audio {
+                    endpoint,
+                    recording: Mutex::new(None),
+                },
+                descriptor,
+                presentation,
+            ))
+        }
+        _ => Err(0x80004001u32 as i32),
     };
-    let Some(capture) = MediaCapture::open(&link) else {
-        return NO_DEVICE;
-    };
-    let (descriptor, presentation) = match descriptors(&capture.format) {
-        Ok(result) => result,
+    let (capture, descriptor, presentation) = match prepare() {
+        Ok(value) => value,
         Err(status) => return status,
     };
     let source = Arc::new_cyclic(|source| Source {
         table: source_table(),
-        capture: Mutex::new(Some(capture)),
+        capture: Mutex::new(Some(Arc::new(capture))),
         state: Mutex::new(State::default()),
         events: CaptureEvents::new(),
         presentation,
@@ -389,6 +526,7 @@ unsafe extern "win64" fn start(
     }
     state.active = true;
     state.origin = MFGetSystemTime();
+    state.audio_time = 0;
     state.generation = state.generation.wrapping_add(1);
     let event = if state.announced { 206 } else { 205 }; // UpdatedStream / NewStream.
     state.announced = true;
@@ -403,10 +541,16 @@ extern "win64" fn stop(this: &Source) -> i32 {
     if state.shutdown {
         return SHUTDOWN;
     }
+    let generation = state.generation;
     state.active = false;
     state.generation = state.generation.wrapping_add(1);
     this.stream.events.post(208, 0, 0);
-    this.events.post(207, 0, 0)
+    let result = this.events.post(207, 0, 0);
+    drop(state);
+    if let Some(capture) = this.capture.lock().unwrap().as_ref() {
+        capture.stop(generation);
+    }
+    result
 }
 
 extern "win64" fn pause(this: &Source) -> i32 {
@@ -466,21 +610,36 @@ struct FrameWork {
 
 unsafe extern "win64" fn capture_frame(work: usize) -> u32 {
     let work = unsafe { Box::from_raw(work as *mut FrameWork) };
-    let frame = work
-        .source
-        .capture
-        .lock()
-        .unwrap()
+    let capture = work.source.capture.lock().unwrap().clone();
+    let frame = capture
         .as_ref()
-        .and_then(MediaCapture::read);
+        .ok_or(SHUTDOWN)
+        .and_then(|capture| capture.read(work.generation));
     let mut state = work.source.state.lock().unwrap();
     state.pending = false;
     if !state.active || state.generation != work.generation {
+        if let Some(capture) = capture {
+            // An in-flight capture read may have completed after Stop or Shutdown.
+            capture.stop(work.generation);
+        }
         return 0;
     }
-    let time = MFGetSystemTime().saturating_sub(state.origin);
-    let sample = frame.ok_or(DEVICE_INVALIDATED).and_then(|frame| {
-        sample::frame_sample(&frame, time, work.token.as_ref().map_or(0, |token| token.0))
+    let (time, duration) = if capture.as_ref().is_some_and(|capture| capture.is_audio()) {
+        let time = state.audio_time;
+        if frame.is_ok() {
+            state.audio_time = time.saturating_add(AUDIO_DURATION);
+        }
+        (time, Some(AUDIO_DURATION))
+    } else {
+        (MFGetSystemTime().saturating_sub(state.origin), None)
+    };
+    let sample = frame.and_then(|frame| {
+        sample::frame_sample(
+            &frame,
+            time,
+            duration,
+            work.token.as_ref().map_or(0, |token| token.0),
+        )
     });
     match sample {
         Ok(sample) => {

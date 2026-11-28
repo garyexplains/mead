@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::{
-    Arc, Mutex, OnceLock,
     atomic::{AtomicU32, Ordering},
+    Arc, Mutex, OnceLock,
 };
 
 use super::{INVALID, POINTER};
@@ -825,7 +825,7 @@ struct Activation {
 
 enum ActivationKind {
     Transform([u8; 16]),
-    Camera,
+    Capture,
     AudioRenderer,
     VideoRenderer,
 }
@@ -865,10 +865,26 @@ pub(super) fn video_renderer_activation(window: usize) -> usize {
 pub(super) fn camera_activation(link: &str, name: &str) -> usize {
     use super::device_source::{FRIENDLY_NAME, SOURCE_TYPE, SYMBOLIC_LINK, VIDEO_CAPTURE};
     new_activation(
-        ActivationKind::Camera,
+        ActivationKind::Capture,
         [
             (SOURCE_TYPE, Value::Guid(VIDEO_CAPTURE)),
             (SYMBOLIC_LINK, Value::String(link.encode_utf16().collect())),
+            (FRIENDLY_NAME, Value::String(name.encode_utf16().collect())),
+        ],
+    )
+}
+
+pub(super) fn microphone_activation(endpoint: &str, name: &str) -> usize {
+    use super::device_source::{
+        AUDIO_CAPTURE, AUDIO_ENDPOINT, AUDIO_LINK, FRIENDLY_NAME, SOURCE_TYPE,
+    };
+    let id: Vec<u16> = endpoint.encode_utf16().collect();
+    new_activation(
+        ActivationKind::Capture,
+        [
+            (SOURCE_TYPE, Value::Guid(AUDIO_CAPTURE)),
+            (AUDIO_ENDPOINT, Value::String(id.clone())),
+            (AUDIO_LINK, Value::String(id)),
             (FRIENDLY_NAME, Value::String(name.encode_utf16().collect())),
         ],
     )
@@ -934,13 +950,17 @@ unsafe extern "win64" fn activate_object(
                 ),
                 ActivationKind::VideoRenderer => {
                     let mut window = 0;
-                    let status = get_u64(&this.attributes, &super::video_renderer::WINDOW, &mut window);
+                    let status = get_u64(
+                        &this.attributes,
+                        &super::video_renderer::WINDOW,
+                        &mut window,
+                    );
                     if status < 0 {
                         return status;
                     }
                     super::renderer::create_video(window as usize, &mut pointer)
                 }
-                ActivationKind::Camera => super::device_source::MFCreateDeviceSource(
+                ActivationKind::Capture => super::device_source::MFCreateDeviceSource(
                     &this.attributes as *const MediaType as usize,
                     &mut pointer,
                 ),
@@ -969,10 +989,13 @@ unsafe extern "win64" fn shutdown_object(this: &Activation) -> i32 {
     const SHUTDOWN_IID: u128 = 0xe12488326d9dac9749370e4297ec2ea4;
     let object = this.object.lock().unwrap().take();
     if let Some(object) = object {
-        if matches!(this.kind, ActivationKind::AudioRenderer | ActivationKind::VideoRenderer) {
+        if matches!(
+            this.kind,
+            ActivationKind::AudioRenderer | ActivationKind::VideoRenderer
+        ) {
             return unsafe { object.call(11, 0, 0) } as i32;
         }
-        if matches!(this.kind, ActivationKind::Camera) {
+        if matches!(this.kind, ActivationKind::Capture) {
             return unsafe { object.call(12, 0, 0) } as i32;
         }
         let mut shutdown = 0usize;

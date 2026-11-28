@@ -186,17 +186,18 @@ impl FileWriter {
         }
     }
 
-    pub(super) fn add(&mut self, media: usize) -> Result<(), i32> {
+    pub(super) fn add(&mut self, index: usize, media: usize) -> Result<(), i32> {
         match self {
-            Self::Wave(writer) => writer.add(media),
+            Self::Wave(writer) if index == 0 => writer.add(media),
+            Self::Wave(_) => Err(0xc00d36b2u32 as i32),
             Self::Mp4(writer) => writer.add(media),
         }
     }
 
-    pub(super) fn accept(&mut self, media: usize) -> Result<(), i32> {
+    pub(super) fn accept(&mut self, index: usize, media: usize) -> Result<(), i32> {
         match self {
             Self::Wave(writer) => writer.accept(media),
-            Self::Mp4(writer) => writer.accept(media),
+            Self::Mp4(writer) => writer.accept(index, media),
         }
     }
 
@@ -207,10 +208,10 @@ impl FileWriter {
         }
     }
 
-    pub(super) fn sample(&mut self, sample: usize) -> Result<(), i32> {
+    pub(super) fn sample(&mut self, index: usize, sample: usize) -> Result<(), i32> {
         match self {
             Self::Wave(writer) => writer.sample(sample),
-            Self::Mp4(writer) => writer.sample(sample),
+            Self::Mp4(writer) => writer.sample(index, sample),
         }
     }
 

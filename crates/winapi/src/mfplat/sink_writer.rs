@@ -373,11 +373,9 @@ unsafe extern "win64" fn add_stream(writer: &Writer, media: usize, out: *mut u32
     if state.phase != Phase::Initial || state.streams.len() >= MAX_STREAMS {
         return INVALID_REQUEST;
     }
-    if state.file.is_some() {
-        if !state.streams.is_empty() {
-            return INVALID_REQUEST;
-        }
-        if let Err(hr) = state.file.as_mut().unwrap().add(media) {
+    let index = state.streams.len();
+    if let Some(file) = &mut state.file {
+        if let Err(hr) = file.add(index, media) {
             return hr;
         }
         state.streams.push(Stream {
@@ -385,7 +383,7 @@ unsafe extern "win64" fn add_stream(writer: &Writer, media: usize, out: *mut u32
             has_type: false,
             stats: Statistics::default(),
         });
-        return write_output(out, 0);
+        return write_output(out, index as u32);
     }
     let sink = writer.sink.as_ref().unwrap();
     let id = state.next_id;
@@ -419,13 +417,13 @@ unsafe extern "win64" fn set_input(writer: &Writer, index: u32, media: usize, _:
         return INVALID_REQUEST;
     }
     if state.file.is_some() {
-        if index != 0 || state.streams.is_empty() {
+        if index as usize >= state.streams.len() {
             return INVALID_STREAM;
         }
-        if let Err(hr) = state.file.as_mut().unwrap().accept(media) {
+        if let Err(hr) = state.file.as_mut().unwrap().accept(index as usize, media) {
             return hr;
         }
-        state.streams[0].has_type = true;
+        state.streams[index as usize].has_type = true;
         return 0;
     }
     let Some(stream) = state.streams.get_mut(index as usize) else {
@@ -534,7 +532,7 @@ unsafe extern "win64" fn write(writer: &Writer, index: u32, sample: usize) -> i3
     state.streams[index].stats.received = state.streams[index].stats.received.saturating_add(1);
     state.streams[index].stats.received_time = time;
     let hr = if let Some(file) = &mut state.file {
-        file.sample(sample).err().unwrap_or(0)
+        file.sample(index, sample).err().unwrap_or(0)
     } else {
         let (object, _) = state.streams[index].interfaces.as_ref().unwrap();
         unsafe { call(object.0, 10, sample, 0, 0) }
@@ -623,11 +621,11 @@ extern "win64" fn flush(writer: &Writer, index: u32) -> i32 {
     if state.phase != Phase::Writing {
         return INVALID_REQUEST;
     }
-    if let Some(file) = &mut state.file {
-        if index != ALL_STREAMS && index != 0 {
+    if state.file.is_some() {
+        if index != ALL_STREAMS && index as usize >= state.streams.len() {
             return INVALID_STREAM;
         }
-        return file.flush().err().unwrap_or(0);
+        return state.file.as_mut().unwrap().flush().err().unwrap_or(0);
     }
     let streams: &mut [Stream] = if index == ALL_STREAMS {
         &mut state.streams

@@ -1,7 +1,7 @@
 //! Fragmented MP4 output for an already encoded H.264 stream.
 
 use super::{
-    h264_encoder::Encoder,
+    host_codec::{AacEncoder, Encoder, AAC_FRAME},
     renderer::{self, attribute, BAD_TYPE, MAJOR, SUBTYPE},
     sink_writer::{argument, call, status},
     video_renderer,
@@ -9,6 +9,16 @@ use super::{
     INVALID,
 };
 
+use std::collections::VecDeque;
+
+const AUDIO: u128 = 0x719b3800aa0000800010000064756161;
+const AAC: u128 = 0x719b3800aa0000800010000000001610;
+const CHANNELS: u128 = 0x6a699be2a9adde894c5b645e37e48bf5;
+const SAMPLE_RATE: u128 = 0xba9d8df634c58a9e4c3102905faeeae7;
+const USER_DATA: u128 = 0x9de06fb6352551bd40a44c3bb6bc765f;
+const PAYLOAD_TYPE: u128 = 0x8871e1b9a372f0944d1c7434bfbabe79;
+const INVALID_STREAM: i32 = 0xc00d36b3u32 as i32;
+const NOT_ACCEPTING: i32 = 0xc00d36b5u32 as i32;
 const VIDEO: u128 = 0x719b3800aa0000800010000073646976;
 const H264: u128 = 0x719b3800aa0000800010000034363248;
 const FRAME_SIZE: u128 = 0x7da34908037234b84012d6b21652c33d;
@@ -246,6 +256,177 @@ fn packet(bytes: &[u8], configuration: &[u8]) -> Result<(Vec<u8>, bool), i32> {
     }
 }
 
+#[derive(PartialEq, Eq)]
+struct AudioFormat {
+    channels: u16,
+    rate: u32,
+    configuration: [u8; 2],
+}
+
+impl AudioFormat {
+    fn read(media: usize) -> Result<Self, i32> {
+        if attribute::<u128>(media, 10, &MAJOR)? != AUDIO
+            || attribute::<u128>(media, 10, &SUBTYPE)? != AAC
+        {
+            return Err(BAD_TYPE);
+        }
+        match attribute::<u32>(media, 7, &PAYLOAD_TYPE) {
+            Ok(0) | Err(NO_ATTRIBUTE) => (),
+            Ok(_) => return Err(BAD_TYPE),
+            Err(error) => return Err(error),
+        }
+        let rate = attribute::<u32>(media, 7, &SAMPLE_RATE)?;
+        let channels = attribute::<u32>(media, 7, &CHANNELS)?;
+        if !(1..=2).contains(&channels) || rate > u32::from(u16::MAX) {
+            return Err(BAD_TYPE);
+        }
+        let frequency = [
+            96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025,
+            8_000, 7_350,
+        ]
+        .iter()
+        .position(|&value| value == rate)
+        .ok_or(BAD_TYPE)? as u16;
+        let configuration = ((2 << 11) | (frequency << 7) | ((channels as u16) << 3)).to_be_bytes();
+        match blob(media, &USER_DATA) {
+            Ok(data) if data.starts_with(&configuration) => (),
+            // HEAACWAVEINFO's extra fields precede AudioSpecificConfig.
+            Ok(data)
+                if data.starts_with(&[0, 0])
+                    && data
+                        .get(12..)
+                        .is_some_and(|value| value.starts_with(&configuration)) =>
+            {
+                ()
+            }
+            Err(NO_ATTRIBUTE) => (),
+            Ok(_) => return Err(BAD_TYPE),
+            Err(error) => return Err(error),
+        }
+        Ok(Self {
+            channels: channels as u16,
+            rate,
+            configuration,
+        })
+    }
+}
+
+struct RawAudio {
+    input: renderer::Format,
+    encoder: Option<AacEncoder>,
+    pending: VecDeque<f32>,
+    start: Option<u64>,
+    frames: u64,
+}
+
+impl RawAudio {
+    fn push(&mut self, timestamp: u64, data: &[u8]) -> Result<Vec<EncodedSample>, i32> {
+        let (tag, channels, rate, bits) = self.input.wave_fields();
+        let channels = usize::from(channels);
+        let frame_bytes = self.input.frame_bytes();
+        if data.is_empty() || data.len() % frame_bytes != 0 {
+            return Err(BAD_TYPE);
+        }
+        let start = self.start.unwrap_or(timestamp);
+        let expected = start.checked_add(self.frames).ok_or(INVALID)?;
+        if timestamp.saturating_add(1) < expected {
+            return Err(INVALID);
+        }
+        let missing = timestamp.saturating_sub(expected);
+        let gap = if missing <= 1 { 0 } else { missing };
+        if gap > u64::from(rate) {
+            return Err(INVALID);
+        }
+        let frames = self
+            .frames
+            .checked_add(gap)
+            .and_then(|frames| frames.checked_add((data.len() / frame_bytes) as u64))
+            .ok_or(INVALID)?;
+        if start.checked_add(frames).is_none() {
+            return Err(INVALID);
+        }
+        self.start = Some(start);
+        self.frames = frames;
+        self.pending
+            .extend(std::iter::repeat_n(0.0, gap as usize * channels));
+        for value in data.chunks_exact(usize::from(bits / 8)) {
+            self.pending.push_back(pcm_value(tag, value));
+        }
+        let mut frames = Vec::new();
+        let encoder = self.encoder.as_mut().ok_or(INVALID)?;
+        let size = AAC_FRAME * channels;
+        while self.pending.len() >= size {
+            let samples: Vec<_> = self.pending.drain(..size).collect();
+            frames.extend(encoder.encode(&samples)?);
+        }
+        self.packets(frames)
+    }
+
+    fn finish(&mut self) -> Result<Vec<EncodedSample>, i32> {
+        if self.start.is_none() {
+            return Ok(Vec::new());
+        }
+        let (_, channels, _, _) = self.input.wave_fields();
+        let encoder = self.encoder.as_mut().ok_or(INVALID)?;
+        let mut frames = Vec::new();
+        if !self.pending.is_empty() {
+            let mut samples = std::mem::take(&mut self.pending)
+                .into_iter()
+                .collect::<Vec<_>>();
+            samples.resize(AAC_FRAME * usize::from(channels), 0.0);
+            frames.extend(encoder.encode(&samples)?);
+        }
+        frames.extend(encoder.finish()?);
+        self.packets(frames)
+    }
+
+    fn packets(&self, frames: Vec<(i64, Vec<u8>)>) -> Result<Vec<EncodedSample>, i32> {
+        let mut output = Vec::new();
+        let start = self.start.ok_or(INVALID)?;
+        for (timestamp, data) in frames {
+            // FFmpeg emits a leading priming packet before the first input timestamp.
+            let Ok(timestamp) = u64::try_from(timestamp) else {
+                continue;
+            };
+            if timestamp >= self.frames {
+                continue;
+            }
+            output.push(EncodedSample {
+                time: start.checked_add(timestamp).ok_or(INVALID)?,
+                duration: (self.frames - timestamp).min(AAC_FRAME as u64) as u32,
+                offset: 0,
+                key: true,
+                data,
+            });
+        }
+        Ok(output)
+    }
+}
+
+fn pcm_value(tag: u16, value: &[u8]) -> f32 {
+    match value {
+        [a] => (f32::from(*a) - 128.0) / 128.0,
+        [a, b] => f32::from(i16::from_le_bytes([*a, *b])) / 32768.0,
+        [a, b, c] => i32::from_le_bytes([0, *a, *b, *c]) as f32 / 2147483648.0,
+        [a, b, c, d] if tag == 3 => {
+            let sample = f32::from_le_bytes([*a, *b, *c, *d]);
+            if sample.is_finite() {
+                sample.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            }
+        }
+        [a, b, c, d] => i32::from_le_bytes([*a, *b, *c, *d]) as f32 / 2147483648.0,
+        _ => unreachable!("audio input formats are validated before encoding"),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Track {
+    Video = 1,
+    Audio = 2,
+}
+
 struct EncodedSample {
     time: u64,
     duration: u32,
@@ -257,6 +438,13 @@ struct EncodedSample {
 pub(super) struct Writer {
     output: Output,
     format: Option<Format>,
+    audio: Option<AudioFormat>,
+    raw_audio: Option<RawAudio>,
+    streams: Vec<Track>,
+    initialized: bool,
+    audio_end: u64,
+    early_audio: VecDeque<EncodedSample>,
+    early_bytes: usize,
     raw_input: Option<video_renderer::Format>,
     encoder: Option<Encoder>,
     pending: Option<EncodedSample>,
@@ -271,6 +459,13 @@ impl Writer {
         Self {
             output,
             format: None,
+            audio: None,
+            raw_audio: None,
+            streams: Vec::new(),
+            initialized: false,
+            audio_end: 0,
+            early_audio: VecDeque::new(),
+            early_bytes: 0,
             raw_input: None,
             encoder: None,
             pending: None,
@@ -282,11 +477,51 @@ impl Writer {
     }
 
     pub(super) fn add(&mut self, media: usize) -> Result<(), i32> {
-        self.format = Some(Format::read(media)?);
+        let track = match attribute::<u128>(media, 10, &MAJOR)? {
+            VIDEO if self.format.is_none() => {
+                self.format = Some(Format::read(media)?);
+                Track::Video
+            }
+            AUDIO if self.audio.is_none() => {
+                self.audio = Some(AudioFormat::read(media)?);
+                Track::Audio
+            }
+            _ => return Err(BAD_TYPE),
+        };
+        self.streams.push(track);
         Ok(())
     }
 
-    pub(super) fn accept(&mut self, media: usize) -> Result<(), i32> {
+    pub(super) fn accept(&mut self, index: usize, media: usize) -> Result<(), i32> {
+        match self.streams.get(index).ok_or(INVALID_STREAM)? {
+            Track::Audio => {
+                let output = self.audio.as_ref().ok_or(INVALID)?;
+                if attribute::<u128>(media, 10, &SUBTYPE)? == AAC {
+                    if *output != AudioFormat::read(media)? {
+                        return Err(BAD_TYPE);
+                    }
+                    self.raw_audio = None;
+                } else {
+                    let input = renderer::Format::read(media)?;
+                    let (_, channels, rate, _) = input.wave_fields();
+                    if channels != output.channels || rate != output.rate {
+                        return Err(BAD_TYPE);
+                    }
+                    self.raw_audio = Some(RawAudio {
+                        input,
+                        encoder: None,
+                        pending: VecDeque::new(),
+                        start: None,
+                        frames: 0,
+                    });
+                }
+                Ok(())
+            }
+            Track::Video => self.accept_video(media),
+        }
+    }
+
+    fn accept_video(&mut self, media: usize) -> Result<(), i32> {
         let output = self.format.as_ref().ok_or(INVALID)?;
         if attribute::<u128>(media, 10, &SUBTYPE)? == H264 {
             let input = Format::read(media)?;
@@ -313,22 +548,131 @@ impl Writer {
     }
 
     pub(super) fn begin(&mut self) -> Result<(), i32> {
-        let format = self.format.as_ref().ok_or(INVALID)?;
+        if let Some(raw) = &mut self.raw_audio {
+            let format = self.audio.as_ref().ok_or(INVALID)?;
+            let bitrate = if format.channels == 1 {
+                64_000
+            } else {
+                128_000
+            };
+            raw.encoder = Some(AacEncoder::new(format.channels, format.rate, bitrate)?);
+        }
         if self.raw_input.is_some() {
+            let format = self.format.as_ref().ok_or(INVALID)?;
             let encoder = Encoder::new(format.width, format.height, format.rate, format.bitrate)?;
             self.output.reset()?;
             self.encoder = Some(encoder);
             Ok(())
         } else {
             self.output.reset()?;
-            self.output.write(&initialization(format))
+            self.initialize()
         }
     }
 
-    pub(super) fn sample(&mut self, sample: usize) -> Result<(), i32> {
+    fn initialize(&mut self) -> Result<(), i32> {
+        let result = self
+            .output
+            .write(&initialization(self.format.as_ref(), self.audio.as_ref()));
+        if let Err(error) = result {
+            self.failure = Some(error);
+            return Err(error);
+        }
+        self.initialized = true;
+        while let Some(sample) = self.early_audio.pop_front() {
+            self.write_sample(Track::Audio, sample)?;
+        }
+        self.early_bytes = 0;
+        Ok(())
+    }
+
+    pub(super) fn sample(&mut self, index: usize, sample: usize) -> Result<(), i32> {
         if let Some(failure) = self.failure {
             return Err(failure);
         }
+        match self.streams.get(index).ok_or(INVALID_STREAM)? {
+            Track::Video => self.video_sample(sample),
+            Track::Audio => self.audio_sample(sample),
+        }
+    }
+
+    fn audio_sample(&mut self, sample: usize) -> Result<(), i32> {
+        let rate = self.audio.as_ref().ok_or(INVALID)?.rate;
+        let mut timestamp = 0i64;
+        status(unsafe { call(sample, 35, argument(&mut timestamp), 0, 0) })?;
+        let origin = if self.format.is_some() {
+            0
+        } else {
+            self.origin.unwrap_or(timestamp)
+        };
+        let ticks = timestamp
+            .checked_sub(origin)
+            .and_then(|value| u64::try_from(value).ok())
+            .ok_or(INVALID)?;
+        let time = u64::try_from(
+            (u128::from(ticks) * u128::from(rate) + u128::from(TIMESCALE / 2))
+                / u128::from(TIMESCALE),
+        )
+        .map_err(|_| INVALID)?;
+        if let Some(raw) = &mut self.raw_audio {
+            let data = renderer::sample_data(sample)?;
+            let packets = raw.push(time, &data)?;
+            if self.format.is_none() {
+                self.origin = Some(origin);
+            }
+            for packet in packets {
+                if let Err(error) = self.queue_audio(packet) {
+                    self.failure = Some(error);
+                    return Err(error);
+                }
+            }
+            return Ok(());
+        }
+        let duration = 1024;
+        if time < self.audio_end {
+            return Err(INVALID);
+        }
+        let data = renderer::sample_data(sample)?;
+        if data.is_empty() || data.len() > 64 * 1024 {
+            return Err(BAD_TYPE);
+        }
+        let sample = EncodedSample {
+            time,
+            duration,
+            offset: 0,
+            key: true,
+            data,
+        };
+        self.queue_audio(sample)?;
+        if self.format.is_none() {
+            self.origin = Some(origin);
+        }
+        Ok(())
+    }
+
+    fn queue_audio(&mut self, sample: EncodedSample) -> Result<(), i32> {
+        let end = sample
+            .time
+            .checked_add(u64::from(sample.duration))
+            .ok_or(INVALID)?;
+        if sample.time < self.audio_end {
+            return Err(INVALID);
+        }
+        if self.initialized {
+            self.write_sample(Track::Audio, sample)?;
+        } else {
+            if self.early_audio.len() >= 4096
+                || self.early_bytes + sample.data.len() > 8 * 1024 * 1024
+            {
+                return Err(NOT_ACCEPTING);
+            }
+            self.early_bytes += sample.data.len();
+            self.early_audio.push_back(sample);
+        }
+        self.audio_end = end;
+        Ok(())
+    }
+
+    fn video_sample(&mut self, sample: usize) -> Result<(), i32> {
         let (mut presentation, mut duration) = (0i64, 0i64);
         status(unsafe { call(sample, 35, argument(&mut presentation), 0, 0) })?;
         let format = self.format.as_mut().ok_or(INVALID)?;
@@ -348,7 +692,11 @@ impl Writer {
             Err(NO_ATTRIBUTE) => presentation,
             Err(error) => return Err(error),
         };
-        let origin = self.origin.unwrap_or(decode);
+        let origin = if self.audio.is_some() {
+            0
+        } else {
+            self.origin.unwrap_or(decode)
+        };
         let time = decode
             .checked_sub(origin)
             .and_then(|time| u64::try_from(time).ok())
@@ -405,10 +753,7 @@ impl Writer {
             }
         };
         if initialize {
-            if let Err(error) = self.output.write(&initialization(format)) {
-                self.failure = Some(error);
-                return Err(error);
-            }
+            self.initialize()?;
         }
         let sample = EncodedSample {
             time,
@@ -422,20 +767,21 @@ impl Writer {
             // timestamp so that the nominal frame duration cannot overlap it.
             if let Some(mut previous) = self.pending.take() {
                 previous.duration = u64::from(previous.duration).min(time - previous.time) as u32;
-                self.write_sample(previous)?;
+                self.write_sample(Track::Video, previous)?;
             }
             self.pending = Some(sample);
         } else {
-            self.write_sample(sample)?;
+            self.write_sample(Track::Video, sample)?;
         }
         self.origin = Some(origin);
         Ok(())
     }
 
-    fn write_sample(&mut self, sample: EncodedSample) -> Result<(), i32> {
+    fn write_sample(&mut self, track: Track, sample: EncodedSample) -> Result<(), i32> {
         let sequence = self.sequence.checked_add(1).ok_or(INVALID)?;
         let boxes = fragment(
             self.sequence,
+            track,
             sample.time,
             sample.duration,
             sample.offset,
@@ -450,7 +796,9 @@ impl Writer {
             self.failure = Some(error);
             return Err(error);
         }
-        self.decode_end = sample.time + u64::from(sample.duration);
+        if matches!(track, Track::Video) {
+            self.decode_end = sample.time + u64::from(sample.duration);
+        }
         self.sequence = sequence;
         Ok(())
     }
@@ -463,7 +811,12 @@ impl Writer {
             return Err(0xc00d36b2u32 as i32); // MF_E_INVALIDREQUEST
         }
         if let Some(sample) = self.pending.take() {
-            self.write_sample(sample)?;
+            self.write_sample(Track::Video, sample)?;
+        }
+        if let Some(raw) = &mut self.raw_audio {
+            for packet in raw.finish()? {
+                self.queue_audio(packet)?;
+            }
         }
         self.output.flush()
     }
@@ -511,9 +864,14 @@ impl Boxes {
     }
 }
 
-fn initialization(format: &Format) -> Vec<u8> {
+fn initialization(video: Option<&Format>, audio: Option<&AudioFormat>) -> Vec<u8> {
     let mut boxes = Boxes(Vec::new());
-    boxes.box_(b"ftyp", |b| b.bytes(b"isom\0\0\x02\0isomiso6avc1mp41"));
+    boxes.box_(b"ftyp", |b| {
+        b.bytes(b"isom\0\0\x02\0isomiso6mp41");
+        if video.is_some() {
+            b.bytes(b"avc1");
+        }
+    });
     boxes.box_(b"moov", |b| {
         b.full(b"mvhd", 0, |b| {
             b.zeros(8);
@@ -524,79 +882,139 @@ fn initialization(format: &Format) -> Vec<u8> {
             b.zeros(10);
             b.matrix();
             b.zeros(24);
-            b.u32(2);
+            b.u32(if audio.is_some() { 3 } else { 2 });
         });
-        b.box_(b"trak", |b| {
-            b.full(b"tkhd", 7, |b| {
-                b.zeros(8);
-                b.u32(1);
-                b.zeros(24);
-                b.matrix();
-                b.u32(u32::from(format.width) << 16);
-                b.u32(u32::from(format.height) << 16);
-            });
-            b.box_(b"mdia", |b| {
-                b.full(b"mdhd", 0, |b| {
+        if let Some(video) = video {
+            track(
+                b,
+                Track::Video,
+                TIMESCALE,
+                (video.width, video.height),
+                |b| {
+                    b.box_(b"avc1", |b| {
+                        b.zeros(6);
+                        b.u16(1);
+                        b.zeros(16);
+                        b.u16(video.width);
+                        b.u16(video.height);
+                        b.u32(72 << 16);
+                        b.u32(72 << 16);
+                        b.u32(0);
+                        b.u16(1);
+                        b.zeros(32);
+                        b.u16(24);
+                        b.u16(u16::MAX);
+                        b.box_(b"avcC", |b| b.bytes(&video.configuration));
+                    });
+                },
+            );
+        }
+        if let Some(audio) = audio {
+            track(b, Track::Audio, audio.rate, (0, 0), |b| {
+                b.box_(b"mp4a", |b| {
+                    b.zeros(6);
+                    b.u16(1);
                     b.zeros(8);
-                    b.u32(TIMESCALE);
-                    b.u32(0);
-                    b.u16(0x55c4);
-                    b.u16(0);
-                });
-                b.full(b"hdlr", 0, |b| {
-                    b.u32(0);
-                    b.bytes(b"vide");
-                    b.zeros(12);
-                    b.bytes(b"VideoHandler\0");
-                });
-                b.box_(b"minf", |b| {
-                    b.full(b"vmhd", 1, |b| b.zeros(8));
-                    b.box_(b"dinf", |b| {
-                        b.full(b"dref", 0, |b| {
-                            b.u32(1);
-                            b.full(b"url ", 1, |_| {});
-                        })
-                    });
-                    b.box_(b"stbl", |b| {
-                        b.full(b"stsd", 0, |b| {
-                            b.u32(1);
-                            b.box_(b"avc1", |b| {
-                                b.zeros(6);
-                                b.u16(1);
-                                b.zeros(16);
-                                b.u16(format.width);
-                                b.u16(format.height);
-                                b.u32(72 << 16);
-                                b.u32(72 << 16);
-                                b.u32(0);
-                                b.u16(1);
-                                b.zeros(32);
-                                b.u16(24);
-                                b.u16(u16::MAX);
-                                b.box_(b"avcC", |b| b.bytes(&format.configuration));
-                            });
-                        });
-                        for name in [b"stts", b"stsc", b"stco"] {
-                            b.full(name, 0, |b| b.u32(0));
-                        }
-                        b.full(b"stsz", 0, |b| b.zeros(8));
+                    b.u16(audio.channels);
+                    b.u16(16);
+                    b.zeros(4);
+                    b.u32(audio.rate << 16);
+                    b.full(b"esds", 0, |b| {
+                        // ES_Descriptor, DecoderConfig (AAC audio), and SLConfig.
+                        b.bytes(&[3, 25, 0, 2, 0, 4, 17, 0x40, 0x15]);
+                        b.zeros(11);
+                        b.bytes(&[5, 2]);
+                        b.bytes(&audio.configuration);
+                        b.bytes(&[6, 1, 2]);
                     });
                 });
             });
-        });
+        }
         b.box_(b"mvex", |b| {
-            b.full(b"trex", 0, |b| {
-                b.u32(1);
-                b.u32(1);
-                b.zeros(12);
-            })
+            for (exists, track) in [
+                (video.is_some(), Track::Video),
+                (audio.is_some(), Track::Audio),
+            ] {
+                if exists {
+                    b.full(b"trex", 0, |b| {
+                        b.u32(track as u32);
+                        b.u32(1);
+                        b.zeros(12);
+                    });
+                }
+            }
         });
     });
     boxes.0
 }
 
+fn track(
+    b: &mut Boxes,
+    track: Track,
+    rate: u32,
+    dimensions: (u16, u16),
+    sample_entry: impl FnOnce(&mut Boxes),
+) {
+    let audio = matches!(track, Track::Audio);
+    b.box_(b"trak", |b| {
+        b.full(b"tkhd", 7, |b| {
+            b.zeros(8);
+            b.u32(track as u32);
+            b.zeros(20);
+            b.u16(if audio { 256 } else { 0 });
+            b.u16(0);
+            b.matrix();
+            b.u32(u32::from(dimensions.0) << 16);
+            b.u32(u32::from(dimensions.1) << 16);
+        });
+        b.box_(b"mdia", |b| {
+            b.full(b"mdhd", 0, |b| {
+                b.zeros(8);
+                b.u32(rate);
+                b.u32(0);
+                b.u16(0x55c4);
+                b.u16(0);
+            });
+            b.full(b"hdlr", 0, |b| {
+                b.u32(0);
+                b.bytes(if audio { b"soun" } else { b"vide" });
+                b.zeros(12);
+                b.bytes(if audio {
+                    b"SoundHandler\0"
+                } else {
+                    b"VideoHandler\0"
+                });
+            });
+            b.box_(b"minf", |b| {
+                if audio {
+                    b.full(b"smhd", 0, |b| b.zeros(4));
+                } else {
+                    b.full(b"vmhd", 1, |b| b.zeros(8));
+                }
+                b.box_(b"dinf", |b| {
+                    b.full(b"dref", 0, |b| {
+                        b.u32(1);
+                        b.full(b"url ", 1, |_| {});
+                    });
+                });
+                b.box_(b"stbl", |b| {
+                    b.full(b"stsd", 0, |b| {
+                        b.u32(1);
+                        sample_entry(b);
+                    });
+                    for name in [b"stts", b"stsc", b"stco"] {
+                        b.full(name, 0, |b| b.u32(0));
+                    }
+                    b.full(b"stsz", 0, |b| b.zeros(8));
+                });
+            });
+        });
+    });
+}
+
 fn fragment(
     sequence: u32,
+    track: Track,
     time: u64,
     duration: u32,
     offset: i32,
@@ -608,7 +1026,7 @@ fn fragment(
     boxes.box_(b"moof", |b| {
         b.full(b"mfhd", 0, |b| b.u32(sequence));
         b.box_(b"traf", |b| {
-            b.full(b"tfhd", 0x020000, |b| b.u32(1));
+            b.full(b"tfhd", 0x020000, |b| b.u32(track as u32));
             b.full(b"tfdt", 0x01000000, |b| b.u64(time));
             b.full(b"trun", 0x01000f01, |b| {
                 b.u32(1);

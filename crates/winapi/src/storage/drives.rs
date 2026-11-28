@@ -553,6 +553,17 @@ pub(super) fn move_file(source: &str, target: &str) -> Option<io::Result<()>> {
     })())
 }
 
+pub(crate) fn writable_directory_entry(raw: &str) -> Option<io::Result<PathBuf>> {
+    let drives = DRIVES.get()?.lock().unwrap();
+    Some((|| {
+        let mut path = drives.parse(raw)?;
+        let name = path.parts.pop().ok_or_else(access_denied)?;
+        let parent = drives.to_host(&path, true)?;
+        // Keep the final entry intact so deletion can unlink a symbolic link.
+        Ok(case_insensitive_entry(&parent, &name))
+    })())
+}
+
 pub(crate) fn rename_child(parent: &str, old: &str, new: &str) -> Option<io::Result<()>> {
     let drives = DRIVES.get()?.lock().unwrap();
     Some((|| {

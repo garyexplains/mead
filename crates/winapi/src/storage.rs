@@ -2717,7 +2717,7 @@ unsafe fn write_find_data(data: *mut u8, entry: &SearchEntry) {
     name_ptr.add(take).write(0);
 }
 
-fn wildcard_matches(pattern: &str, name: &str) -> bool {
+pub(crate) fn wildcard_matches(pattern: &str, name: &str) -> bool {
     if pattern == "*.*" {
         return true;
     }
@@ -2751,7 +2751,7 @@ fn wildcard_matches(pattern: &str, name: &str) -> bool {
     pattern[p..].iter().all(|&ch| ch == b'*')
 }
 
-fn find_directory(pattern: &str) -> std::io::Result<(std::path::PathBuf, String)> {
+pub(crate) fn find_directory(pattern: &str) -> std::io::Result<(std::path::PathBuf, String)> {
     #[cfg(target_os = "linux")]
     if let Some(result) = drives::search_path(pattern) {
         return result;

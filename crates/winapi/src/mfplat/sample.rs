@@ -1,8 +1,8 @@
 use std::sync::{Arc, Mutex, OnceLock};
 
 use super::{
-    INVALID, MFCreateAlignedMemoryBuffer, POINTER,
     media_type::{self, MediaType},
+    MFCreateAlignedMemoryBuffer, INVALID, POINTER,
 };
 
 const INDEX: i32 = 0xc00d_36bfu32 as i32;
@@ -49,7 +49,11 @@ impl MediaBuffer {
         let get: unsafe extern "win64" fn(usize, *mut u32) -> i32 = unsafe { self.method(5) };
         let mut length = 0;
         let status = unsafe { get(self.0, &mut length) };
-        if status < 0 { Err(status) } else { Ok(length) }
+        if status < 0 {
+            Err(status)
+        } else {
+            Ok(length)
+        }
     }
 
     unsafe fn lock(&self) -> Result<BufferLock<'_>, i32> {
@@ -134,7 +138,12 @@ pub(super) fn vtable() -> &'static [usize; 47] {
     })
 }
 
-pub(super) fn frame_sample(data: &[u8], time: i64, token: usize) -> Result<usize, i32> {
+pub(super) fn frame_sample(
+    data: &[u8],
+    time: i64,
+    duration: Option<i64>,
+    token: usize,
+) -> Result<usize, i32> {
     let mut sample = 0;
     let mut buffer = 0;
     let length = u32::try_from(data.len()).map_err(|_| super::INVALID)?;
@@ -154,6 +163,9 @@ pub(super) fn frame_sample(data: &[u8], time: i64, token: usize) -> Result<usize
         super::set_length(object, length);
         let sample = &*(sample as *const Sample);
         set_time(sample, time);
+        if let Some(duration) = duration {
+            set_duration(sample, duration);
+        }
         if token != 0 {
             // MFSampleExtension_Token
             media_type::set_unknown(

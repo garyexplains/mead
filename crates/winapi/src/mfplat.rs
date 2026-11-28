@@ -22,7 +22,7 @@ pub use renderer::{MFCreateAudioRenderer, MFCreateAudioRendererActivate, MFCreat
 mod sink_writer;
 mod wave_writer;
 mod mp4_writer;
-mod h264_encoder;
+mod host_codec;
 pub use sink_writer::{MFCreateSinkWriterFromMediaSink, MFCreateSinkWriterFromURL};
 
 mod source_reader;
@@ -31,6 +31,7 @@ pub use source_reader::MFCreateSourceReaderFromMediaSource;
 mod aggregate_source;
 pub use aggregate_source::MFCreateAggregateSource;
 
+mod audio_capture;
 mod device_source;
 pub use device_source::{MFCreateDeviceSource, MFEnumDeviceSources};
 

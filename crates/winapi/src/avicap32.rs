@@ -19,6 +19,21 @@ struct Capabilities {
     reserved: [u32; 3],
 }
 
+const VIDEO_CAPTURE: u32 = 1;
+const READWRITE: u32 = 0x0100_0000;
+const STREAMING: u32 = 0x0400_0000;
+const MAX_FRAME_SIZE: usize = 128 * 1024 * 1024;
+
+impl Capabilities {
+    fn features(&self) -> u32 {
+        if self.capabilities & 0x8000_0000 == 0 {
+            self.capabilities
+        } else {
+            self.device_caps
+        }
+    }
+}
+
 fn video_number(path: &Path) -> Option<u32> {
     path.file_name()?
         .to_str()?
@@ -39,11 +54,10 @@ fn capture_devices() -> io::Result<Vec<PathBuf>> {
 
 fn open_capture(path: &Path) -> Option<(File, Capabilities)> {
     const VIDIOC_QUERYCAP: libc::c_ulong = 0x8068_5600;
-    const DEVICE_CAPS: u32 = 0x8000_0000;
-    const VIDEO_CAPTURE: u32 = 0x0000_0001;
     const VIDEO_CAPTURE_MPLANE: u32 = 0x0000_1000;
     let file = OpenOptions::new()
         .read(true)
+        .write(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(path)
         .ok()?;
@@ -51,12 +65,7 @@ fn open_capture(path: &Path) -> Option<(File, Capabilities)> {
     if unsafe { libc::ioctl(file.as_raw_fd(), VIDIOC_QUERYCAP, &mut caps) } < 0 {
         return None;
     }
-    let features = if caps.capabilities & DEVICE_CAPS == 0 {
-        caps.capabilities
-    } else {
-        caps.device_caps
-    };
-    (features & (VIDEO_CAPTURE | VIDEO_CAPTURE_MPLANE) != 0).then_some((file, caps))
+    (caps.features() & (VIDEO_CAPTURE | VIDEO_CAPTURE_MPLANE) != 0).then_some((file, caps))
 }
 
 unsafe fn write<T: Copy + Default>(text: &[T], out: *mut T, capacity: i32) {
@@ -276,10 +285,12 @@ fn capture_window_format(window: usize, message: u32, length: usize, buffer: isi
     if !format.ioctl(&file, TRY_FORMAT) || format.words()[..3] != original {
         return 0;
     }
+    device.stream.lock().unwrap().take();
     isize::from(format.ioctl(&file, SET_FORMAT) && format.words()[..3] == original)
 }
 
 struct ConnectedDevice {
+    stream: Mutex<Option<(u64, MmapCapture)>>,
     file: Mutex<File>,
     caps: Capabilities,
     started: Instant,
@@ -296,31 +307,230 @@ struct VideoHeader {
     reserved: [usize; 4],
 }
 
-fn read_frame(device: &ConnectedDevice) -> Option<Vec<u8>> {
-    const READWRITE: u32 = 0x0100_0000;
-    let features = if device.caps.capabilities & 0x8000_0000 == 0 {
-        device.caps.capabilities
-    } else {
-        device.caps.device_caps
-    };
-    if features & READWRITE == 0 {
-        return None;
-    }
-    let mut file = device.file.lock().unwrap();
-    let mut format = VideoFormat::new();
-    if !format.ioctl(&file, 0xc0d0_5604) {
-        return None;
-    }
-    let capacity = format.words()[5] as usize;
-    if capacity == 0 || capacity > 128 * 1024 * 1024 {
-        return None;
-    }
+fn frame_ready(file: &File) -> bool {
     let mut wait = libc::pollfd {
         fd: file.as_raw_fd(),
         events: libc::POLLIN,
         revents: 0,
     };
-    if unsafe { libc::poll(&mut wait, 1, 500) } <= 0 || wait.revents & libc::POLLIN == 0 {
+    (unsafe { libc::poll(&mut wait, 1, 500) }) > 0 && wait.revents & libc::POLLIN != 0
+}
+
+const MMAP_MEMORY: u32 = 1;
+const REQUEST_BUFFERS: libc::c_ulong = 0xc014_5608;
+const QUERY_BUFFER: libc::c_ulong = 0xc058_5609;
+const QUEUE_BUFFER: libc::c_ulong = 0xc058_560f;
+const DEQUEUE_BUFFER: libc::c_ulong = 0xc058_5611;
+const STREAM_ON: libc::c_ulong = 0x4004_5612;
+const STREAM_OFF: libc::c_ulong = 0x4004_5613;
+
+#[repr(C)]
+struct BufferRequest {
+    count: u32,
+    kind: u32,
+    memory: u32,
+    capabilities: u32,
+    flags: u8,
+    reserved: [u8; 3],
+}
+
+#[repr(C)]
+struct VideoBuffer {
+    index: u32,
+    kind: u32,
+    bytes_used: u32,
+    flags: u32,
+    field: u32,
+    timestamp: libc::timeval,
+    timecode: [u32; 4],
+    sequence: u32,
+    memory: u32,
+    // Single-plane MMAP uses the u32 offset member of this pointer-sized union.
+    location: [u32; 2],
+    length: u32,
+    reserved: u32,
+    request_fd: i32,
+}
+
+impl VideoBuffer {
+    fn new(index: u32) -> Self {
+        let mut buffer: Self = unsafe { std::mem::zeroed() };
+        buffer.index = index;
+        buffer.kind = VIDEO_CAPTURE;
+        buffer.memory = MMAP_MEMORY;
+        buffer
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<BufferRequest>() == 20);
+const _: () = assert!(std::mem::size_of::<VideoBuffer>() == 88);
+const _: () = assert!(std::mem::offset_of!(VideoBuffer, location) == 64);
+
+struct MappedBuffer {
+    address: usize,
+    length: usize,
+}
+
+impl Drop for MappedBuffer {
+    fn drop(&mut self) {
+        unsafe { libc::munmap(self.address as *mut libc::c_void, self.length) };
+    }
+}
+
+struct MmapCapture {
+    file: File,
+    buffers: Vec<MappedBuffer>,
+    started: bool,
+}
+
+impl MmapCapture {
+    fn ioctl<T>(file: &File, command: libc::c_ulong, argument: &mut T) -> bool {
+        loop {
+            if unsafe { libc::ioctl(file.as_raw_fd(), command, argument as *mut T) } == 0 {
+                return true;
+            }
+            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                return false;
+            }
+        }
+    }
+
+    fn request(count: u32) -> BufferRequest {
+        BufferRequest {
+            count,
+            kind: VIDEO_CAPTURE,
+            memory: MMAP_MEMORY,
+            capabilities: 0,
+            flags: 0,
+            reserved: [0; 3],
+        }
+    }
+
+    fn open(file: File) -> Option<Self> {
+        let mut request = Self::request(4);
+        if !Self::ioctl(&file, REQUEST_BUFFERS, &mut request) {
+            return None;
+        }
+        let mut capture = Self {
+            file,
+            buffers: Vec::new(),
+            started: false,
+        };
+        if !(1..=32).contains(&request.count) {
+            return None;
+        }
+        for index in 0..request.count {
+            let mut buffer = VideoBuffer::new(index);
+            if !Self::ioctl(&capture.file, QUERY_BUFFER, &mut buffer) {
+                return None;
+            }
+            let length = buffer.length as usize;
+            if !(1..=MAX_FRAME_SIZE).contains(&length) {
+                return None;
+            }
+            let address = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    length,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    capture.file.as_raw_fd(),
+                    libc::off_t::from(buffer.location[0]),
+                )
+            };
+            if address == libc::MAP_FAILED {
+                return None;
+            }
+            capture.buffers.push(MappedBuffer {
+                address: address as usize,
+                length,
+            });
+            if !Self::ioctl(&capture.file, QUEUE_BUFFER, &mut VideoBuffer::new(index)) {
+                return None;
+            }
+        }
+        if !Self::ioctl(&capture.file, STREAM_ON, &mut { VIDEO_CAPTURE }) {
+            return None;
+        }
+        capture.started = true;
+        Some(capture)
+    }
+
+    fn read(&mut self) -> Option<Vec<u8>> {
+        if !self.started || !frame_ready(&self.file) {
+            return None;
+        }
+        let mut buffer = VideoBuffer::new(0);
+        if !Self::ioctl(&self.file, DEQUEUE_BUFFER, &mut buffer) {
+            return None;
+        }
+        let data = self.buffers.get(buffer.index as usize).and_then(|mapped| {
+            let length = buffer.bytes_used as usize;
+            if buffer.flags & 0x40 != 0 || !(1..=mapped.length).contains(&length) {
+                return None;
+            }
+            let mut data = Vec::new();
+            data.try_reserve_exact(length).ok()?;
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    mapped.address as *const u8,
+                    data.as_mut_ptr(),
+                    length,
+                );
+                data.set_len(length);
+            }
+            Some(data)
+        });
+        if !Self::ioctl(
+            &self.file,
+            QUEUE_BUFFER,
+            &mut VideoBuffer::new(buffer.index),
+        ) {
+            return None;
+        }
+        data
+    }
+}
+
+impl Drop for MmapCapture {
+    fn drop(&mut self) {
+        if self.started {
+            Self::ioctl(&self.file, STREAM_OFF, &mut { VIDEO_CAPTURE });
+        }
+        self.buffers.clear();
+        Self::ioctl(&self.file, REQUEST_BUFFERS, &mut Self::request(0));
+    }
+}
+
+fn read_frame(device: &ConnectedDevice, generation: u64) -> Option<Vec<u8>> {
+    let features = device.caps.features();
+    if features & VIDEO_CAPTURE == 0 {
+        return None;
+    }
+    let mut file = device.file.lock().unwrap();
+    if features & READWRITE == 0 {
+        if features & STREAMING == 0 {
+            return None;
+        }
+        let mut stream = device.stream.lock().unwrap();
+        if stream
+            .as_ref()
+            .is_none_or(|(current, _)| *current != generation)
+        {
+            stream.take();
+            *stream = Some((generation, MmapCapture::open(file.try_clone().ok()?)?));
+        }
+        return stream.as_mut()?.1.read();
+    }
+    let mut format = VideoFormat::new();
+    if !format.ioctl(&file, 0xc0d0_5604) {
+        return None;
+    }
+    let capacity = format.words()[5] as usize;
+    if capacity == 0 || capacity > MAX_FRAME_SIZE {
+        return None;
+    }
+    if !frame_ready(&file) {
         return None;
     }
     let mut data = Vec::new();
@@ -354,12 +564,8 @@ impl MediaCapture {
             return None;
         }
         let (file, caps) = open_capture(path)?;
-        let features = if caps.capabilities & 0x8000_0000 == 0 {
-            caps.capabilities
-        } else {
-            caps.device_caps
-        };
-        if features & 0x0100_0001 != 0x0100_0001 {
+        let features = caps.features();
+        if features & VIDEO_CAPTURE == 0 || features & (READWRITE | STREAMING) == 0 {
             return None;
         }
         let mut format = VideoFormat::new();
@@ -380,6 +586,7 @@ impl MediaCapture {
                 capacity: words[5],
             },
             device: ConnectedDevice {
+                stream: Mutex::new(None),
                 file: Mutex::new(file),
                 caps,
                 started: Instant::now(),
@@ -400,8 +607,19 @@ impl MediaCapture {
             .collect()
     }
 
-    pub(crate) fn read(&self) -> Option<Vec<u8>> {
-        read_frame(&self.device)
+    pub(crate) fn read(&self, generation: u64) -> Option<Vec<u8>> {
+        read_frame(&self.device, generation)
+    }
+
+    pub(crate) fn stop(&self, generation: u64) {
+        if let Ok(mut stream) = self.device.stream.try_lock() {
+            if stream
+                .as_ref()
+                .is_some_and(|(current, _)| *current == generation)
+            {
+                stream.take();
+            }
+        }
     }
 }
 
@@ -414,7 +632,7 @@ fn grab_frame(window: usize) -> isize {
     let Some(device) = device else {
         return 0;
     };
-    let Some(mut data) = read_frame(&device) else {
+    let Some(mut data) = read_frame(&device, 0) else {
         return 0;
     };
     let callback = {
@@ -493,6 +711,7 @@ extern "win64" fn capture_proc(window: usize, message: u32, wp: usize, lp: isize
                     return 0;
                 };
                 state.device = Some(Arc::new(ConnectedDevice {
+                    stream: Mutex::new(None),
                     file: Mutex::new(file),
                     caps,
                     started: Instant::now(),
