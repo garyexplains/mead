@@ -155,6 +155,12 @@ fn kernel32_version_resource() -> &'static [u8] {
     &RESOURCE
 }
 
+fn version_buffer_size(resource_len: usize) -> usize {
+    // Mead uses UTF-8 for its ANSI code page. Allow up to three encoded
+    // bytes per UTF-16 unit and keep independent slots for each value.
+    resource_len * 3 + 4
+}
+
 /// `GetFileVersionInfoSizeExW(flags, path, handle)`.
 pub unsafe extern "win64" fn GetFileVersionInfoSizeExW(
     _flags: u32,
@@ -177,7 +183,7 @@ pub unsafe extern "win64" fn GetFileVersionInfoSizeExW(
             "version.dll!GetFileVersionInfoSizeExW({path:?}) -> {size} bytes"
         ));
         rt::set_guest_last_error(0);
-        size.min(u32::MAX as usize) as u32
+        version_buffer_size(size).min(u32::MAX as usize) as u32
     }
 }
 
@@ -203,11 +209,21 @@ pub unsafe extern "win64" fn GetFileVersionInfoExW(
             rt::set_guest_last_error(ERROR_RESOURCE_DATA_NOT_FOUND);
             return 0;
         };
-        if (len as usize) < resource.len() {
+        if (len as usize) < version_buffer_size(resource.len()) {
             rt::set_guest_last_error(ERROR_INSUFFICIENT_BUFFER);
             return 0;
         }
-        unsafe { std::ptr::copy_nonoverlapping(resource.as_ptr(), data, resource.len()) };
+        unsafe {
+            std::ptr::copy_nonoverlapping(resource.as_ptr(), data, resource.len());
+            // Reserve space in the caller's block for stable ANSI query results.
+            data.add(resource.len())
+                .write_bytes(0, version_buffer_size(resource.len()) - resource.len());
+            if let Some(root_len) = read_u16(resource, 0).map(usize::from) {
+                if (6..=resource.len()).contains(&root_len) {
+                    std::ptr::copy_nonoverlapping(b"FE2X".as_ptr(), data.add(root_len), 4);
+                }
+            }
+        }
         rt::log(format_args!(
             "version.dll!GetFileVersionInfoExW copied {} bytes",
             resource.len()
@@ -239,7 +255,7 @@ pub unsafe extern "win64" fn VerQueryValueW(
     let result = if query == "\\" {
         fixed_file_info_range(bytes)
     } else {
-        version_value_range(bytes, &query)
+        version_value_range(bytes, &query).map(|(offset, length, _)| (offset, length))
     };
     let Some((offset, length)) = result else {
         rt::set_guest_last_error(ERROR_RESOURCE_DATA_NOT_FOUND);
@@ -252,11 +268,99 @@ pub unsafe extern "win64" fn VerQueryValueW(
     1
 }
 
+unsafe fn version_ansi(input: *const u8) -> Option<String> {
+    if input.is_null() {
+        return None;
+    }
+    let bytes = unsafe { std::ffi::CStr::from_ptr(input.cast()) }.to_bytes();
+    Some(
+        crate::kernel32::decode_code_page(bytes, crate::kernel32::GetACP())
+            .0
+            .into_owned(),
+    )
+}
+
+pub unsafe extern "win64" fn GetFileVersionInfoSizeA(path: *const u8, handle: *mut u32) -> u32 {
+    let path: Vec<u16> = unsafe { version_ansi(path) }
+        .unwrap_or_default()
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    unsafe { GetFileVersionInfoSizeW(path.as_ptr(), handle) }
+}
+
+pub unsafe extern "win64" fn GetFileVersionInfoA(
+    path: *const u8,
+    handle: u32,
+    len: u32,
+    data: *mut u8,
+) -> i32 {
+    let path: Vec<u16> = unsafe { version_ansi(path) }
+        .unwrap_or_default()
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    unsafe { GetFileVersionInfoW(path.as_ptr(), handle, len, data) }
+}
+
+pub unsafe extern "win64" fn VerQueryValueA(
+    block: *const u8,
+    sub_block: *const u8,
+    buffer: *mut *mut u8,
+    size: *mut u32,
+) -> i32 {
+    let failure = || {
+        rt::set_guest_last_error(ERROR_RESOURCE_DATA_NOT_FOUND);
+        0
+    };
+    if block.is_null() || buffer.is_null() {
+        return failure();
+    }
+    let query = unsafe { version_ansi(sub_block) }.unwrap_or_default();
+    let total_len = unsafe { block.cast::<u16>().read_unaligned() } as usize;
+    if total_len < 6 {
+        return failure();
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(block, total_len) };
+    let result = if query.is_empty() || query == "\\" {
+        fixed_file_info_range(bytes).map(|(offset, length)| (offset, length, false))
+    } else {
+        version_value_range(bytes, &query)
+    };
+    let Some((offset, mut length, is_text)) = result else {
+        return failure();
+    };
+    let mut result = unsafe { block.add(offset).cast_mut() };
+    if is_text {
+        let units = bytes[offset..offset + length * 2]
+            .chunks_exact(2)
+            .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
+            .collect::<Vec<_>>();
+        let text = String::from_utf16_lossy(&units);
+        let encoded = crate::kernel32::encode_code_page(&text, crate::kernel32::GetACP(), b'?').0;
+        if encoded.len() > (total_len - offset) * 2 {
+            return failure();
+        }
+        result = unsafe { block.add(total_len + 4 + offset * 2).cast_mut() };
+        unsafe { std::ptr::copy_nonoverlapping(encoded.as_ptr(), result, encoded.len()) };
+        length = encoded.len();
+    }
+    unsafe {
+        buffer.write(result);
+        if !size.is_null() {
+            size.write(length as u32);
+        }
+    }
+    rt::set_guest_last_error(0);
+    1
+}
+
 struct VersionNode {
     key: String,
     end: usize,
     value: usize,
     length: usize,
+    is_text: bool,
     children: usize,
 }
 
@@ -293,11 +397,12 @@ fn version_node(bytes: &[u8], start: usize, limit: usize) -> Option<VersionNode>
         end,
         value,
         length: units,
+        is_text: unit_size == 2,
         children: (value_end + 3) & !3,
     })
 }
 
-fn version_value_range(bytes: &[u8], query: &str) -> Option<(usize, usize)> {
+fn version_value_range(bytes: &[u8], query: &str) -> Option<(usize, usize, bool)> {
     let path = query.strip_prefix('\\')?;
     let mut selected = version_node(bytes, 0, bytes.len())?;
     if selected.key != "VS_VERSION_INFO" {
@@ -316,7 +421,7 @@ fn version_value_range(bytes: &[u8], query: &str) -> Option<(usize, usize)> {
             offset = (child.end + 3) & !3;
         };
     }
-    (selected.length != 0).then_some((selected.value, selected.length))
+    (selected.length != 0).then_some((selected.value, selected.length, selected.is_text))
 }
 
 /// Locate the `VS_FIXEDFILEINFO` value in a `VS_VERSION_INFO` block.
@@ -396,10 +501,10 @@ mod tests {
     fn root_query_returns_fixed_file_info() {
         let resource = synthetic_version_resource();
         set_version_resource(Some(&resource));
-        let mut output = vec![0u8; resource.len()];
+        let mut output = vec![0u8; version_buffer_size(resource.len())];
         let path: Vec<u16> = "guest.exe".encode_utf16().chain([0]).collect();
         let size = unsafe { GetFileVersionInfoSizeExW(0, path.as_ptr(), std::ptr::null_mut()) };
-        assert_eq!(size as usize, resource.len());
+        assert_eq!(size as usize, output.len());
         assert_eq!(
             unsafe { GetFileVersionInfoExW(0, path.as_ptr(), 0, size, output.as_mut_ptr()) },
             1
@@ -439,7 +544,8 @@ mod tests {
         let translation = node("Translation", &value, &[]);
         let variable = node("VarFileInfo", &[], &translation);
         let resource = node("VS_VERSION_INFO", &[], &variable);
-        let (offset, length) = version_value_range(&resource, r"\varfileinfo\translation").unwrap();
+        let (offset, length, _) =
+            version_value_range(&resource, r"\varfileinfo\translation").unwrap();
         assert_eq!(length, value.len());
         assert_eq!(&resource[offset..offset + length], &value);
     }

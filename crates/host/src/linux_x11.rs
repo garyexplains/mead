@@ -69,6 +69,7 @@ struct Xlib {
     XCreateBitmapFromData: unsafe extern "C" fn(usize, usize, *const u8, u32, u32) -> usize,
     XCreatePixmapCursor: unsafe extern "C" fn(usize, usize, usize, *const XColor, *const XColor, u32, u32) -> usize,
     XDefineCursor: unsafe extern "C" fn(usize, usize, usize) -> i32,
+    XCreateFontCursor: unsafe extern "C" fn(usize, u32) -> usize,
     XFreeCursor: unsafe extern "C" fn(usize, usize) -> i32,
     XFillRectangle: unsafe extern "C" fn(usize, usize, usize, i32, i32, u32, u32) -> i32,
     XCopyArea: unsafe extern "C" fn(usize, usize, usize, usize, i32, i32, u32, u32, i32, i32) -> i32,
@@ -81,6 +82,7 @@ struct Xlib {
     XDisplayHeight: unsafe extern "C" fn(usize, i32) -> i32,
     XRootWindow: unsafe extern "C" fn(display: usize, screen: i32) -> usize,
     XGetInputFocus: unsafe extern "C" fn(usize, *mut usize, *mut i32) -> i32,
+    XWarpPointer: unsafe extern "C" fn(usize, usize, usize, i32, i32, u32, u32, i32, i32) -> i32,
     XQueryPointer: unsafe extern "C" fn(
         usize, usize, *mut usize, *mut usize, *mut i32, *mut i32, *mut i32, *mut i32, *mut u32,
     ) -> i32,
@@ -163,6 +165,7 @@ fn resolve() -> Option<Xlib> {
         XCreateBitmapFromData: transmute_symbol(&library, "XCreateBitmapFromData")?,
         XCreatePixmapCursor: transmute_symbol(&library, "XCreatePixmapCursor")?,
         XDefineCursor: transmute_symbol(&library, "XDefineCursor")?,
+        XCreateFontCursor: transmute_symbol(&library, "XCreateFontCursor")?,
         XFreeCursor: transmute_symbol(&library, "XFreeCursor")?,
         XFillRectangle: transmute_symbol(&library, "XFillRectangle")?,
         XCopyArea: transmute_symbol(&library, "XCopyArea")?,
@@ -174,6 +177,7 @@ fn resolve() -> Option<Xlib> {
         XDisplayHeight: transmute_symbol(&library, "XDisplayHeight")?,
         XRootWindow: transmute_symbol(&library, "XRootWindow")?,
         XGetInputFocus: transmute_symbol(&library, "XGetInputFocus")?,
+        XWarpPointer: transmute_symbol(&library, "XWarpPointer")?,
         XQueryPointer: transmute_symbol(&library, "XQueryPointer")?,
         XGetWindowProperty: transmute_symbol(&library, "XGetWindowProperty")?,
         XGetSelectionOwner: transmute_symbol(&library, "XGetSelectionOwner")?,
@@ -280,6 +284,14 @@ pub fn display_size() -> Option<(i32, i32)> {
     let width = unsafe { (state.lib.XDisplayWidth)(state.display, state.screen) };
     let height = unsafe { (state.lib.XDisplayHeight)(state.display, state.screen) };
     (width > 0 && height > 0).then_some((width, height))
+}
+
+#[path = "linux_x11/randr.rs"]
+mod randr;
+
+pub fn display_timing() -> Option<[u32; 2]> {
+    let state = state()?;
+    randr::timing(state.display, state.root)
 }
 
 /// A real host window created for a guest HWND token.
@@ -617,7 +629,6 @@ pub fn set_guest_cursor(
     bitmap: Option<([u32; 2], [u32; 2], &[u8], &[u8])>,
 ) {
     let Some(state) = state() else { return };
-    let windows = GUEST_WINDOWS.lock().unwrap();
     let lib = &state.lib;
     let display = state.display;
     let cursor = if let Some(([width, height], [x, y], source, mask)) = bitmap {
@@ -649,6 +660,21 @@ pub fn set_guest_cursor(
     } else {
         0
     };
+    define_guest_cursor(state, handles, cursor);
+}
+
+pub fn set_guest_font_cursor(handles: &[usize], shape: u32) {
+    let Some(state) = state() else { return };
+    let cursor = unsafe { (state.lib.XCreateFontCursor)(state.display, shape) };
+    if cursor != 0 {
+        define_guest_cursor(state, handles, cursor);
+    }
+}
+
+fn define_guest_cursor(state: &X11State, handles: &[usize], cursor: usize) {
+    let windows = GUEST_WINDOWS.lock().unwrap();
+    let lib = &state.lib;
+    let display = state.display;
     for handle in handles {
         if let Some(window) = windows.get(handle) {
             unsafe { (lib.XDefineCursor)(display, window.host.xid, cursor) };
@@ -938,7 +964,7 @@ fn expire_foreground_grant(state: &X11State, focus_lost: Option<usize>) {
     LOCAL_GRANTOR.store(0, Ordering::Release);
 }
 
-pub fn pointer_position() -> Option<[i32; 2]> {
+pub fn pointer_state() -> Option<([i32; 2], u32)> {
     let state = state()?;
     let (mut root, mut child, mut x, mut y, mut window_x, mut window_y, mut mask) =
         (0, 0, 0, 0, 0, 0, 0);
@@ -946,7 +972,20 @@ pub fn pointer_position() -> Option<[i32; 2]> {
         (state.lib.XQueryPointer)(state.display, state.root, &mut root, &mut child,
             &mut x, &mut y, &mut window_x, &mut window_y, &mut mask)
     };
-    (on_screen != 0).then_some([x, y])
+    (on_screen != 0).then_some(([x, y], mask))
+}
+
+pub fn set_pointer_position([x, y]: [i32; 2]) -> bool {
+    let Some(state) = state() else { return false };
+    unsafe {
+        (state.lib.XWarpPointer)(state.display, 0, state.root, 0, 0, 0, 0, x, y);
+        (state.lib.XFlush)(state.display);
+    }
+    true
+}
+
+pub fn pointer_position() -> Option<[i32; 2]> {
+    pointer_state().map(|(point, _)| point)
 }
 
 pub fn request_guest_activation(hwnd: usize) -> bool {
@@ -1033,13 +1072,41 @@ pub fn set_tray_icon_visible(window: HostWindow, visible: bool) {
 }
 
 pub fn tray_icon_geometry(window: HostWindow) -> Option<[i32; 4]> {
+    drawable_geometry(state()?, window.xid)
+}
+
+pub fn guest_frame_bounds(hwnd: usize) -> Option<[i32; 4]> {
     let state = state()?;
+    let windows = GUEST_WINDOWS.lock().unwrap();
+    let xid = windows.get(&hwnd)?.host.xid;
+    let [left, top, right, bottom] = drawable_geometry(state, xid)?;
+    let property = unsafe {
+        (state.lib.XInternAtom)(state.display, c"_NET_FRAME_EXTENTS".as_ptr().cast(), 1)
+    };
+    let extents = if property == 0 {
+        None
+    } else {
+        read_property(state, xid, property, XA_CARDINAL, 4, |values| {
+            let [left, right, top, bottom] = *values else { return None };
+            let as_i32 = |value| i32::try_from(value).ok();
+            Some([as_i32(left)?, as_i32(top)?, as_i32(right)?, as_i32(bottom)?])
+        }).flatten()
+    }.unwrap_or([0; 4]);
+    Some([
+        left.saturating_sub(extents[0]),
+        top.saturating_sub(extents[1]),
+        right.saturating_add(extents[2]),
+        bottom.saturating_add(extents[3]),
+    ])
+}
+
+fn drawable_geometry(state: &X11State, xid: usize) -> Option<[i32; 4]> {
     let (mut root, mut x, mut y, mut width, mut height, mut border, mut depth) = (0, 0, 0, 0, 0, 0, 0);
     let mut child = 0;
     unsafe {
-        if (state.lib.XGetGeometry)(state.display, window.xid, &mut root, &mut x, &mut y,
+        if (state.lib.XGetGeometry)(state.display, xid, &mut root, &mut x, &mut y,
             &mut width, &mut height, &mut border, &mut depth) == 0
-            || (state.lib.XTranslateCoordinates)(state.display, window.xid, root, 0, 0, &mut x, &mut y,
+            || (state.lib.XTranslateCoordinates)(state.display, xid, root, 0, 0, &mut x, &mut y,
                 &mut child) == 0
         {
             return None;

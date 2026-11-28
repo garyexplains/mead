@@ -50,6 +50,22 @@ mod cryptoapi {
         0
     }
 
+    pub unsafe extern "win64" fn CryptAcquireContextA(
+        output: *mut usize, container: *const u8, provider: *const u8, kind: u32, flags: u32,
+    ) -> i32 {
+        let container = unsafe { crate::storage::ansi_path(container) };
+        let provider = unsafe { crate::storage::ansi_path(provider) };
+        unsafe {
+            CryptAcquireContextW(
+                output,
+                container.as_ref().map_or(std::ptr::null(), |name| name.as_ptr()),
+                provider.as_ref().map_or(std::ptr::null(), |name| name.as_ptr()),
+                kind,
+                flags,
+            )
+        }
+    }
+
     pub unsafe extern "win64" fn CryptAcquireContextW(
         output: *mut usize, container: *const u16, provider: *const u16, kind: u32, flags: u32,
     ) -> i32 {
@@ -119,7 +135,7 @@ mod cryptoapi {
 }
 
 #[cfg(target_os = "linux")]
-pub use cryptoapi::{CryptAcquireContextW, CryptGenRandom, CryptReleaseContext};
+pub use cryptoapi::{CryptAcquireContextA, CryptAcquireContextW, CryptGenRandom, CryptReleaseContext};
 
 /// `ProcessPrng(buffer, bytes)` — fill with host-produced randomness.
 ///

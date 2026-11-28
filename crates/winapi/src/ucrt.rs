@@ -243,6 +243,10 @@ fn environment_vector(block: &[u16], wide: bool) -> usize {
     pointer_vector(&strings)
 }
 
+pub(crate) fn current_narrow_environment() -> usize {
+    environment_vector(&crate::storage::guest_environment_block(), false)
+}
+
 fn initial_environment(wide: bool) -> usize {
     static NARROW: OnceLock<usize> = OnceLock::new();
     static WIDE: OnceLock<usize> = OnceLock::new();
@@ -765,9 +769,12 @@ pub extern "win64" fn acrt_iob_func(index: u32) -> usize {
 
 mod descriptors;
 #[cfg(target_os = "linux")]
+pub(crate) use descriptors::legacy_io_table;
+#[cfg(target_os = "linux")]
 pub(crate) mod linux_spawn;
 #[cfg(target_os = "linux")]
 pub(crate) use descriptors::{clear_descriptor_eof, close_stream_descriptor, descriptor_uses_utf8};
+pub use descriptors::{sopen, sopen_s, umask, umask_s, wsopen, wsopen_s};
 pub use descriptors::{close_fd, commit_fd, dup, dup2, eof_fd, get_osfhandle, length_fd, length_fd64, open_osfhandle, open_fd, open_wide_fd, pipe_fds, read_fd, write_fd, resize_fd, resize_fd64, seek_fd, seek_fd64, setmode, tell_fd, tell_fd64};
 
 pub extern "win64" fn wpopen(_command: *const u16, _mode: *const u16) -> usize {
@@ -1092,7 +1099,7 @@ pub extern "win64" fn query_app_type() -> i32 {
     APP_TYPE.load(Ordering::Relaxed)
 }
 
-fn set_crt_errno(error: i32) {
+pub(crate) fn set_crt_errno(error: i32) {
     unsafe { (crate::msvcrt::_errno() as *mut i32).write(error) };
 }
 

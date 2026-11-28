@@ -38,7 +38,7 @@ fn attributes(metadata: &Metadata, read: impl FnOnce(*mut c_void) -> isize, spar
     let stored = if read(raw.as_mut_ptr().cast()) == raw.len() as isize {
         u32::from_le_bytes(raw) & MUTABLE
     } else {
-        0
+        u32::from(!metadata.is_dir() && metadata.permissions().readonly())
     };
     let flags = stored | if metadata.is_dir() { 0x10 } else { 0 } | if sparse { SPARSE } else { 0 };
     if flags == 0 {

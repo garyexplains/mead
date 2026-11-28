@@ -706,11 +706,149 @@ unsafe extern "win64" fn enum_clone(this: &StatEnumerator, out: *mut usize) -> i
     0
 }
 
-extern "win64" fn copy_to(_: &Storage, _: u32, _: usize, _: usize, _: usize) -> i32 {
-    NOT_IMPLEMENTED
+fn contains_storage_path(file: &CompoundFile<LockBytes>, parent: &Path, candidate: &Path) -> bool {
+    let mut parent_prefix = PathBuf::new();
+    let mut candidate_prefix = PathBuf::new();
+    let mut components = candidate.components();
+    parent.components().all(|expected| {
+        let Some(actual) = components.next() else {
+            return false;
+        };
+        parent_prefix.push(expected.as_os_str());
+        candidate_prefix.push(actual.as_os_str());
+        // Let CFB resolve aliases before comparing the stored names.
+        match (file.entry(&parent_prefix), file.entry(&candidate_prefix)) {
+            (Ok(expected), Ok(actual)) => expected.name() == actual.name(),
+            _ => false,
+        }
+    })
 }
-extern "win64" fn move_element(_: &Storage, _: usize, _: usize, _: usize, _: u32) -> i32 {
-    NOT_IMPLEMENTED
+
+unsafe extern "win64" fn copy_to(
+    this: &Storage,
+    count: u32,
+    interfaces: *const u128,
+    names: *const *const u16,
+    destination: usize,
+) -> i32 {
+    use super::embedded_file::{copy_document, CopyExclusions};
+
+    if destination == 0 {
+        return INVALID;
+    }
+    if this.mode & 3 == 1 {
+        return ACCESS_DENIED;
+    }
+    let mut exclusions = CopyExclusions::default();
+    if !interfaces.is_null() {
+        for index in 0..count as usize {
+            match unsafe { interfaces.add(index).read_unaligned() } {
+                0x46000000000000c0000000000000000b => exclusions.storages = true,
+                0x46000000000000c0000000000000000c => exclusions.streams = true,
+                _ => {}
+            }
+        }
+    }
+    if !names.is_null() && !exclusions.storages {
+        let mut names = names;
+        loop {
+            let pointer = unsafe { names.read_unaligned() };
+            if pointer.is_null() {
+                break;
+            }
+            let Some(name) = (unsafe { mead_rt::wide_to_string(pointer) }) else {
+                return INVALID;
+            };
+            if Path::new(&name).components().count() == 1 && !name.contains(['/', '\\']) {
+                exclusions.names.push(name);
+            }
+            names = unsafe { names.add(1) };
+        }
+    }
+    let table = unsafe { (destination as *const *const StorageTable).read() };
+    if std::ptr::eq(table, &TABLE) {
+        let target = unsafe { &*(destination as *const Storage) };
+        if target.mode & 3 == 0 {
+            return ACCESS_DENIED;
+        }
+        if Arc::ptr_eq(&this.document, &target.document) {
+            let file = this.document.lock().unwrap();
+            if contains_storage_path(&file, &target.path, &this.path) {
+                return INVALID;
+            }
+            if contains_storage_path(&file, &this.path, &target.path) && !exclusions.storages {
+                let branch: PathBuf = target
+                    .path
+                    .components()
+                    .take(this.path.components().count() + 1)
+                    .collect();
+                let excluded_branch = file.entry(&branch).is_ok_and(|branch| {
+                    exclusions.names.iter().any(|name| {
+                        file.entry(this.path.join(name))
+                            .is_ok_and(|entry| entry.name() == branch.name())
+                    })
+                });
+                if !excluded_branch {
+                    return ACCESS_DENIED;
+                }
+            }
+        }
+    }
+    copy_document(&this.document, &this.path, destination, &exclusions)
+        .err()
+        .unwrap_or(0)
+}
+
+unsafe extern "win64" fn move_element(
+    this: &Storage,
+    name: *const u16,
+    destination: usize,
+    new_name: *const u16,
+    flags: u32,
+) -> i32 {
+    if destination == 0 || name.is_null() || new_name.is_null() || flags > 2 {
+        return INVALID;
+    }
+    if flags == 2 {
+        return NOT_IMPLEMENTED;
+    }
+    if (flags == 0 && this.mode & 3 == 0) || (flags == 1 && this.mode & 3 == 1) {
+        return ACCESS_DENIED;
+    }
+    let path = match element_path(this, name) {
+        Ok(path) => path,
+        Err(status) => return status,
+    };
+    let Some(label) = (unsafe { mead_rt::wide_to_string(new_name) }) else {
+        return INVALID;
+    };
+    let label: Vec<_> = label.encode_utf16().chain([0]).collect();
+    let table = unsafe { (destination as *const *const StorageTable).read() };
+    if std::ptr::eq(table, &TABLE) {
+        let target = unsafe { &*(destination as *const Storage) };
+        if target.mode & 3 == 0 {
+            return ACCESS_DENIED;
+        }
+        if Arc::ptr_eq(&this.document, &target.document) {
+            let file = this.document.lock().unwrap();
+            if contains_storage_path(&file, &path, &target.path) {
+                return INVALID;
+            }
+        }
+    }
+    if let Err(status) =
+        super::embedded_file::copy_element(&this.document, &path, destination, &label)
+    {
+        return status;
+    }
+    if flags == 0 {
+        let status = destroy(this, name);
+        if status < 0 {
+            super::embedded_file::remove_element(destination, &label);
+            return status;
+        }
+    }
+    0
 }
 unsafe extern "win64" fn enumerate(
     this: &Storage,
@@ -732,11 +870,59 @@ unsafe extern "win64" fn enumerate(
     unsafe { out.write_unaligned(stat_enumerator(entries.collect(), 0)) };
     0
 }
-extern "win64" fn rename(_: &Storage, _: usize, _: usize) -> i32 {
-    NOT_IMPLEMENTED
+unsafe extern "win64" fn rename(this: &Storage, old: *const u16, new: *const u16) -> i32 {
+    unsafe { move_element(this, old, this as *const Storage as usize, new, 0) }
 }
-extern "win64" fn set_times(_: &Storage, _: usize, _: usize, _: usize, _: usize) -> i32 {
-    NOT_IMPLEMENTED
+
+fn system_time_from_filetime(ticks: u64) -> std::time::SystemTime {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    const EPOCH_TICKS: u64 = 116_444_736_000_000_000;
+    let delta = ticks.abs_diff(EPOCH_TICKS);
+    let duration = Duration::new(delta / 10_000_000, ((delta % 10_000_000) * 100) as u32);
+    if ticks >= EPOCH_TICKS {
+        UNIX_EPOCH + duration
+    } else {
+        UNIX_EPOCH - duration
+    }
+}
+
+unsafe extern "win64" fn set_times(
+    this: &Storage,
+    name: *const u16,
+    created: *const u64,
+    _accessed: *const u64,
+    modified: *const u64,
+) -> i32 {
+    if this.mode & 3 == 0 {
+        return ACCESS_DENIED;
+    }
+    let path = if name.is_null() {
+        PathBuf::from("/")
+    } else {
+        match element_path(this, name) {
+            Ok(path) => path,
+            Err(_) => return 0x8003_00fcu32 as i32, // STG_E_INVALIDNAME
+        }
+    };
+    let mut file = this.document.lock().unwrap();
+    if !file.exists(&path) {
+        return FILE_NOT_FOUND;
+    }
+    // CFB directory entries have no access time and require zero stream timestamps.
+    if !created.is_null() {
+        let time = system_time_from_filetime(unsafe { created.read_unaligned() });
+        if file.set_created_time(&path, time).is_err() {
+            return WRITE_FAULT;
+        }
+    }
+    if !modified.is_null() {
+        let time = system_time_from_filetime(unsafe { modified.read_unaligned() });
+        if file.set_modified_time(&path, time).is_err() {
+            return WRITE_FAULT;
+        }
+    }
+    0
 }
 
 #[repr(transparent)]
@@ -770,6 +956,8 @@ fn compound_storage_round_trips_through_guest_lock_bytes() {
     let folder: Vec<_> = "Folder".encode_utf16().chain([0]).collect();
     let name: Vec<_> = "Data".encode_utf16().chain([0]).collect();
     let class = [42; 16];
+    let created = 116_444_735_999_999_999u64;
+    let modified = 133_444_736_000_000_013u64;
     unsafe {
         let mut bytes = 0;
         assert_eq!(
@@ -788,6 +976,16 @@ fn compound_storage_round_trips_through_guest_lock_bytes() {
             0
         );
         let child = child as *const Storage;
+        assert_eq!(
+            set_times(
+                &*root,
+                folder.as_ptr(),
+                &created,
+                std::ptr::null(),
+                &modified
+            ),
+            0
+        );
         assert_eq!(set_class(&*child, &class), 0);
         assert_eq!(set_state(&*child, 0x35, 0x0f), 0);
         let mut stream = 0;
@@ -817,6 +1015,239 @@ fn compound_storage_round_trips_through_guest_lock_bytes() {
             std::mem::transmute(*bytes_table.add(2));
         assert_eq!(release_bytes(bytes), 1);
         let root = root as *const Storage;
+        let mut copied_bytes = 0;
+        assert_eq!(
+            super::file_stream::CreateILockBytesOnHGlobal(0, 1, &mut copied_bytes),
+            0
+        );
+        let mut copied = 0;
+        assert_eq!(
+            StgCreateDocfileOnILockBytes(copied_bytes, READ_WRITE, 0, &mut copied),
+            0
+        );
+        let names = [folder.as_ptr(), std::ptr::null()];
+        assert_eq!(
+            copy_to(&*root, 0, std::ptr::null(), names.as_ptr(), copied),
+            0
+        );
+        let copied_root = copied as *const Storage;
+        let mut copied_folder = 0;
+        assert_eq!(
+            open_storage(
+                &*copied_root,
+                folder.as_ptr(),
+                0,
+                READ_ONLY,
+                0,
+                0,
+                &mut copied_folder
+            ),
+            FILE_NOT_FOUND
+        );
+        assert_eq!(
+            copy_to(&*root, 0, std::ptr::null(), std::ptr::null(), copied),
+            0
+        );
+        assert_eq!(
+            copy_to(&*root, 0, std::ptr::null(), std::ptr::null(), copied),
+            0
+        );
+        assert_eq!(
+            open_storage(
+                &*copied_root,
+                folder.as_ptr(),
+                0,
+                READ_ONLY,
+                0,
+                0,
+                &mut copied_folder
+            ),
+            0
+        );
+        let copied_folder = copied_folder as *const Storage;
+        let mut copied_stream = 0;
+        assert_eq!(
+            open_stream(
+                &*copied_folder,
+                name.as_ptr(),
+                0,
+                READ_ONLY,
+                0,
+                &mut copied_stream
+            ),
+            0
+        );
+        let mut copied_data = [0; 5];
+        assert_eq!(
+            super::file_stream::IStream_Read(copied_stream, copied_data.as_mut_ptr(), 5),
+            0
+        );
+        assert_eq!(&copied_data, b"hello");
+        release_stream(copied_stream);
+        release(copied_folder);
+        let sibling: Vec<_> = "Sibling".encode_utf16().chain([0]).collect();
+        let mut sibling_handle = 0;
+        assert_eq!(
+            create_storage(
+                &*copied_root,
+                sibling.as_ptr(),
+                READ_WRITE,
+                0,
+                0,
+                &mut sibling_handle
+            ),
+            0
+        );
+        let sibling_storage = sibling_handle as *const Storage;
+        let mut source_handle = 0;
+        assert_eq!(
+            open_storage(
+                &*copied_root,
+                folder.as_ptr(),
+                0,
+                READ_ONLY,
+                0,
+                0,
+                &mut source_handle
+            ),
+            0
+        );
+        let source_storage = source_handle as *const Storage;
+        assert_eq!(
+            copy_to(
+                &*source_storage,
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                sibling_handle
+            ),
+            0
+        );
+        assert_eq!(
+            copy_to(
+                &*copied_root,
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                sibling_handle
+            ),
+            ACCESS_DENIED
+        );
+        assert_eq!(
+            copy_to(
+                &*sibling_storage,
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                copied
+            ),
+            INVALID
+        );
+        let root_stream_name: Vec<_> = "Root data".encode_utf16().chain([0]).collect();
+        let mut root_stream = 0;
+        assert_eq!(
+            create_stream(
+                &*copied_root,
+                root_stream_name.as_ptr(),
+                READ_WRITE,
+                0,
+                0,
+                &mut root_stream
+            ),
+            0
+        );
+        assert_eq!(
+            super::file_stream::IStream_Write(root_stream, b"root".as_ptr(), 4),
+            0
+        );
+        release_stream(root_stream);
+        let skip_storages = 0x46000000000000c0000000000000000bu128;
+        assert_eq!(
+            copy_to(
+                &*copied_root,
+                1,
+                &skip_storages,
+                std::ptr::null(),
+                sibling_handle
+            ),
+            0
+        );
+        let mut descendant_stream = 0;
+        assert_eq!(
+            open_stream(
+                &*sibling_storage,
+                root_stream_name.as_ptr(),
+                0,
+                READ_ONLY,
+                0,
+                &mut descendant_stream
+            ),
+            0
+        );
+        let mut descendant_data = [0; 4];
+        assert_eq!(
+            super::file_stream::IStream_Read(descendant_stream, descendant_data.as_mut_ptr(), 4),
+            0
+        );
+        assert_eq!(&descendant_data, b"root");
+        release_stream(descendant_stream);
+        let mut sibling_stream = 0;
+        assert_eq!(
+            open_stream(
+                &*sibling_storage,
+                name.as_ptr(),
+                0,
+                READ_ONLY,
+                0,
+                &mut sibling_stream
+            ),
+            0
+        );
+        let mut sibling_data = [0; 5];
+        assert_eq!(
+            super::file_stream::IStream_Read(sibling_stream, sibling_data.as_mut_ptr(), 5),
+            0
+        );
+        assert_eq!(&sibling_data, b"hello");
+        release_stream(sibling_stream);
+        release(source_storage);
+        release(sibling_storage);
+        let mut renamed_handle = 0;
+        let renamed: Vec<_> = "Renamed".encode_utf16().chain([0]).collect();
+        assert_eq!(rename(&*copied_root, folder.as_ptr(), renamed.as_ptr()), 0);
+        assert_eq!(
+            open_storage(
+                &*copied_root,
+                folder.as_ptr(),
+                0,
+                READ_ONLY,
+                0,
+                0,
+                &mut renamed_handle
+            ),
+            FILE_NOT_FOUND
+        );
+        assert_eq!(
+            open_storage(
+                &*copied_root,
+                renamed.as_ptr(),
+                0,
+                READ_ONLY,
+                0,
+                0,
+                &mut renamed_handle
+            ),
+            0
+        );
+        let renamed_folder = renamed_handle as *const Storage;
+        let mut renamed_stat = std::mem::MaybeUninit::uninit();
+        assert_eq!(stat(&*renamed_folder, renamed_stat.as_mut_ptr(), 1), 0);
+        assert_eq!(renamed_stat.assume_init().times, [modified, created, 0]);
+        release(renamed_folder);
+
+        release(copied_root);
+        release_bytes(copied_bytes);
+
         let mut child = 0;
         assert_eq!(
             open_storage(&*root, folder.as_ptr(), 0, READ_ONLY, 0, 0, &mut child),
@@ -826,6 +1257,17 @@ fn compound_storage_round_trips_through_guest_lock_bytes() {
         let mut metadata = std::mem::MaybeUninit::uninit();
         assert_eq!(stat(&*child, metadata.as_mut_ptr(), 1), 0);
         let metadata = metadata.assume_init();
+        assert_eq!(metadata.times, [modified, created, 0]);
+        assert_eq!(
+            set_times(
+                &*root,
+                folder.as_ptr(),
+                &modified,
+                std::ptr::null(),
+                std::ptr::null()
+            ),
+            ACCESS_DENIED
+        );
         assert_eq!(metadata.class, class);
         assert_eq!(metadata.state, 5);
         let mut stream = 0;

@@ -62,6 +62,7 @@ unsafe extern "C" {
 
 thread_local! {
     static TM_BUFFER: UnsafeCell<CrtTm> = const { UnsafeCell::new(INVALID_TM) };
+    static ASCTIME_BUFFER: UnsafeCell<[u8; 26]> = const { UnsafeCell::new([0; 26]) };
     static CTIME_BUFFER: UnsafeCell<[u8; 26]> = const { UnsafeCell::new([0; 26]) };
 }
 
@@ -139,11 +140,77 @@ fn set_errno(code: i32) {
     unsafe { (msvcrt::_errno() as *mut i32).write(code) };
 }
 
-pub extern "win64" fn crt_tzset() {
-    unsafe { tzset() };
+static TZNAME_SLOT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+static TZNAME_UPDATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) fn tzname_slot() -> usize {
+    let _guard = TZNAME_UPDATE.lock().unwrap();
+    *TZNAME_SLOT.get_or_init(|| {
+        let slot = mead_rt::arena().alloc_usize_array(2);
+        update_tzname(slot);
+        slot as usize
+    })
 }
 
-pub unsafe extern "win64" fn mktime64(input: *mut CrtTm) -> i64 {
+fn update_tzname(slot: *mut usize) {
+    for index in 0..2 {
+        let name = timezone_name(index);
+        let output = mead_rt::arena().alloc_bytes_aligned(name.len() + 1, 1);
+        unsafe {
+            output.copy_from_nonoverlapping(name.as_ptr(), name.len());
+            output.add(name.len()).write(0);
+            slot.add(index as usize).write(output as usize);
+        }
+    }
+}
+
+pub extern "win64" fn crt_tzset() {
+    let _guard = TZNAME_UPDATE.lock().unwrap();
+    unsafe { tzset() };
+    if let Some(&slot) = TZNAME_SLOT.get() {
+        update_tzname(slot as *mut usize);
+    }
+}
+
+fn standard_offset(seconds: i64, mut local: HostTm) -> i64 {
+    let mut offset = local.offset_east;
+    if local.tm.is_dst > 0 {
+        local.tm.is_dst = 0;
+        let standard = unsafe { mktime(&mut local) };
+        if standard != -1 {
+            offset -= standard - seconds;
+        }
+    }
+    offset
+}
+
+pub unsafe extern "win64" fn get_timezone(output: *mut i32) -> i32 {
+    if output.is_null() {
+        set_errno(EINVAL);
+        return EINVAL;
+    }
+    let now = unsafe { time64(std::ptr::null_mut()) };
+    let Some(local) = local_time(now) else {
+        set_errno(EINVAL);
+        return EINVAL;
+    };
+    let west = -standard_offset(now, local);
+    unsafe { output.write_unaligned(west as i32) };
+    0
+}
+
+static CRT_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+pub fn initialize_clock() {
+    CRT_START.get_or_init(std::time::Instant::now);
+}
+
+pub extern "win64" fn clock() -> i32 {
+    let start = CRT_START.get_or_init(std::time::Instant::now);
+    i32::try_from(start.elapsed().as_millis()).unwrap_or(-1)
+}
+
+unsafe fn normalize_tm(input: *mut CrtTm, convert: unsafe extern "C" fn(*mut HostTm) -> i64) -> i64 {
     if input.is_null() {
         set_errno(EINVAL);
         return -1;
@@ -153,13 +220,69 @@ pub unsafe extern "win64" fn mktime64(input: *mut CrtTm) -> i64 {
         offset_east: 0,
         zone: std::ptr::null(),
     };
-    let timestamp = unsafe { mktime(&mut host) };
+    let timestamp = unsafe { convert(&mut host) };
     if !(0..=MAX_CRT_TIME).contains(&timestamp) {
         set_errno(EINVAL);
         return -1;
     }
     unsafe { input.write_unaligned(host.tm) };
     timestamp
+}
+
+pub unsafe extern "win64" fn mktime64(input: *mut CrtTm) -> i64 {
+    unsafe { normalize_tm(input, mktime) }
+}
+
+pub unsafe extern "win64" fn mkgmtime64(input: *mut CrtTm) -> i64 {
+    unsafe { normalize_tm(input, timegm) }
+}
+
+const TIME_UTC: i32 = 1;
+const NANOS_PER_SECOND: i128 = 1_000_000_000;
+
+fn timespec_parts(now: SystemTime) -> Option<(i64, i32)> {
+    let nanos = match now.duration_since(UNIX_EPOCH) {
+        Ok(elapsed) => i128::try_from(elapsed.as_nanos()).ok()?,
+        Err(error) => -i128::try_from(error.duration().as_nanos()).ok()?,
+    };
+    Some((
+        nanos.div_euclid(NANOS_PER_SECOND).try_into().ok()?,
+        nanos.rem_euclid(NANOS_PER_SECOND) as i32,
+    ))
+}
+
+#[repr(C)]
+pub struct CrtTimespec64 {
+    seconds: i64,
+    nanoseconds: i32,
+}
+
+pub unsafe extern "win64" fn timespec64_get(output: *mut CrtTimespec64, base: i32) -> i32 {
+    if output.is_null() || base != TIME_UTC {
+        return 0;
+    }
+    let Some((seconds, nanoseconds)) = timespec_parts(SystemTime::now()) else {
+        return 0;
+    };
+    unsafe {
+        (&raw mut (*output).seconds).write_unaligned(seconds);
+        (&raw mut (*output).nanoseconds).write_unaligned(nanoseconds);
+    }
+    base
+}
+
+pub unsafe extern "win64" fn timespec32_get(output: *mut [i32; 2], base: i32) -> i32 {
+    if output.is_null() || base != TIME_UTC {
+        return 0;
+    }
+    let Some((seconds, nanoseconds)) = timespec_parts(SystemTime::now()) else {
+        return 0;
+    };
+    let Ok(seconds) = i32::try_from(seconds) else {
+        return 0;
+    };
+    unsafe { output.write_unaligned([seconds, nanoseconds]) };
+    base
 }
 
 pub unsafe extern "win64" fn time64(output: *mut i64) -> i64 {
@@ -188,19 +311,9 @@ pub unsafe extern "win64" fn ftime64(output: *mut Timeb64) {
     if let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) {
         result.time = now.as_secs() as i64;
         result.milliseconds = now.subsec_millis() as u16;
-        if let Some(mut local) = local_time(result.time) {
+        if let Some(local) = local_time(result.time) {
             result.dst = i16::from(local.tm.is_dst > 0);
-            let mut standard_offset = local.offset_east;
-            if result.dst != 0 {
-                // Interpret the same wall time without DST to recover the
-                // standard offset, including zones with non-hour DST shifts.
-                local.tm.is_dst = 0;
-                let standard = unsafe { mktime(&mut local) };
-                if standard != -1 {
-                    standard_offset -= standard - result.time;
-                }
-            }
-            result.minutes_west = (-standard_offset / 60) as i16;
+            result.minutes_west = (-standard_offset(result.time, local) / 60) as i16;
         }
     }
     unsafe { output.write_unaligned(result) };
@@ -232,33 +345,111 @@ pub unsafe extern "win64" fn localtime64(input: *const i64) -> *mut CrtTm {
     })
 }
 
-pub unsafe extern "win64" fn ctime64(input: *const i64) -> *mut u8 {
-    let mut tm = INVALID_TM;
-    if unsafe { localtime64_s(&mut tm, input) } != 0 {
-        return std::ptr::null_mut();
-    }
+fn formatted_ctime(tm: CrtTm) -> String {
     const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
-    let text = format!(
+    format!(
         "{} {} {:2} {:02}:{:02}:{:02} {:04}\n",
         DAYS[tm.weekday as usize], MONTHS[tm.month as usize], tm.day,
         tm.hour, tm.minute, tm.second, tm.year + 1900,
-    );
-    CTIME_BUFFER.with(|buffer| {
+    )
+}
+
+pub unsafe extern "win64" fn asctime(input: *const CrtTm) -> *mut u8 {
+    if input.is_null() {
+        set_errno(EINVAL);
+        return std::ptr::null_mut();
+    }
+    let tm = unsafe { input.read_unaligned() };
+    if !(0..60).contains(&tm.second)
+        || !(0..60).contains(&tm.minute)
+        || !(0..24).contains(&tm.hour)
+        || !(0..12).contains(&tm.month)
+        || !(0..7).contains(&tm.weekday)
+        || !(0..=8099).contains(&tm.year)
+    {
+        set_errno(EINVAL);
+        return std::ptr::null_mut();
+    }
+    let year = tm.year + 1900;
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = [31, 28 + i32::from(leap), 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if !(0..=days[tm.month as usize]).contains(&tm.day) {
+        set_errno(EINVAL);
+        return std::ptr::null_mut();
+    }
+    let text = formatted_ctime(tm);
+    ASCTIME_BUFFER.with(|buffer| {
         let output = buffer.get().cast::<u8>();
         unsafe {
             output.copy_from_nonoverlapping(text.as_ptr(), 25);
+            if tm.day < 10 {
+                output.add(8).write(b'0'); // Legacy MSVCRT day padding.
+            }
             output.add(25).write(0);
         }
         output
     })
 }
 
+pub unsafe extern "win64" fn ctime64_s(output: *mut u8, capacity: usize, input: *const i64) -> i32 {
+    if !output.is_null() && capacity != 0 {
+        unsafe { output.write(0) };
+    }
+    if output.is_null() || capacity < 26 {
+        set_errno(EINVAL);
+        return EINVAL;
+    }
+    let mut tm = INVALID_TM;
+    let error = unsafe { localtime64_s(&mut tm, input) };
+    if error != 0 {
+        return error;
+    }
+    let text = formatted_ctime(tm);
+    unsafe {
+        output.copy_from_nonoverlapping(text.as_ptr(), 25);
+        output.add(25).write(0);
+    }
+    0
+}
+
+pub unsafe extern "win64" fn ctime64(input: *const i64) -> *mut u8 {
+    CTIME_BUFFER.with(|buffer| {
+        let output = buffer.get().cast::<u8>();
+        if unsafe { ctime64_s(output, 26, input) } == 0 {
+            output
+        } else {
+            std::ptr::null_mut()
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archive_time_exports_normalize_utc_and_bound_output() {
+        let mut tm = CrtTm { year: 70, month: 0, day: 1, hour: 25, ..INVALID_TM };
+        tm.minute = 0;
+        tm.second = 0;
+        let timestamp = unsafe { mkgmtime64(&mut tm) };
+        assert_eq!(timestamp, 90_000);
+        assert_eq!((tm.day, tm.hour, tm.is_dst), (2, 1, 0));
+
+        let mut output = [0xcc; 27];
+        assert_eq!(unsafe { ctime64_s(output.as_mut_ptr(), 25, &timestamp) }, EINVAL);
+        assert_eq!(output[0], 0);
+        assert_eq!(unsafe { ctime64_s(output.as_mut_ptr(), 26, &timestamp) }, 0);
+        assert_eq!(output[24..], [b'\n', 0, 0xcc]);
+        let mut west = 0;
+        assert_eq!(unsafe { get_timezone(&mut west) }, 0);
+        assert!((-86_400..86_400).contains(&west));
+        let start = clock();
+        assert!(start >= 0 && clock() >= start);
+    }
 
     #[test]
     fn ctime64_formats_local_time_and_reuses_the_thread_buffer() {
@@ -366,6 +557,22 @@ pub extern "win64" fn difftime64(end: i64, start: i64) -> f64 {
     (i128::from(end) - i128::from(start)) as f64
 }
 
+fn timezone_name(index: i32) -> Vec<u8> {
+    let now = unsafe { time64(std::ptr::null_mut()) };
+    if let Some(mut current) = local_time(now) {
+        for month in 0..12 {
+            current.tm.month = month;
+            current.tm.day = 15;
+            current.tm.is_dst = -1;
+            unsafe { mktime(&mut current) };
+            if !current.zone.is_null() && i32::from(current.tm.is_dst > 0) == index {
+                return unsafe { std::ffi::CStr::from_ptr(current.zone) }.to_bytes().to_vec();
+            }
+        }
+    }
+    Vec::new()
+}
+
 pub unsafe extern "win64" fn get_tzname(
     required: *mut usize,
     output: *mut u8,
@@ -376,20 +583,7 @@ pub unsafe extern "win64" fn get_tzname(
         set_errno(EINVAL);
         return EINVAL;
     }
-    let now = unsafe { time64(std::ptr::null_mut()) };
-    let mut name = &[][..];
-    if let Some(mut current) = local_time(now) {
-        for month in 0..12 {
-            current.tm.month = month;
-            current.tm.day = 15;
-            current.tm.is_dst = -1;
-            unsafe { mktime(&mut current) };
-            if !current.zone.is_null() && i32::from(current.tm.is_dst > 0) == index {
-                name = unsafe { std::ffi::CStr::from_ptr(current.zone) }.to_bytes();
-                break;
-            }
-        }
-    }
+    let name = timezone_name(index);
     unsafe { required.write_unaligned(name.len() + 1) };
     if capacity == 0 {
         return 0;
@@ -450,6 +644,12 @@ pub unsafe extern "win64" fn locale_strftime(
 ) -> usize {
     // Mead's guest CRT exposes the C locale.
     unsafe { strftime(output, capacity, format, tm) }
+}
+
+pub unsafe extern "win64" fn wcsftime(
+    output: *mut u16, capacity: usize, format: *const u16, tm: *const CrtTm,
+) -> usize {
+    unsafe { locale_wcsftime(output, capacity, format, tm, 0) }
 }
 
 pub unsafe extern "win64" fn locale_wcsftime(

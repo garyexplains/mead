@@ -212,6 +212,51 @@ pub(super) fn load(name: &str, imported: bool, flags: u32) -> Option<usize> {
     }
 }
 
+// Some bundles rename a versioned DLL on disk while retaining its original
+// export name. Limit this fallback to the established dependency directory.
+fn renamed_dependency(name: &str) -> Option<PathBuf> {
+    if name.contains(['/', '\\', ':']) {
+        return None;
+    }
+    let stem = super::normalize_dll_stem(name);
+    let (library, version) = stem.rsplit_once('-')?;
+    if library.is_empty()
+        || !version.split(['_', '.']).all(|part| {
+            !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+        })
+    {
+        return None;
+    }
+    let candidate = format!("{library}.dll");
+    let directory = dependency_candidate(std::path::Path::new(""))?;
+    let path = directory.read_dir().ok()?.flatten().find_map(|entry| {
+        let file = entry.file_name();
+        (file.to_str()?.eq_ignore_ascii_case(&candidate) && entry.path().is_file())
+            .then(|| entry.path())
+    })?;
+    if !crate::storage::drives::external_dll_allowed(&path) {
+        return None;
+    }
+    {
+        let modules = GUEST_DLL_MODULES.lock().unwrap();
+        if let Some(module) = modules.values().find(|module| module.path == path) {
+            return module.exports.as_ref()
+                .is_some_and(|exports| super::normalize_dll_stem(&exports.dll_name) == stem)
+                .then_some(path);
+        }
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    let image = Image::parse(&bytes).ok()?;
+    let exports = image.exports()?;
+    if image.coff.machine != Machine::X64
+        || !image.optional.is_pe32plus
+        || super::normalize_dll_stem(&exports.dll_name) != stem
+    {
+        return None;
+    }
+    Some(path)
+}
+
 fn map(name: &str, imported: bool, flags: u32) -> Option<usize> {
     let name = name.trim();
     if (name.contains(['/', '\\']) || name.as_bytes().get(1) == Some(&b':'))
@@ -230,7 +275,19 @@ fn map(name: &str, imported: bool, flags: u32) -> Option<usize> {
         return Some(base);
     }
 
-    let path = resolve_guest_dll_path(name, flags)?;
+    let path = resolve_guest_dll_path(name, flags)
+        .or_else(|| imported.then(|| renamed_dependency(name)).flatten())?;
+    {
+        let mut modules = GUEST_DLL_MODULES.lock().unwrap();
+        if let Some(module) = modules.values_mut().find(|module| module.path == path) {
+            if imported {
+                module.linux.pinned = true;
+            } else {
+                module.ref_count += 1;
+            }
+            return Some(module.base);
+        }
+    }
     if super::BINARY_SIGNATURE.load(Ordering::Acquire) & 1 != 0 {
         rt::log(format_args!("Binary signature policy blocked DLL {}", path.display()));
         return None;
@@ -281,6 +338,7 @@ fn map(name: &str, imported: bool, flags: u32) -> Option<usize> {
             path: path.clone(),
             base,
             size,
+            timestamp: image.coff.time_date_stamp,
             entry_rva,
             exports: image.exports().cloned(),
             ref_count: usize::from(!imported),

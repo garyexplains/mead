@@ -14,11 +14,20 @@ core::arch::global_asm!(
     "call {spawn}",
     "add rsp, 40",
     "ret",
-    spawn = sym spawn_from_list,
+    ".global mead_crt_execl",
+    "mead_crt_execl:",
+    "mov [rsp + 16], rdx",
+    "mov [rsp + 24], r8",
+    "mov [rsp + 32], r9",
+    "lea rdx, [rsp + 16]",
+    "jmp {exec}",
+    spawn = sym spawnv,
+    exec = sym execv,
 );
 
 unsafe extern "win64" {
     pub(crate) fn mead_crt_spawnl(mode: i32, path: *const u8, first: *const u8) -> isize;
+    pub(crate) fn mead_crt_execl(path: *const u8, first: *const u8) -> isize;
 }
 
 fn fail(errno: i32) -> isize {
@@ -36,12 +45,33 @@ fn launch_error() -> isize {
     })
 }
 
-unsafe extern "win64" fn spawn_from_list(
+pub(crate) unsafe extern "win64" fn spawnv(
     mode: i32,
     path: *const u8,
     arguments: *const *const u8,
 ) -> isize {
-    if !matches!(mode, 0 | 1 | 3) || path.is_null() || unsafe { path.read() } == 0 {
+    unsafe { spawn_from_list(mode, path, arguments, false) }
+}
+
+pub(crate) unsafe extern "win64" fn execv(path: *const u8, arguments: *const *const u8) -> isize {
+    unsafe { spawn_from_list(2, path, arguments, false) }
+}
+
+pub(crate) unsafe extern "win64" fn execvp(path: *const u8, arguments: *const *const u8) -> isize {
+    unsafe { spawn_from_list(2, path, arguments, true) }
+}
+
+unsafe fn spawn_from_list(
+    mode: i32,
+    path: *const u8,
+    arguments: *const *const u8,
+    search_path: bool,
+) -> isize {
+    if !(0..=4).contains(&mode)
+        || path.is_null()
+        || arguments.is_null()
+        || unsafe { path.read() } == 0
+    {
         return fail(22);
     }
     let path = unsafe { CStr::from_ptr(path.cast()) }.to_string_lossy();
@@ -49,7 +79,10 @@ unsafe extern "win64" fn spawn_from_list(
     for index in 0..32768 {
         let arg = unsafe { arguments.add(index).read_unaligned() };
         if arg.is_null() {
-            return spawn(mode, &path, &args);
+            if args.first().is_none_or(String::is_empty) {
+                return fail(22);
+            }
+            return spawn(mode, &path, &args, search_path);
         }
         args.push(
             unsafe { CStr::from_ptr(arg.cast()) }
@@ -60,10 +93,72 @@ unsafe extern "win64" fn spawn_from_list(
     fail(7)
 }
 
-fn spawn(mode: i32, path: &str, args: &[String]) -> isize {
-    if args.is_empty() {
-        return fail(22);
+fn executable_path(name: &str, search_path: bool) -> Result<String, i32> {
+    let (name, suffixes): (_, &[_]) = if let Some(exact) = name.strip_suffix('.') {
+        (exact, &[""])
+    } else if name
+        .rsplit(['\\', '/', ':'])
+        .next()
+        .is_some_and(|leaf| leaf.contains('.'))
+    {
+        (name, &[""])
+    } else {
+        (name, &["", ".com", ".exe", ".bat", ".cmd"])
+    };
+    let path = if search_path && !name.contains(['\\', '/', ':']) {
+        crate::storage::lookup_guest_env("PATH").unwrap_or_default()
+    } else {
+        String::new()
+    };
+    for directory in std::iter::once("").chain(path.split(';').filter(|value| !value.is_empty())) {
+        let directory = directory.trim_matches('"');
+        let prefix = if directory.is_empty() || directory.ends_with(['\\', '/']) {
+            directory.to_owned()
+        } else {
+            format!("{directory}\\")
+        };
+        for suffix in suffixes {
+            let candidate = format!("{prefix}{name}{suffix}");
+            let Ok(host) = crate::storage::host_path(&candidate) else {
+                continue;
+            };
+            match std::fs::metadata(&host) {
+                Ok(metadata) if metadata.is_file() => {}
+                Ok(_) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                    return Err(13);
+                }
+                Err(_) => return Err(8),
+            }
+            match std::fs::read(host) {
+                Ok(bytes) => {
+                    let image = mead_pe::Image::parse(&bytes).map_err(|_| 8)?;
+                    if !matches!(
+                        image.coff.machine,
+                        mead_pe::Machine::X64 | mead_pe::Machine::X86
+                    ) {
+                        return Err(8);
+                    }
+                    return Ok(candidate);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                    return Err(13);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::IsADirectory => {}
+                Err(_) => return Err(8),
+            }
+        }
     }
+    Err(2)
+}
+
+fn spawn(mode: i32, path: &str, args: &[String], search_path: bool) -> isize {
+    let path = match executable_path(path, search_path) {
+        Ok(path) => path,
+        Err(error) => return fail(error),
+    };
     let application: Vec<_> = path.encode_utf16().chain([0]).collect();
     let mut command: Vec<_> = crate::kernel32::quote_command_line_arguments(args)
         .encode_utf16()
@@ -82,7 +177,7 @@ fn spawn(mode: i32, path: &str, args: &[String]) -> isize {
             null(),
             null(),
             1,
-            0,
+            if mode == 4 { 8 } else { 0 }, // DETACHED_PROCESS
             null(),
             null(),
             startup.as_ptr().cast(),
@@ -93,8 +188,18 @@ fn spawn(mode: i32, path: &str, args: &[String]) -> isize {
         return launch_error();
     }
     crate::storage::CloseHandle(process[1]);
-    if mode != 0 {
-        return process[0] as isize;
+    match mode {
+        2 => {
+            crate::storage::CloseHandle(process[0]);
+            crate::msvcrt::_exit(0);
+            unreachable!();
+        }
+        4 => {
+            crate::storage::CloseHandle(process[0]);
+            return 0;
+        }
+        1 | 3 => return process[0] as isize,
+        _ => {}
     }
     let mut code = 0u32;
     let result = if crate::sync::WaitForSingleObject(process[0], u32::MAX) == 0

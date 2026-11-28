@@ -1,4 +1,4 @@
-//! In-process Direct3D 9 device management for Linux guests.
+//! Direct3D 9 device management and monitor queries for Linux guests.
 
 use std::collections::HashMap;
 use std::sync::{
@@ -287,4 +287,124 @@ fn manager_invalidates_handles_on_reset_and_balances_device_references() {
     assert_eq!(close(manager, handle), 0);
     assert_eq!(unsafe { release(address as *mut Manager) }, 0);
     assert_eq!(device.references.load(Ordering::Relaxed), 1);
+}
+
+#[repr(C)]
+pub struct PhysicalMonitor {
+    handle: usize,
+    description: [u16; 128],
+}
+
+static PHYSICAL_MONITORS: std::sync::LazyLock<Mutex<std::collections::HashSet<usize>>> =
+    std::sync::LazyLock::new(Default::default);
+static NEXT_PHYSICAL_MONITOR: AtomicUsize = AtomicUsize::new(0x5400_0000);
+
+fn monitor_error(error: u32) -> i32 {
+    mead_rt::set_guest_last_error(error);
+    0
+}
+
+pub unsafe extern "win64" fn GetNumberOfPhysicalMonitorsFromHMONITOR(
+    monitor: usize, output: *mut u32,
+) -> i32 {
+    if output.is_null() {
+        return monitor_error(87);
+    }
+    if monitor != crate::user32::MonitorFromWindow(0, 1) {
+        return monitor_error(6);
+    }
+    unsafe { output.write_unaligned(1) };
+    1
+}
+
+pub unsafe extern "win64" fn GetPhysicalMonitorsFromHMONITOR(
+    monitor: usize, count: u32, output: *mut PhysicalMonitor,
+) -> i32 {
+    if count != 1 || output.is_null() {
+        return monitor_error(87);
+    }
+    if monitor != crate::user32::MonitorFromWindow(0, 1) {
+        return monitor_error(6);
+    }
+    let handle = NEXT_PHYSICAL_MONITOR.fetch_add(1, Ordering::Relaxed);
+    PHYSICAL_MONITORS.lock().unwrap().insert(handle);
+    let mut description = [0; 128];
+    for (unit, value) in description.iter_mut().zip("Mead display".encode_utf16()) {
+        *unit = value;
+    }
+    unsafe { output.write_unaligned(PhysicalMonitor { handle, description }) };
+    1
+}
+
+pub extern "win64" fn DestroyPhysicalMonitor(handle: usize) -> i32 {
+    if PHYSICAL_MONITORS.lock().unwrap().remove(&handle) {
+        1
+    } else {
+        monitor_error(6)
+    }
+}
+
+pub unsafe extern "win64" fn DestroyPhysicalMonitors(count: u32, monitors: *const PhysicalMonitor) -> i32 {
+    if count == 0 || monitors.is_null() {
+        return monitor_error(87);
+    }
+    let mut handles = PHYSICAL_MONITORS.lock().unwrap();
+    if count as usize > handles.len() {
+        return monitor_error(6);
+    }
+    let mut closing = std::collections::HashSet::new();
+    for index in 0..count as usize {
+        let handle = unsafe { monitors.add(index).cast::<usize>().read_unaligned() };
+        if !handles.contains(&handle) || !closing.insert(handle) {
+            return monitor_error(6);
+        }
+    }
+    handles.retain(|handle| !closing.contains(handle));
+    1
+}
+
+// The Windows SDK packs this structure to one-byte alignment.
+#[repr(C, packed)]
+pub struct TimingReport {
+    horizontal_hz: u32,
+    vertical_hz: u32,
+    status: u8,
+}
+
+pub unsafe extern "win64" fn GetTimingReport(handle: usize, output: *mut TimingReport) -> i32 {
+    if output.is_null() {
+        return monitor_error(87);
+    }
+    if !PHYSICAL_MONITORS.lock().unwrap().contains(&handle) {
+        return monitor_error(6);
+    }
+    let Some([horizontal, vertical]) = mead_host::linux_x11::display_timing() else {
+        return monitor_error(50);
+    };
+    unsafe { output.write_unaligned(TimingReport { horizontal_hz: horizontal, vertical_hz: vertical, status: 0 }) };
+    1
+}
+
+
+#[test]
+fn physical_monitor_handles_are_unique_and_destroyed_as_a_batch() {
+    let monitor = crate::user32::MonitorFromWindow(0, 1);
+    let mut count = 0;
+    assert_eq!(std::mem::size_of::<TimingReport>(), 9);
+    assert_eq!(std::mem::offset_of!(TimingReport, vertical_hz), 4);
+    assert_eq!(std::mem::offset_of!(TimingReport, status), 8);
+    let mut pair = [const { PhysicalMonitor { handle: 0, description: [0; 128] } }; 2];
+    unsafe {
+        assert_eq!(GetNumberOfPhysicalMonitorsFromHMONITOR(monitor, &mut count), 1);
+        assert_eq!(count, 1);
+        for output in &mut pair {
+            assert_eq!(GetPhysicalMonitorsFromHMONITOR(monitor, count, output), 1);
+        }
+        assert_ne!(pair[0].handle, pair[1].handle);
+        assert_eq!(DestroyPhysicalMonitors(2, pair.as_ptr()), 1);
+        assert_eq!(DestroyPhysicalMonitor(pair[0].handle), 0);
+        let mut report = std::mem::MaybeUninit::uninit();
+        assert_eq!(GetTimingReport(pair[1].handle, report.as_mut_ptr()), 0);
+    }
+    assert_eq!(mead_rt::guest_last_error(), 6);
 }

@@ -294,6 +294,7 @@ dependencies = [
  "mead-pe",
  "mead-rt",
  "roxmltree",
+ "sha1",
  "sha2",
  "uuid",
 ]

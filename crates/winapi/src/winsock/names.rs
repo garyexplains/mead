@@ -2,7 +2,7 @@
 
 use super::{failed, family};
 use std::ffi::CStr;
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV6, ToSocketAddrs};
 
 unsafe extern "C" {
     #[link_name = "getnameinfo"]
@@ -110,6 +110,186 @@ fn sockaddr(address: SocketAddr) -> [u8; 28] {
         }
     }
     bytes
+}
+
+fn address_number(value: &str) -> Option<u32> {
+    if let Some(hex) = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+    {
+        u32::from_str_radix(hex, 16)
+            .ok()
+            .filter(|_| !hex.starts_with('+'))
+    } else if value.starts_with('0') {
+        u32::from_str_radix(value, 8).ok()
+    } else if value.bytes().all(|byte| byte.is_ascii_digit()) {
+        value.parse().ok()
+    } else {
+        None
+    }
+}
+
+fn parse_address(text: &str, family: i32) -> Option<SocketAddr> {
+    fn port(text: &str) -> Option<u16> {
+        address_number(text)?
+            .try_into()
+            .ok()
+            .filter(|value| *value != 0)
+    }
+
+    if family == 2 {
+        let (ip, port) = match text.split_once(':') {
+            Some((ip, suffix)) => (ip, port(suffix)?),
+            None => (text, 0),
+        };
+        // Winsock accepts the legacy one- to four-component IPv4 notation.
+        let mut parts = ip.split('.').peekable();
+        let mut prefix = 0u32;
+        for remaining_bits in [32, 24, 16, 8] {
+            let value = address_number(parts.next()?)?;
+            if parts.peek().is_none() {
+                if u64::from(value) >= 1u64 << remaining_bits {
+                    return None;
+                }
+                return Some((Ipv4Addr::from(prefix | value), port).into());
+            }
+            if value > 255 {
+                return None;
+            }
+            prefix |= value << (remaining_bits - 8);
+        }
+        return None;
+    }
+
+    let (ip, port) = match text.strip_prefix('[') {
+        Some(bracketed) => {
+            let (ip, suffix) = bracketed.split_once(']')?;
+            let port = if suffix.is_empty() {
+                0
+            } else {
+                port(suffix.strip_prefix(':')?)?
+            };
+            (ip, port)
+        }
+        None => (text, 0),
+    };
+    let (ip, scope) = match ip.split_once('%') {
+        Some((ip, scope)) if scope.bytes().all(|byte| byte.is_ascii_digit()) => {
+            (ip, scope.parse().ok()?)
+        }
+        Some(_) => return None,
+        None => (ip, 0),
+    };
+    Some(SocketAddrV6::new(ip.parse().ok()?, port, 0, scope).into())
+}
+
+unsafe fn string_to_address(
+    text: Option<&str>,
+    family: i32,
+    address: *mut u8,
+    length: *mut i32,
+) -> i32 {
+    if address.is_null() || length.is_null() {
+        return failed(10014);
+    }
+    let size = match family {
+        2 => 16,
+        23 => 28,
+        _ => return failed(10022),
+    };
+    let Some(text) = text else {
+        return failed(10022);
+    };
+    if unsafe { length.read_unaligned() } < size {
+        unsafe { length.write_unaligned(size) };
+        return failed(10014);
+    }
+    let Some(parsed) = parse_address(text, family) else {
+        return failed(10022);
+    };
+    let bytes = sockaddr(parsed);
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), address, size as usize);
+        length.write_unaligned(size);
+    }
+    0
+}
+
+pub(super) unsafe extern "win64" fn WSAStringToAddressA(
+    text: *const std::ffi::c_char,
+    family: i32,
+    _protocol_info: *const u8,
+    address: *mut u8,
+    length: *mut i32,
+) -> i32 {
+    let text = (!text.is_null())
+        .then(|| unsafe { CStr::from_ptr(text) }.to_str().ok())
+        .flatten();
+    unsafe { string_to_address(text, family, address, length) }
+}
+
+pub(super) unsafe extern "win64" fn WSAStringToAddressW(
+    text: *const u16,
+    family: i32,
+    _protocol_info: *const u8,
+    address: *mut u8,
+    length: *mut i32,
+) -> i32 {
+    let text = if text.is_null() {
+        None
+    } else {
+        let count = (0..)
+            .take_while(|&index| unsafe { text.add(index).read() } != 0)
+            .count();
+        String::from_utf16(unsafe { std::slice::from_raw_parts(text, count) }).ok()
+    };
+    unsafe { string_to_address(text.as_deref(), family, address, length) }
+}
+
+#[test]
+fn string_to_address_writes_windows_sockaddr_and_reports_required_size() {
+    let mut bytes = [0xff; 28];
+    let mut length = 8;
+    let ipv4 = c"0177.1:443".as_ptr();
+    assert_eq!(
+        unsafe { WSAStringToAddressA(ipv4, 2, std::ptr::null(), bytes.as_mut_ptr(), &mut length) },
+        -1
+    );
+    assert_eq!(super::WSAGetLastError(), 10014);
+    assert_eq!(length, 16);
+    assert_eq!(bytes, [0xff; 28]);
+    assert_eq!(
+        unsafe { WSAStringToAddressA(ipv4, 2, std::ptr::null(), bytes.as_mut_ptr(), &mut length) },
+        0
+    );
+    assert_eq!(
+        &bytes[..16],
+        &[2, 0, 1, 187, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+    );
+
+    let ipv6: Vec<_> = "[fe80::1%7]:80".encode_utf16().chain([0]).collect();
+    length = 28;
+    assert_eq!(
+        unsafe {
+            WSAStringToAddressW(
+                ipv6.as_ptr(),
+                23,
+                std::ptr::null(),
+                bytes.as_mut_ptr(),
+                &mut length,
+            )
+        },
+        0
+    );
+    assert_eq!(
+        bytes,
+        [
+            23, 0, 0, 80, 0, 0, 0, 0, 254, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 7, 0, 0,
+            0
+        ]
+    );
+    assert!(parse_address("127.0.0.1:65536", 2).is_none());
+    assert!(parse_address("[::1]extra", 23).is_none());
 }
 
 pub(super) unsafe extern "win64" fn getaddrinfo(

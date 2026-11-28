@@ -225,6 +225,7 @@ const DYNAMIC: &[(&str, &str)] = &[
     ("combase.dll", "GetRestrictedErrorInfo"),
     ("combase.dll", "RoGetMatchingRestrictedErrorInfo"),
     ("combase.dll", "RoInitialize"),
+    ("combase.dll", "RoGetApartmentIdentifier"),
     ("combase.dll", "RoUninitialize"),
     ("combase.dll", "RoOriginateError"),
     ("combase.dll", "RoOriginateErrorW"),
@@ -283,6 +284,14 @@ const DYNAMIC: &[(&str, &str)] = &[
     ("kernel32.dll", "DisableThreadLibraryCalls"),
     ("shell32.dll", "QueryFullProcessImageNameWStub"),
     ("shell32.dll", "ShellAboutW"),
+    ("kernel32.dll", "GetEnvironmentStrings"),
+    ("kernel32.dll", "Process32NextW"),
+    ("kernel32.dll", "Process32FirstW"),
+    ("kernel32.dll", "Process32Next"),
+    ("kernel32.dll", "Process32First"),
+    ("kernel32.dll", "CreateToolhelp32Snapshot"),
+    ("kernel32.dll", "GetEnvironmentStringsA"),
+    ("kernel32.dll", "FreeEnvironmentStringsA"),
     ("kernel32.dll", "GetEnvironmentStringsW"),
     ("kernel32.dll", "FreeEnvironmentStringsW"),
     ("kernel32.dll", "NeedCurrentDirectoryForExePathW"),
@@ -465,6 +474,12 @@ const DYNAMIC: &[(&str, &str)] = &[
     ("kernel32.dll", "GetDiskFreeSpaceA"),
     ("kernel32.dll", "GetDiskFreeSpaceExA"),
     ("kernel32.dll", "GetDiskFreeSpaceExW"),
+    ("kernel32.dll", "CopyFileA"),
+    ("kernel32.dll", "MoveFileA"),
+    ("kernel32.dll", "SetFileAttributesA"),
+    ("kernel32.dll", "ExpandEnvironmentStringsA"),
+    ("kernel32.dll", "GetComputerNameA"),
+    ("kernel32.dll", "SetDllDirectoryA"),
     ("kernel32.dll", "ExpandEnvironmentStringsW"),
     ("kernel32.dll", "SystemTimeToTzSpecificLocalTimeEx"),
     ("kernel32.dll", "TzSpecificLocalTimeToSystemTimeEx"),
@@ -850,6 +865,8 @@ const DYNAMIC: &[(&str, &str)] = &[
     ("combase.dll", "CoGetCurrentLogicalThreadId"),
     ("ole32.dll", "CoGetApartmentType"),
     ("ole32.dll", "CoGetContextToken"),
+    ("ole32.dll", "CoAddRefServerProcess"),
+    ("ole32.dll", "CoReleaseServerProcess"),
     ("combase.dll", "CoGetCurrentProcess"),
     ("combase.dll", "CoGetApartmentType"),
     ("combase.dll", "CoGetContextToken"),
@@ -4427,7 +4444,7 @@ const X86_PROCESS_HEAP: u32 = mead_winapi::kernel32::PROCESS_HEAP as u32;
 struct Allocation {
     mapping: ExecutableMapping,
     requested: usize,
-    environment_snapshot: bool,
+    environment_snapshot_wide: Option<bool>,
     heap: u32,
     safearray_data: Option<u32>,
 }
@@ -4447,7 +4464,7 @@ impl Allocations {
     }
 
     fn insert_heap(&mut self, address: u32, mapping: ExecutableMapping, requested: usize, heap: u32) {
-        self.blocks.insert(address, Allocation { mapping, requested, environment_snapshot: false, heap, safearray_data: None });
+        self.blocks.insert(address, Allocation { mapping, requested, environment_snapshot_wide: None, heap, safearray_data: None });
     }
 
     fn remove(&mut self, address: &u32) -> Option<Allocation> {
@@ -7148,6 +7165,8 @@ fn x86_rtl_memory_helpers_count_prefix_and_preserve_partial_words() {
     let mta_token = unsafe { (info as *const u32).read() };
     assert_ne!(mta_token, 0);
     assert_eq!(unsafe { ((info + 4) as *const u32).read() }, 0xfeed_beef);
+    assert_eq!(call_ole("RoGetApartmentIdentifier", &[info]), (1, 0));
+    assert_eq!(unsafe { (info as *const u64).read_unaligned() }, u64::from(mta_token));
     let implicit_token = std::thread::spawn(|| {
         let mut token = 0;
         assert_eq!(unsafe { mead_winapi::ole::CoGetContextToken(&mut token) }, 0);
@@ -8853,6 +8872,7 @@ unsafe fn dispatch(
             "GetEnvironmentVariableW" => call!(3, k::GetEnvironmentVariableW, 0, 1, 2),
             "NeedCurrentDirectoryForExePathW" => call!(1, k::NeedCurrentDirectoryForExePathW, 0),
             "SetEnvironmentStringsW" => call!(1, f::SetEnvironmentStringsW, 0),
+            "GetComputerNameA" => call!(2, k::GetComputerNameA, 0, 1),
             "GetComputerNameW" => call!(2, k::GetComputerNameW, 0, 1),
             "GetACP" => call!(0, k::GetACP),
             "GetVersion" => call!(0, k::GetVersion),
@@ -8942,20 +8962,26 @@ unsafe fn dispatch(
             "RemoveVectoredExceptionHandler" => call!(1, k::RemoveVectoredExceptionHandler, 0),
             "SetUnhandledExceptionFilter" => call!(1, k::SetUnhandledExceptionFilter, 0),
             "SetThreadStackGuarantee" => call!(1, k::SetThreadStackGuarantee, 0),
-            "GetEnvironmentStringsW" => {
-                let wide = f::guest_environment_block();
-                let base = low_allocate(allocations, wide.len() * 2);
+            name @ ("GetEnvironmentStrings" | "GetEnvironmentStringsA" | "GetEnvironmentStringsW") => {
+                let wide = name == "GetEnvironmentStringsW";
+                let bytes = if wide {
+                    f::guest_environment_block().into_iter().flat_map(u16::to_le_bytes).collect()
+                } else {
+                    f::guest_environment_block_oem()
+                };
+                let base = low_allocate(allocations, bytes.len());
                 if base != 0 {
-                    unsafe { ptr::copy_nonoverlapping(wide.as_ptr(), base as *mut u16, wide.len()) };
-                    allocations.lock().unwrap().blocks.get_mut(&base).unwrap().environment_snapshot = true;
+                    unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), base as *mut u8, bytes.len()) };
+                    allocations.lock().unwrap().blocks.get_mut(&base).unwrap().environment_snapshot_wide = Some(wide);
                 } else {
                     mead_rt::set_guest_last_error(8); // ERROR_NOT_ENOUGH_MEMORY
                 }
                 (0, base)
             }
-            "FreeEnvironmentStringsW" => {
+            name @ ("FreeEnvironmentStringsA" | "FreeEnvironmentStringsW") => {
+                let wide = name == "FreeEnvironmentStringsW";
                 let mut allocations = allocations.lock().unwrap();
-                let matches = allocations.get(&a[0]).is_some_and(|entry| entry.environment_snapshot);
+                let matches = allocations.get(&a[0]).is_some_and(|entry| entry.environment_snapshot_wide == Some(wide));
                 if matches {
                     allocations.remove(&a[0]);
                 } else {
@@ -9122,6 +9148,7 @@ unsafe fn dispatch(
             "ReadConsoleW" => call!(5, k::ReadConsoleW, 0, 1, 2, 3, 4),
             "WriteConsoleA" => call!(5, k::WriteConsoleA, 0, 1, 2, 3, 4),
             "WriteConsoleW" => call!(5, k::WriteConsoleW, 0, 1, 2, 3, 4),
+            "SetSystemTime" => call!(1, k::SetSystemTime, 0),
             "SetLocalTime" => call!(1, k::SetLocalTime, 0),
             "GetLocalTime" => {
                 unsafe { k::GetLocalTime(a[0] as *mut u16) };
@@ -9269,10 +9296,19 @@ unsafe fn dispatch(
                 call!(4, f::SetFileInformationByHandle, 0, 1, 2, 3)
             }
             "CreateDirectoryW" => call!(2, k::CreateDirectoryW, 0, 1),
+            "CopyFileA" => call!(3, f::CopyFileA, 0, 1, 2),
             "CopyFileW" => call!(3, f::CopyFileW, 0, 1, 2),
             "CreateHardLinkW" => call!(3, f::CreateHardLinkW, 0, 1, 2),
             "DeleteFileW" => call!(1, f::DeleteFileW, 0),
             "SetCurrentDirectoryW" => call!(1, f::SetCurrentDirectoryW, 0),
+            "CreateToolhelp32Snapshot" => call!(2, k::toolhelp::CreateToolhelp32Snapshot, 0, 1),
+            name @ ("Process32First" | "Process32Next" | "Process32FirstW" | "Process32NextW") => (
+                2, unsafe {
+                    k::toolhelp::process_entry32(
+                        a[0] as usize, a[1] as *mut u8, name.starts_with("Process32First"), name.ends_with('W'),
+                    )
+                } as u32,
+            ),
             "CloseHandle" if a[0] == security::PROCESS_TOKEN => (1, 1),
             "CloseHandle" => call!(1, f::CloseHandle, 0),
             "lstrcpyW" => call!(2, k::lstrcpyW, 0, 1),
@@ -9280,8 +9316,11 @@ unsafe fn dispatch(
             "lstrcatW" => call!(2, k::lstrcatW, 0, 1),
             "CompareFileTime" => call!(2, k::CompareFileTime, 0, 1),
             "MulDiv" => call!(3, k::MulDiv, 0, 1, 2),
+            "ExpandEnvironmentStringsA" => call!(3, k::ExpandEnvironmentStringsA, 0, 1, 2),
+            "SetDllDirectoryA" => call!(1, k::SetDllDirectoryA, 0),
             "ExpandEnvironmentStringsW" => call!(3, k::ExpandEnvironmentStringsW, 0, 1, 2),
             "MoveFileExW" => call!(3, f::MoveFileExW, 0, 1, 2),
+            "MoveFileA" => call!(2, f::MoveFileA, 0, 1),
             "MoveFileW" => call!(2, f::MoveFileW, 0, 1),
             "GetFileTime" => call!(4, f::GetFileTime, 0, 1, 2, 3),
             "SetFileTime" => call!(4, f::SetFileTime, 0, 1, 2, 3),
@@ -9298,6 +9337,7 @@ unsafe fn dispatch(
                         .len() as u32
                 },
             ),
+            "SetFileAttributesA" => call!(2, f::SetFileAttributesA, 0, 1),
             "SetFileAttributesW" => call!(2, f::SetFileAttributesW, 0, 1),
             "RemoveDirectoryW" => call!(1, f::RemoveDirectoryW, 0),
             "SetEnvironmentVariableW" => call!(2, f::SetEnvironmentVariableW, 0, 1),
@@ -11757,7 +11797,7 @@ unsafe fn dispatch(
     if dll.eq_ignore_ascii_case("ole32.dll")
         || (matches!(import.name.as_str(), "CoGetCurrentProcess" | "CoGetApartmentType" | "CoGetCurrentLogicalThreadId"
                 | "CoIncrementMTAUsage" | "CoDecrementMTAUsage" | "CoGetContextToken"
-                | "RoInitialize" | "RoUninitialize" | "PropVariantCopy" | "PropVariantClear"
+                | "RoInitialize" | "RoUninitialize" | "RoGetApartmentIdentifier" | "PropVariantCopy" | "PropVariantClear"
                 | "CoInitializeEx" | "CoInitializeSecurity" | "CoUninitialize" | "CoCreateGuid" | "CoFileTimeNow"
                 | "CoTaskMemAlloc" | "CoTaskMemRealloc" | "CoTaskMemFree" | "StringFromGUID2"
                 | "StringFromCLSID" | "StringFromIID" | "CLSIDFromString" | "IIDFromString"
@@ -11808,6 +11848,7 @@ unsafe fn dispatch(
             }
             "CLSIDFromProgID" | "CLSIDFromProgIDEx" => call!(2, mead_winapi::ole::CLSIDFromProgID, 0, 1),
             "CoInitialize" => call!(1, mead_winapi::ole::CoInitialize, 0),
+            "RoGetApartmentIdentifier" => call!(1, mead_winapi::ole::RoGetApartmentIdentifier, 0),
             "RoInitialize" => call!(1, mead_winapi::ole::RoInitialize, 0),
             "RoUninitialize" => {
                 mead_winapi::ole::RoUninitialize();
@@ -11819,6 +11860,8 @@ unsafe fn dispatch(
             "CoDecrementMTAUsage" => call!(1, mead_winapi::ole::CoDecrementMTAUsage, 0),
             "CoGetCurrentLogicalThreadId" => call!(1, mead_winapi::ole::CoGetCurrentLogicalThreadId, 0),
             "CoGetCurrentProcess" => call!(0, mead_winapi::ole::CoGetCurrentProcess),
+            "CoAddRefServerProcess" => call!(0, mead_winapi::ole::CoAddRefServerProcess),
+            "CoReleaseServerProcess" => call!(0, mead_winapi::ole::CoReleaseServerProcess),
             "CoGetContextToken" => (1, unsafe {
                 mead_winapi::ole::get_context_token(a[0] as *mut u8, true) as u32
             }),

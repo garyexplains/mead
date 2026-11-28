@@ -1,7 +1,86 @@
 //! Media Foundation platform lifetime and memory buffers for Linux guests.
 
-use std::alloc::{alloc_zeroed, dealloc, Layout};
+use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::sync::atomic::{AtomicU32, Ordering};
+
+mod source_resolver;
+pub use source_resolver::MFCreateSourceResolver;
+
+mod topology_loader;
+pub use topology_loader::MFCreateTopoLoader;
+
+mod topology;
+pub use topology::MFCreateTopology;
+
+mod topology_node;
+pub use topology_node::MFCreateTopologyNode;
+
+mod renderer;
+mod video_renderer;
+pub use renderer::{MFCreateAudioRenderer, MFCreateAudioRendererActivate, MFCreateVideoRendererActivate};
+
+mod sink_writer;
+mod wave_writer;
+mod mp4_writer;
+mod h264_encoder;
+pub use sink_writer::{MFCreateSinkWriterFromMediaSink, MFCreateSinkWriterFromURL};
+
+mod source_reader;
+pub use source_reader::MFCreateSourceReaderFromMediaSource;
+
+mod aggregate_source;
+pub use aggregate_source::MFCreateAggregateSource;
+
+mod device_source;
+pub use device_source::{MFCreateDeviceSource, MFEnumDeviceSources};
+
+mod descriptors;
+pub use descriptors::{MFCreatePresentationDescriptor, MFCreateStreamDescriptor};
+
+mod clock;
+pub use clock::{MFCreatePresentationClock, MFCreateSystemTimeSource, MFGetSystemTime};
+
+mod session;
+pub use session::MFCreateMediaSession;
+
+mod events;
+pub use events::{MFCreateEventQueue, MFCreateMediaEvent};
+
+mod collection;
+pub use collection::MFCreateCollection;
+
+mod async_result;
+pub use async_result::{MFCreateAsyncResult, MFInvokeCallback};
+
+struct Unknown(usize);
+
+impl Unknown {
+    unsafe fn call_ref_method(pointer: usize, index: usize) {
+        let table = unsafe { *(pointer as *const *const usize) };
+        let method: unsafe extern "win64" fn(usize) -> u32 =
+            unsafe { std::mem::transmute(*table.add(index)) };
+        unsafe { method(pointer) };
+    }
+
+    unsafe fn retain(pointer: usize) -> Option<Self> {
+        if pointer == 0 {
+            return None;
+        }
+        unsafe { Self::call_ref_method(pointer, 1) };
+        Some(Self(pointer))
+    }
+
+    unsafe fn copy_pointer(&self) -> usize {
+        unsafe { Self::call_ref_method(self.0, 1) };
+        self.0
+    }
+}
+
+impl Drop for Unknown {
+    fn drop(&mut self) {
+        unsafe { Self::call_ref_method(self.0, 2) };
+    }
+}
 
 const INVALID: i32 = 0x8007_0057u32 as i32;
 const POINTER: i32 = 0x8000_4003u32 as i32;
@@ -223,14 +302,38 @@ pub unsafe extern "win64" fn MFTEnum(
     clsids: *mut usize,
     count: *mut u32,
 ) -> i32 {
-    use crate::advapi32::{registry_values, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW};
+    unsafe { enum_transforms(category, 1, input, output, clsids, count, false) }
+}
+
+pub unsafe extern "win64" fn MFTEnumEx(
+    category: *const [u8; 16],
+    flags: u32,
+    input: *const [u8; 32],
+    output: *const [u8; 32],
+    activates: *mut usize,
+    count: *mut u32,
+) -> i32 {
+    let flags = if flags & 7 == 0 { flags | 1 } else { flags };
+    unsafe { enum_transforms(category, flags, input, output, activates, count, true) }
+}
+
+unsafe fn enum_transforms(
+    category: *const [u8; 16],
+    selection: u32,
+    input: *const [u8; 32],
+    output: *const [u8; 32],
+    results: *mut usize,
+    count: *mut u32,
+    activation: bool,
+) -> i32 {
+    use crate::advapi32::{RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, registry_values};
     use std::ptr::null_mut;
 
-    if category.is_null() || clsids.is_null() || count.is_null() {
+    if category.is_null() || results.is_null() || count.is_null() {
         return INVALID;
     }
     unsafe {
-        clsids.write_unaligned(0);
+        results.write_unaligned(0);
         count.write_unaligned(0);
     }
     let mut guid = [0u16; 39];
@@ -299,7 +402,8 @@ pub unsafe extern "win64" fn MFTEnum(
                         .flatten()
                 })
                 .unwrap_or(0);
-            if (flags & 7 != 0 && flags & 1 == 0) || flags & 0x28 != 0 {
+            let kind = if flags & 7 == 0 { 1 } else { flags & 7 };
+            if kind & selection == 0 || flags & 0x28 & !selection != 0 {
                 continue;
             }
             if [input, output]
@@ -324,13 +428,26 @@ pub unsafe extern "win64" fn MFTEnum(
         Ok(matches) => matches,
         Err(error) => return error,
     };
-    let memory = crate::ole::CoTaskMemAlloc(matches.len() * 16);
+    let entry_size = if activation {
+        std::mem::size_of::<usize>()
+    } else {
+        16
+    };
+    let memory = crate::ole::CoTaskMemAlloc(matches.len() * entry_size);
     if memory == 0 {
         return 0x8007_000eu32 as i32;
     }
     unsafe {
-        std::ptr::copy_nonoverlapping(matches.as_ptr(), memory as *mut [u8; 16], matches.len());
-        clsids.write_unaligned(memory);
+        if activation {
+            for (index, clsid) in matches.iter().enumerate() {
+                (memory as *mut usize)
+                    .add(index)
+                    .write(media_type::transform_activation(*clsid));
+            }
+        } else {
+            std::ptr::copy_nonoverlapping(matches.as_ptr(), memory as *mut [u8; 16], matches.len());
+        }
+        results.write_unaligned(memory);
         count.write_unaligned(matches.len() as u32);
     }
     0
@@ -476,8 +593,93 @@ fn transform_info_returns_owned_name_and_type_arrays() {
     crate::ole::CoTaskMemFree(input as *mut u8);
 }
 
+pub unsafe extern "win64" fn MFFrameRateToAverageTimePerFrame(
+    numerator: u32,
+    denominator: u32,
+    output: *mut u64,
+) -> i32 {
+    if output.is_null() {
+        return POINTER;
+    }
+    // Media Foundation rounds the common broadcast rates to their
+    // conventional durations and truncates the general conversion.
+    let ticks = match (numerator, denominator) {
+        (0, _) => 0,
+        (24_000, 1001) => 417_188,
+        (24, 1) => 416_667,
+        (30_000, 1001) => 333_667,
+        (60, 1) => 166_667,
+        _ => u64::from(denominator) * 10_000_000 / u64::from(numerator),
+    };
+    unsafe { output.write_unaligned(ticks) };
+    0
+}
+
+pub unsafe extern "win64" fn MFGetStrideForBitmapInfoHeader(
+    format: u32,
+    width: u32,
+    output: *mut i32,
+) -> i32 {
+    const INVALID_MEDIA_TYPE: i32 = 0xc00d_36b4u32 as i32;
+    if output.is_null() {
+        return POINTER;
+    }
+    let width = i64::from(width);
+    let padded = |bytes: i64| (bytes + 3) & !3;
+    let stride = match format {
+        20 => -padded(width * 3), // D3DFMT_R8G8B8
+        21 | 22 | 31 | 32 | 35 => -(width * 4),
+        23 | 24 => -padded(width * 2),
+        41 | 50 => -padded(width),
+        80 | 81 => padded(width * 2),
+        113 => -(width * 8), // D3DFMT_A16B16G16R16F
+        118 => -(width / 8), // D3DFMT_A1
+        fourcc => match &fourcc.to_le_bytes() {
+            b"4Pxx" => -(width / 2),
+            b"AYUV" => width * 4,
+            b"I420" | b"IMC2" | b"IMC4" | b"IYUV" | b"NV11" | b"NV12" | b"YV12" => width,
+            b"IMC1" | b"IMC3" => padded(width * 2),
+            b"P010" | b"UYVY" | b"YUY2" | b"YVYU" => width * 2,
+            _ => {
+                unsafe { output.write_unaligned(0) };
+                return INVALID_MEDIA_TYPE;
+            }
+        },
+    };
+    let Ok(stride) = i32::try_from(stride) else {
+        unsafe { output.write_unaligned(0) };
+        return INVALID;
+    };
+    unsafe { output.write_unaligned(stride) };
+    0
+}
+
+#[test]
+fn media_foundation_bitmap_stride_respects_natural_format_alignment() {
+    let cases = [
+        (20, 1, -4),
+        (23, 3, -8),
+        (u32::from_le_bytes(*b"NV12"), 3, 3),
+        (u32::from_le_bytes(*b"P010"), 3, 6),
+        (u32::from_le_bytes(*b"IMC3"), 3, 8),
+    ];
+    let mut stride = 0;
+    for (format, width, expected) in cases {
+        assert_eq!(
+            unsafe { MFGetStrideForBitmapInfoHeader(format, width, &mut stride) },
+            0
+        );
+        assert_eq!(stride, expected);
+    }
+    assert_eq!(
+        unsafe { MFGetStrideForBitmapInfoHeader(u32::from_le_bytes(*b"H264"), 1, &mut stride) },
+        0xc00d_36b4u32 as i32
+    );
+    assert_eq!(stride, 0);
+}
+
 mod media_type;
-pub use media_type::MFCreateMediaType;
+pub use media_type::{MFCreateAttributes, MFCreateMediaType};
 
 mod sample;
-pub use sample::MFCreateSample;
+pub use sample::{MFCreateSample, MFCreateVideoSampleFromSurface};

@@ -446,6 +446,18 @@ fn host_errno() {
     });
 }
 
+fn stream_text_mode(mode: &str) -> bool {
+    if mode.contains('b') {
+        false
+    } else if mode.contains('t') {
+        true
+    } else {
+        let mut default = 0;
+        unsafe { crate::ucrt::get_fmode(&mut default) };
+        default != 0x8000
+    }
+}
+
 pub(crate) fn open(path: &str, mode: &str) -> usize {
     let Some(first @ (b'r' | b'w' | b'a')) = mode.bytes().next() else {
         set_errno(22);
@@ -480,15 +492,7 @@ pub(crate) fn open(path: &str, mode: &str) -> usize {
         set_errno(22);
         return 0;
     };
-    let text = if mode.contains('b') {
-        false
-    } else if mode.contains('t') {
-        true
-    } else {
-        let mut default = 0;
-        unsafe { crate::ucrt::get_fmode(&mut default) };
-        default != 0x8000
-    };
+    let text = stream_text_mode(mode);
     let mode = [first, if mode.contains('+') { b'+' } else { 0 }, 0];
     let stream = unsafe { host_open(native.as_ptr(), mode.as_ptr().cast()) } as usize;
     if stream == 0 {
@@ -499,6 +503,68 @@ pub(crate) fn open(path: &str, mode: &str) -> usize {
     STREAMS.lock().unwrap().push(DiskStream { token, descriptor: None, host: stream, text, text_eof: false, low_surrogate: None, pushed_wide: None });
     mead_rt::log(format_args!("CRT open({path:?}) -> {token:#x}"));
     token
+}
+
+fn stream_from_descriptor(fd: i32, mode: &str) -> usize {
+    use std::os::fd::{AsRawFd, IntoRawFd};
+
+    let Some(first @ (b'r' | b'w' | b'a')) = mode.bytes().next() else {
+        set_errno(22);
+        return 0;
+    };
+    if mode.bytes().skip(1).any(|ch| !matches!(ch, b'+' | b'b' | b't' | b'n'))
+        || (mode.contains('b') && mode.contains('t'))
+    {
+        set_errno(22);
+        return 0;
+    }
+    let handle = crate::ucrt::get_osfhandle(fd);
+    if handle == usize::MAX {
+        return 0;
+    }
+    let native = match crate::storage::clone_crt_stream_file(handle) {
+        Ok(file) => file,
+        Err(error) => {
+            set_io_errno(&error);
+            return 0;
+        }
+    };
+    let text = stream_text_mode(mode);
+    let mode = [first, if mode.contains('+') { b'+' } else { 0 }, 0];
+    let host = unsafe { libc::fdopen(native.as_raw_fd(), mode.as_ptr().cast()) };
+    if host.is_null() {
+        host_errno();
+        return 0;
+    }
+    let _ = native.into_raw_fd(); // fdopen now owns the duplicate.
+    let token = allocate_stream_token();
+    STREAMS.lock().unwrap().push(DiskStream {
+        token,
+        descriptor: Some((fd, handle)),
+        host: host as usize,
+        text,
+        text_eof: false,
+        low_surrogate: None,
+        pushed_wide: None,
+    });
+    token
+}
+
+pub unsafe extern "win64" fn fdopen(fd: i32, mode: *const u8) -> usize {
+    if mode.is_null() {
+        set_errno(22);
+        return 0;
+    }
+    let mode = unsafe { CStr::from_ptr(mode.cast()) }.to_string_lossy();
+    stream_from_descriptor(fd, &mode)
+}
+
+pub unsafe extern "win64" fn wfdopen(fd: i32, mode: *const u16) -> usize {
+    let Some(mode) = (unsafe { mead_rt::wide_to_string(mode) }) else {
+        set_errno(22);
+        return 0;
+    };
+    stream_from_descriptor(fd, &mode)
 }
 
 pub unsafe extern "win64" fn fopen(path: *const u8, mode: *const u8) -> usize {
@@ -686,6 +752,30 @@ pub extern "win64" fn fileno(stream: usize) -> i32 {
 }
 
 #[test]
+fn fdopen_preserves_offset_and_closes_the_original_descriptor() {
+    let path = std::env::temp_dir().join(format!("mead-fdopen-{}", std::process::id()));
+    let mut file = std::fs::OpenOptions::new().create_new(true).write(true).open(&path).unwrap();
+    std::io::Write::write_all(&mut file, b"skiptext\r\n").unwrap();
+    drop(file);
+    let name = CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    let fd = unsafe { crate::ucrt::open_fd(name.as_ptr().cast(), 0x8000, 0) };
+    std::fs::remove_file(path).unwrap();
+    assert!(fd >= 0);
+    assert_eq!(unsafe { fdopen(fd, c"w".as_ptr().cast()) }, 0);
+    assert_eq!(crate::ucrt::seek_fd64(fd, 4, 0), 4);
+    let stream = unsafe { fdopen(fd, c"rt".as_ptr().cast()) };
+    assert_ne!(stream, 0);
+    assert_eq!(fileno(stream), fd);
+    let actual: Vec<_> = std::iter::from_fn(|| {
+        let ch = fgetc(stream);
+        (ch >= 0).then_some(ch as u8)
+    }).collect();
+    assert_eq!(actual, b"text\n");
+    assert_eq!(close(stream), Some(0));
+    assert_eq!(crate::ucrt::get_osfhandle(fd), usize::MAX);
+}
+
+#[test]
 fn stream_descriptor_is_stable_and_closed_with_the_stream() {
     let stream = tmpfile();
     assert_ne!(stream, 0);
@@ -729,6 +819,36 @@ pub(super) fn close(stream: usize) -> Option<i32> {
         crate::ucrt::close_stream_descriptor(fd, handle);
     }
     Some(result)
+}
+
+fn open_stream_tokens() -> Vec<usize> {
+    let mut streams: Vec<_> = STREAMS.lock().unwrap().iter().map(|file| file.token).collect();
+    streams.extend(UNICODE_STREAMS.lock().unwrap().iter().map(|file| file.token));
+    streams
+}
+
+pub extern "win64" fn fcloseall() -> i32 {
+    open_stream_tokens()
+        .into_iter()
+        .filter(|&stream| standard_index(stream).is_none() && close(stream) == Some(0))
+        .count() as i32
+}
+
+pub extern "win64" fn flushall() -> i32 {
+    let mut streams = open_stream_tokens();
+    streams.extend(super::std_files().into_iter().enumerate().filter_map(|(index, stream)| {
+        is_console_stream(stream, index).then_some(stream)
+    }));
+    streams.into_iter().filter(|&stream| flush(stream).is_some()).count() as i32
+}
+
+pub extern "win64" fn setbuf(stream: usize, buffer: *mut u8) {
+    let mode = if buffer.is_null() { libc::_IONBF } else { libc::_IOFBF };
+    match with_stream(stream, |file| unsafe { libc::setvbuf(file.cast(), buffer.cast(), mode, 512) }) {
+        Some(0) => {}
+        Some(_) => host_errno(),
+        None => set_errno(22),
+    }
 }
 
 pub(super) fn eof(stream: usize) -> Option<i32> {
@@ -821,6 +941,47 @@ pub(super) fn gets(buf: *mut u8, size: i32, stream: usize) -> *mut u8 {
     }
     with_stream(stream, |s| unsafe { host_gets(buf.cast(), size, s).cast() })
         .unwrap_or(std::ptr::null_mut())
+}
+
+pub unsafe extern "win64" fn gets_legacy(output: *mut u8) -> *mut u8 {
+    if output.is_null() {
+        set_errno(22);
+        return std::ptr::null_mut();
+    }
+    let input = super::std_files()[0];
+    let _access = FileAccess::new(input);
+    let mut length = 0;
+    loop {
+        match fgetc(input) {
+            -1 if length == 0 => return std::ptr::null_mut(),
+            -1 | 10 => break,
+            13 => {}
+            byte => {
+                unsafe { output.add(length).write(byte as u8) };
+                length += 1;
+            }
+        }
+    }
+    unsafe { output.add(length).write(0) };
+    output
+}
+
+pub extern "win64" fn putchar(ch: i32) -> i32 {
+    fputc(ch, super::std_files()[1])
+}
+
+pub unsafe extern "win64" fn puts(text: *const u8) -> i32 {
+    let output = super::std_files()[1];
+    let _access = FileAccess::new(output);
+    if unsafe { fputs(text, output) } < 0 || fputc(i32::from(b'\n'), output) < 0 {
+        -1
+    } else {
+        0
+    }
+}
+
+pub extern "win64" fn getchar() -> i32 {
+    fgetc(super::std_files()[0])
 }
 
 pub extern "win64" fn fgetc(stream: usize) -> i32 {
@@ -972,6 +1133,24 @@ pub unsafe extern "win64" fn getcwd(buffer: *mut u8, size: i32) -> *mut u8 {
         set_errno(2);
         return std::ptr::null_mut();
     };
+    unsafe { write_narrow_directory(&path, buffer, size) }
+}
+
+pub unsafe extern "win64" fn getdcwd(drive: i32, buffer: *mut u8, size: i32) -> *mut u8 {
+    if drive == 0 || drive == getdrive() {
+        return unsafe { getcwd(buffer, size) };
+    }
+    let directory = (1..=26).contains(&drive)
+        .then(|| crate::storage::drives::current_on_drive(b'A' + (drive - 1) as u8))
+        .flatten();
+    let Some(path) = directory else {
+        set_errno(13); // EACCES
+        return std::ptr::null_mut();
+    };
+    unsafe { write_narrow_directory(&path, buffer, size) }
+}
+
+unsafe fn write_narrow_directory(path: &str, buffer: *mut u8, size: i32) -> *mut u8 {
     let len = path.len() + 1;
     let buffer = if buffer.is_null() {
         unsafe { super::malloc(len.max(size.max(0) as usize)) }
@@ -1181,8 +1360,6 @@ pub extern "win64" fn getdrive() -> i32 {
 }
 
 unsafe fn write_stat<Size: TryFrom<u64>>(path: Option<String>, output: *mut u8) -> i32 {
-    use std::os::unix::fs::MetadataExt;
-
     let Some(path) = path.filter(|_| !output.is_null()) else {
         set_errno(22);
         return -1;
@@ -1194,12 +1371,19 @@ unsafe fn write_stat<Size: TryFrom<u64>>(path: Option<String>, output: *mut u8) 
             return -1;
         }
     };
+    unsafe { write_metadata_stat::<Size>(&metadata, &path, output) }
+}
+
+unsafe fn write_metadata_stat<Size: TryFrom<u64>>(
+    metadata: &std::fs::Metadata, path: &str, output: *mut u8,
+) -> i32 {
+    use std::os::unix::fs::MetadataExt;
     let Ok(size) = Size::try_from(if metadata.is_dir() { 0 } else { metadata.len() }) else {
         set_errno(132); // EOVERFLOW
         return -1;
     };
     let kind = if metadata.is_dir() { 0x4000 } else { 0x8000 };
-    let drive = drive_number(&path).unwrap_or_else(|| getdrive()) - 1;
+    let drive = drive_number(path).unwrap_or_else(|| getdrive()) - 1;
     let value = Stat {
         dev: drive,
         ino: 0,
@@ -1229,6 +1413,47 @@ pub unsafe extern "win64" fn stat64(path: *const u8, output: *mut u8) -> i32 {
     unsafe { write_stat::<i64>(narrow_path(path), output) }
 }
 
+unsafe fn descriptor_stat<Size: TryFrom<u64>>(fd: i32, output: *mut u8) -> i32 {
+    if output.is_null() {
+        set_errno(22);
+        return -1;
+    }
+    let handle = crate::ucrt::get_osfhandle(fd);
+    if handle == usize::MAX {
+        return -1;
+    }
+    match crate::storage::GetFileType(handle) {
+        1 => match crate::storage::crt_disk_metadata(handle) {
+            Ok((metadata, path)) => unsafe { write_metadata_stat::<Size>(&metadata, &path, output) },
+            Err(error) => {
+                set_io_errno(&error);
+                -1
+            }
+        },
+        kind @ (2 | 3) => {
+            let Ok(size) = Size::try_from(0) else { return -1 };
+            let value = Stat {
+                dev: fd, ino: 0, mode: if kind == 2 { 0x2000 } else { 0x1000 },
+                nlink: 1, uid: 0, gid: 0, rdev: fd, size, atime: 0, mtime: 0, ctime: 0,
+            };
+            unsafe { output.cast::<Stat<Size>>().write_unaligned(value) };
+            0
+        }
+        _ => {
+            set_errno(9);
+            -1
+        }
+    }
+}
+
+pub unsafe extern "win64" fn fstat64(fd: i32, output: *mut u8) -> i32 {
+    unsafe { descriptor_stat::<i64>(fd, output) }
+}
+
+pub unsafe extern "win64" fn fstat64i32(fd: i32, output: *mut u8) -> i32 {
+    unsafe { descriptor_stat::<i32>(fd, output) }
+}
+
 pub unsafe extern "win64" fn wstat64(path: *const u16, output: *mut u8) -> i32 {
     unsafe { write_stat::<i64>(mead_rt::wide_to_string(path), output) }
 }
@@ -1236,6 +1461,56 @@ pub unsafe extern "win64" fn wstat64(path: *const u16, output: *mut u8) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tempnam_prefers_tmp_and_leaves_the_name_uncreated() {
+        let tmp = std::env::temp_dir().join(format!("mead-tempnam-{}", std::process::id()));
+        std::fs::create_dir(&tmp).unwrap();
+        let alternate = std::env::temp_dir();
+        let name = |prefix| temporary_name(tmp.to_str(), alternate.to_str(), prefix).unwrap();
+        let first = crate::storage::host_path(&name("ffmpeg")).unwrap();
+        let second = crate::storage::host_path(&name("ffmpeg")).unwrap();
+        assert_eq!(first.parent(), Some(tmp.as_path()));
+        assert_ne!(first, second);
+        assert!(first.file_name().unwrap().to_str().unwrap().starts_with("ffmpeg"));
+        assert!(first.extension().is_none());
+        assert!(!first.exists());
+        assert!(!second.exists());
+        std::fs::remove_dir(tmp).unwrap();
+    }
+
+    #[test]
+    fn archive_time_exports_update_file_timestamps() {
+        use std::os::unix::fs::MetadataExt;
+        let path = std::env::temp_dir().join(format!("mead-utime-{}", std::process::id()));
+        std::fs::OpenOptions::new().create_new(true).write(true).open(&path).unwrap();
+        let name = CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        let timestamps = [1_700_000_000, 1_700_004_000];
+        let result = unsafe { utime64(name.as_ptr().cast(), &timestamps) };
+        let metadata = std::fs::metadata(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(result, 0);
+        assert_eq!([metadata.atime(), metadata.mtime()], timestamps);
+    }
+
+    #[test]
+    fn shared_open_stat_uses_open_descriptor_after_name_changes() {
+        let path = std::env::temp_dir().join(format!("mead-fstat-{}", std::process::id()));
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
+        std::io::Write::write_all(&mut file, b"archive").unwrap();
+        drop(file);
+        let name = CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        let mut fd = 0;
+        assert_eq!(unsafe { crate::ucrt::sopen_s(&mut fd, name.as_ptr().cast(), 0x8000, 0, 0) }, 22);
+        assert_eq!(fd, -1);
+        assert_eq!(unsafe { crate::ucrt::sopen_s(&mut fd, name.as_ptr().cast(), 0x8000, 0x40, 0) }, 0);
+        std::fs::remove_file(&path).unwrap();
+        let mut stat = [0u8; 56];
+        assert_eq!(unsafe { fstat64(fd, stat.as_mut_ptr()) }, 0);
+        assert_eq!(i64::from_le_bytes(stat[24..32].try_into().unwrap()), 7);
+        assert_eq!(crate::ucrt::close_fd(fd), 0);
+        assert_eq!(unsafe { fstat64(fd, stat.as_mut_ptr()) }, -1);
+    }
 
     #[test]
     fn reentrant_file_lock_blocks_other_threads_until_final_unlock() {
@@ -1435,7 +1710,9 @@ fn filesystem_result(success: i32) -> i32 {
     if success != 0 {
         return 0;
     }
-    set_errno(match mead_rt::guest_last_error() {
+    let error = mead_rt::guest_last_error();
+    unsafe { super::__doserrno().write(error) };
+    set_errno(match error {
         2 | 3 | 15 | 53 => 2, // ENOENT
         17 => 18, // EXDEV
         32 | 33 | 5 => 13, // EACCES
@@ -1466,8 +1743,18 @@ pub unsafe extern "win64" fn wunlink(path: *const u16) -> i32 {
     filesystem_result(unsafe { crate::storage::DeleteFileW(path) })
 }
 
+pub unsafe extern "win64" fn chdir(path: *const u8) -> i32 {
+    let path = unsafe { crate::storage::ansi_path(path) };
+    unsafe { wchdir(path.as_ref().map_or(std::ptr::null(), |path| path.as_ptr())) }
+}
+
 pub unsafe extern "win64" fn wchdir(path: *const u16) -> i32 {
     filesystem_result(unsafe { crate::storage::SetCurrentDirectoryW(path) })
+}
+
+pub unsafe extern "win64" fn rmdir(path: *const u8) -> i32 {
+    let path = unsafe { crate::storage::ansi_path(path) };
+    unsafe { wrmdir(path.as_ref().map_or(std::ptr::null(), |path| path.as_ptr())) }
 }
 
 pub unsafe extern "win64" fn wrmdir(path: *const u16) -> i32 {
@@ -1478,8 +1765,198 @@ pub unsafe extern "win64" fn wrename(from: *const u16, to: *const u16) -> i32 {
     filesystem_result(unsafe { crate::storage::MoveFileW(from, to) })
 }
 
+fn temporary_name(
+    environment: Option<&str>, directory: Option<&str>, prefix: &str,
+) -> Result<String, i32> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    if prefix.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) {
+        return Err(22);
+    }
+    let is_directory = |path: &str| {
+        crate::storage::writable_host_path(path).is_ok_and(|host| host.is_dir())
+    };
+    let directory = if let Some(path) = environment.filter(|path| is_directory(path))
+        .or_else(|| directory.filter(|path| is_directory(path)))
+    {
+        path.to_owned()
+    } else if environment.is_some() && directory.is_some() {
+        return Err(2);
+    } else {
+        crate::storage::current_guest_directory().filter(|path| is_directory(path)).ok_or(2)?
+    };
+    let separator = if directory.ends_with(['\\', '/']) { "" } else { "\\" };
+    let pid = std::process::id();
+    static NEXT_NAME: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..32_767 {
+        let index = NEXT_NAME.fetch_add(1, Ordering::Relaxed);
+        let candidate = format!("{directory}{separator}{prefix}{pid}-{index}");
+        let host = crate::storage::writable_host_path(&candidate).map_err(|_| 13)?;
+        match std::fs::symlink_metadata(host) {
+            Ok(_) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
+            Err(error) => {
+                set_io_errno(&error);
+                return Err(unsafe { (_errno() as *const i32).read() });
+            }
+        }
+    }
+    Err(17)
+}
+
+fn temporary_name_for(directory: Option<String>, prefix: Option<String>) -> Option<String> {
+    let tmp = crate::storage::lookup_guest_env("TMP");
+    match temporary_name(tmp.as_deref(), directory.as_deref(), prefix.as_deref().unwrap_or("")) {
+        Ok(name) => Some(name),
+        Err(error) => {
+            set_errno(error);
+            None
+        }
+    }
+}
+
+pub unsafe extern "win64" fn mktemp(pattern: *mut u8) -> *mut u8 {
+    if pattern.is_null() {
+        set_errno(22);
+        return std::ptr::null_mut();
+    }
+    let mut candidate = unsafe { CStr::from_ptr(pattern.cast()) }.to_bytes().to_vec();
+    if !candidate.ends_with(b"XXXXXX") {
+        set_errno(22);
+        return std::ptr::null_mut();
+    }
+    let start = candidate.len() - 6;
+    let digits = format!("{:05}", std::process::id() % 100_000);
+    candidate[start + 1..].copy_from_slice(digits.as_bytes());
+    for letter in b'a'..=b'z' {
+        candidate[start] = letter;
+        let guest_path = crate::kernel32::decode_code_page(&candidate, crate::kernel32::GetACP()).0;
+        let host = match crate::storage::writable_host_path(&guest_path) {
+            Ok(host) => host,
+            Err(error) => {
+                set_io_errno(&error);
+                return std::ptr::null_mut();
+            }
+        };
+        match std::fs::symlink_metadata(&host) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if host.parent().is_some_and(|parent| !parent.is_dir()) {
+                    set_errno(2);
+                    return std::ptr::null_mut();
+                }
+                unsafe { pattern.add(start).copy_from_nonoverlapping(candidate[start..].as_ptr(), 6) };
+                return pattern;
+            }
+            Err(error) => {
+                set_io_errno(&error);
+                return std::ptr::null_mut();
+            }
+        }
+    }
+    set_errno(17); // EEXIST
+    std::ptr::null_mut()
+}
+
+pub unsafe extern "win64" fn tmpnam(output: *mut u8) -> *mut u8 {
+    const L_TMPNAM: usize = 260;
+    thread_local! {
+        static NAME: std::cell::UnsafeCell<[u8; L_TMPNAM]> = const { std::cell::UnsafeCell::new([0; L_TMPNAM]) };
+    }
+    // Legacy MSVCRT uses a name rooted on the current drive.
+    let name = match temporary_name(Some(r"\"), None, "s") {
+        Ok(name) => name,
+        Err(error) => {
+            set_errno(error);
+            return std::ptr::null_mut();
+        }
+    };
+    let (bytes, _) = crate::kernel32::encode_code_page(&name, crate::kernel32::GetACP(), b'?');
+    if bytes.len() >= L_TMPNAM {
+        set_errno(34); // ERANGE
+        return std::ptr::null_mut();
+    }
+    let output = if output.is_null() { NAME.with(|name| name.get().cast()) } else { output };
+    unsafe {
+        output.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+        output.add(bytes.len()).write(0);
+    }
+    output
+}
+
+pub unsafe extern "win64" fn tempnam(directory: *const u8, prefix: *const u8) -> *mut u8 {
+    let decode = |pointer: *const u8| {
+        (!pointer.is_null()).then(|| {
+            let bytes = unsafe { CStr::from_ptr(pointer.cast()) }.to_bytes();
+            crate::kernel32::decode_code_page(bytes, crate::kernel32::GetOEMCP()).0.into_owned()
+        })
+    };
+    let Some(name) = temporary_name_for(decode(directory), decode(prefix)) else {
+        return std::ptr::null_mut();
+    };
+    let (mut bytes, _) = crate::kernel32::encode_code_page(&name, crate::kernel32::GetOEMCP(), b'?');
+    bytes.push(0);
+    let output = unsafe { super::malloc(bytes.len()) };
+    if !output.is_null() {
+        unsafe { output.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
+    }
+    output
+}
+
+pub unsafe extern "win64" fn wtempnam(directory: *const u16, prefix: *const u16) -> *mut u16 {
+    let Some(name) = temporary_name_for(
+        unsafe { mead_rt::wide_to_string(directory) },
+        unsafe { mead_rt::wide_to_string(prefix) },
+    ) else {
+        return std::ptr::null_mut();
+    };
+    let units: Vec<_> = name.encode_utf16().chain([0]).collect();
+    let output = unsafe { super::malloc(units.len() * std::mem::size_of::<u16>()) }.cast::<u16>();
+    if !output.is_null() {
+        unsafe { output.copy_from_nonoverlapping(units.as_ptr(), units.len()) };
+    }
+    output
+}
+
+pub unsafe extern "win64" fn utime64(path: *const u8, times: *const [i64; 2]) -> i32 {
+    let Some(path) = (unsafe { narrow_path(path) }) else {
+        set_errno(22);
+        return -1;
+    };
+    let path = match crate::storage::writable_host_path(&path) {
+        Ok(path) => path,
+        Err(error) => {
+            set_io_errno(&error);
+            return -1;
+        }
+    };
+    let Ok(path) = CString::new(path.as_os_str().as_encoded_bytes()) else {
+        set_errno(22);
+        return -1;
+    };
+    let timestamps = (!times.is_null()).then(|| unsafe { times.read_unaligned() }.map(|seconds| {
+        libc::timespec { tv_sec: seconds, tv_nsec: 0 }
+    }));
+    let times = timestamps.as_ref().map_or(std::ptr::null(), |pair| pair.as_ptr());
+    let result = unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), times, 0) };
+    if result != 0 {
+        host_errno();
+    }
+    result
+}
+
+pub unsafe extern "win64" fn mkdir(path: *const u8) -> i32 {
+    let path = unsafe { crate::storage::ansi_path(path) };
+    wmkdir(path.as_ref().map_or(std::ptr::null(), |path| path.as_ptr()))
+}
+
 pub extern "win64" fn wmkdir(path: *const u16) -> i32 {
     wide_filesystem(path, true, |path| std::fs::create_dir(path))
+}
+
+pub unsafe extern "win64" fn access(path: *const u8, mode: i32) -> i32 {
+    let path = unsafe { crate::storage::ansi_path(path) };
+    waccess(path.as_ref().map_or(std::ptr::null(), |path| path.as_ptr()), mode)
 }
 
 pub extern "win64" fn waccess(path: *const u16, mode: i32) -> i32 {
@@ -1490,7 +1967,7 @@ pub extern "win64" fn waccess(path: *const u16, mode: i32) -> i32 {
     let write = mode & 2 != 0;
     wide_filesystem(path, write, |path| {
         let metadata = std::fs::metadata(path)?;
-        if write && metadata.permissions().readonly() {
+        if write && crate::storage::file_attributes::for_path(path, &metadata) & 1 != 0 {
             Err(std::io::ErrorKind::PermissionDenied.into())
         } else {
             Ok(())
@@ -1498,25 +1975,55 @@ pub extern "win64" fn waccess(path: *const u16, mode: i32) -> i32 {
     })
 }
 
-pub extern "win64" fn wchmod(path: *const u16, mode: i32) -> i32 {
-    use std::os::unix::fs::PermissionsExt;
+pub unsafe extern "win64" fn chmod(path: *const u8, mode: i32) -> i32 {
+    let path = unsafe { crate::storage::ansi_path(path) };
+    wchmod(path.as_ref().map_or(std::ptr::null(), |path| path.as_ptr()), mode)
+}
 
+pub extern "win64" fn wchmod(path: *const u16, mode: i32) -> i32 {
     const S_IWRITE: i32 = 0x80;
-    const S_IREAD: i32 = 0x100;
-    wide_filesystem(path, true, |path| {
-        let permissions = std::fs::metadata(path)?.permissions().mode();
-        let permissions = if mode & S_IWRITE != 0 {
-            permissions | 0o200
-        } else {
-            permissions & !0o222
-        };
-        let permissions = if mode & S_IREAD != 0 {
-            permissions | 0o400
-        } else {
-            permissions
-        };
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(permissions))
-    })
+    const READONLY: u32 = 1;
+    if path.is_null() {
+        set_errno(22);
+        return -1;
+    }
+    let attributes = unsafe { crate::storage::GetFileAttributesW(path) };
+    if attributes == u32::MAX {
+        return filesystem_result(0);
+    }
+    let updated = if mode & S_IWRITE != 0 {
+        attributes & !READONLY
+    } else {
+        attributes | READONLY
+    };
+    if updated == attributes {
+        return 0;
+    }
+    filesystem_result(unsafe { crate::storage::SetFileAttributesW(path, updated) })
+}
+
+#[test]
+fn narrow_chmod_and_access_share_dos_file_attributes() {
+    let directory = std::env::temp_dir().join(format!("mead-crt-access-{}", std::process::id()));
+    std::fs::create_dir(&directory).unwrap();
+    let file = directory.join("photo-é.jpg");
+    std::fs::write(&file, b"metadata").unwrap();
+    let name = std::ffi::CString::new(file.to_str().unwrap()).unwrap();
+    let folder = std::ffi::CString::new(directory.to_str().unwrap()).unwrap();
+    let wide: Vec<_> = file.to_str().unwrap().encode_utf16().chain([0]).collect();
+    unsafe {
+        assert_eq!(crate::storage::SetFileAttributesW(wide.as_ptr(), 2), 1);
+        assert_eq!(chmod(name.as_ptr().cast(), 0x100), 0);
+        assert_eq!(crate::storage::GetFileAttributesW(wide.as_ptr()), 3);
+        assert_eq!(access(name.as_ptr().cast(), 4), 0);
+        assert_eq!(access(name.as_ptr().cast(), 2), -1);
+        assert_eq!(chmod(name.as_ptr().cast(), 0x180), 0);
+        assert_eq!(crate::storage::GetFileAttributesW(wide.as_ptr()), 2);
+        assert_eq!(access(name.as_ptr().cast(), 6), 0);
+        assert_eq!(rmdir(folder.as_ptr().cast()), -1);
+        std::fs::remove_file(file).unwrap();
+        assert_eq!(rmdir(folder.as_ptr().cast()), 0);
+    }
 }
 
 #[test]

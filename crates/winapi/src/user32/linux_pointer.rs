@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
-use super::{MESSAGE_QUEUE, QueuedMessage, message_ticks, pack_mouse_lparam, pointer_position};
+use super::{MESSAGE_QUEUE, QueuedMessage, pack_mouse_lparam, pointer_position};
 
 const MOUSE_ID: u32 = 1;
 const MOUSE_TYPE: u32 = 4;
@@ -101,6 +101,7 @@ pub(super) fn post(target: usize, message: u32, buttons: usize) -> bool {
     if message == 0x0246 {
         flags |= 4;
     }
+    let (time, extra) = super::linux_send_input::queued_metadata();
     MESSAGE_QUEUE.lock().unwrap().push_back(QueuedMessage {
         seen: 0,
         thread: crate::kernel32::GetCurrentThreadId(),
@@ -108,7 +109,8 @@ pub(super) fn post(target: usize, message: u32, buttons: usize) -> bool {
         message,
         wp: ((flags << 16) | MOUSE_ID) as usize,
         lp: pack_mouse_lparam(point[0], point[1]),
-        time: message_ticks(),
+        time,
+        extra,
         point,
         pointer: Some(sample),
     });
@@ -246,6 +248,7 @@ fn mouse_pointer_queries_report_the_delivered_frame() {
         wp: 1,
         lp: 0,
         time: 42,
+        extra: 0,
         point: [96, -96],
         pointer: Some(sample),
     });

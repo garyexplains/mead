@@ -45,6 +45,50 @@ pub fn _acmdln_ptr() -> usize {
     *SLOT.get_or_init(|| rt::arena().alloc_usize(crate::kernel32::GetCommandLineA() as usize) as usize)
 }
 
+static LEGACY_ENVIRONMENT: OnceLock<usize> = OnceLock::new();
+static LEGACY_ENVIRONMENT_UPDATE: Mutex<()> = Mutex::new(());
+
+pub(crate) fn initial_environment_slot() -> usize {
+    static SLOT: OnceLock<usize> = OnceLock::new();
+    *SLOT.get_or_init(|| rt::arena().alloc_usize(crate::ucrt::get_initial_narrow_environment() as usize) as usize)
+}
+
+pub(crate) fn environment_slot() -> usize {
+    let _update = LEGACY_ENVIRONMENT_UPDATE.lock().unwrap();
+    *LEGACY_ENVIRONMENT.get_or_init(|| {
+        rt::arena().alloc_usize(crate::ucrt::current_narrow_environment()) as usize
+    })
+}
+
+pub unsafe extern "win64" fn putenv(assignment: *const u8) -> i32 {
+    use crate::ucrt::set_crt_errno;
+
+    if assignment.is_null() {
+        set_crt_errno(22);
+        return -1;
+    }
+    let assignment = unsafe { std::ffi::CStr::from_ptr(assignment.cast()) }.to_bytes();
+    let Some(separator) = assignment.iter().position(|&byte| byte == b'=').filter(|&index| index != 0) else {
+        set_crt_errno(22);
+        return -1;
+    };
+    let name = std::ffi::CString::new(&assignment[..separator]).unwrap();
+    let value = std::ffi::CString::new(&assignment[separator + 1..]).unwrap();
+    let _update = LEGACY_ENVIRONMENT_UPDATE.lock().unwrap();
+    if unsafe { crate::ucrt::putenv_s(name.as_ptr().cast(), value.as_ptr().cast()) } != 0 {
+        return -1;
+    }
+    if let Some(&slot) = LEGACY_ENVIRONMENT.get() {
+        let current = crate::ucrt::current_narrow_environment();
+        unsafe { (slot as *mut usize).write(current) };
+    }
+    0
+}
+
+pub extern "win64" fn getpid() -> i32 {
+    crate::kernel32::GetCurrentProcessId() as i32
+}
+
 pub unsafe extern "win64" fn __getmainargs(
     argc: *mut i32,
     argv: *mut *mut *mut std::ffi::c_char,
@@ -302,14 +346,27 @@ pub extern "win64" fn free(_ptr: *mut u8) {
     crate::kernel32::HeapFree(crate::kernel32::PROCESS_HEAP, 0, _ptr as usize);
 }
 
-static ALIGNED_ALLOCATIONS: std::sync::LazyLock<Mutex<std::collections::HashMap<usize, usize>>> =
+#[derive(Clone, Copy)]
+struct AlignedAllocation {
+    base: usize,
+    size: usize,
+    alignment: usize,
+    offset: usize,
+}
+
+static ALIGNED_ALLOCATIONS: std::sync::LazyLock<Mutex<std::collections::HashMap<usize, AlignedAllocation>>> =
     std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 
 pub unsafe extern "win64" fn _aligned_malloc(size: usize, alignment: usize) -> *mut u8 {
-    if !alignment.is_power_of_two() {
+    unsafe { _aligned_offset_malloc(size, alignment, 0) }
+}
+
+pub unsafe extern "win64" fn _aligned_offset_malloc(size: usize, alignment: usize, offset: usize) -> *mut u8 {
+    if !alignment.is_power_of_two() || (offset != 0 && offset >= size) {
         unsafe { (_errno() as *mut i32).write(22) };
         return std::ptr::null_mut();
     }
+    let alignment = alignment.max(std::mem::size_of::<usize>());
     let Some(capacity) = size.max(1).checked_add(alignment - 1) else {
         unsafe { (_errno() as *mut i32).write(12) };
         return std::ptr::null_mut();
@@ -318,18 +375,77 @@ pub unsafe extern "win64" fn _aligned_malloc(size: usize, alignment: usize) -> *
     if base.is_null() {
         return base;
     }
-    let aligned = base.addr().wrapping_add(alignment - 1) & !(alignment - 1);
-    ALIGNED_ALLOCATIONS.lock().unwrap().insert(aligned, base.addr());
-    base.with_addr(aligned)
+    let adjustment = base.addr().wrapping_add(offset).wrapping_neg() & (alignment - 1);
+    let aligned = unsafe { base.add(adjustment) };
+    ALIGNED_ALLOCATIONS.lock().unwrap().insert(aligned.addr(), AlignedAllocation {
+        base: base.addr(), size, alignment, offset,
+    });
+    aligned
+}
+
+pub unsafe extern "win64" fn _aligned_realloc(address: *mut u8, size: usize, alignment: usize) -> *mut u8 {
+    unsafe { _aligned_offset_realloc(address, size, alignment, 0) }
+}
+
+pub unsafe extern "win64" fn _aligned_offset_realloc(
+    address: *mut u8, size: usize, alignment: usize, offset: usize,
+) -> *mut u8 {
+    if address.is_null() {
+        return unsafe { _aligned_offset_malloc(size, alignment, offset) };
+    }
+    let old = ALIGNED_ALLOCATIONS.lock().unwrap().get(&address.addr()).copied();
+    let Some(old) = old else {
+        unsafe { (_errno() as *mut i32).write(22) };
+        return std::ptr::null_mut();
+    };
+    if size == 0 {
+        _aligned_free(address);
+        return std::ptr::null_mut();
+    }
+    if !alignment.is_power_of_two() || old.alignment != alignment.max(std::mem::size_of::<usize>())
+        || old.offset != offset
+    {
+        unsafe { (_errno() as *mut i32).write(22) };
+        return std::ptr::null_mut();
+    }
+    let replacement = unsafe { _aligned_offset_malloc(size, alignment, offset) };
+    if !replacement.is_null() {
+        unsafe { std::ptr::copy_nonoverlapping(address, replacement, old.size.min(size)) };
+        _aligned_free(address);
+    }
+    replacement
 }
 
 pub extern "win64" fn _aligned_free(address: *mut u8) {
     if address.is_null() {
         return;
     }
-    let base = ALIGNED_ALLOCATIONS.lock().unwrap().remove(&address.addr());
-    if let Some(base) = base {
-        free(base as *mut u8);
+    let allocation = ALIGNED_ALLOCATIONS.lock().unwrap().remove(&address.addr());
+    if let Some(allocation) = allocation {
+        free(allocation.base as *mut u8);
+    }
+}
+
+#[test]
+fn aligned_realloc_preserves_the_prefix_and_the_old_block_on_failure() {
+    unsafe {
+        let pointer = _aligned_offset_malloc(12, 64, 3);
+        assert!(!pointer.is_null());
+        assert_eq!((pointer.addr() + 3) % 64, 0);
+        std::ptr::copy_nonoverlapping(b"mead".as_ptr(), pointer, 4);
+        assert!(_aligned_offset_realloc(pointer, usize::MAX, 64, 3).is_null());
+        assert_eq!(std::slice::from_raw_parts(pointer, 4), b"mead");
+        assert!(_aligned_offset_realloc(pointer, 24, 128, 3).is_null());
+        let resized = _aligned_offset_realloc(pointer, 24, 64, 3);
+        assert!(!resized.is_null());
+        assert_eq!((resized.addr() + 3) % 64, 0);
+        assert_eq!(std::slice::from_raw_parts(resized, 4), b"mead");
+        assert!(_aligned_offset_realloc(resized, 0, 64, 3).is_null());
+        assert!(!ALIGNED_ALLOCATIONS.lock().unwrap().contains_key(&resized.addr()));
+        let plain = _aligned_realloc(std::ptr::null_mut(), 7, 32);
+        assert!(!plain.is_null());
+        assert_eq!(plain.addr() % 32, 0);
+        _aligned_free(plain);
     }
 }
 
@@ -349,6 +465,13 @@ pub extern "win64" fn _errno() -> usize {
         static ERRNO: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
     }
     ERRNO.with(|value| value.as_ptr() as usize)
+}
+
+pub extern "win64" fn __doserrno() -> *mut u32 {
+    thread_local! {
+        static DOS_ERRNO: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    DOS_ERRNO.with(std::cell::Cell::as_ptr)
 }
 
 /// Parse a Windows long, which is 32 bits even in a 64-bit process.
@@ -619,6 +742,23 @@ pub unsafe extern "win64" fn setlocale(category: i32, locale: *const u8) -> *con
         return std::ptr::null();
     }
     c"C".as_ptr().cast()
+}
+
+pub unsafe extern "win64" fn wsetlocale(category: i32, locale: *const u16) -> *const u16 {
+    let locale = unsafe { rt::wide_to_string(locale) };
+    let locale = match locale.as_deref() {
+        None => std::ptr::null(),
+        Some("") => c"".as_ptr(),
+        Some("C") => c"C".as_ptr(),
+        Some("POSIX") => c"POSIX".as_ptr(),
+        _ => return std::ptr::null(),
+    };
+    static C: [u16; 2] = [b'C' as u16, 0];
+    if unsafe { setlocale(category, locale.cast()) }.is_null() {
+        std::ptr::null()
+    } else {
+        C.as_ptr()
+    }
 }
 
 #[repr(C)]
@@ -996,6 +1136,16 @@ pub unsafe extern "win64" fn wcsrchr(text: *const u16, unit: i32) -> *mut u16 {
     std::ptr::null_mut()
 }
 
+pub unsafe extern "win64" fn strstr(text: *const u8, needle: *const u8) -> *const u8 {
+    let needle = unsafe { std::ffi::CStr::from_ptr(needle.cast()) }.to_bytes();
+    if needle.is_empty() {
+        return text;
+    }
+    let bytes = unsafe { std::ffi::CStr::from_ptr(text.cast()) }.to_bytes();
+    bytes.windows(needle.len()).position(|window| window == needle)
+        .map_or(std::ptr::null(), |offset| unsafe { text.add(offset) })
+}
+
 pub unsafe extern "win64" fn wcsstr(text: *const u16, needle: *const u16) -> *mut u16 {
     if needle.is_null() {
         return std::ptr::null_mut();
@@ -1038,6 +1188,15 @@ pub unsafe extern "win64" fn wcsspn(text: *const u16, chars: *const u16) -> usiz
 
 pub extern "win64" fn iswalnum(value: i32) -> i32 {
     i32::from(iswalpha(value) != 0 || iswdigit(value) != 0)
+}
+
+pub extern "win64" fn iswctype(unit: u16, mask: u16) -> i32 {
+    if unit == u16::MAX {
+        return 0; // WEOF
+    }
+    let mut flags = 0;
+    unsafe { crate::kernel32::GetStringTypeW(1, &unit, 1, &mut flags) };
+    i32::from(flags & mask)
 }
 
 pub extern "win64" fn iswalpha(c: i32) -> i32 {
@@ -1331,6 +1490,10 @@ static INPUT_QUEUE: Mutex<std::collections::VecDeque<i32>> =
 #[cfg(target_os = "linux")]
 pub(super) fn push_console_wide_char(unit: u16) {
     INPUT_QUEUE.lock().unwrap().push_front(i32::from(unit));
+}
+
+pub unsafe extern "win64" fn getwc(stream: usize) -> u16 {
+    unsafe { fgetwc(stream) as u16 }
 }
 
 pub unsafe extern "win64" fn fgetwc(_file: usize) -> i32 {
@@ -1695,6 +1858,96 @@ unsafe fn narrow_text(ptr: *const u8, max: usize, wide: bool) -> String {
 }
 
 /// Return guest narrow bytes without converting a DOS/OEM character to UTF-8.
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn vfprintf(stream: usize, format: *const u8, arguments: usize) -> i32 {
+    let Some(bytes) = (unsafe { format_narrow_printf(format, arguments) }) else {
+        return -1;
+    };
+    linux_stdio::write_text(stream, &bytes).unwrap_or(-1)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+unsafe extern "win64" fn vprintf(format: *const u8, arguments: usize) -> i32 {
+    unsafe { vfprintf(std_files()[1], format, arguments) }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+unsafe extern "win64" fn vsprintf(output: *mut u8, format: *const u8, arguments: usize) -> i32 {
+    unsafe { crate::ucrt::stdio_common_vsprintf(0, output, usize::MAX, format, 0, arguments) }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+unsafe extern "win64" fn vfwprintf(stream: usize, format: *const u16, arguments: usize) -> i32 {
+    unsafe { crate::ucrt::stdio_common_vfwprintf(0, stream, format, 0, arguments) }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+core::arch::global_asm!(
+    ".global mead_msvcrt_fprintf",
+    "mead_msvcrt_fprintf:",
+    "mov [rsp + 24], r8",
+    "mov [rsp + 32], r9",
+    "lea r8, [rsp + 24]",
+    "jmp {vfprintf}",
+    ".global mead_msvcrt_printf",
+    "mead_msvcrt_printf:",
+    "mov [rsp + 16], rdx",
+    "mov [rsp + 24], r8",
+    "mov [rsp + 32], r9",
+    "lea rdx, [rsp + 16]",
+    "jmp {vprintf}",
+    ".global mead_msvcrt_sprintf",
+    "mead_msvcrt_sprintf:",
+    "mov [rsp + 24], r8",
+    "mov [rsp + 32], r9",
+    "lea r8, [rsp + 24]",
+    "jmp {vsprintf}",
+    ".global mead_msvcrt_fwprintf",
+    "mead_msvcrt_fwprintf:",
+    "mov [rsp + 24], r8",
+    "mov [rsp + 32], r9",
+    "lea r8, [rsp + 24]",
+    "jmp {vfwprintf}",
+    ".global mead_msvcrt_snwprintf",
+    "mead_msvcrt_snwprintf:",
+    "mov [rsp + 32], r9",
+    "lea r9, [rsp + 32]",
+    "jmp {vsnwprintf}",
+    vfprintf = sym vfprintf,
+    vprintf = sym vprintf,
+    vsprintf = sym vsprintf,
+    vfwprintf = sym vfwprintf,
+    vsnwprintf = sym _vsnwprintf,
+);
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+unsafe extern "win64" {
+    pub fn mead_msvcrt_fprintf(stream: usize, format: *const u8) -> i32;
+    pub fn mead_msvcrt_printf(format: *const u8) -> i32;
+    pub fn mead_msvcrt_sprintf(output: *mut u8, format: *const u8) -> i32;
+    pub fn mead_msvcrt_fwprintf(stream: usize, format: *const u16) -> i32;
+    pub fn mead_msvcrt_snwprintf(output: *mut u16, count: usize, format: *const u16) -> i32;
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn legacy_fprintf_reads_register_and_stack_arguments() {
+    let path = std::env::temp_dir().join(format!("mead-legacy-fprintf-{}", std::process::id()));
+    let name = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    let stream = unsafe { linux_stdio::fopen(name.as_ptr().cast(), c"wb".as_ptr().cast()) };
+    assert_ne!(stream, 0);
+    type Call = unsafe extern "win64" fn(usize, *const u8, i32, *const u8, i32) -> i32;
+    let call: Call = unsafe { std::mem::transmute(mead_msvcrt_fprintf as *const ()) };
+    let result = unsafe {
+        call(stream, c"%d:%s:%x".as_ptr().cast(), 42, c"text".as_ptr().cast(), 255)
+    };
+    assert_eq!(fclose(stream), 0);
+    let written = std::fs::read(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(written, b"42:text:ff");
+    assert_eq!(result, 10);
+}
+
 pub(crate) unsafe fn format_narrow_printf(fmt: *const u8, va: usize) -> Option<Vec<u8>> {
     if fmt.is_null() {
         return None;
@@ -2015,6 +2268,10 @@ mod formatting_tests {
     }
 }
 
+pub extern "win64" fn iscntrl(value: i32) -> i32 {
+    i32::from(matches!(value, 0..=31 | 127))
+}
+
 pub extern "win64" fn isspace(value: i32) -> i32 {
     i32::from(matches!(value, 9..=13 | 32))
 }
@@ -2077,6 +2334,12 @@ pub extern "win64" fn isxdigit(value: i32) -> i32 {
 
 pub unsafe extern "win64" fn _strnicmp(a: *const u8, b: *const u8, count: usize) -> i32 {
     unsafe { compare_narrow(a, b, count, true) }
+}
+
+pub unsafe extern "win64" fn _strupr(text: *mut u8) -> *mut u8 {
+    let len = unsafe { strlen(text) };
+    unsafe { std::slice::from_raw_parts_mut(text, len) }.make_ascii_uppercase();
+    text
 }
 
 pub unsafe extern "win64" fn _strlwr(text: *mut u8) -> *mut u8 {
@@ -2174,6 +2437,28 @@ pub unsafe extern "win64" fn strcspn(text: *const u8, reject: *const u8) -> usiz
         }
         length += 1;
     }
+}
+
+pub unsafe extern "win64" fn strpbrk(text: *const u8, accept: *const u8) -> *const u8 {
+    let index = unsafe { strcspn(text, accept) };
+    let found = unsafe { text.add(index) };
+    if unsafe { found.read() } == 0 { std::ptr::null() } else { found }
+}
+
+pub extern "win64" fn abs(value: i32) -> i32 {
+    value.wrapping_abs()
+}
+
+pub extern "win64" fn llabs(value: i64) -> i64 {
+    value.wrapping_abs()
+}
+
+pub extern "win64" fn _byteswap_ulong(value: u32) -> u32 {
+    value.swap_bytes()
+}
+
+pub extern "win64" fn _byteswap_uint64(value: u64) -> u64 {
+    value.swap_bytes()
 }
 
 pub unsafe extern "win64" fn memchr(data: *const u8, value: i32, count: usize) -> *const u8 {
@@ -2550,6 +2835,64 @@ pub unsafe extern "win64" fn mbstowcs(dest: *mut u16, source: *const u8, count: 
     count
 }
 
+pub unsafe extern "win64" fn mbtowc(output: *mut u16, text: *const u8, count: usize) -> i32 {
+    if text.is_null() || count == 0 {
+        return 0;
+    }
+    let byte = unsafe { text.read() };
+    if !output.is_null() {
+        unsafe { output.write_unaligned(u16::from(byte)) };
+    }
+    i32::from(byte != 0)
+}
+
+pub unsafe extern "win64" fn mblen(text: *const u8, count: usize) -> i32 {
+    unsafe { mbtowc(std::ptr::null_mut(), text, count) }
+}
+
+pub unsafe extern "win64" fn strxfrm(output: *mut u8, text: *const u8, count: usize) -> usize {
+    if text.is_null() || (output.is_null() && count != 0) {
+        crate::ucrt::set_crt_errno(22);
+        return i32::MAX as usize;
+    }
+    if count != 0 {
+        unsafe { strncpy(output, text, count) };
+    }
+    unsafe { strlen(text) }
+}
+
+pub unsafe extern "win64" fn wcsxfrm(output: *mut u16, text: *const u16, count: usize) -> usize {
+    if text.is_null() || (output.is_null() && count != 0) {
+        crate::ucrt::set_crt_errno(22);
+        return i32::MAX as usize;
+    }
+    if count != 0 {
+        unsafe { wcsncpy(output, text, count) };
+    }
+    unsafe { wcslen(text) }
+}
+
+#[test]
+fn legacy_c_locale_conversions_and_sort_keys() {
+    let narrow = [b'a', 0xe9, 0];
+    let wide = [u16::from(b'a'), 0xe9, 0];
+    let mut output = [0u16; 4];
+    let mut bytes = [0xccu8; 4];
+    unsafe {
+        assert_eq!(mblen(narrow.as_ptr(), 0), 0);
+        assert_eq!(mblen(narrow.as_ptr(), 1), 1);
+        assert_eq!(mbtowc(output.as_mut_ptr(), narrow.as_ptr().add(1), 1), 1);
+        assert_eq!(output[0], 0xe9);
+        assert_eq!(mbtowc(output.as_mut_ptr(), narrow.as_ptr().add(2), 1), 0);
+        assert_eq!(output[0], 0);
+        assert_eq!(strxfrm(std::ptr::null_mut(), narrow.as_ptr(), 0), 2);
+        assert_eq!(strxfrm(bytes.as_mut_ptr(), narrow.as_ptr(), 1), 2);
+        assert_eq!(bytes, [b'a', 0xcc, 0xcc, 0xcc]);
+        assert_eq!(wcsxfrm(output.as_mut_ptr(), wide.as_ptr(), 4), 2);
+        assert_eq!(output, [u16::from(b'a'), 0xe9, 0, 0]);
+    }
+}
+
 pub unsafe extern "win64" fn wcstombs(dest: *mut u8, source: *const u16, count: usize) -> usize {
     if source.is_null() {
         unsafe { (_errno() as *mut i32).write(22) };
@@ -2570,6 +2913,98 @@ pub unsafe extern "win64" fn wcstombs(dest: *mut u8, source: *const u16, count: 
         }
     }
     count
+}
+
+pub unsafe extern "win64" fn wcrtomb(output: *mut u8, unit: u16, state: *mut i32) -> usize {
+    if !state.is_null() {
+        unsafe { state.write_unaligned(0) };
+    }
+    if output.is_null() {
+        return 1;
+    }
+    let Ok(byte) = u8::try_from(unit) else {
+        unsafe { (_errno() as *mut i32).write(42) }; // EILSEQ
+        return usize::MAX;
+    };
+    unsafe { output.write(byte) };
+    1
+}
+
+pub unsafe extern "win64" fn wctomb(output: *mut u8, unit: u16) -> i32 {
+    if output.is_null() {
+        return 0;
+    }
+    unsafe { wcrtomb(output, unit, std::ptr::null_mut()) as i32 }
+}
+
+pub unsafe extern "win64" fn wcstombs_s(
+    converted: *mut usize, output: *mut u8, capacity: usize, source: *const u16, count: usize,
+) -> i32 {
+    if !converted.is_null() {
+        unsafe { converted.write_unaligned(0) };
+    }
+    let fail = |error| {
+        unsafe {
+            if !output.is_null() && capacity != 0 {
+                output.write(0);
+            }
+            (_errno() as *mut i32).write(error);
+        }
+        error
+    };
+    if source.is_null() || output.is_null() != (capacity == 0) {
+        return fail(22);
+    }
+    let query = output.is_null();
+    let truncate = count == usize::MAX;
+    let limit = if query { usize::MAX } else { count.min(capacity - 1) };
+    let mut length = 0;
+    while length < limit {
+        let unit = unsafe { source.add(length).read_unaligned() };
+        if unit == 0 {
+            break;
+        }
+        let Ok(byte) = u8::try_from(unit) else { return fail(42) };
+        if !query {
+            unsafe { output.add(length).write(byte) };
+        }
+        length += 1;
+    }
+    let mut status = 0;
+    if !query {
+        if length == capacity - 1 && length < count
+            && unsafe { source.add(length).read_unaligned() } != 0
+        {
+            if !truncate {
+                return fail(34);
+            }
+            status = 80; // STRUNCATE
+        }
+        unsafe { output.add(length).write(0) };
+    }
+    if !converted.is_null() {
+        unsafe { converted.write_unaligned(length + 1) };
+    }
+    status
+}
+
+#[test]
+fn secure_crt_wide_conversion_reports_counts_and_truncation() {
+    let source = [b'a' as u16, 0xe9, b'z' as u16, 0];
+    let mut output = [0xcc; 4];
+    let mut converted = 0;
+    unsafe {
+        assert_eq!(wcstombs_s(&mut converted, std::ptr::null_mut(), 0, source.as_ptr(), 0), 0);
+        assert_eq!(converted, 4);
+        assert_eq!(wcstombs_s(&mut converted, output.as_mut_ptr(), 3, source.as_ptr(), usize::MAX), 80);
+        assert_eq!((converted, output), (3, [b'a', 0xe9, 0, 0xcc]));
+        assert_eq!(wcstombs_s(&mut converted, output.as_mut_ptr(), 3, source.as_ptr(), 3), 34);
+        assert_eq!((converted, output[0]), (0, 0));
+        assert_eq!(wcrtomb(output.as_mut_ptr(), 0xe9, std::ptr::null_mut()), 1);
+        assert_eq!(output[0], 0xe9);
+        assert_eq!(wcrtomb(output.as_mut_ptr(), 0x100, std::ptr::null_mut()), usize::MAX);
+        assert_eq!((_errno() as *const i32).read(), 42);
+    }
 }
 
 #[test]
@@ -2665,8 +3100,59 @@ pub unsafe extern "win64" fn strncpy_s(
     unsafe { copy_string_bounded(dest, capacity, source, count, count == usize::MAX) }
 }
 
+pub unsafe extern "win64" fn wcsncpy_s(
+    dest: *mut u16, capacity: usize, source: *const u16, count: usize,
+) -> i32 {
+    unsafe { copy_string_bounded(dest, capacity, source, count, count == usize::MAX) }
+}
+
 pub unsafe extern "win64" fn wcscpy_s(dest: *mut u16, capacity: usize, source: *const u16) -> i32 {
     unsafe { copy_string_bounded(dest, capacity, source, usize::MAX, false) }
+}
+
+pub unsafe extern "win64" fn wcscat(dest: *mut u16, source: *const u16) -> *mut u16 {
+    let end = unsafe { dest.add(wcslen(dest)) };
+    unsafe { wcscpy(end, source) };
+    dest
+}
+
+pub unsafe extern "win64" fn wcscat_s(dest: *mut u16, capacity: usize, source: *const u16) -> i32 {
+    if dest.is_null() || capacity == 0 {
+        unsafe { (_errno() as *mut i32).write(22) };
+        return 22;
+    }
+    for index in 0..capacity {
+        let end = unsafe { dest.add(index) };
+        if unsafe { end.read_unaligned() } == 0 {
+            let error = unsafe { wcscpy_s(end, capacity - index, source) };
+            if error != 0 {
+                unsafe { dest.write_unaligned(0) };
+            }
+            return error;
+        }
+    }
+    unsafe {
+        dest.write_unaligned(0);
+        (_errno() as *mut i32).write(22);
+    }
+    22
+}
+
+#[cfg(test)]
+#[test]
+fn ffmpeg_crt_string_operations_use_guest_widths_and_bounds() {
+    let input = b"alpha,beta\0";
+    let accept = b",;\0";
+    assert_eq!(unsafe { strpbrk(input.as_ptr(), accept.as_ptr()) }, unsafe { input.as_ptr().add(5) });
+    assert!(unsafe { strpbrk(input.as_ptr(), b";\0".as_ptr()) }.is_null());
+
+    let mut text = [65u16, 0, 0, 0];
+    let source = [66u16, 67, 0];
+    assert_eq!(unsafe { wcscat_s(text.as_mut_ptr(), text.len(), source.as_ptr()) }, 0);
+    assert_eq!(text, [65, 66, 67, 0]);
+    assert_eq!(unsafe { wcscat_s(text.as_mut_ptr(), text.len(), source.as_ptr()) }, 34);
+    assert_eq!(text[0], 0);
+    assert_eq!(_byteswap_ulong(0x0102_0304), 0x0403_0201);
 }
 
 pub unsafe extern "win64" fn _swab(source: *const u8, dest: *mut u8, length: i32) {

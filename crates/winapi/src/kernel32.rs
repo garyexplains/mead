@@ -1223,6 +1223,26 @@ pub extern "win64" fn ExitProcess(exit_code: u32) -> i32 {
     std::process::exit(exit_code as i32);
 }
 
+pub unsafe extern "win64" fn ExpandEnvironmentStringsA(
+    source: *const u8, dest: *mut u8, count: u32,
+) -> u32 {
+    if source.is_null() || (dest.is_null() && count != 0) {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    let bytes = unsafe { std::ffi::CStr::from_ptr(source.cast()) }.to_bytes();
+    let text = decode_code_page(bytes, GetACP()).0;
+    let (bytes, _) = encode_code_page(&expand_env_vars(&text), GetACP(), b'?');
+    let needed = bytes.len() as u32 + 1;
+    if count >= needed {
+        unsafe {
+            dest.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+            dest.add(bytes.len()).write(0);
+        }
+    }
+    needed
+}
+
 pub unsafe extern "win64" fn ExpandEnvironmentStringsW(
     source: *const u16,
     dest: *mut u16,
@@ -1240,45 +1260,22 @@ pub unsafe extern "win64" fn ExpandEnvironmentStringsW(
     result
 }
 
-/// The guests' environment for now: exactly the handful of variables the
-/// CRT startup or path expansion actually touches.
-pub(crate) fn expand_env_vars(text: &str) -> String {
-    if !text.contains('%') {
-        return text.to_string();
-    }
-    for (key, value) in [
-        ("SystemRoot", "C:\\Windows"),
-        ("WINDIR", "C:\\Windows"),
-        ("COMPUTERNAME", "MEAD"),
-        ("TEMP", "C:\\Windows\\Temp"),
-        ("TMP", "C:\\Windows\\Temp"),
-    ] {
-        if text.eq_ignore_ascii_case(&(format!("%{key}%"))) {
-            return value.to_string();
-        }
-        let pat = format!("%{key}%");
-        if text.contains(&pat) {
-            return text.replace(&pat, value);
-        }
-    }
-    // Unknown variables expand to nothing (matches empty-env behavior).
+pub(crate) fn expand_env_vars(mut text: &str) -> String {
     let mut out = String::new();
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '%' {
-            let mut inner = String::new();
-            while let Some(&next) = chars.peek() {
-                if next == '%' {
-                    break;
-                }
-                inner.push(next);
-                let _ = chars.next();
-            }
-            chars.next(); // the closing %
+    while let Some(open) = text.find('%') {
+        let Some(close) = text[open + 1..].find('%').map(|index| open + 1 + index) else {
+            break;
+        };
+        out.push_str(&text[..open]);
+        let name = &text[open + 1..close];
+        if let Some(value) = crate::storage::lookup_guest_env(name) {
+            out.push_str(&value);
         } else {
-            out.push(c);
+            out.push_str(&text[open..=close]);
         }
+        text = &text[close + 1..];
     }
+    out.push_str(text);
     out
 }
 
@@ -1521,20 +1518,33 @@ pub unsafe fn write_wide_zero_terminated(buffer: *mut u16, units: &[u16]) -> Opt
     Some(units.len() as u32)
 }
 
-pub unsafe extern "win64" fn GetComputerNameW(buffer: *mut u16, size: *mut u32) -> i32 {
-    static NAME: &str = "MEAD";
-    let units: Vec<u16> = NAME.encode_utf16().collect();
-    unsafe {
-        if !size.is_null() {
-            let needed = units.len() as u32;
-            if buffer.is_null() || *size < needed {
-                *size = needed;
-                return 0;
-            }
-            let _ = write_wide_zero_terminated(buffer, &units);
-        }
+pub(crate) const COMPUTER_NAME: &str = "MEAD";
+
+unsafe fn write_computer_name<T: Copy>(buffer: *mut T, size: *mut u32, name: &[T], nul: T) -> i32 {
+    if size.is_null() {
+        rt::set_guest_last_error(87);
+        return 0;
     }
-    1 // TRUE
+    let length = name.len() as u32;
+    if buffer.is_null() || unsafe { size.read_unaligned() } <= length {
+        unsafe { size.write_unaligned(length + 1) };
+        rt::set_guest_last_error(111); // ERROR_BUFFER_OVERFLOW
+        return 0;
+    }
+    for (index, unit) in name.iter().copied().chain([nul]).enumerate() {
+        unsafe { buffer.add(index).write_unaligned(unit) };
+    }
+    unsafe { size.write_unaligned(length) };
+    1
+}
+
+pub unsafe extern "win64" fn GetComputerNameA(buffer: *mut u8, size: *mut u32) -> i32 {
+    unsafe { write_computer_name(buffer, size, COMPUTER_NAME.as_bytes(), 0) }
+}
+
+pub unsafe extern "win64" fn GetComputerNameW(buffer: *mut u16, size: *mut u32) -> i32 {
+    let units: Vec<u16> = COMPUTER_NAME.encode_utf16().collect();
+    unsafe { write_computer_name(buffer, size, &units, 0) }
 }
 
 #[cfg(target_os = "linux")]
@@ -1839,6 +1849,10 @@ fn mead_module(name: &str) -> bool {
     let lowered = name.to_ascii_lowercase();
     let file = lowered.rsplit(['\\', '/']).next().unwrap_or(&lowered);
     let stem = file.strip_suffix(".dll").unwrap_or(file);
+    #[cfg(target_os = "linux")]
+    if matches!(stem, "dbghelp" | "bcrypt" | "xmllite" | "dxva2") {
+        return true;
+    }
     matches!(
         stem,
         "kernel32"
@@ -1858,6 +1872,9 @@ fn mead_module(name: &str) -> bool {
             | "shell32"
             | "advapi32"
             | "authz"
+            | "uiautomationcore"
+            | "secur32"
+            | "sspicli"
             | "comctl32"
             | "comdlg32"
             | "version"
@@ -1941,6 +1958,8 @@ struct GuestDllModule {
     path: std::path::PathBuf,
     base: usize,
     size: usize,
+    #[cfg(target_os = "linux")]
+    timestamp: u32,
     entry_rva: u32,
     exports: Option<mead_pe::ExportDirectory>,
     ref_count: usize,
@@ -2036,6 +2055,37 @@ pub unsafe extern "win64" fn K32EnumProcessModules(
     1
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn dump_guest_modules() -> Vec<crate::dbghelp::Module> {
+    let mut modules: Vec<_> = GUEST_DLL_MODULES.lock().unwrap().values().map(|module| {
+        crate::dbghelp::Module {
+            base: module.base as u64,
+            size: module.size as u32,
+            timestamp: module.timestamp,
+            name: crate::storage::dos_path(&module.path).unwrap_or_else(|| module.name.clone()),
+        }
+    }).collect();
+    modules.sort_unstable_by_key(|module| module.base);
+    let base = rt::guest_image_base();
+    if base != 0 {
+        modules.insert(0, crate::dbghelp::Module {
+            base,
+            size: rt::guest_image_size() as u32,
+            timestamp: MAIN_IMAGE_TIMESTAMP.load(std::sync::atomic::Ordering::Relaxed),
+            name: guest_module_filename(0),
+        });
+    }
+    modules
+}
+
+#[cfg(target_os = "linux")]
+static MAIN_IMAGE_TIMESTAMP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(target_os = "linux")]
+pub fn set_main_image_timestamp(timestamp: u32) {
+    MAIN_IMAGE_TIMESTAMP.store(timestamp, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn get_guest_dll_path(module: usize) -> Option<String> {
     let modules = GUEST_DLL_MODULES.lock().unwrap();
     modules
@@ -2052,6 +2102,12 @@ static USER_DLL_DIRS: std::sync::Mutex<std::collections::BTreeMap<usize, String>
 
 #[cfg(target_os = "linux")]
 static DLL_DIRECTORY: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn SetDllDirectoryA(directory: *const u8) -> i32 {
+    let wide = unsafe { crate::storage::ansi_path(directory) };
+    unsafe { SetDllDirectoryW(wide.as_ref().map_or(std::ptr::null(), |path| path.as_ptr())) }
+}
 
 #[cfg(target_os = "linux")]
 pub unsafe extern "win64" fn SetDllDirectoryW(directory: *const u16) -> i32 {
@@ -2072,8 +2128,8 @@ fn dll_directory_respects_explicit_search_flags() {
     let name = "mead-dll-directory-fixture.dll";
     let file = directory.join(name);
     std::fs::write(&file, []).unwrap();
-    let wide: Vec<_> = directory.to_str().unwrap().encode_utf16().chain([0]).collect();
-    assert_eq!(unsafe { SetDllDirectoryW(wide.as_ptr()) }, 1);
+    let ansi = std::ffi::CString::new(directory.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { SetDllDirectoryA(ansi.as_ptr().cast()) }, 1);
     let legacy = resolve_guest_dll_path(name, 0);
     let user = resolve_guest_dll_path(name, LOAD_LIBRARY_SEARCH_USER_DIRS);
     let system = resolve_guest_dll_path(name, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -2359,12 +2415,22 @@ pub fn load_or_find_guest_dll(name: &str) -> Option<usize> {
         }
     }
 
+    if std::env::var_os("MEAD_TRACE_IMPORTS").is_some() {
+        for (kind, bindings) in [("static", &status), ("delay", &delay_status)] {
+            for (dll, symbol) in &bindings.missed {
+                rt::log(format_args!(
+                    "unresolved {kind} import in {}: {dll}!{symbol}",
+                    path.display()
+                ));
+            }
+        }
+    }
     rt::log(format_args!(
         "mapped guest DLL {} at 0x{actual_base:X} (size 0x{size:X}, bound {} static + {} delay imports, {} missed)",
         path.display(),
         status.bound,
         delay_status.bound,
-        status.missed.len()
+        status.missed.len() + delay_status.missed.len()
     ));
 
     if entry_rva != 0 {
@@ -3365,6 +3431,34 @@ pub unsafe extern "win64" fn D3D12CreateDevice(
     status
 }
 
+pub unsafe extern "win64" fn GetEnvironmentVariableA(
+    name: *const u8,
+    buffer: *mut u8,
+    size: u32,
+) -> u32 {
+    if name.is_null() || (buffer.is_null() && size != 0) {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    let name = unsafe { std::ffi::CStr::from_ptr(name.cast()) }.to_bytes();
+    let name = decode_code_page(name, GetACP()).0;
+    let Some(value) = crate::storage::lookup_guest_env(&name) else {
+        rt::set_guest_last_error(203);
+        return 0;
+    };
+    let (bytes, _) = encode_code_page(&value, GetACP(), b'?');
+    let needed = bytes.len() as u32 + 1;
+    if size < needed {
+        return needed;
+    }
+    unsafe {
+        buffer.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+        buffer.add(bytes.len()).write(0);
+    }
+    rt::set_guest_last_error(0);
+    needed - 1
+}
+
 pub unsafe extern "win64" fn GetEnvironmentVariableW(
     name: *const u16,
     buffer: *mut u16,
@@ -3944,12 +4038,22 @@ unsafe fn compare_slist(head: *mut u8, mut expected: [u64; 2], desired: [u64; 2]
 }
 
 #[cfg(target_arch = "x86_64")]
+fn lock_slist(head: *mut u8) -> std::sync::MutexGuard<'static, ()> {
+    // A pop must read the first entry before publishing the updated head.
+    // Serialize updates on the same list so a competing pop or flush cannot
+    // hand that entry back to a caller while the read is in progress.
+    static LOCKS: [std::sync::Mutex<()>; 64] = [const { std::sync::Mutex::new(()) }; 64];
+    LOCKS[(head as usize >> 4) % LOCKS.len()].lock().unwrap()
+}
+
+#[cfg(target_arch = "x86_64")]
 unsafe fn update_slist(head: *mut u8, entry: Option<*mut usize>) -> usize {
     if head.is_null() || head as usize & 15 != 0
         || entry.is_some_and(|entry| entry.is_null() || entry as usize & 15 != 0)
     {
         return 0;
     }
+    let _guard = lock_slist(head);
     const POINTER_MASK: u64 = !15;
     let mut old = unsafe { compare_slist(head, [0; 2], [0; 2]) };
     loop {
@@ -3982,6 +4086,37 @@ pub unsafe extern "win64" fn InterlockedFlushSList(head: *mut u8) -> usize {
     unsafe { update_slist(head, None) }
 }
 
+#[cfg(target_arch = "x86_64")]
+pub unsafe extern "win64" fn InterlockedPopEntrySList(head: *mut u8) -> usize {
+    if head.is_null() || head as usize & 15 != 0 {
+        return 0;
+    }
+    let _guard = lock_slist(head);
+    let mut old = unsafe { compare_slist(head, [0; 2], [0; 2]) };
+    loop {
+        let first = (old[1] & !15) as usize;
+        if first == 0 {
+            return 0;
+        }
+        let next = unsafe { (first as *const usize).read() };
+        let sequence = old[0].wrapping_add(1 << 16) & !0xffff;
+        let depth = u64::from((old[0] as u16).wrapping_sub(1));
+        let previous = unsafe { compare_slist(head, old, [sequence | depth, next as u64 | 1]) };
+        if previous == old {
+            return first;
+        }
+        old = previous;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+pub unsafe extern "win64" fn QueryDepthSList(head: *mut u8) -> u16 {
+    if head.is_null() || head as usize & 15 != 0 {
+        return 0;
+    }
+    unsafe { compare_slist(head, [0; 2], [0; 2])[0] as u16 }
+}
+
 #[cfg(all(test, target_arch = "x86_64"))]
 #[test]
 fn interlocked_slist_push_and_flush_preserve_links() {
@@ -3995,8 +4130,13 @@ fn interlocked_slist_push_and_flush_preserve_links() {
         InitializeSListHead(head);
         assert_eq!(InterlockedPushEntrySList(head, first.0.as_mut_ptr()), 0);
         assert_eq!(InterlockedPushEntrySList(head, second.0.as_mut_ptr()), first.0.as_ptr() as usize);
-        assert_eq!(InterlockedFlushSList(head), second.0.as_ptr() as usize);
+        assert_eq!(QueryDepthSList(head), 2);
+        assert_eq!(InterlockedPopEntrySList(head), second.0.as_ptr() as usize);
+        assert_eq!(QueryDepthSList(head), 1);
+        assert_eq!(InterlockedFlushSList(head), first.0.as_ptr() as usize);
         assert_eq!(second.0[0], first.0.as_ptr() as usize);
+        assert_eq!(QueryDepthSList(head), 0);
+        assert_eq!(InterlockedPopEntrySList(head), 0);
         assert_eq!(InterlockedFlushSList(head), 0);
     }
 }
@@ -4425,7 +4565,7 @@ pub unsafe extern "win64" fn WideCharToMultiByte(
     }
     let page = resolve_code_page(code_page);
     if IsValidCodePage(page) == 0
-        || (page == 65001 && (!default_char.is_null() || !used.is_null()))
+        || (code_page == 65001 && (!default_char.is_null() || !used.is_null()))
     {
         rt::set_guest_last_error(87);
         return 0;
@@ -4433,7 +4573,13 @@ pub unsafe extern "win64" fn WideCharToMultiByte(
     let includes_nul = wide_chars == -1;
     let units = if includes_nul { unsafe { lstrlenW(wide) } } else { wide_chars };
     let source = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(wide, units as usize) });
-    let replacement = if default_char.is_null() { b'?' } else { unsafe { default_char.read() } };
+    // Legacy callers using CP_ACP or CP_THREAD_ACP can request substitution
+    // bookkeeping. Mead's UTF-8 ANSI encoding needs no default byte.
+    let replacement = if page == 65001 || default_char.is_null() {
+        b'?'
+    } else {
+        unsafe { default_char.read() }
+    };
     let (mut bytes, errors) = encode_code_page(&source, page, replacement);
     if !used.is_null() {
         unsafe { used.write_unaligned(i32::from(errors)) };
@@ -4455,6 +4601,27 @@ pub unsafe extern "win64" fn WideCharToMultiByte(
     }
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len()) };
     needed
+}
+
+#[test]
+fn ansi_code_page_conversion_accepts_legacy_default_character_reporting() {
+    let source = [b'C' as u16, 0x00e9, 0];
+    let mut output = [0u8; 4];
+    unsafe {
+        for page in [0, 3] {
+            let mut used = -1;
+            assert_eq!(WideCharToMultiByte(
+                page, 0x400, source.as_ptr(), 3, output.as_mut_ptr(), 4, &b'!', &mut used,
+            ), 4);
+            assert_eq!(&output, b"C\xc3\xa9\0");
+            assert_eq!(used, 0);
+        }
+        let mut used = -1;
+        assert_eq!(WideCharToMultiByte(
+            65001, 0, source.as_ptr(), 3, output.as_mut_ptr(), 4, std::ptr::null(), &mut used,
+        ), 0);
+        assert_eq!(rt::guest_last_error(), 87);
+    }
 }
 
 /// Convert a guest narrow string to UTF-16 using its Windows code page.
@@ -5674,6 +5841,8 @@ pub unsafe extern "win64" fn GetTokenInformation(
     1
 }
 
+#[cfg(target_os = "linux")]
+pub mod toolhelp;
 mod threadpool_timer;
 #[cfg(target_os = "linux")]
 pub(crate) mod threadpool_callback;
@@ -5815,6 +5984,84 @@ fn split_windows_cmdline(cmdline: &str) -> Vec<String> {
         args.push(current);
     }
     args
+}
+
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "win64" fn CreateProcessA(
+    app_name: *const u8,
+    command_line: *mut u8,
+    process_attributes: *const u8,
+    thread_attributes: *const u8,
+    inherit_handles: i32,
+    flags: u32,
+    environment: *const u8,
+    current_directory: *const u8,
+    startup_info: *const u8,
+    process_information: *mut u8,
+) -> i32 {
+    if startup_info.is_null() || process_information.is_null() {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    let extended = flags & 0x0008_0000 != 0;
+    let size = if extended { 112 } else { 104 };
+    let supplied = unsafe { startup_info.cast::<u32>().read_unaligned() } as usize;
+    if supplied < size {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+
+    let widen = |pointer: *const u8| {
+        (!pointer.is_null()).then(|| {
+            let bytes = unsafe { std::ffi::CStr::from_ptr(pointer.cast()) }.to_bytes();
+            decode_code_page(bytes, GetACP()).0.encode_utf16().chain([0]).collect::<Vec<_>>()
+        })
+    };
+    let application = widen(app_name);
+    let mut command = widen(command_line);
+    let directory = widen(current_directory);
+    let mut startup = [0u8; 112];
+    startup[..size].copy_from_slice(unsafe { std::slice::from_raw_parts(startup_info, size) });
+    startup[..4].copy_from_slice(&(size as u32).to_le_bytes());
+    let string_offsets = [8, 16, 24];
+    let wide_strings = string_offsets.map(|offset| {
+        widen(unsafe { startup_info.add(offset).cast::<*const u8>().read_unaligned() })
+    });
+    for (offset, value) in string_offsets.into_iter().zip(&wide_strings) {
+        let pointer = value.as_ref().map_or(std::ptr::null(), |value| value.as_ptr());
+        unsafe { startup.as_mut_ptr().add(offset).cast::<*const u16>().write_unaligned(pointer) };
+    }
+
+    unsafe {
+        CreateProcessW(
+            application.as_ref().map_or(std::ptr::null(), |value| value.as_ptr()),
+            command.as_mut().map_or(std::ptr::null_mut(), |value| value.as_mut_ptr()),
+            process_attributes,
+            thread_attributes,
+            inherit_handles,
+            flags,
+            environment,
+            directory.as_ref().map_or(std::ptr::null(), |value| value.as_ptr()),
+            startup.as_ptr(),
+            process_information,
+        )
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn ansi_process_startup_rejects_short_extended_structure() {
+    let mut startup = [0u8; 104];
+    startup[..4].copy_from_slice(&104u32.to_le_bytes());
+    let mut process = [0u8; 24];
+    assert_eq!(unsafe {
+        CreateProcessA(
+            std::ptr::null(), std::ptr::null_mut(), std::ptr::null(), std::ptr::null(),
+            0, 0x0008_0000, std::ptr::null(), std::ptr::null(), startup.as_ptr(),
+            process.as_mut_ptr(),
+        )
+    }, 0);
+    assert_eq!(GetLastError(), 87);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6088,6 +6335,13 @@ unsafe fn create_process(
                     return 0;
                 }
             }
+        }
+
+        #[cfg(target_os = "linux")]
+        if _creation_flags & 8 != 0 {
+            command.stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
         }
 
         #[cfg(target_os = "linux")]
@@ -6497,7 +6751,7 @@ type ThreadStart = std::sync::Arc<(std::sync::Mutex<ThreadStartState>, std::sync
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ThreadStartState {
-    Suspended,
+    Suspended(u32),
     Running,
     Terminated(u32),
 }
@@ -6749,6 +7003,9 @@ fn open_thread_reopens_suspended_worker_after_original_handle_closes() {
     let reopened = OpenThread(0x0010_0042, 0, tid);
     assert_ne!(reopened, 0);
     assert_eq!(GetThreadId(reopened), tid);
+    assert_eq!(SuspendThread(reopened), 1);
+    assert_eq!(ResumeThread(reopened), 2);
+    assert_eq!(crate::sync::WaitForSingleObject(reopened, 0), 258);
     assert_eq!(ResumeThread(reopened), 1);
     assert_eq!(crate::sync::WaitForSingleObject(reopened, 5000), 0);
     let mut exit_code = 0;
@@ -6817,7 +7074,7 @@ pub unsafe extern "win64" fn CreateThread(
     #[cfg(target_os = "linux")]
     let start_gate = if creation_flags & 4 != 0 { // CREATE_SUSPENDED
         Some(ThreadStart::new((
-            std::sync::Mutex::new(ThreadStartState::Suspended), std::sync::Condvar::new(),
+            std::sync::Mutex::new(ThreadStartState::Suspended(1)), std::sync::Condvar::new(),
         )))
     } else {
         None
@@ -6896,7 +7153,7 @@ pub unsafe extern "win64" fn CreateThread(
         if let Some(gate) = start_gate {
             let (ready, changed) = &*gate;
             let state = *changed.wait_while(ready.lock().unwrap(), |ready| {
-                *ready == ThreadStartState::Suspended
+                matches!(*ready, ThreadStartState::Suspended(_))
             }).unwrap();
             if let ThreadStartState::Terminated(code) = state {
                 CURRENT_THREAD_OBJECT.with(|slot| {
@@ -6958,6 +7215,43 @@ pub unsafe extern "win64" fn CreateThread(
     ));
     rt::set_guest_last_error(0);
     h_thread
+}
+
+/// Start a worker through the extended thread API in the current guest process.
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn CreateRemoteThreadEx(
+    process: usize,
+    security: *const u8,
+    stack_size: usize,
+    start: usize,
+    parameter: usize,
+    flags: u32,
+    attributes: *const u8,
+    thread_id: *mut u32,
+) -> usize {
+    if process != GetCurrentProcess() {
+        let error = if GetProcessId(process) == 0 { 6 } else { 5 };
+        rt::set_guest_last_error(error);
+        return 0;
+    }
+    if flags & !(0x0001_0000 | 4) != 0 {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    if !attributes.is_null() {
+        let lists = PROCESS_HANDLE_LISTS.lock().unwrap();
+        let Some(list) = lists.get(&(attributes as usize)) else {
+            rt::set_guest_last_error(87);
+            return 0;
+        };
+        if list.handles.is_some() || list.jobs.is_some() || list.child_process_policy.is_some()
+            || list.component_filter.is_some() || list.other
+        {
+            rt::set_guest_last_error(50);
+            return 0;
+        }
+    }
+    unsafe { CreateThread(security, stack_size, start, parameter, flags, thread_id) }
 }
 
 pub unsafe extern "win64" fn QueueUserWorkItem(callback: usize, parameter: usize, _flags: u32) -> i32 {
@@ -7030,7 +7324,7 @@ pub extern "win64" fn TerminateThread(thread: usize, exit_code: u32) -> i32 {
     }
     if let Some((state, changed)) = handle.thread.local_start.as_deref() {
         let mut state = state.lock().unwrap();
-        if *state == ThreadStartState::Suspended {
+        if matches!(*state, ThreadStartState::Suspended(_)) {
             *state = ThreadStartState::Terminated(exit_code);
             changed.notify_one();
             return 1;
@@ -7186,6 +7480,77 @@ pub extern "win64" fn OpenThread(access: u32, inherit: i32, tid: u32) -> usize {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn increment_suspend_count(count: &mut u32) -> u32 {
+    const MAXIMUM_SUSPEND_COUNT: u32 = 127;
+    if *count == MAXIMUM_SUSPEND_COUNT {
+        rt::set_guest_last_error(156); // ERROR_SIGNAL_REFUSED
+        return u32::MAX;
+    }
+    let previous = *count;
+    *count += 1;
+    previous
+}
+
+#[cfg(target_os = "linux")]
+mod linux_thread_context;
+
+#[cfg(target_os = "linux")]
+unsafe fn thread_context(thread: usize, context: *mut u8, write: bool) -> i32 {
+    let access = if write { 0x0010 } else { 0x0008 };
+    let result = match child_thread_handle(thread) {
+        Some(handle) if handle.access & access != 0 => {
+            unsafe { linux_thread_context::context(&handle.thread, context, write) }
+        }
+        Some(_) => Err(5),
+        None if thread == CURRENT_THREAD => Err(50),
+        None => Err(6),
+    };
+    match result {
+        Ok(()) => 1,
+        Err(error) => {
+            rt::set_guest_last_error(error);
+            0
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn GetThreadContext(thread: usize, context: *mut u8) -> i32 {
+    unsafe { thread_context(thread, context, false) }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn SetThreadContext(thread: usize, context: *const u8) -> i32 {
+    unsafe { thread_context(thread, context.cast_mut(), true) }
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn SuspendThread(thread: usize) -> u32 {
+    let Some(child) = child_thread_handle(thread) else {
+        rt::set_guest_last_error(if thread == CURRENT_THREAD { 50 } else { 6 });
+        return u32::MAX;
+    };
+    if child.access & 2 == 0 || child.thread.finished.load(std::sync::atomic::Ordering::Acquire) {
+        rt::set_guest_last_error(5);
+        return u32::MAX;
+    }
+    if let Some((state, _)) = child.thread.local_start.as_deref() {
+        if let ThreadStartState::Suspended(count) = &mut *state.lock().unwrap() {
+            return increment_suspend_count(count);
+        }
+    } else if let Some(gate) = child.thread.startup_gate.lock().unwrap().as_mut().filter(|gate| gate.is_suspended()) {
+        return increment_suspend_count(gate.suspend_count_mut());
+    }
+    match linux_thread_context::suspend(&child.thread) {
+        Ok(previous) => previous,
+        Err(error) => {
+            rt::set_guest_last_error(error);
+            u32::MAX
+        }
+    }
+}
+
 pub extern "win64" fn ResumeThread(thread: usize) -> u32 {
     #[cfg(target_os = "linux")]
     {
@@ -7196,18 +7561,31 @@ pub extern "win64" fn ResumeThread(thread: usize) -> u32 {
             }
             if let Some((ready, changed)) = child.thread.local_start.as_deref() {
                 let mut ready = ready.lock().unwrap();
-                if *ready != ThreadStartState::Suspended {
-                    return 0;
+                let ThreadStartState::Suspended(count) = *ready else {
+                    drop(ready);
+                    return linux_thread_context::resume(child.thread.id);
+                };
+                if count > 1 {
+                    *ready = ThreadStartState::Suspended(count - 1);
+                } else {
+                    *ready = ThreadStartState::Running;
+                    changed.notify_one();
                 }
-                *ready = ThreadStartState::Running;
-                changed.notify_one();
-                return 1;
+                return count;
             }
             let mut gate = child.thread.startup_gate.lock().unwrap();
             let Some(gate) = gate.as_mut().filter(|gate| gate.is_suspended()) else {
-                rt::log(format_args!("ResumeThread: child tid={} has no suspended gate", child.thread.id));
-                return 0;
+                return if child.thread.process_id == GetCurrentProcessId() {
+                    linux_thread_context::resume(child.thread.id)
+                } else {
+                    0
+                };
             };
+            let count = gate.suspend_count_mut();
+            if *count > 1 {
+                *count -= 1;
+                return *count + 1;
+            }
             if let Err(error) = gate.release() {
                 rt::set_guest_last_error(crate::storage::file_error(&error));
                 return u32::MAX;
@@ -8118,6 +8496,26 @@ pub unsafe extern "win64" fn GetSystemTime(output: *mut u16) {
     }
 }
 
+#[cfg(any(windows, target_os = "linux"))]
+fn set_guest_wall_clock(ticks: u64) -> i32 {
+    let Ok(offset) = i64::try_from(i128::from(ticks) - i128::from(host_filetime_now())) else {
+        rt::set_guest_last_error(87);
+        return 0;
+    };
+    // Host time and monotonic timers keep their original clocks.
+    GUEST_WALL_CLOCK_OFFSET.store(offset, std::sync::atomic::Ordering::Relaxed);
+    1
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+pub unsafe extern "win64" fn SetSystemTime(time: *const u16) -> i32 {
+    let mut utc = 0u64;
+    if unsafe { SystemTimeToFileTime(time, (&mut utc as *mut u64).cast()) } == 0 {
+        return 0;
+    }
+    set_guest_wall_clock(utc)
+}
+
 pub unsafe extern "win64" fn SetLocalTime(time: *const u16) -> i32 {
     let mut local = 0u64;
     if unsafe { SystemTimeToFileTime(time, (&mut local as *mut u64).cast()) } == 0 {
@@ -8129,14 +8527,7 @@ pub unsafe extern "win64" fn SetLocalTime(time: *const u16) -> i32 {
         if unsafe { LocalFileTimeToFileTime(&local, &mut utc) } == 0 {
             return 0;
         }
-        let Ok(offset) = i64::try_from(i128::from(utc) - i128::from(host_filetime_now())) else {
-            rt::set_guest_last_error(87);
-            return 0;
-        };
-        // The offset belongs to this guest process. Host time and monotonic
-        // timers keep their original clocks.
-        GUEST_WALL_CLOCK_OFFSET.store(offset, std::sync::atomic::Ordering::Relaxed);
-        1
+        set_guest_wall_clock(utc)
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
@@ -8170,6 +8561,13 @@ fn set_local_time_changes_guest_clock_without_changing_host_time() {
     let mut utc = [0; 8];
     unsafe { GetSystemTime(utc.as_mut_ptr()) };
     assert_eq!(&utc[..6], &current[..6]);
+    let requested_utc = [2012, 7, 0, 4, 12, 34, 0, 250];
+    assert_eq!(unsafe { SetSystemTime(requested_utc.as_ptr()) }, 1);
+    unsafe { GetSystemTime(utc.as_mut_ptr()) };
+    assert_eq!(&utc[..2], &requested_utc[..2]);
+    assert_eq!(&utc[3..6], &requested_utc[3..6]);
+    assert_eq!(unsafe { SetSystemTime(std::ptr::null()) }, 0);
+    assert_eq!(rt::guest_last_error(), 87);
     assert_eq!(unsafe { SetLocalTime(std::ptr::null()) }, 0);
     assert_eq!(rt::guest_last_error(), 87);
     assert!(host_filetime_now().abs_diff(host_before) <= 10_000_000 + (started.elapsed().as_nanos() / 100) as u64);
@@ -10395,6 +10793,113 @@ pub unsafe extern "win64" fn VirtualProtect(
     1
 }
 
+#[cfg(target_os = "linux")]
+fn readable_regions(maps: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
+    maps.lines().filter_map(|line| {
+        let mut fields = line.split_ascii_whitespace();
+        let (start, end) = fields.next()?.split_once('-')?;
+        if !fields.next()?.starts_with('r') {
+            return None;
+        }
+        Some((
+            usize::from_str_radix(start, 16).ok()?,
+            usize::from_str_radix(end, 16).ok()?,
+        ))
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn IsBadReadPtr(address: usize, size: usize) -> i32 {
+    if size == 0 {
+        return 0;
+    }
+    let Some(end) = address.checked_add(size) else {
+        return 1;
+    };
+    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
+        return 1;
+    };
+    let mut cursor = address;
+    for (start, stop) in readable_regions(&maps) {
+        if stop <= cursor {
+            continue;
+        }
+        if start > cursor {
+            break;
+        }
+        if stop >= end {
+            return 0;
+        }
+        cursor = stop;
+    }
+    1
+}
+
+#[cfg(target_os = "linux")]
+fn is_bad_string_ptr(address: usize, limit: usize, unit_size: usize) -> i32 {
+    use std::os::unix::fs::FileExt;
+
+    if limit == 0 {
+        return 0;
+    }
+    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
+        return 1;
+    };
+    // Read through the kernel so a concurrent unmap cannot fault the runner.
+    // Consult the map permissions because /proc/self/mem bypasses protections.
+    let Ok(memory) = std::fs::File::open("/proc/self/mem") else {
+        return 1;
+    };
+    let mut chunk = [0u8; 4096];
+    let mut cursor = address;
+    let mut remaining = limit;
+    let mut first_byte = None;
+    for (start, stop) in readable_regions(&maps) {
+        if stop <= cursor {
+            continue;
+        }
+        if start > cursor {
+            break;
+        }
+        while cursor < stop {
+            let bytes_left = remaining.saturating_mul(unit_size) - usize::from(first_byte.is_some());
+            let count = bytes_left.min(stop - cursor).min(chunk.len());
+            let Ok(bytes) = memory.read_at(&mut chunk[..count], cursor as u64) else {
+                return 1;
+            };
+            if bytes == 0 {
+                return 1;
+            }
+            for &byte in &chunk[..bytes] {
+                let zero = if unit_size == 1 {
+                    byte == 0
+                } else if let Some(first) = first_byte.take() {
+                    first == 0 && byte == 0
+                } else {
+                    first_byte = Some(byte);
+                    continue;
+                };
+                remaining -= 1;
+                if zero || remaining == 0 {
+                    return 0;
+                }
+            }
+            cursor += bytes;
+        }
+    }
+    1
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn IsBadStringPtrA(address: usize, limit: usize) -> i32 {
+    is_bad_string_ptr(address, limit, 1)
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn IsBadStringPtrW(address: usize, limit: usize) -> i32 {
+    is_bad_string_ptr(address, limit, 2)
+}
+
 /// `VirtualQuery` — fill a 48-byte x64 `MEMORY_BASIC_INFORMATION` structure.
 pub unsafe extern "win64" fn VirtualQuery(address: usize, buffer: *mut u8, length: usize) -> usize {
     const MBI_SIZE: usize = 48;
@@ -11745,4 +12250,25 @@ fn terminate_thread_signals_suspended_and_self_terminated_workers() {
         assert_eq!(crate::storage::CloseHandle(handle), 1);
     }
     assert!(!RAN.load(Ordering::Relaxed));
+}
+
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn extended_thread_creation_uses_the_current_guest_worker() {
+    extern "win64" fn entry(parameter: usize) -> u32 { parameter as u32 }
+    let mut tid = 0;
+    let handle = unsafe {
+        CreateRemoteThreadEx(GetCurrentProcess(), std::ptr::null(), 0,
+            entry as *const () as usize, 32, 4, std::ptr::null(), &mut tid)
+    };
+    assert_ne!(handle, 0);
+    assert_ne!(tid, 0);
+    assert_eq!(crate::sync::WaitForSingleObject(handle, 0), 258);
+    assert_eq!(ResumeThread(handle), 1);
+    assert_eq!(crate::sync::WaitForSingleObject(handle, 5000), 0);
+    let mut status = 0;
+    assert_eq!(unsafe { GetExitCodeThread(handle, &mut status) }, 1);
+    assert_eq!(status, 32);
+    assert_eq!(crate::storage::CloseHandle(handle), 1);
 }

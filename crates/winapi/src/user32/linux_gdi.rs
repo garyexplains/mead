@@ -3713,10 +3713,16 @@ mod bitmap_tests {
         assert_ne!(SetPixel(dc, 0, 0, 0xff0000), u32::MAX);
         assert_ne!(SetPixel(dc, 1, 0, 0x00ff00), u32::MAX);
         let icon = super::super::linux_imagelist::store_icon(2, 1, vec![0x80ff0000, 0]);
-        assert_eq!(draw(dc, 0, 0, icon, 0, 0, 0, 0, 3), 1);
+        let copy = super::super::CopyIcon(icon);
+        assert_ne!(copy, 0);
+        assert_ne!(copy, icon);
+        assert_eq!(super::super::DestroyIcon(icon), 1);
+        assert_eq!(draw(dc, 0, 0, copy, 0, 0, 0, 0, 3), 1);
         assert_eq!(GetPixel(dc, 0, 0), 0x7f0080);
         assert_eq!(GetPixel(dc, 1, 0), 0x00ff00);
-        assert_eq!(super::super::DestroyIcon(icon), 1);
+        assert_eq!(super::super::DrawIcon(dc, 0, 0, copy), 1);
+        assert_eq!(GetPixel(dc, 1, 0), 0x007f80);
+        assert_eq!(super::super::DestroyIcon(copy), 1);
         assert_eq!(SelectObject(dc, previous), bitmap);
         assert_eq!(DeleteObject(bitmap), 1);
         assert_eq!(DeleteDC(dc), 1);
@@ -3883,6 +3889,12 @@ mod bitmap_tests {
             GetLayeredWindowAttributes(hwnd, std::ptr::null_mut(), &mut alpha, &mut flags)
         }, 1);
         assert_eq!((alpha, flags), (128, 2));
+        let mut key = 0;
+        assert_eq!(SetLayeredWindowAttributes(hwnd, 0x0000_00ff, 64, 3), 1);
+        assert_eq!(unsafe {
+            GetLayeredWindowAttributes(hwnd, &mut key, &mut alpha, &mut flags)
+        }, 1);
+        assert_eq!((key, alpha, flags), (0x0000_00ff, 64, 3));
         assert_eq!(SetWindowLongPtrW(hwnd, -20, 0), WS_EX_LAYERED);
         assert_eq!(unsafe {
             GetLayeredWindowAttributes(hwnd, std::ptr::null_mut(), &mut alpha, &mut flags)

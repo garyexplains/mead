@@ -1,11 +1,15 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use crate::kernel32::{FreeLibrary, LoadLibraryW, resolve_guest_dll_export_by_name};
+use crate::kernel32::{resolve_guest_dll_export_by_name, FreeLibrary, LoadLibraryW};
 
 static AUTOMATIC: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
 static EXPLICIT: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
 static SWEEP: Mutex<()> = Mutex::new(());
+
+pub(super) fn register_automatic(module: usize) {
+    *AUTOMATIC.lock().unwrap().entry(module).or_default() += 1;
+}
 
 pub unsafe extern "win64" fn CoLoadLibrary(name: *const u16, auto_free: i32) -> usize {
     let module = unsafe { LoadLibraryW(name) };

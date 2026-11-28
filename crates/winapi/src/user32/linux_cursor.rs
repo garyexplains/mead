@@ -71,8 +71,55 @@ pub extern "win64" fn DestroyCursor(cursor: usize) -> i32 {
     1
 }
 
+const DRAG_COPY: usize = 0x1006_0010;
+const DRAG_MOVE: usize = 0x1006_0011;
+const DRAG_LINK: usize = 0x1006_0012;
+const DRAG_DENIED: usize = 0x1006_0013;
+pub(super) const INHERITED_CURSOR: usize = 0x1006_0000;
+
+pub(crate) struct DragCursor(Option<usize>);
+
+impl DragCursor {
+    pub(crate) fn new() -> Self {
+        Self(super::CURRENT_CURSOR.get())
+    }
+
+    pub(crate) fn update(&self, effect: u32) {
+        super::SetCursor(if effect & 2 != 0 {
+            DRAG_MOVE
+        } else if effect & 1 != 0 {
+            DRAG_COPY
+        } else if effect & 4 != 0 {
+            DRAG_LINK
+        } else {
+            DRAG_DENIED
+        });
+    }
+}
+
+impl Drop for DragCursor {
+    fn drop(&mut self) {
+        if self.0 != super::CURRENT_CURSOR.get() {
+            super::SetCursor(self.0.unwrap_or(INHERITED_CURSOR));
+            super::CURRENT_CURSOR.set(self.0);
+            super::DISPLAY_CURSOR.store(self.0.unwrap_or(0), Ordering::Relaxed);
+        }
+    }
+}
+
 pub(super) fn apply(windows: &[usize], handle: usize) {
     if windows.is_empty() {
+        return;
+    }
+    let font_shape = match handle {
+        DRAG_COPY => Some(90),  // XC_plus
+        DRAG_MOVE => Some(52),  // XC_fleur
+        DRAG_LINK => Some(60),  // XC_hand2
+        DRAG_DENIED => Some(0), // XC_X_cursor
+        _ => None,
+    };
+    if let Some(shape) = font_shape {
+        mead_host::linux_x11::set_guest_font_cursor(windows, shape);
         return;
     }
     let cursor = CURSORS.lock().unwrap().get(&handle).cloned();
@@ -101,4 +148,22 @@ fn cursor_owns_word_aligned_planes_and_reverses_bits_for_x11() {
     assert_eq!(cursor.mask, [0xfb, 0xfe]);
     assert_eq!(DestroyCursor(handle), 1);
     assert_eq!(DestroyCursor(handle), 0);
+}
+
+#[test]
+fn drag_cursor_switches_effects_and_restores_the_previous_cursor() {
+    super::CURRENT_CURSOR.set(None);
+    {
+        let cursor = DragCursor::new();
+        for (effect, expected) in [
+            (1, DRAG_COPY),
+            (2, DRAG_MOVE),
+            (4, DRAG_LINK),
+            (0, DRAG_DENIED),
+        ] {
+            cursor.update(effect);
+            assert_eq!(super::GetCursor(), expected);
+        }
+    }
+    assert_eq!(super::CURRENT_CURSOR.get(), None);
 }

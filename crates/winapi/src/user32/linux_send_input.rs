@@ -9,23 +9,51 @@ use super::{
 
 pub(super) const PACKET_KEY: u32 = 0xe7;
 const INPUT_SIZE: i32 = 40;
+pub(super) const X1_PRESSED: u32 = 1 << 16;
+pub(super) const X2_PRESSED: u32 = 1 << 17;
 static VIRTUAL_POINTER: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
+    static INPUT_METADATA: Cell<Option<(u32, isize)>> = const { Cell::new(None) };
     static KEY_FLAGS: Cell<u8> = const { Cell::new(0) };
     static BUTTONS: Cell<u32> = const { Cell::new(0) };
 }
 
-pub(super) fn real_pointer_event() {
-    VIRTUAL_POINTER.store(false, Ordering::Relaxed);
+pub(super) fn queued_metadata() -> (u32, isize) {
+    INPUT_METADATA
+        .get()
+        .unwrap_or_else(|| (super::message_ticks(), 0))
+}
+
+fn with_metadata<T>(time: u32, extra: isize, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<(u32, isize)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            INPUT_METADATA.set(self.0);
+        }
+    }
+    let time = if time == 0 {
+        super::message_ticks()
+    } else {
+        time
+    };
+    let _restore = Restore(INPUT_METADATA.replace(Some((time, extra))));
+    run()
 }
 
 pub(super) fn cursor_position() -> [i32; 2] {
-    if VIRTUAL_POINTER.load(Ordering::Relaxed) {
+    let point = if VIRTUAL_POINTER.load(Ordering::Relaxed) {
         super::pointer_position()
     } else {
         mead_host::linux_x11::pointer_position().unwrap_or_else(super::pointer_position)
-    }
+    };
+    super::clamp_cursor_position(point)
+}
+
+pub(super) fn remember_pointer([x, y]: [i32; 2], virtual_only: bool) {
+    let packed = u64::from(x as u32) | (u64::from(y as u32) << 32);
+    POINTER_POSITION.store(packed, Ordering::Relaxed);
+    VIRTUAL_POINTER.store(virtual_only, Ordering::Relaxed);
 }
 
 fn u16_at(data: &[u8], at: usize) -> u16 {
@@ -107,8 +135,14 @@ fn keyboard(input: &[u8]) -> bool {
 
 fn mouse(input: &[u8]) -> bool {
     let flags = u32_at(input, 20);
-    const SUPPORTED: u32 = 0xf87f; // move, three buttons, wheels, and positioning flags
-    if flags & !SUPPORTED != 0 || flags & 0x1800 == 0x1800 {
+    const SUPPORTED: u32 = 0xf9ff;
+    let data = u32_at(input, 16);
+    let extra = flags & 0x180 != 0;
+    let wheel = flags & 0x1800;
+    if flags & !SUPPORTED != 0
+        || wheel == 0x1800
+        || extra && (wheel != 0 || data == 0 || data & !3 != 0)
+    {
         return false;
     }
     let mut point = cursor_position();
@@ -129,6 +163,7 @@ fn mouse(input: &[u8]) -> bool {
             ]
         };
     }
+    point = super::clamp_cursor_position(point);
     let [x, y] = point;
     let capture = POINTER_CAPTURE.get();
     let hit = if capture != 0 {
@@ -145,9 +180,7 @@ fn mouse(input: &[u8]) -> bool {
     if unsafe { super::ScreenToClient(root, client.as_mut_ptr().cast()) } == 0 {
         return false;
     }
-    let packed = u64::from(x as u32) | (u64::from(y as u32) << 32);
-    POINTER_POSITION.store(packed, Ordering::Relaxed);
-    VIRTUAL_POINTER.store(true, Ordering::Relaxed);
+    remember_pointer(point, true);
     let keys = KEY_FLAGS.get();
     let modifiers = u32::from(keys & 1 != 0) | (u32::from(keys & 2 != 0) << 2);
     let mut pressed = BUTTONS.get();
@@ -176,21 +209,39 @@ fn mouse(input: &[u8]) -> bool {
             };
         }
     }
+    if extra {
+        let mut client = point;
+        if unsafe { super::ScreenToClient(hit, client.as_mut_ptr().cast()) } == 0 {
+            return false;
+        }
+        for (flag, message, down) in [(0x80, 0x020b, true), (0x100, 0x020c, false)] {
+            if flags & flag == 0 {
+                continue;
+            }
+            for (button, mask) in [(1, X1_PRESSED), (2, X2_PRESSED)] {
+                if data & button == 0 {
+                    continue;
+                }
+                pressed = if down {
+                    pressed | mask
+                } else {
+                    pressed & !mask
+                };
+                let key_flags = super::mouse_key_flags(pressed | modifiers);
+                super::post_queued(
+                    hit,
+                    message,
+                    ((button as usize) << 16) | key_flags,
+                    super::pack_mouse_lparam(client[0], client[1]),
+                );
+            }
+        }
+    }
     BUTTONS.set(pressed);
-    let state = (pressed & 0x100 != 0) as u32
-        | ((pressed & 0x400 != 0) as u32) << 1
-        | ((keys & 1 != 0) as u32) << 2
-        | ((keys & 2 != 0) as u32) << 3
-        | ((pressed & 0x200 != 0) as u32) << 4;
+    let state = super::mouse_key_flags(pressed | modifiers);
     for (flag, message) in [(0x800, 0x020a), (0x1000, 0x020e)] {
         if flags & flag != 0 {
-            let delta = (u32_at(input, 16) & 0xffff) << 16;
-            super::post_queued(
-                hit,
-                message,
-                (state | delta) as usize,
-                super::pack_mouse_lparam(x, y),
-            );
+            super::post_wheel(hit, message, [x, y], state, data as i16);
         }
     }
     true
@@ -210,8 +261,14 @@ pub(super) unsafe fn send(count: u32, inputs: *const u8, size: i32) -> u32 {
             )
         };
         let ok = match u32_at(input, 0) {
-            0 => mouse(input),
-            1 => keyboard(input),
+            0 => {
+                let extra = i64::from_le_bytes(input[32..40].try_into().unwrap()) as isize;
+                with_metadata(u32_at(input, 24), extra, || mouse(input))
+            }
+            1 => {
+                let extra = i64::from_le_bytes(input[24..32].try_into().unwrap()) as isize;
+                with_metadata(u32_at(input, 16), extra, || keyboard(input))
+            }
             _ => false,
         };
         if !ok {
@@ -253,6 +310,8 @@ fn sendinput_unicode_preserves_utf16_surrogates() {
         event[..4].copy_from_slice(&1u32.to_le_bytes());
         event[10..12].copy_from_slice(&unit.to_le_bytes());
         event[12..16].copy_from_slice(&4u32.to_le_bytes());
+        event[16..20].copy_from_slice(&33u32.to_le_bytes());
+        event[24..32].copy_from_slice(&(-97i64).to_le_bytes());
     }
     assert_eq!(unsafe { send(2, input.as_ptr().cast(), INPUT_SIZE) }, 2);
     for expected in [0xd83d, 0xde00] {
@@ -261,12 +320,55 @@ fn sendinput_unicode_preserves_utf16_surrogates() {
         let mut buffer = [0u64; 6];
         unsafe {
             fill_message_buffer(buffer.as_mut_ptr().cast(), queued);
+            assert_eq!(super::GetMessageTime(), 33);
+            assert_eq!(super::GetMessageExtraInfo(), -97);
             assert_eq!(TranslateMessage(buffer.as_ptr().cast()), 1);
         }
         let code = super::linux_edit::WM_CHAR;
         assert_eq!(
             queued_message(window, code, code, true).unwrap().wp,
             expected
+        );
+    }
+    assert_eq!(DestroyWindow(window), 1);
+}
+
+#[test]
+fn sendinput_routes_extra_buttons_and_tracks_their_state() {
+    use super::{queued_message, CreateWindowExW, DestroyWindow};
+    let class: Vec<_> = "STATIC".encode_utf16().chain([0]).collect();
+    let window = unsafe {
+        CreateWindowExW(
+            0,
+            class.as_ptr(),
+            std::ptr::null(),
+            0x1000_0000,
+            0,
+            0,
+            80,
+            40,
+            0,
+            0,
+            0,
+            0,
+        )
+    };
+    assert_ne!(window, 0);
+    let mut input = [[0u8; INPUT_SIZE as usize]; 2];
+    for (event, flags) in input.iter_mut().zip([0x8081u32, 0x100]) {
+        event[16..20].copy_from_slice(&3u32.to_le_bytes());
+        event[20..24].copy_from_slice(&flags.to_le_bytes());
+    }
+    assert_eq!(unsafe { send(2, input.as_ptr().cast(), INPUT_SIZE) }, 2);
+    for (message, value) in [
+        (0x020b, 0x10020),
+        (0x020b, 0x20060),
+        (0x020c, 0x10040),
+        (0x020c, 0x20000),
+    ] {
+        assert_eq!(
+            queued_message(window, message, message, true).unwrap().wp,
+            value
         );
     }
     assert_eq!(DestroyWindow(window), 1);

@@ -5,7 +5,7 @@ pub(super) use descriptions::PROPERTY_SYSTEM_CLASS;
 pub use descriptions::{
     PSRefreshPropertySchema, PSRegisterPropertySchema, PSUnregisterPropertySchema,
     property_display_into, property_display_text, PSEnumeratePropertyDescriptions, PSGetPropertySystem, PSFormatForDisplay, PSFormatForDisplayAlloc,
-    PSGetPropertyDescription, PSGetPropertyDescriptionByName,
+    PSCoerceToCanonicalValue, PSGetPropertyDescription, PSGetPropertyDescriptionByName,
     PSGetPropertyDescriptionListFromString,
 };
 

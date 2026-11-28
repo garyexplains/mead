@@ -91,6 +91,100 @@ pub fn file_error(error: &std::io::Error) -> u32 {
 }
 
 #[cfg(target_os = "linux")]
+fn binary_type(path: &std::path::Path, mut file: File) -> std::io::Result<Option<u32>> {
+    use std::io::{Seek, SeekFrom};
+
+    let mut dos = Vec::with_capacity(64);
+    Read::by_ref(&mut file).take(64).read_to_end(&mut dos)?;
+    if !dos.starts_with(b"MZ") {
+        let extension = path.extension().and_then(|value| value.to_str()).unwrap_or("");
+        return Ok(match extension.to_ascii_lowercase().as_str() {
+            "com" => Some(1), // SCS_DOS_BINARY
+            "pif" => Some(3), // SCS_PIF_BINARY
+            _ => None,
+        });
+    }
+    let Ok(header) = mead_pe::DosHeader::parse(&dos) else {
+        return Ok(None);
+    };
+    if header.pe_header_offset < 64 {
+        return Ok(Some(1));
+    }
+    let offset = u64::from(header.pe_header_offset);
+    let file_size = file.metadata()?.len();
+    file.seek(SeekFrom::Start(offset))?;
+    let mut header = Vec::with_capacity(64);
+    file.take(64).read_to_end(&mut header)?;
+    if header.starts_with(b"PE\0\0") {
+        let Ok(coff) = mead_pe::CoffHeader::parse(&header, 4) else {
+            return Ok(None);
+        };
+        if coff.characteristics & 0x2002 != 0x0002
+            || coff.size_of_optional_header < 2
+            || offset + 24 + u64::from(coff.size_of_optional_header) > file_size
+        {
+            return Ok(None);
+        }
+        return Ok(match (coff.machine.raw(), header.get(24..26)) {
+            (0x014c | 0x01c4, Some([0x0b, 0x01])) => Some(0),
+            (0x8664 | 0xaa64, Some([0x0b, 0x02])) => Some(6),
+            _ => None,
+        });
+    }
+    if header.starts_with(b"NE") {
+        return Ok(match header.get(0x36) {
+            Some(2) => Some(2), // SCS_WOW_BINARY
+            Some(5) => Some(1),
+            Some(_) => Some(5), // SCS_OS216_BINARY
+            None => None,
+        });
+    }
+    Ok(Some(1))
+}
+
+#[cfg(target_os = "linux")]
+fn get_binary_type(path: &str, output: *mut u32) -> i32 {
+    if path.is_empty() || output.is_null() {
+        rt::set_guest_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    let kind = host_path(path).and_then(|path| {
+        let file = File::open(&path)?;
+        binary_type(&path, file)
+    });
+    match kind {
+        Ok(Some(kind)) => {
+            unsafe { output.write_unaligned(kind) };
+            1
+        }
+        Ok(None) => {
+            rt::set_guest_last_error(193); // ERROR_BAD_EXE_FORMAT
+            0
+        }
+        Err(error) => {
+            rt::set_guest_last_error(file_error(&error));
+            0
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn GetBinaryTypeW(path: *const u16, output: *mut u32) -> i32 {
+    let path = unsafe { rt::wide_to_string(path) }.unwrap_or_default();
+    get_binary_type(&path, output)
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn GetBinaryTypeA(path: *const u8, output: *mut u32) -> i32 {
+    let Some(path) = (!path.is_null()).then(|| unsafe { std::ffi::CStr::from_ptr(path.cast()) }) else {
+        rt::set_guest_last_error(87);
+        return 0;
+    };
+    let (path, _) = crate::kernel32::decode_code_page(path.to_bytes(), crate::kernel32::GetACP());
+    get_binary_type(&path, output)
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn dos_path(path: &std::path::Path) -> Option<String> {
     drives::guest_path(path).unwrap_or_else(|| {
         Some(format!("C:{}", path.to_string_lossy().replace('/', "\\")))
@@ -255,6 +349,33 @@ pub(crate) fn file_flush_target(handle: usize) -> std::io::Result<Option<File>> 
     .unwrap_or_else(|| Err(std::io::ErrorKind::NotSeekable.into()))
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn clone_crt_stream_file(handle: usize) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    if let Some(fd) = stdio_index(handle) {
+        let duplicate = unsafe { libc::fcntl(fd as i32, libc::F_DUPFD_CLOEXEC, 0) };
+        if duplicate < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        return Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(duplicate) });
+    }
+    with_file(handle, |entry| match entry {
+        HostFile::Disk { file, .. } => file.try_clone().map(Into::into),
+        _ => Err(std::io::ErrorKind::InvalidInput.into()),
+    }).unwrap_or_else(|| Err(std::io::ErrorKind::InvalidInput.into()))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn crt_disk_metadata(handle: usize) -> std::io::Result<(std::fs::Metadata, String)> {
+    if let Some(fd) = stdio_index(handle) {
+        return Ok((std::fs::metadata(format!("/proc/self/fd/{fd}"))?, String::new()));
+    }
+    with_file(handle, |entry| match entry {
+        HostFile::Disk { file, path, .. } => Ok((file.metadata()?, path.clone())),
+        _ => Err(std::io::ErrorKind::InvalidInput.into()),
+    }).unwrap_or_else(|| Err(std::io::ErrorKind::InvalidInput.into()))
+}
+
 pub(crate) fn crt_end_of_file(handle: usize) -> std::io::Result<bool> {
     use std::io::{ErrorKind, Seek};
     with_file(handle, |entry| match entry {
@@ -358,6 +479,32 @@ pub unsafe extern "win64" fn GetFileAttributesA(path: *const u8) -> u32 {
 pub unsafe extern "win64" fn DeleteFileA(path: *const u8) -> i32 {
     let wide = unsafe { ansi_path(path) };
     unsafe { DeleteFileW(wide.as_ref().map_or(std::ptr::null(), |path| path.as_ptr())) }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn CreateFile2(
+    name: *const u16,
+    access: u32,
+    share: u32,
+    disposition: u32,
+    parameters: *const u8,
+) -> usize {
+    let (flags, security, template) = if parameters.is_null() {
+        (0, std::ptr::null(), 0)
+    } else {
+        let get = |offset| unsafe { parameters.add(offset).cast::<u32>().read_unaligned() };
+        if get(0) != 32 {
+            rt::set_guest_last_error(87);
+            return usize::MAX;
+        }
+        let security_qos = get(12);
+        (
+            get(4) | get(8) | security_qos | if security_qos != 0 { 0x0010_0000 } else { 0 },
+            unsafe { parameters.add(16).cast::<*const u8>().read_unaligned() },
+            unsafe { parameters.add(24).cast::<usize>().read_unaligned() },
+        )
+    };
+    unsafe { CreateFileW(name, access, share, security, disposition, flags, template) }
 }
 
 /// `CreateFileW` — open or create a host file for the guest.
@@ -467,6 +614,11 @@ pub unsafe extern "win64" fn CreateFileW(
     let delete_on_close = _flags_and_attributes & FILE_FLAG_DELETE_ON_CLOSE != 0;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     #[cfg(windows)]
+    if _flags_and_attributes & 1 != 0 {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.attributes(1); // FILE_ATTRIBUTE_READONLY
+    }
+    #[cfg(windows)]
     if desired_access & (0x0001_0000 | 0x100) != 0
         || _flags_and_attributes & (FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_DELETE_ON_CLOSE) != 0
     {
@@ -494,6 +646,33 @@ pub unsafe extern "win64" fn CreateFileW(
             let mut directory = std::fs::OpenOptions::new();
             apply_file_open_mode(&mut directory, _flags_and_attributes);
             return directory.read(true).open(host);
+        }
+        #[cfg(target_os = "linux")]
+        if _flags_and_attributes & 1 != 0
+            && matches!(creation_disposition, CREATE_NEW | CREATE_ALWAYS | OPEN_ALWAYS)
+        {
+            // Distinguish a newly created file from an existing destination
+            // without a separate existence check.
+            options.create_new(true);
+            match options.open(&host) {
+                Ok(file) => {
+                    if let Err(error) = file_attributes::set_for_handle(&file, 1) {
+                        if error.kind() != std::io::ErrorKind::Unsupported {
+                            return Err(error);
+                        }
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = file.metadata()?.permissions().mode();
+                        file.set_permissions(std::fs::Permissions::from_mode(mode & !0o222))?;
+                    }
+                    return Ok(file);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists
+                    && creation_disposition != CREATE_NEW =>
+                {
+                    options.create_new(false);
+                }
+                Err(error) => return Err(error),
+            }
         }
         options.open(host)
     }) {
@@ -942,6 +1121,10 @@ pub extern "win64" fn CloseHandle(handle: usize) -> i32 {
     if named_pipe::close(handle) {
         crate::sync::io_completion::detach_file(handle);
         return 1;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(result) = crate::kernel32::toolhelp::close(handle) {
+        return result;
     }
     #[cfg(target_os = "linux")]
     if let Some(result) = crate::kernel32::linux_jobs::close(handle) {
@@ -2397,6 +2580,17 @@ fn short_path_fallback_uses_each_apis_buffer_units() {
     std::fs::remove_file(path).unwrap();
 }
 
+pub unsafe extern "win64" fn MoveFileA(existing: *const u8, new_name: *const u8) -> i32 {
+    let existing = unsafe { ansi_path(existing) };
+    let new_name = unsafe { ansi_path(new_name) };
+    unsafe {
+        MoveFileW(
+            existing.as_ref().map_or(std::ptr::null(), |path| path.as_ptr()),
+            new_name.as_ref().map_or(std::ptr::null(), |path| path.as_ptr()),
+        )
+    }
+}
+
 pub unsafe extern "win64" fn MoveFileW(existing: *const u16, new_name: *const u16) -> i32 {
     if existing.is_null() || new_name.is_null() {
         rt::set_guest_last_error(87);
@@ -2437,12 +2631,35 @@ pub unsafe extern "win64" fn MoveFileW(existing: *const u16, new_name: *const u1
     }
 }
 
+pub unsafe extern "win64" fn MoveFileExA(existing: *const u8, new_name: *const u8, flags: u32) -> i32 {
+    let existing = unsafe { ansi_path(existing) };
+    let new_name = unsafe { ansi_path(new_name) };
+    unsafe {
+        MoveFileExW(
+            existing.as_ref().map_or(std::ptr::null(), |value| value.as_ptr()),
+            new_name.as_ref().map_or(std::ptr::null(), |value| value.as_ptr()),
+            flags,
+        )
+    }
+}
+
 /// `MoveFileExW` — move or rename a host path.
 pub unsafe extern "win64" fn MoveFileExW(
     existing: *const u16,
     new_name: *const u16,
-    _flags: u32,
+    flags: u32,
 ) -> i32 {
+    if existing.is_null() || new_name.is_null() {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    if flags & !0x0b != 0 {
+        rt::set_guest_last_error(50);
+        return 0;
+    }
+    if flags & 1 == 0 {
+        return unsafe { MoveFileW(existing, new_name) };
+    }
     let from = rt::wide_to_string(existing).unwrap_or_default();
     let to = rt::wide_to_string(new_name).unwrap_or_default();
     match writable_host_path(&from)
@@ -2453,7 +2670,7 @@ pub unsafe extern "win64" fn MoveFileExW(
             rt::log(format_args!(
                 "MoveFileExW({from:?} -> {to:?}) failed: {err}"
             ));
-            rt::set_guest_last_error(2);
+            rt::set_guest_last_error(file_error(&err));
             0
         }
     }
@@ -8141,7 +8358,7 @@ fn shell_string_duplication_converts_ansi_and_preserves_wide_units() {
 pub extern "win64" fn GetLogicalDrives() -> u32 {
     #[cfg(target_os = "linux")]
     if let Some(mask) = drives::mask() {
-        return mask;
+        return mask | dos_drive_mask();
     }
     1 << 2 // C:
 }
@@ -8171,6 +8388,212 @@ unsafe fn logical_drive_strings<T: From<u8>>(size: u32, output: *mut T) -> u32 {
     }
     unsafe { output.add(offset).write_unaligned(T::from(0)) };
     required - 1
+}
+
+#[cfg(target_os = "linux")]
+static DOS_DEVICES: std::sync::Mutex<std::collections::BTreeMap<String, Vec<String>>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(target_os = "linux")]
+fn dos_device_names(name: Option<&str>, mask: u32) -> Result<String, u32> {
+    use std::fmt::Write;
+
+    let definitions = DOS_DEVICES.lock().unwrap();
+    let mut result = String::new();
+    let Some(name) = name else {
+        let mut names = definitions
+            .keys()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>();
+        for drive in 0..26 {
+            if mask & (1 << drive) != 0 {
+                names.insert(format!("{}:", char::from(b'A' + drive)));
+            }
+        }
+        for name in names {
+            let _ = write!(result, "{name}\0");
+        }
+        result.push('\0');
+        return Ok(result);
+    };
+    if let Some(targets) = definitions.get(&name.to_uppercase()) {
+        for target in targets.iter().rev() {
+            let _ = write!(result, "{target}\0");
+        }
+    }
+    if let [letter, b':'] = name.as_bytes() {
+        if letter.is_ascii_alphabetic() {
+            let drive = letter.to_ascii_uppercase() - b'A';
+            if mask & (1 << drive) != 0 {
+                let _ = write!(result, "\\Device\\HarddiskVolume{}\0", drive + 1);
+            }
+        }
+    }
+    if result.is_empty() {
+        Err(2)
+    } else {
+        Ok(result)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn define_dos_device(flags: u32, name: Option<&str>, target: Option<&str>) -> i32 {
+    const RAW: u32 = 1;
+    const REMOVE: u32 = 2;
+    const EXACT: u32 = 4;
+    const NO_BROADCAST: u32 = 8;
+    let fail = |error| {
+        rt::set_guest_last_error(error);
+        0
+    };
+    let Some(name) = name.filter(|name| !name.is_empty() && !name.contains(['\\', '/'])) else {
+        return fail(87);
+    };
+    if flags & !(RAW | REMOVE | EXACT | NO_BROADCAST) != 0
+        || flags & EXACT != 0 && (flags & REMOVE == 0 || target.is_none())
+        || flags & REMOVE == 0 && target.is_none()
+    {
+        return fail(87);
+    }
+    let target = match target {
+        Some(path) if flags & RAW != 0 => Some(path.to_owned()),
+        Some(path) => match drives::dos_device_target(path) {
+            Some(path) => Some(path),
+            None => return fail(123),
+        },
+        None => None,
+    };
+    let name = name.to_uppercase();
+    let mut definitions = DOS_DEVICES.lock().unwrap();
+    if flags & REMOVE == 0 {
+        definitions.entry(name).or_default().push(target.unwrap());
+        return 1;
+    }
+    let Some(stack) = definitions.get_mut(&name) else {
+        return fail(2);
+    };
+    let matching = stack.iter().rposition(|existing| match target.as_deref() {
+        None => true,
+        Some(target) if flags & EXACT != 0 => existing.eq_ignore_ascii_case(target),
+        Some(target) => existing
+            .get(..target.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(target)),
+    });
+    let Some(index) = matching else {
+        return fail(2);
+    };
+    stack.remove(index);
+    if stack.is_empty() {
+        definitions.remove(&name);
+    }
+    1
+}
+
+#[cfg(target_os = "linux")]
+fn dos_drive_mask() -> u32 {
+    DOS_DEVICES
+        .lock()
+        .unwrap()
+        .keys()
+        .fold(0, |mask, name| match name.as_bytes() {
+            [letter @ b'A'..=b'Z', b':'] => mask | 1 << (letter - b'A'),
+            _ => mask,
+        })
+}
+
+#[cfg(target_os = "linux")]
+fn dos_drive_target(drive: u8) -> Option<String> {
+    let key = format!("{}:", char::from(drive));
+    DOS_DEVICES.lock().unwrap().get(&key)?.last().cloned()
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn DefineDosDeviceW(
+    flags: u32,
+    name: *const u16,
+    target: *const u16,
+) -> i32 {
+    let name = unsafe { rt::wide_to_string(name) };
+    let target = unsafe { rt::wide_to_string(target) };
+    define_dos_device(flags, name.as_deref(), target.as_deref())
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn dos_device_ansi(input: *const u8) -> Option<String> {
+    if input.is_null() {
+        return None;
+    }
+    let bytes = unsafe { std::ffi::CStr::from_ptr(input.cast()) }.to_bytes();
+    Some(
+        crate::kernel32::decode_code_page(bytes, crate::kernel32::GetACP())
+            .0
+            .into_owned(),
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn DefineDosDeviceA(
+    flags: u32,
+    name: *const u8,
+    target: *const u8,
+) -> i32 {
+    let name = unsafe { dos_device_ansi(name) };
+    let target = unsafe { dos_device_ansi(target) };
+    define_dos_device(flags, name.as_deref(), target.as_deref())
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn query_dos_device<T: Copy + Default>(
+    name: Option<&str>,
+    output: *mut T,
+    size: u32,
+    encode: impl FnOnce(&str) -> Vec<T>,
+) -> u32 {
+    let fail = |error| {
+        rt::set_guest_last_error(error);
+        0
+    };
+    if size == 0 {
+        return fail(122);
+    }
+    if output.is_null() {
+        return fail(87);
+    }
+    let names = match dos_device_names(name, drives::mask().unwrap_or(1 << 2)) {
+        Ok(names) => names,
+        Err(error) => return fail(error),
+    };
+    let mut units = encode(&names);
+    if units.len() > size as usize {
+        return fail(122);
+    }
+    if name.is_some() && units.len() < size as usize {
+        units.push(T::default());
+    }
+    for (index, unit) in units.iter().copied().enumerate() {
+        unsafe { output.add(index).write_unaligned(unit) };
+    }
+    units.len() as u32
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn QueryDosDeviceW(name: *const u16, output: *mut u16, size: u32) -> u32 {
+    let name = (!name.is_null()).then(|| unsafe { rt::wide_to_string(name) }.unwrap_or_default());
+    unsafe {
+        query_dos_device(name.as_deref(), output, size, |text| {
+            text.encode_utf16().collect()
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn QueryDosDeviceA(name: *const u8, output: *mut u8, size: u32) -> u32 {
+    let name = unsafe { dos_device_ansi(name) };
+    unsafe {
+        query_dos_device(name.as_deref(), output, size, |text| {
+            crate::kernel32::encode_code_page(text, crate::kernel32::GetACP(), b'?').0
+        })
+    }
 }
 
 pub extern "win64" fn GetDriveTypeW(root_path: *const u16) -> u32 {
@@ -8209,6 +8632,14 @@ pub extern "win64" fn GetDriveTypeW(root_path: *const u16) -> u32 {
 pub unsafe extern "win64" fn GetDriveTypeA(root_path: *const u8) -> u32 {
     let wide = unsafe { ansi_path(root_path) };
     GetDriveTypeW(wide.as_ref().map_or(std::ptr::null(), |path| path.as_ptr()))
+}
+
+pub unsafe extern "win64" fn SetFileAttributesA(name: *const u8, attributes: u32) -> i32 {
+    let Some(name) = (unsafe { ansi_path(name) }) else {
+        rt::set_guest_last_error(87);
+        return 0;
+    };
+    unsafe { SetFileAttributesW(name.as_ptr(), attributes) }
 }
 
 pub unsafe extern "win64" fn SetFileAttributesW(file_name: *const u16, attributes: u32) -> i32 {
@@ -8926,22 +9357,104 @@ pub unsafe extern "win64" fn SetFilePointer(
 }
 
 pub unsafe extern "win64" fn RemoveDirectoryW(path: *const u16) -> i32 {
-    let p = rt::wide_to_string(path).unwrap_or_default();
-    i32::from(writable_host_path(&p).and_then(std::fs::remove_dir).is_ok())
+    let Some(path) = (unsafe { rt::wide_to_string(path) }).filter(|path| !path.is_empty()) else {
+        rt::set_guest_last_error(123);
+        return 0;
+    };
+    match writable_host_path(&path).and_then(std::fs::remove_dir) {
+        Ok(()) => 1,
+        Err(error) => {
+            let code = match error.kind() {
+                std::io::ErrorKind::NotFound => 3,
+                std::io::ErrorKind::DirectoryNotEmpty => 145,
+                _ => file_error(&error),
+            };
+            rt::set_guest_last_error(code);
+            0
+        }
+    }
+}
+
+pub unsafe extern "win64" fn CopyFileA(existing: *const u8, new_name: *const u8, fail_if_exists: i32) -> i32 {
+    let existing = unsafe { ansi_path(existing) };
+    let new_name = unsafe { ansi_path(new_name) };
+    unsafe {
+        CopyFileW(
+            existing.as_ref().map_or(std::ptr::null(), |path| path.as_ptr()),
+            new_name.as_ref().map_or(std::ptr::null(), |path| path.as_ptr()),
+            fail_if_exists,
+        )
+    }
 }
 
 pub unsafe extern "win64" fn CopyFileW(
     existing: *const u16,
     new_file: *const u16,
-    _fail_if_exists: i32,
+    fail_if_exists: i32,
 ) -> i32 {
-    let src = rt::wide_to_string(existing).unwrap_or_default();
-    let dst = rt::wide_to_string(new_file).unwrap_or_default();
-    i32::from(
-        host_path(&src).and_then(|from| {
-            writable_host_path(&dst).and_then(|to| std::fs::copy(from, to))
-        }).is_ok()
-    )
+    if existing.is_null() || new_file.is_null() {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            #[link_name = "CopyFileW"]
+            fn native_copy_file(existing: *const u16, new_file: *const u16, fail: i32) -> i32;
+        }
+        let status = unsafe { native_copy_file(existing, new_file, fail_if_exists) };
+        if status == 0 {
+            rt::set_guest_last_error(std::io::Error::last_os_error().raw_os_error().unwrap_or(2) as u32);
+        }
+        status
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        let src = rt::wide_to_string(existing).unwrap_or_default();
+        let dst = rt::wide_to_string(new_file).unwrap_or_default();
+        let copy = || -> std::io::Result<()> {
+            let mut source = File::open(host_path(&src)?)?;
+            let metadata = source.metadata()?;
+            if !metadata.is_file() {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            let mut destination = File::options()
+                .write(true)
+                .create(fail_if_exists == 0)
+                .create_new(fail_if_exists != 0)
+                .open(writable_host_path(&dst)?)?;
+            let target = destination.metadata()?;
+            let target_attributes = file_attributes::for_handle(&destination, &target);
+            if target_attributes & 0x3 != 0
+                || (target.dev() == metadata.dev() && target.ino() == metadata.ino())
+            {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            destination.set_len(0)?;
+            std::io::copy(&mut source, &mut destination)?;
+            destination.set_permissions(metadata.permissions())?;
+            let attributes = file_attributes::for_handle(&source, &metadata);
+            match file_attributes::set_for_handle(&destination, attributes) {
+                Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {}
+                result => result?,
+            }
+            Ok(())
+        };
+        match copy() {
+            Ok(()) => 1,
+            Err(error) => {
+                rt::set_guest_last_error(if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    80 // ERROR_FILE_EXISTS
+                } else {
+                    file_error(&error)
+                });
+                0
+            }
+        }
+    }
 }
 
 pub unsafe extern "win64" fn MoveFileWithProgressW(
@@ -9037,6 +9550,9 @@ static GUEST_ENV: std::sync::LazyLock<std::sync::Mutex<Vec<(String, String)>>> =
             ("SystemRoot", r"C:\Windows"),
             ("USERPROFILE", r"C:\Users\Default"),
             ("USERNAME", "Default"),
+            ("COMPUTERNAME", "MEAD"),
+            ("TEMP", r"C:\Windows\Temp"),
+            ("TMP", r"C:\Windows\Temp"),
         ] {
             vars.push((name.into(), value.into()));
         }
@@ -9363,20 +9879,150 @@ fn shell_path_search_and_qualify_accepts_missing_leaf_and_bounds_output() {
     }
 }
 
+fn search_path(path: Option<&str>, name: &str, extension: Option<&str>) -> Option<String> {
+    let leaf = name.rsplit(['\\', '/']).next()?;
+    if leaf.is_empty() {
+        return None;
+    }
+    let name = if !leaf.contains('.') {
+        format!("{name}{}", extension.unwrap_or_default())
+    } else {
+        name.to_owned()
+    };
+    let exists = |candidate: &str| {
+        if !host_path(candidate).is_ok_and(|path| path.is_file()) {
+            return None;
+        }
+        crate::kernel32::guest_absolute_path(candidate)
+    };
+    if name.contains(['\\', '/', ':']) {
+        return exists(&name);
+    }
+
+    let mut directories = Vec::new();
+    if let Some(path) = path {
+        directories.extend(path.split(';').map(str::to_owned));
+    } else {
+        if let Some(application) = rt::guest_args().first() {
+            if let Some((directory, _)) = application.rsplit_once(['\\', '/']) {
+                directories.push(directory.to_owned());
+            }
+        }
+        directories.extend([String::new(), r"C:\Windows\System32".into(), r"C:\Windows".into()]);
+        if let Some(path) = lookup_guest_env("PATH") {
+            directories.extend(path.split(';').map(str::to_owned));
+        }
+    }
+    directories.iter().find_map(|directory| {
+        let directory = directory.trim_matches('"');
+        let candidate = if directory.is_empty() {
+            name.clone()
+        } else {
+            format!("{}\\{name}", directory.trim_end_matches(['\\', '/']))
+        };
+        exists(&candidate)
+    })
+}
+
 pub unsafe extern "win64" fn SearchPathW(
-    _path: *const u16,
+    path: *const u16,
     file_name: *const u16,
-    _extension: *const u16,
+    extension: *const u16,
     buffer_length: u32,
     buffer: *mut u16,
     file_part: *mut *mut u16,
 ) -> u32 {
-    let name = rt::wide_to_string(file_name).unwrap_or_default();
-    if host_path(&name).is_ok_and(|path| path.exists()) {
-        return crate::kernel32::GetFullPathNameW(file_name, buffer_length, buffer, file_part);
+    let path = unsafe { rt::wide_to_string(path) };
+    let name = unsafe { rt::wide_to_string(file_name) }.unwrap_or_default();
+    let extension = unsafe { rt::wide_to_string(extension) };
+    let Some(found) = search_path(path.as_deref(), &name, extension.as_deref()) else {
+        rt::set_guest_last_error(2);
+        return 0;
+    };
+    let found: Vec<_> = found.encode_utf16().chain([0]).collect();
+    unsafe { crate::kernel32::GetFullPathNameW(found.as_ptr(), buffer_length, buffer, file_part) }
+}
+
+pub unsafe extern "win64" fn SearchPathA(
+    path: *const u8,
+    file_name: *const u8,
+    extension: *const u8,
+    buffer_length: u32,
+    buffer: *mut u8,
+    file_part: *mut *mut u8,
+) -> u32 {
+    let decode = |pointer: *const u8| {
+        (!pointer.is_null()).then(|| {
+            let bytes = unsafe { std::ffi::CStr::from_ptr(pointer.cast()) }.to_bytes();
+            crate::kernel32::decode_code_page(bytes, crate::kernel32::GetACP()).0.into_owned()
+        })
+    };
+    let path = decode(path);
+    let name = decode(file_name).unwrap_or_default();
+    let extension = decode(extension);
+    let Some(found) = search_path(path.as_deref(), &name, extension.as_deref()) else {
+        rt::set_guest_last_error(2);
+        return 0;
+    };
+    let (bytes, _) = crate::kernel32::encode_code_page(&found, crate::kernel32::GetACP(), b'?');
+    let needed = bytes.len() as u32 + 1;
+    if buffer.is_null() || buffer_length < needed {
+        return needed;
     }
-    rt::set_guest_last_error(2);
-    0
+    unsafe {
+        buffer.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+        buffer.add(bytes.len()).write(0);
+        if !file_part.is_null() {
+            let offset = bytes.iter().rposition(|byte| matches!(byte, b'\\' | b'/')).map_or(0, |index| index + 1);
+            file_part.write_unaligned(buffer.add(offset));
+        }
+    }
+    needed - 1
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn archive_ansi_file_exports_search_and_move_without_overwriting() {
+    let directory = std::env::temp_dir().join(format!("mead-archive-path-{}", std::process::id()));
+    std::fs::create_dir(&directory).unwrap();
+    let source = directory.join("input.arc");
+    let destination = directory.join("output.arc");
+    std::fs::write(&source, b"source").unwrap();
+    std::fs::write(&destination, b"destination").unwrap();
+    let c_path = |path: &std::path::Path| std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    let search = c_path(&directory);
+    let source_arg = c_path(&source);
+    let destination_arg = c_path(&destination);
+
+    let mut output = [0u8; 512];
+    let mut part = std::ptr::null_mut();
+    let (found, leaf, no_replace, replace) = unsafe {
+        assert_eq!(CopyFileA(source_arg.as_ptr().cast(), destination_arg.as_ptr().cast(), 1), 0);
+        assert_eq!(rt::guest_last_error(), 80);
+        assert_eq!(std::fs::read(&destination).unwrap(), b"destination");
+        assert_eq!(CopyFileA(source_arg.as_ptr().cast(), source_arg.as_ptr().cast(), 0), 0);
+        assert_eq!(std::fs::read(&source).unwrap(), b"source");
+        assert_eq!(SetFileAttributesA(destination_arg.as_ptr().cast(), 1), 1);
+        assert_eq!(CopyFileA(source_arg.as_ptr().cast(), destination_arg.as_ptr().cast(), 0), 0);
+        assert_eq!(SetFileAttributesA(destination_arg.as_ptr().cast(), 0x80), 1);
+        assert_eq!(CopyFileA(source_arg.as_ptr().cast(), destination_arg.as_ptr().cast(), 0), 1);
+        assert_eq!(std::fs::read(&destination).unwrap(), b"source");
+        assert_eq!(MoveFileA(source_arg.as_ptr().cast(), destination_arg.as_ptr().cast()), 0);
+        let found = SearchPathA(
+            search.as_ptr().cast(), c"input".as_ptr().cast(), c".arc".as_ptr().cast(),
+            output.len() as u32, output.as_mut_ptr(), &mut part,
+        );
+        let leaf = (!part.is_null()).then(|| std::ffi::CStr::from_ptr(part.cast()).to_bytes().to_vec());
+        let no_replace = MoveFileExA(source_arg.as_ptr().cast(), destination_arg.as_ptr().cast(), 0);
+        let replace = MoveFileExA(source_arg.as_ptr().cast(), destination_arg.as_ptr().cast(), 1);
+        (found, leaf, no_replace, replace)
+    };
+    let final_contents = std::fs::read(destination).unwrap();
+    std::fs::remove_dir_all(directory).unwrap();
+    assert_ne!(found, 0);
+    assert_eq!(leaf.as_deref(), Some(b"input.arc".as_slice()));
+    assert_eq!((no_replace, replace), (0, 1));
+    assert_eq!(final_contents, b"source");
 }
 
 pub unsafe extern "win64" fn SetCurrentDirectoryA(path: *const u8) -> i32 {
@@ -9579,14 +10225,24 @@ pub(crate) unsafe fn read_process_environment(
     if source.is_null() {
         return Err(87);
     }
-    let limit = if unicode { MAX_ENVIRONMENT_UNITS } else { 32_767 };
+    if !unicode {
+        let mut previous_zero = false;
+        for index in 0..32_767 {
+            let zero = unsafe { source.add(index).read() } == 0;
+            if zero && previous_zero {
+                let bytes = unsafe { std::slice::from_raw_parts(source, index + 1) };
+                let text = crate::kernel32::decode_code_page(bytes, crate::kernel32::GetACP()).0;
+                let block: Vec<_> = text.encode_utf16().collect();
+                parse_environment(&block).map_err(|_| 87u32)?;
+                return Ok(block);
+            }
+            previous_zero = zero;
+        }
+        return Err(87);
+    }
     let mut block = Vec::new();
-    for index in 0..limit {
-        let unit = if unicode {
-            unsafe { source.cast::<u16>().add(index).read_unaligned() }
-        } else {
-            u16::from(unsafe { source.add(index).read() })
-        };
+    for index in 0..MAX_ENVIRONMENT_UNITS {
+        let unit = unsafe { source.cast::<u16>().add(index).read_unaligned() };
         let end = unit == 0 && block.last() == Some(&0);
         block.push(unit);
         if end {
@@ -9595,6 +10251,15 @@ pub(crate) unsafe fn read_process_environment(
         }
     }
     Err(87) // ERROR_INVALID_PARAMETER
+}
+
+#[cfg(test)]
+#[test]
+fn ansi_process_environment_decodes_using_guest_code_page() {
+    let text = "MEAD_CHILD_TEST=café\0\0";
+    let (bytes, _) = crate::kernel32::encode_code_page(text, crate::kernel32::GetACP(), b'?');
+    let wide = unsafe { read_process_environment(bytes.as_ptr(), false) }.unwrap();
+    assert_eq!(String::from_utf16(&wide).unwrap(), text);
 }
 
 pub fn guest_environment_block() -> Vec<u16> {
@@ -9613,28 +10278,53 @@ pub fn guest_environment_block() -> Vec<u16> {
     wide
 }
 
-static ENVIRONMENT_SNAPSHOTS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<usize, usize>>,
-> = std::sync::LazyLock::new(Default::default);
+pub fn guest_environment_block_oem() -> Vec<u8> {
+    let text = String::from_utf16_lossy(&guest_environment_block());
+    crate::kernel32::encode_code_page(&text, crate::kernel32::GetOEMCP(), b'?').0
+}
 
-/// `GetEnvironmentStringsW` — the guest environment as a double-NUL wide block.
-pub unsafe extern "win64" fn GetEnvironmentStringsW() -> usize {
-    let block = guest_environment_block().into_boxed_slice();
+type EnvironmentSnapshots =
+    std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<usize, usize>>>;
+
+static NARROW_ENVIRONMENT_SNAPSHOTS: EnvironmentSnapshots =
+    std::sync::LazyLock::new(Default::default);
+static WIDE_ENVIRONMENT_SNAPSHOTS: EnvironmentSnapshots =
+    std::sync::LazyLock::new(Default::default);
+
+fn record_environment_snapshot<T>(snapshots: &EnvironmentSnapshots, block: Vec<T>) -> usize {
+    let block = block.into_boxed_slice();
     let length = block.len();
-    let address = Box::into_raw(block) as *mut u16 as usize;
-    ENVIRONMENT_SNAPSHOTS.lock().unwrap().insert(address, length);
+    let address = Box::into_raw(block) as *mut T as usize;
+    snapshots.lock().unwrap().insert(address, length);
     address
 }
 
-pub extern "win64" fn FreeEnvironmentStringsW(block: usize) -> i32 {
-    let Some(length) = ENVIRONMENT_SNAPSHOTS.lock().unwrap().remove(&block) else {
+fn free_environment_snapshot<T>(snapshots: &EnvironmentSnapshots, address: usize) -> i32 {
+    let Some(length) = snapshots.lock().unwrap().remove(&address) else {
         rt::set_guest_last_error(87); // ERROR_INVALID_PARAMETER
         return 0;
     };
-    let allocation = std::ptr::slice_from_raw_parts_mut(block as *mut u16, length);
-    // The exact allocation was removed from the registry by this caller.
-    drop(unsafe { Box::from_raw(allocation) });
+    let block = std::ptr::slice_from_raw_parts_mut(address as *mut T, length);
+    // Each map contains only snapshots allocated with its own element type.
+    drop(unsafe { Box::from_raw(block) });
     1
+}
+
+pub extern "win64" fn GetEnvironmentStringsA() -> usize {
+    record_environment_snapshot(&NARROW_ENVIRONMENT_SNAPSHOTS, guest_environment_block_oem())
+}
+
+pub extern "win64" fn FreeEnvironmentStringsA(block: usize) -> i32 {
+    free_environment_snapshot::<u8>(&NARROW_ENVIRONMENT_SNAPSHOTS, block)
+}
+
+/// The guest environment as a double-NUL-terminated UTF-16 block.
+pub unsafe extern "win64" fn GetEnvironmentStringsW() -> usize {
+    record_environment_snapshot(&WIDE_ENVIRONMENT_SNAPSHOTS, guest_environment_block())
+}
+
+pub extern "win64" fn FreeEnvironmentStringsW(block: usize) -> i32 {
+    free_environment_snapshot::<u16>(&WIDE_ENVIRONMENT_SNAPSHOTS, block)
 }
 
 #[cfg(test)]
@@ -9672,6 +10362,8 @@ mod tests {
         let malformed = wide("MissingEquals\0");
         unsafe {
             assert_eq!(super::SetEnvironmentStringsW(old.as_ptr()), 1);
+            let narrow = super::GetEnvironmentStringsA();
+            assert_ne!(narrow, 0);
             assert_eq!(NeedCurrentDirectoryForExePathW(bare.as_ptr()), 1);
             assert_eq!(super::SetEnvironmentStringsW(replacement.as_ptr()), 1);
             assert_eq!(NeedCurrentDirectoryForExePathW(bare.as_ptr()), 0);
@@ -9681,7 +10373,16 @@ mod tests {
             assert_eq!(super::SetEnvironmentStringsW(malformed.as_ptr()), 0);
             assert_eq!(super::SetEnvironmentStringsW(std::ptr::null()), 0);
             assert_eq!(super::guest_environment_block(), replacement);
+            let old_bytes = b"Old=old\0\0";
+            assert_eq!(std::slice::from_raw_parts(narrow as *const u8, old_bytes.len()), old_bytes);
+            assert_eq!(super::FreeEnvironmentStringsW(narrow), 0);
+            assert_eq!(super::FreeEnvironmentStringsA(narrow), 1);
+            assert_eq!(super::FreeEnvironmentStringsA(narrow), 0);
+            let unicode = wide("Value=é\0");
+            assert_eq!(super::SetEnvironmentStringsW(unicode.as_ptr()), 1);
+            assert_eq!(super::guest_environment_block_oem(), "Value=é\0\0".as_bytes());
             assert_eq!(super::SetEnvironmentStringsW([0u16; 2].as_ptr()), 1);
+            assert_eq!(super::guest_environment_block_oem(), [0, 0]);
             assert_eq!(NeedCurrentDirectoryForExePathW(bare.as_ptr()), 1);
         }
     }

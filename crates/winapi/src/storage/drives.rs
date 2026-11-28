@@ -83,6 +83,10 @@ fn case_insensitive_entry(parent: &Path, name: &str) -> PathBuf {
 
 impl Drives {
     fn parse(&self, raw: &str) -> io::Result<DosPath> {
+        self.parse_with_aliases(raw, 0)
+    }
+
+    fn parse_with_aliases(&self, raw: &str, depth: u8) -> io::Result<DosPath> {
         let text = raw.replace('/', "\\");
         let extended = text
             .strip_prefix(r"\\?\")
@@ -101,6 +105,28 @@ impl Drives {
             }
             _ => (self.active, text),
         };
+        if let Some(target) = super::dos_drive_target(drive) {
+            let Some(target) = target.strip_prefix(r"\??\") else {
+                return Err(invalid_path());
+            };
+            if depth >= 26
+                || !matches!(target.as_bytes(), [letter, b':', b'\\', ..] if letter.is_ascii_alphabetic())
+            {
+                return Err(invalid_path());
+            }
+            let mut suffix = Vec::new();
+            for part in remaining.split('\\') {
+                match part {
+                    "" | "." => {}
+                    ".." => {
+                        suffix.pop();
+                    }
+                    _ => suffix.push(part),
+                }
+            }
+            let expanded = format!("{}\\{}", target.trim_end_matches('\\'), suffix.join("\\"));
+            return self.parse_with_aliases(&expanded, depth + 1);
+        }
         let mount = self.mounts.get(&drive).ok_or_else(missing_drive)?;
         let mut parts = if remaining.starts_with('\\') {
             Vec::new()
@@ -481,6 +507,12 @@ fn shared_runtime_path(root: &Path, path: &Path) -> bool {
         && ["dotnet", "Java", "Eclipse Adoptium"]
             .iter()
             .any(|name| second.eq_ignore_ascii_case(name))
+}
+
+pub(super) fn dos_device_target(raw: &str) -> Option<String> {
+    let drives = DRIVES.get()?.lock().unwrap();
+    let path = drives.parse(raw).ok()?;
+    Some(format!(r"\??\{}", path.name()))
 }
 
 pub(crate) fn host_path(raw: &str, write: bool) -> Option<io::Result<PathBuf>> {

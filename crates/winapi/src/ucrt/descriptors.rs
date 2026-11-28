@@ -1,7 +1,8 @@
 //! CRT file descriptor ownership over Mead's Win32 handles.
 
 use crate::{msvcrt, storage};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 const EBADF: i32 = 9;
 const EMFILE: i32 = 24;
@@ -11,6 +12,10 @@ const O_BINARY: i32 = 0x8000;
 const O_WTEXT: i32 = 0x10000;
 const O_U16TEXT: i32 = 0x20000;
 const O_U8TEXT: i32 = 0x40000;
+const CRT_PERMISSION_BITS: i32 = 0x180;
+const CRT_WRITE_PERMISSION: i32 = 0x80;
+static CREATION_MASK: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
 const LIMIT: usize = 8192;
 
 #[derive(Clone)]
@@ -47,6 +52,66 @@ static DESCRIPTORS: LazyLock<Mutex<Vec<Option<Descriptor>>>> = LazyLock::new(|| 
     )
 });
 
+const LEGACY_BLOCK_SIZE: usize = 32;
+
+#[repr(C)]
+struct LegacyIoInfo {
+    handle: AtomicUsize,
+    flags: AtomicU8,
+    reserved: [u8; 47],
+}
+
+const _: () = assert!(std::mem::size_of::<LegacyIoInfo>() == 56);
+
+struct LegacyIoTable {
+    entries: Box<[LegacyIoInfo]>,
+    blocks: Box<[usize]>,
+}
+
+static LEGACY_IO: OnceLock<LegacyIoTable> = OnceLock::new();
+
+pub(crate) fn legacy_io_table() -> usize {
+    let descriptors = DESCRIPTORS.lock().unwrap();
+    LEGACY_IO.get_or_init(|| {
+        let entries = (0..LIMIT).map(|_| LegacyIoInfo {
+            handle: AtomicUsize::new(usize::MAX),
+            flags: AtomicU8::new(0),
+            reserved: [0; 47],
+        }).collect::<Box<[_]>>();
+        for (fd, entry) in descriptors.iter().enumerate() {
+            update_legacy_entry(&entries[fd], entry.as_ref());
+        }
+        let blocks = entries.chunks_exact(LEGACY_BLOCK_SIZE)
+            .map(|block| block.as_ptr() as usize).collect();
+        LegacyIoTable { entries, blocks }
+    }).blocks.as_ptr() as usize
+}
+
+fn update_legacy_entry(info: &LegacyIoInfo, entry: Option<&Descriptor>) {
+    let (handle, flags) = entry.map_or((usize::MAX, 0), |entry| {
+        let kind = match storage::GetFileType(entry.handle) {
+            2 => 0x40, // FDEV
+            3 => 0x08, // FPIPE
+            _ => 0,
+        };
+        let text = if entry.mode == O_BINARY { 0 } else { 0x80 };
+        (entry.handle, 1 | kind | text)
+    });
+    info.handle.store(handle, Relaxed);
+    info.flags.store(flags, Relaxed);
+}
+
+fn sync_legacy_entry(fd: usize, entry: Option<&Descriptor>) {
+    if let Some(table) = LEGACY_IO.get() {
+        update_legacy_entry(&table.entries[fd], entry);
+    }
+}
+
+fn legacy_detached(fd: usize) -> bool {
+    LEGACY_IO.get().and_then(|table| table.entries.get(fd))
+        .is_some_and(|info| info.handle.load(Relaxed) == usize::MAX)
+}
+
 fn errno(code: i32) -> i32 {
     unsafe { (msvcrt::_errno() as *mut i32).write(code) };
     -1
@@ -54,12 +119,14 @@ fn errno(code: i32) -> i32 {
 
 fn allocate(table: &mut Vec<Option<Descriptor>>, descriptor: Descriptor) -> Result<i32, i32> {
     if let Some(index) = table.iter().position(Option::is_none) {
+        sync_legacy_entry(index, Some(&descriptor));
         table[index] = Some(descriptor);
         return Ok(index as i32);
     }
     if table.len() == LIMIT {
         return Err(EMFILE);
     }
+    sync_legacy_entry(table.len(), Some(&descriptor));
     table.push(Some(descriptor));
     Ok((table.len() - 1) as i32)
 }
@@ -69,7 +136,7 @@ fn lookup(table: &[Option<Descriptor>], fd: i32) -> Result<Descriptor, i32> {
         .get(fd as usize)
         .cloned()
         .flatten()
-        .filter(|entry| storage::is_crt_file_handle(entry.handle))
+        .filter(|entry| !legacy_detached(fd as usize) && storage::is_crt_file_handle(entry.handle))
         .ok_or(EBADF)
 }
 
@@ -122,8 +189,12 @@ pub(crate) fn close_stream_descriptor(fd: i32, handle: usize) {
     let Some(slot) = table.get_mut(fd as usize) else { return };
     if slot.as_ref().is_some_and(|entry| entry.handle == handle) {
         *slot = None;
+        let detached = legacy_detached(fd as usize);
+        sync_legacy_entry(fd as usize, None);
         drop(table);
-        storage::CloseHandle(handle);
+        if !detached {
+            storage::CloseHandle(handle);
+        }
     }
 }
 
@@ -148,6 +219,19 @@ pub extern "win64" fn open_osfhandle(handle: usize, flags: i32) -> i32 {
     .unwrap_or_else(errno)
 }
 
+pub extern "win64" fn umask(mask: i32) -> i32 {
+    CREATION_MASK.swap(mask, std::sync::atomic::Ordering::Relaxed)
+}
+
+pub unsafe extern "win64" fn umask_s(mask: i32, previous: *mut i32) -> i32 {
+    if previous.is_null() || mask & !CRT_PERMISSION_BITS != 0 {
+        errno(EINVAL);
+        return EINVAL;
+    }
+    unsafe { previous.write_unaligned(umask(mask)) };
+    0
+}
+
 pub unsafe extern "win64" fn open_fd(path: *const u8, flags: i32, permissions: i32) -> i32 {
     if path.is_null() {
         return errno(EINVAL);
@@ -157,7 +241,56 @@ pub unsafe extern "win64" fn open_fd(path: *const u8, flags: i32, permissions: i
     unsafe { open_wide_fd(wide.as_ptr(), flags, permissions) }
 }
 
+fn sharing_flags(sharing: i32, flags: i32) -> Option<u32> {
+    let sharing = match sharing {
+        0x10 => 0, // _SH_DENYRW
+        0x20 => 1, // _SH_DENYWR
+        0x30 => 2, // _SH_DENYRD
+        0x40 => 3, // _SH_DENYNO
+        0x80 => u32::from(flags & 3 == 0), // _SH_SECURE
+        _ => return None,
+    };
+    Some(sharing)
+}
+
+pub unsafe extern "win64" fn sopen(path: *const u8, flags: i32, sharing: i32, permissions: i32) -> i32 {
+    let wide = unsafe { storage::ansi_path(path) };
+    unsafe { wsopen(wide.as_ref().map_or(std::ptr::null(), |path| path.as_ptr()), flags, sharing, permissions) }
+}
+
+pub unsafe extern "win64" fn wsopen(path: *const u16, flags: i32, sharing: i32, permissions: i32) -> i32 {
+    let Some(share) = sharing_flags(sharing, flags) else { return errno(EINVAL) };
+    unsafe { open_wide_with_share(path, flags, permissions, share) }
+}
+
+pub unsafe extern "win64" fn sopen_s(
+    output: *mut i32, path: *const u8, flags: i32, sharing: i32, permissions: i32,
+) -> i32 {
+    let wide = unsafe { storage::ansi_path(path) };
+    unsafe { wsopen_s(output, wide.as_ref().map_or(std::ptr::null(), |path| path.as_ptr()), flags, sharing, permissions) }
+}
+
+pub unsafe extern "win64" fn wsopen_s(
+    output: *mut i32, path: *const u16, flags: i32, sharing: i32, permissions: i32,
+) -> i32 {
+    if output.is_null() {
+        errno(EINVAL);
+        return EINVAL;
+    }
+    let fd = unsafe { wsopen(path, flags, sharing, permissions) };
+    unsafe { output.write_unaligned(fd) };
+    if fd < 0 {
+        unsafe { (msvcrt::_errno() as *const i32).read() }
+    } else {
+        0
+    }
+}
+
 pub unsafe extern "win64" fn open_wide_fd(path: *const u16, flags: i32, permissions: i32) -> i32 {
+    unsafe { open_wide_with_share(path, flags, permissions, 7) }
+}
+
+unsafe fn open_wide_with_share(path: *const u16, flags: i32, permissions: i32, share: u32) -> i32 {
     const APPEND: i32 = 0x8;
     const CREATE: i32 = 0x100;
     const TRUNCATE: i32 = 0x200;
@@ -172,7 +305,7 @@ pub unsafe extern "win64" fn open_wide_fd(path: *const u16, flags: i32, permissi
     let truncate = flags & TRUNCATE != 0;
     let exclusive = create && flags & EXCLUSIVE != 0;
     if path.is_null() || access == 3 || (truncate && !writable)
-        || (create && permissions & !0x180 != 0)
+        || (create && permissions & !CRT_PERMISSION_BITS != 0)
     {
         return errno(EINVAL);
     }
@@ -186,11 +319,14 @@ pub unsafe extern "win64" fn open_wide_fd(path: *const u16, flags: i32, permissi
     let mut translation = mode(flags);
     let unicode = matches!(translation, O_WTEXT | O_U16TEXT | O_U8TEXT);
     let open = |access, disposition, attributes| unsafe {
-        storage::CreateFileW(path, access, 7, std::ptr::null(), disposition, attributes, 0)
+        storage::CreateFileW(path, access, share | if flags & TEMPORARY != 0 { 4 } else { 0 }, std::ptr::null(), disposition, attributes, 0)
     };
     let desired = if access != 1 { READ } else { 0 }
         | if append { 4 } else if writable { WRITE } else { 0 };
-    let attributes = if flags & TEMPORARY != 0 { 0x0400_0000 } else { 0 };
+    let readonly = create
+        && permissions & !CREATION_MASK.load(std::sync::atomic::Ordering::Relaxed) & CRT_WRITE_PERMISSION == 0;
+    let attributes = if flags & TEMPORARY != 0 { 0x0400_0000 } else { 0 }
+        | u32::from(readonly);
     let handle = open(desired, disposition, attributes);
     if handle == usize::MAX {
         return errno(io_error());
@@ -249,7 +385,10 @@ pub extern "win64" fn setmode(fd: i32, mode: i32) -> i32 {
     if lookup(&table, fd).is_err() {
         return errno(EBADF);
     }
-    std::mem::replace(&mut table[fd as usize].as_mut().unwrap().mode, mode)
+    let entry = table[fd as usize].as_mut().unwrap();
+    let previous = std::mem::replace(&mut entry.mode, mode);
+    sync_legacy_entry(fd as usize, Some(entry));
+    previous
 }
 
 pub extern "win64" fn dup(fd: i32) -> i32 {
@@ -281,7 +420,9 @@ pub extern "win64" fn dup2(source: i32, target: i32) -> i32 {
         if table.len() <= target as usize {
             table.resize(target as usize + 1, None);
         }
-        table[target as usize].replace(entry)
+        let detached = legacy_detached(target as usize);
+        sync_legacy_entry(target as usize, Some(&entry));
+        table[target as usize].replace(entry).filter(|_| !detached)
     };
     if let Some(old) = old {
         storage::CloseHandle(old.handle);
@@ -290,13 +431,17 @@ pub extern "win64" fn dup2(source: i32, target: i32) -> i32 {
 }
 
 pub extern "win64" fn close_fd(fd: i32) -> i32 {
-    let entry = DESCRIPTORS
-        .lock()
-        .unwrap()
-        .get_mut(fd as usize)
-        .and_then(Option::take);
+    let (entry, detached) = {
+        let mut table = DESCRIPTORS.lock().unwrap();
+        let entry = table.get_mut(fd as usize).and_then(Option::take);
+        let detached = legacy_detached(fd as usize);
+        if entry.is_some() {
+            sync_legacy_entry(fd as usize, None);
+        }
+        (entry, detached)
+    };
     match entry {
-        Some(entry) if storage::CloseHandle(entry.handle) != 0 => 0,
+        Some(entry) if detached || storage::CloseHandle(entry.handle) != 0 => 0,
         _ => errno(EBADF),
     }
 }
@@ -783,6 +928,44 @@ mod tests {
     use std::ptr;
 
     static TEST_DESCRIPTORS: Mutex<()> = Mutex::new(());
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn crt_creation_mask_only_marks_new_guest_files_readonly() {
+        const CHILD: &str = "MEAD_TEST_CRT_CREATION_MASK";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "ucrt::descriptors::tests::crt_creation_mask_only_marks_new_guest_files_readonly"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stdout));
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("mead-crt-creation-mask-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let existing = dir.join("existing");
+        std::fs::write(&existing, b"existing").unwrap();
+        let new = dir.join("new");
+        let wide = |path: &std::path::Path| {
+            path.to_str().unwrap().encode_utf16().chain([0]).collect::<Vec<_>>()
+        };
+        let existing = wide(&existing);
+        let new = wide(&new);
+        assert_eq!(umask(CRT_WRITE_PERMISSION), 0);
+        let created = unsafe { open_wide_fd(new.as_ptr(), O_BINARY | 0x101, CRT_PERMISSION_BITS) };
+        assert!(created >= 0);
+        assert_eq!(unsafe { write_fd(created, b"x".as_ptr(), 1) }, 1);
+        assert_eq!(close_fd(created), 0);
+        let reopened = unsafe { open_wide_fd(existing.as_ptr(), O_BINARY | 0x101, CRT_PERMISSION_BITS) };
+        assert!(reopened >= 0);
+        assert_eq!(close_fd(reopened), 0);
+        assert_eq!(unsafe { storage::GetFileAttributesW(new.as_ptr()) } & 1, 1);
+        assert_eq!(unsafe { storage::GetFileAttributesW(existing.as_ptr()) } & 1, 0);
+        assert_eq!(unsafe { open_wide_fd(new.as_ptr(), O_BINARY | 1, 0) }, -1);
+        assert_eq!(umask(0), CRT_WRITE_PERMISSION);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn unicode_open_writes_and_detects_bom_and_preserves_encoding_on_append() {

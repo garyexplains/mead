@@ -16,6 +16,7 @@ pub(crate) fn display_adapter_identity() -> Option<(&'static str, u32, u32)> {
 }
 
 pub(crate) mod d3d11;
+pub(crate) mod d3d11_interop;
 pub(crate) mod dcomp;
 pub(crate) use host::read_present_image;
 pub(crate) mod indirect_shader;

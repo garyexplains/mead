@@ -118,8 +118,10 @@ pub fn run(image_path: &Path, guest_args: &[String]) -> i32 {
     unsafe {
         std::ptr::copy_nonoverlapping(mapped.bytes().as_ptr(), mapping.as_mut_ptr(), mapped.size());
     }
+    mead_winapi::ucrt::linux_time::initialize_clock();
     rt::set_guest_image_base(actual_base);
     rt::set_guest_image_size(image.optional.size_of_image as u64);
+    mead_winapi::kernel32::set_main_image_timestamp(image.coff.time_date_stamp);
     if let Some(exports) = image.exports() {
         mead_winapi::kernel32::register_main_exports(image_path, exports);
     }

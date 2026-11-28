@@ -139,6 +139,7 @@ pub(super) fn press(key: u32, x_modifiers: u32) -> bool {
             wp: entry.id as isize as usize,
             lp: ((key << 16) | modifiers) as isize,
             time: message_ticks(),
+            extra: 0,
             point: pointer_position(),
             pointer: None,
         });

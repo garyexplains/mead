@@ -234,20 +234,52 @@ fn resize_memory(data: &mut Vec<u8>, length: usize) -> io::Result<()> {
     Ok(())
 }
 
+struct AgileInterface(usize);
+
+impl Drop for AgileInterface {
+    fn drop(&mut self) {
+        unsafe { release_interface(self.0) };
+    }
+}
+
+unsafe fn release_interface(pointer: usize) {
+    let table = unsafe { *(pointer as *const *const usize) };
+    let release: unsafe extern "win64" fn(usize) -> u32 =
+        unsafe { std::mem::transmute(*table.add(2)) };
+    unsafe { release(pointer) };
+}
+
+unsafe fn query_interface(pointer: usize, iid: *const u8, output: *mut usize) -> i32 {
+    let table = unsafe { *(pointer as *const *const usize) };
+    let query: unsafe extern "win64" fn(usize, *const u8, *mut usize) -> i32 =
+        unsafe { std::mem::transmute(*table) };
+    unsafe { query(pointer, iid, output) }
+}
+
+type Marshaled = Arc<Mutex<Option<AgileInterface>>>;
+
 #[repr(C)]
 struct Stream {
     table: usize,
     backing: Arc<Backing>,
     position: Mutex<u64>,
     mode: u32,
+    marshaled: Option<Marshaled>,
 }
 
 fn object(backing: Arc<Backing>, position: u64, mode: u32) -> *const Stream {
+    object_with_marshaled(backing, position, mode, None)
+}
+
+fn object_with_marshaled(
+    backing: Arc<Backing>, position: u64, mode: u32, marshaled: Option<Marshaled>,
+) -> *const Stream {
     Arc::into_raw(Arc::new(Stream {
         table: TABLE.0.as_ptr() as usize,
         backing,
         position: Mutex::new(position),
         mode,
+        marshaled,
     }))
 }
 
@@ -631,6 +663,83 @@ pub unsafe extern "win64" fn SHOpenRegStream2A(
             mode,
         )
     }
+}
+
+pub unsafe extern "win64" fn CoMarshalInterThreadInterfaceInStream(
+    iid: *const u8,
+    unknown: usize,
+    output: *mut usize,
+) -> i32 {
+    const AGILE: u128 = 0x905b8fca64eeffc049e0e9cc94ea2b94;
+    if output.is_null() {
+        return INVALID;
+    }
+    unsafe { output.write_unaligned(0) };
+    if iid.is_null() || unknown == 0 {
+        return INVALID;
+    }
+    let mut token = 0;
+    let status = unsafe { super::CoGetContextToken(&mut token) };
+    if status < 0 {
+        return status;
+    }
+    let mut agile = 0;
+    let status = unsafe { query_interface(unknown, AGILE.to_le_bytes().as_ptr(), &mut agile) };
+    if status < 0 || agile == 0 {
+        return NO_INTERFACE;
+    }
+    unsafe { release_interface(agile) };
+    let mut interface = 0;
+    let status = unsafe { query_interface(unknown, iid, &mut interface) };
+    if status < 0 {
+        return status;
+    }
+    if interface == 0 {
+        return NO_INTERFACE;
+    }
+    let reference = Arc::new(Mutex::new(Some(AgileInterface(interface))));
+    let backing = Backing::Memory(Mutex::new(MemoryStream {
+        bytes: Vec::new(),
+        registry: None,
+        unavailable_registry: false,
+    }));
+    let stream = object_with_marshaled(Arc::new(backing), 0, 2, Some(reference));
+    unsafe { output.write_unaligned(stream as usize) };
+    0
+}
+
+pub unsafe extern "win64" fn CoGetInterfaceAndReleaseStream(
+    stream: usize, iid: *const u8, output: *mut usize,
+) -> i32 {
+    if stream == 0 {
+        return INVALID;
+    }
+    let result = (|| {
+        if output.is_null() {
+            return INVALID;
+        }
+        unsafe { output.write_unaligned(0) };
+        if iid.is_null() {
+            return INVALID;
+        }
+        let mut token = 0;
+        let status = unsafe { super::CoGetContextToken(&mut token) };
+        if status < 0 {
+            return status;
+        }
+        let table = unsafe { (stream as *const usize).read() };
+        if table != TABLE.0.as_ptr() as usize {
+            return 0x8000_4001u32 as i32; // E_NOTIMPL
+        }
+        let stream = unsafe { &*(stream as *const Stream) };
+        let reference = stream.marshaled.as_ref().and_then(|reference| reference.lock().unwrap().take());
+        let Some(reference) = reference else {
+            return 0x8004_01fdu32 as i32; // CO_E_OBJNOTCONNECTED
+        };
+        unsafe { query_interface(reference.0, iid, output) }
+    })();
+    unsafe { release_interface(stream) };
+    result
 }
 
 pub unsafe extern "win64" fn CreateStreamOnHGlobal(
@@ -1161,7 +1270,7 @@ unsafe extern "win64" fn clone_stream(this: &Stream, out: *mut *const Stream) ->
         return INVALID;
     }
     let position = *this.position.lock().unwrap();
-    unsafe { out.write_unaligned(object(this.backing.clone(), position, this.mode)) };
+    unsafe { out.write_unaligned(object_with_marshaled(this.backing.clone(), position, this.mode, this.marshaled.clone())) };
     0
 }
 
@@ -1187,6 +1296,55 @@ static TABLE: Table = Table([
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agile_interface_stream_can_be_consumed_on_another_apartment() {
+        use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+        #[repr(C)]
+        struct Agile {
+            table: *const usize,
+            references: AtomicU32,
+        }
+        extern "win64" fn retain(object: &Agile) -> u32 {
+            object.references.fetch_add(1, Relaxed) + 1
+        }
+        extern "win64" fn release(object: &Agile) -> u32 {
+            object.references.fetch_sub(1, Relaxed) - 1
+        }
+        unsafe extern "win64" fn query(object: &Agile, iid: *const u128, out: *mut usize) -> i32 {
+            if !matches!(unsafe { iid.read_unaligned() },
+                UNKNOWN | 0x905b8fca64eeffc049e0e9cc94ea2b94)
+            {
+                return NO_INTERFACE;
+            }
+            retain(object);
+            unsafe { out.write_unaligned(object as *const Agile as usize) };
+            0
+        }
+
+        let table = [query as *const () as usize, retain as *const () as usize, release as *const () as usize];
+        let object = Agile { table: table.as_ptr(), references: AtomicU32::new(1) };
+        let original = &object as *const Agile as usize;
+        let mut stream = 0;
+        assert_eq!(crate::ole::CoInitializeEx(ptr::null_mut(), 2), 0);
+        assert_eq!(unsafe {
+            CoMarshalInterThreadInterfaceInStream(UNKNOWN.to_le_bytes().as_ptr(), original, &mut stream)
+        }, 0);
+        assert_eq!(object.references.load(Relaxed), 2);
+        std::thread::spawn(move || {
+            assert_eq!(crate::ole::CoInitializeEx(ptr::null_mut(), 2), 0);
+            let mut output = 0;
+            assert_eq!(unsafe {
+                CoGetInterfaceAndReleaseStream(stream, UNKNOWN.to_le_bytes().as_ptr(), &mut output)
+            }, 0);
+            assert_eq!(output, original);
+            unsafe { release_interface(output) };
+            crate::ole::CoUninitialize();
+        }).join().unwrap();
+        assert_eq!(object.references.load(Relaxed), 1);
+        crate::ole::CoUninitialize();
+    }
 
     #[test]
     fn global_stream_uses_caller_memory_and_publishes_reallocation_to_clones() {

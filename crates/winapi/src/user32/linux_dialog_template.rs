@@ -190,7 +190,7 @@ pub(super) fn end(hwnd: usize, result: isize) -> bool {
     true
 }
 
-pub(super) unsafe fn show_modal(
+pub(crate) unsafe fn show_modal(
     template: &[u8],
     instance: usize,
     parent: usize,

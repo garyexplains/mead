@@ -253,6 +253,31 @@ fn open_pcm(
     (!pointer.is_null()).then(|| (Stream(pulse, pointer), chunk))
 }
 
+/// A persistent PCM output stream, serialized by its caller.
+pub(crate) struct PcmPlayback(Stream<'static>);
+
+// PulseAudio simple streams can move between threads. Access to a stream
+// must remain serialized, including when it is closed.
+unsafe impl Send for PcmPlayback {}
+
+impl PcmPlayback {
+    pub(crate) fn open(spec: &SampleSpec, frame_bytes: usize) -> Option<Self> {
+        open_pcm(spec, frame_bytes, c"Media Foundation").map(|(stream, _)| Self(stream))
+    }
+
+    pub(crate) fn write(&mut self, bytes: &[u8]) -> bool {
+        let mut error = 0;
+        let Stream(pulse, pointer) = self.0;
+        unsafe { (pulse.write)(pointer, bytes.as_ptr(), bytes.len(), &mut error) >= 0 }
+    }
+
+    pub(crate) fn flush(&mut self) -> bool {
+        let mut error = 0;
+        let Stream(pulse, pointer) = self.0;
+        unsafe { (pulse.flush)(pointer, &mut error) >= 0 }
+    }
+}
+
 pub(crate) fn stream_pcm(
     spec: &SampleSpec,
     frame_bytes: usize,

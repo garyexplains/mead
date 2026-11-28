@@ -898,6 +898,8 @@ struct QueuedMessage {
     lp: isize,
     time: u32,
     #[cfg(target_os = "linux")]
+    extra: isize,
+    #[cfg(target_os = "linux")]
     point: [i32; 2],
     #[cfg(target_os = "linux")]
     pointer: Option<linux_pointer::Sample>,
@@ -1029,6 +1031,8 @@ fn double_click_uses_target_button_distance_and_wrapping_event_time() {
 /// Enqueue a message for `GetMessageW` to deliver.
 #[cfg(not(windows))]
 fn post_queued(hwnd: usize, message: u32, wp: usize, lp: isize) {
+    #[cfg(target_os = "linux")]
+    let (time, extra) = linux_send_input::queued_metadata();
     MESSAGE_QUEUE
         .lock()
         .unwrap()
@@ -1041,6 +1045,11 @@ fn post_queued(hwnd: usize, message: u32, wp: usize, lp: isize) {
             message,
             wp,
             lp,
+            #[cfg(target_os = "linux")]
+            time,
+            #[cfg(target_os = "linux")]
+            extra,
+            #[cfg(not(target_os = "linux"))]
             time: message_ticks(),
             #[cfg(target_os = "linux")]
             point: pointer_position(),
@@ -1153,8 +1162,8 @@ fn drain_host_events() {
         let HostEvent {
             kind,
             param: button_or_vk,
-            x,
-            y,
+            mut x,
+            mut y,
             modifiers,
             ..
         } = event;
@@ -1162,14 +1171,17 @@ fn drain_host_events() {
             && !matches!(kind, HostEventKind::Expose | HostEventKind::Resize { .. } | HostEventKind::VisibilityChanged | HostEventKind::Minimized(_) | HostEventKind::Maximized(_)) {
             continue;
         }
+        let mut mouse_screen = None;
         if let HostEventKind::MouseMove { screen } | HostEventKind::MouseDown { screen, .. }
             | HostEventKind::MouseUp { screen } = kind
         {
-            let [x, y] = screen;
-            linux_send_input::real_pointer_event();
-            POINTER_POSITION.store(u64::from(x as u32) | (u64::from(y as u32) << 32),
-                std::sync::atomic::Ordering::Relaxed);
+            let position = clip_host_pointer_event(hwnd, screen);
+            x = x.saturating_add(position[0].saturating_sub(screen[0]));
+            y = y.saturating_add(position[1].saturating_sub(screen[1]));
+            mouse_screen = Some(position);
+            linux_send_input::remember_pointer(position, false);
         }
+        let modifiers = modifiers | HOST_EXTRA_BUTTONS.load(std::sync::atomic::Ordering::Relaxed);
         match kind {
             HostEventKind::Destroyed => {},
             HostEventKind::VisibilityChanged => occlusion_changed = true,
@@ -1251,7 +1263,11 @@ fn drain_host_events() {
                     post_pointer(hwnd, WM_MOUSEMOVE, x, y, modifiers, None);
                 }
             }
-            HostEventKind::MouseDown { timestamp, .. } => {
+            HostEventKind::MouseDown { timestamp, screen } => {
+                let screen = mouse_screen.unwrap_or(screen);
+                if post_host_extra_button(hwnd, [x, y], modifiers, button_or_vk, Some(timestamp)) {
+                    continue;
+                }
                 if button_or_vk == 1 && (linux_ui::mouse_button(hwnd, x, y, true)
                     || (POINTER_CAPTURE.get() == 0 && linux_bars::pointer(hwnd, x, y, true))
                     || linux_tabs::pointer(hwnd, x, y, true)
@@ -1269,6 +1285,10 @@ fn drain_host_events() {
                     LAST_POINTER_CLICK.set(None);
                     continue;
                 }
+                if post_host_wheel(hwnd, screen, modifiers, button_or_vk) {
+                    LAST_POINTER_CLICK.set(None);
+                    continue;
+                }
                 let message = match button_or_vk {
                     1 => WM_LBUTTONDOWN,
                     2 => WM_MBUTTONDOWN,
@@ -1278,6 +1298,9 @@ fn drain_host_events() {
                 post_pointer(hwnd, message, x, y, modifiers, Some(timestamp));
             }
             HostEventKind::MouseUp { .. } => {
+                if post_host_extra_button(hwnd, [x, y], modifiers, button_or_vk, None) {
+                    continue;
+                }
                 if button_or_vk == 1 && POINTER_CAPTURE.get() == 0 && LEFT_DRAG_TARGET.get() == 0 && (linux_ui::mouse_button(hwnd, x, y, false)
                     || linux_bars::pointer(hwnd, x, y, false)
                     || linux_tabs::pointer(hwnd, x, y, false)
@@ -1290,7 +1313,8 @@ fn drain_host_events() {
                 let message = match button_or_vk {
                     1 => WM_LBUTTONUP,
                     2 => WM_MBUTTONUP,
-                    _ => WM_RBUTTONUP,
+                    3 => WM_RBUTTONUP,
+                    _ => continue,
                 };
                 post_pointer(hwnd, message, x, y, modifiers, None);
             }
@@ -1318,6 +1342,7 @@ unsafe fn fill_message_buffer(
         }
         linux_pointer::receive(queued);
         LAST_MESSAGE_TIME.set(queued.time);
+        MESSAGE_EXTRA_INFO.set(queued.extra);
         LAST_MESSAGE_POS.set(pack_mouse_lparam(queued.point[0], queued.point[1]) as u32);
         message.cast::<usize>().write_unaligned(queued.hwnd);
         message.add(8).cast::<u32>().write_unaligned(queued.message);
@@ -1349,14 +1374,14 @@ mod message_time_tests {
         let thread = thread.recv().unwrap();
         let early = result.recv_timeout(std::time::Duration::from_millis(40));
         assert_eq!(early, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
-        assert_eq!(PostThreadMessageW(thread, WM_QUIT, 0, 0), 1);
+        assert_eq!(PostThreadMessageA(thread, WM_QUIT, 0, 0), 1);
         assert_eq!(result.recv_timeout(std::time::Duration::from_secs(2)).unwrap(), (0, WM_QUIT));
         worker.join().unwrap();
     }
 
     #[test]
     fn retrieval_reports_the_message_timestamp_on_its_thread() {
-        let queued = QueuedMessage { seen: 0, thread: 0, hwnd: 0, message: 1, wp: 0, lp: 0, time: 0xfedc_ba98, point: [-20, 30], pointer: None };
+        let queued = QueuedMessage { seen: 0, thread: 0, hwnd: 0, message: 1, wp: 0, lp: 0, time: 0xfedc_ba98, extra: 0, point: [-20, 30], pointer: None };
         let mut buffer = [0u8; 48];
         unsafe { fill_message_buffer(buffer.as_mut_ptr(), queued) };
         assert_eq!(u32::from_le_bytes(buffer[32..36].try_into().unwrap()), queued.time);
@@ -2054,8 +2079,8 @@ pub unsafe extern "win64" fn CreateWindowExW(
             if entry.ui.dwm_margins != [0; 4] {
                 apply_dwm_blur(entry);
             }
-            if let Some(cursor) = CURRENT_CURSOR.get() {
-                linux_cursor::apply(&[window], cursor);
+            if CURSOR_COUNT.get() < 0 || CURRENT_CURSOR.get().is_some() {
+                apply_current_cursor(&[window]);
             }
             linux_ui::post_size(entry);
             rt::log(format_args!(
@@ -2113,6 +2138,8 @@ pub extern "win64" fn DestroyWindow(window: usize) -> i32 {
         linux_hotkeys::forget(window);
         #[cfg(target_os = "linux")]
         crate::shell32::tray::forget(window);
+        #[cfg(target_os = "linux")]
+        crate::ole::menu::forget(window);
         #[cfg(target_os = "linux")]
         linux_device_notifications::forget(window);
         #[cfg(target_os = "linux")]
@@ -2762,12 +2789,12 @@ pub extern "win64" fn SetWindowLongPtrW(_window: usize, _index: i32, _value: isi
                 -20 => {
                     let previous = window.window_longs.insert(-20, _value).unwrap_or(0);
                     if _value & WS_EX_LAYERED == 0 {
-                        let alpha = window.ui.layered_alpha.take();
-                        if window.ui.layered_image.take().is_some() {
+                        let attributes = window.ui.layered_attributes.take();
+                        if window.ui.layered_image.take().is_some() || attributes.is_some() {
                             mead_host::linux_x11::set_guest_window_shape(_window, window.ui.shape);
                             window.ui.dirty = true;
                         }
-                        if previous & WS_EX_LAYERED != 0 || alpha.is_some() {
+                        if previous & WS_EX_LAYERED != 0 || attributes.is_some() {
                             mead_host::linux_x11::set_guest_window_opacity(_window, 255);
                         }
                     }
@@ -3915,8 +3942,11 @@ pub extern "win64" fn SetParent(window: usize, parent: usize) -> usize {
         let title = if entry.ui.suppress_caption { String::new() } else { String::from_utf16_lossy(&entry.text) };
         if let Some(host) = linux_x11::create_window(&title, width, height, entry.style & 0x1000_0000 != 0) {
             linux_x11::register_guest_window(window, host);
-            if let Some(alpha) = entry.ui.layered_alpha {
-                linux_x11::set_guest_window_opacity(window, alpha);
+            if entry.ui.dwm_dark_frame {
+                linux_x11::set_guest_window_dark_frame(window, true);
+            }
+            if let Some(attributes) = entry.ui.layered_attributes {
+                linux_x11::set_guest_window_opacity(window, attributes.opacity());
             }
             if entry.ui.shape.is_some() {
                 linux_x11::set_guest_window_shape(window, entry.ui.shape);
@@ -4198,6 +4228,13 @@ pub extern "win64" fn DefWindowProcW(_window: usize, message: u32, wp: usize, _l
             0x000c => (unsafe { SetWindowTextW(_window, _lp as *const u16) }) as isize,
             0x000d => (unsafe { GetWindowTextW(_window, _lp as *mut u16, wp.min(i32::MAX as usize) as i32) }) as isize,
             0x000e => GetWindowTextLengthW(_window) as isize,
+            #[cfg(target_os = "linux")]
+            0x020a | 0x020e => {
+                let parent = WINDOWS.lock().unwrap().iter()
+                    .find(|window| window.hwnd == _window && !window.destroying)
+                    .and_then(|window| window.parent);
+                parent.map_or(0, |parent| SendMessageW(parent, message, wp, _lp))
+            }
             WM_NCCREATE => 1, // TRUE: allow CreateWindowExW to finish
             #[cfg(target_os = "linux")]
             WM_PAINT => {
@@ -4313,9 +4350,15 @@ fn queued_message(hwnd: usize, min: u32, max: u32, remove: bool) -> Option<Queue
         wp: 0,
         lp: 0,
         time: message_ticks(),
+        extra: 0,
         point: pointer_position(),
         pointer: None,
     })
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn PostThreadMessageA(thread: u32, message: u32, wp: usize, lp: isize) -> i32 {
+    PostThreadMessageW(thread, message, wp, lp)
 }
 
 #[cfg(target_os = "linux")]
@@ -4332,6 +4375,7 @@ pub extern "win64" fn PostThreadMessageW(thread: u32, message: u32, wp: usize, l
         wp,
         lp,
         time: message_ticks(),
+        extra: 0,
         point: pointer_position(),
         pointer: None,
     });
@@ -4552,6 +4596,7 @@ pub unsafe extern "win64" fn TranslateMessage(_message: *const u8) -> i32 {
                 queue.push_front(QueuedMessage { seen: 0, thread: crate::kernel32::GetCurrentThreadId(), hwnd, message: linux_edit::WM_CHAR,
                     wp: unit as usize, lp: lp as u32 as i32 as isize,
                     time: unsafe { _message.add(0x20).cast::<u32>().read_unaligned() },
+                    extra: MESSAGE_EXTRA_INFO.get(),
                     point: unsafe { _message.add(0x24).cast::<[i32; 2]>().read_unaligned() }, pointer: None });
             }
         }
@@ -4781,17 +4826,51 @@ pub extern "win64" fn DwmDefWindowProc(
 }
 
 #[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn DwmGetWindowAttribute(
+    hwnd: usize, attribute: u32, output: *mut u8, size: u32,
+) -> i32 {
+    const INVALID_ARGUMENT: i32 = 0x8007_0057u32 as i32;
+    let windows = WINDOWS.lock().unwrap();
+    let Some(window) = windows.iter().find(|window| window.hwnd == hwnd && !window.destroying) else {
+        return 0x8007_0578u32 as i32;
+    };
+    let expected = match attribute {
+        9 => 16, // DWMWA_EXTENDED_FRAME_BOUNDS
+        14 | 19 | 20 => 4,
+        _ => return INVALID_ARGUMENT,
+    };
+    if output.is_null() || size != expected {
+        return INVALID_ARGUMENT;
+    }
+    if attribute == 9 {
+        let [left, top, right, bottom] = linux_ui::window_rect(&windows, window);
+        let [x, y] = root_screen_origin(&windows, window);
+        let fallback = [left.saturating_add(x), top.saturating_add(y),
+            right.saturating_add(x), bottom.saturating_add(y)];
+        let frame = mead_host::linux_x11::guest_frame_bounds(hwnd).unwrap_or(fallback);
+        unsafe { output.cast::<[i32; 4]>().write_unaligned(frame) };
+    } else {
+        // Mead does not cloak its windows. Visibility and minimization have separate state.
+        let value = i32::from(attribute != 14 && window.ui.dwm_dark_frame);
+        unsafe { output.cast::<i32>().write_unaligned(value) };
+    }
+    0
+}
+
+#[cfg(target_os = "linux")]
 pub unsafe extern "win64" fn DwmSetWindowAttribute(
     hwnd: usize, attribute: u32, value: *const u8, size: u32,
 ) -> i32 {
-    if IsWindow(hwnd) == 0 {
+    let mut windows = WINDOWS.lock().unwrap();
+    let Some(window) = windows.iter_mut().find(|window| window.hwnd == hwnd && !window.destroying) else {
         return 0x8007_0578u32 as i32; // HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE)
-    }
+    };
     // Windows used both IDs for the dark-frame policy across releases.
     if !matches!(attribute, 19 | 20) || value.is_null() || size != 4 {
         return 0x8007_0057u32 as i32; // E_INVALIDARG
     }
     let dark = unsafe { value.cast::<i32>().read_unaligned() } != 0;
+    window.ui.dwm_dark_frame = dark;
     mead_host::linux_x11::set_guest_window_dark_frame(hwnd, dark);
     0
 }
@@ -4849,6 +4928,34 @@ pub unsafe extern "win64" fn DwmExtendFrameIntoClientArea(hwnd: usize, margins: 
     }
     window.ui.dwm_margins = original;
     0x8007_0032u32 as i32
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn dwm_attributes_report_headless_frame_and_dark_mode() {
+    let class: Vec<u16> = "STATIC".encode_utf16().chain([0]).collect();
+    let hwnd = unsafe {
+        CreateWindowExW(0, class.as_ptr(), std::ptr::null(), 0, 15, 21, 48, 32, 0, 0, 0, 0)
+    };
+    assert_ne!(hwnd, 0);
+    let mut actual = [0i32; 4];
+    let mut expected = [0i32; 4];
+    let mut dark = 1i32;
+    unsafe {
+        assert_eq!(DwmGetWindowAttribute(hwnd, 9, actual.as_mut_ptr().cast(), 4), 0x8007_0057u32 as i32);
+        assert_eq!(DwmGetWindowAttribute(hwnd, 9, actual.as_mut_ptr().cast(), 16), 0);
+        if mead_host::linux_x11::window_xid(hwnd).is_none() {
+            assert_eq!(GetWindowRect(hwnd, expected.as_mut_ptr().cast()), 1);
+            assert_eq!(actual, expected);
+        }
+        assert_eq!(DwmSetWindowAttribute(hwnd, 20, (&dark as *const i32).cast(), 4), 0);
+        dark = 0;
+        assert_eq!(DwmGetWindowAttribute(hwnd, 19, (&mut dark as *mut i32).cast(), 4), 0);
+        assert_eq!(dark, 1);
+        assert_eq!(DwmGetWindowAttribute(hwnd, 14, (&mut dark as *mut i32).cast(), 4), 0);
+        assert_eq!(dark, 0);
+    }
+    assert_eq!(DestroyWindow(hwnd), 1);
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -5585,6 +5692,22 @@ pub unsafe extern "win64" fn LoadIconW(instance: usize, name: *const u16) -> usi
 }
 
 #[cfg(target_os = "linux")]
+pub extern "win64" fn CopyIcon(icon: usize) -> usize {
+    let Some(image) = icon_image(icon) else {
+        rt::set_guest_last_error(1414); // ERROR_INVALID_ICON_HANDLE
+        return 0;
+    };
+    linux_imagelist::store_icon(image.width, image.height, image.pixels)
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn DrawIcon(dc: usize, x: i32, y: i32, icon: usize) -> i32 {
+    const DI_NORMAL: u32 = 3;
+    const DI_DEFAULTSIZE: u32 = 8;
+    DrawIconEx(dc, x, y, icon, 0, 0, 0, 0, DI_NORMAL | DI_DEFAULTSIZE)
+}
+
+#[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 pub extern "win64" fn DrawIconEx(
     dc: usize, x: i32, y: i32, icon: usize, width: i32, height: i32,
@@ -5690,13 +5813,17 @@ pub unsafe extern "win64" fn GetIconInfo(icon: usize, output: *mut u8) -> i32 {
 }
 
 #[cfg(target_os = "linux")]
-fn icon_info_bitmaps(icon: usize) -> Option<(usize, usize)> {
-    let image = linux_imagelist::icon_image(icon).or_else(|| {
+fn icon_image(icon: usize) -> Option<linux_toolbar_bitmap::Image> {
+    linux_imagelist::icon_image(icon).or_else(|| {
         (icon == 0x1006_0001).then(|| linux_toolbar_bitmap::Image {
             width: 32, height: 32, pixels: vec![0; 32 * 32],
         })
-    });
-    let Some(image) = image else {
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn icon_info_bitmaps(icon: usize) -> Option<(usize, usize)> {
+    let Some(image) = icon_image(icon) else {
         rt::set_guest_last_error(1402);
         return None;
     };
@@ -5754,7 +5881,68 @@ thread_local! {
 }
 
 #[cfg(target_os = "linux")]
+static HOST_EXTRA_BUTTONS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(target_os = "linux")]
+fn post_host_wheel(hwnd: usize, point: [i32; 2], modifiers: u32, button: u32) -> bool {
+    let (message, delta) = match button {
+        4 => (0x020a, 120),
+        5 => (0x020a, -120),
+        6 => (0x020e, -120),
+        7 => (0x020e, 120),
+        _ => return false,
+    };
+    let target = if message == 0x020a { linux_edit::key_target(hwnd) } else { hwnd };
+    post_wheel(target, message, point, mouse_key_flags(modifiers), delta);
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn post_wheel(target: usize, message: u32, [x, y]: [i32; 2], keys: usize, delta: i16) {
+    post_queued(target, message, keys | (usize::from(delta as u16) << 16), pack_mouse_lparam(x, y));
+}
+
+#[cfg(target_os = "linux")]
+fn post_host_extra_button(
+    root: usize, [x, y]: [i32; 2], modifiers: u32, button: u32, pressed_at: Option<u32>,
+) -> bool {
+    use std::sync::atomic::Ordering;
+
+    let (id, mask) = match button {
+        8 => (1, linux_send_input::X1_PRESSED),
+        9 => (2, linux_send_input::X2_PRESSED),
+        _ => return false,
+    };
+    let (message, state) = if pressed_at.is_some() {
+        (0x020b, HOST_EXTRA_BUTTONS.fetch_or(mask, Ordering::Relaxed) | mask)
+    } else {
+        (0x020c, HOST_EXTRA_BUTTONS.fetch_and(!mask, Ordering::Relaxed) & !mask)
+    };
+    let modifiers = modifiers & !(linux_send_input::X1_PRESSED | linux_send_input::X2_PRESSED);
+    post_pointer_with_button(root, message, x, y, modifiers | state, pressed_at, id);
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn mouse_key_flags(state: u32) -> usize {
+    usize::from(state & 0x100 != 0)
+        | (usize::from(state & 0x400 != 0) << 1)
+        | (usize::from(state & 1 != 0) << 2)
+        | (usize::from(state & 4 != 0) << 3)
+        | (usize::from(state & 0x200 != 0) << 4)
+        | (usize::from(state & linux_send_input::X1_PRESSED != 0) << 5)
+        | (usize::from(state & linux_send_input::X2_PRESSED != 0) << 6)
+}
+
+#[cfg(target_os = "linux")]
 fn post_pointer(root: usize, message: u32, x: i32, y: i32, state: u32, timestamp: Option<u32>) {
+    post_pointer_with_button(root, message, x, y, state, timestamp, 0);
+}
+
+#[cfg(target_os = "linux")]
+fn post_pointer_with_button(
+    root: usize, message: u32, x: i32, y: i32, state: u32, timestamp: Option<u32>, extra: usize,
+) {
     let windows = WINDOWS.lock().unwrap();
     let capture = POINTER_CAPTURE.get();
     let requested = if capture != 0 { capture } else { LEFT_DRAG_TARGET.get() };
@@ -5786,11 +5974,7 @@ fn post_pointer(root: usize, message: u32, x: i32, y: i32, state: u32, timestamp
         LEFT_DRAG_TARGET.set(0);
     }
 
-    let mut buttons = usize::from(state & 0x100 != 0)
-        | (usize::from(state & 0x400 != 0) << 1)
-        | (usize::from(state & 1 != 0) << 2)
-        | (usize::from(state & 4 != 0) << 3)
-        | (usize::from(state & 0x200 != 0) << 4);
+    let mut buttons = mouse_key_flags(state);
     match message {
         WM_LBUTTONDOWN => buttons |= 1,
         WM_LBUTTONUP => buttons &= !1,
@@ -5800,12 +5984,12 @@ fn post_pointer(root: usize, message: u32, x: i32, y: i32, state: u32, timestamp
         WM_MBUTTONUP => buttons &= !16,
         _ => {}
     }
-    if linux_pointer::post(target, message, buttons) {
+    if extra == 0 && linux_pointer::post(target, message, buttons) {
         return;
     }
     let mut message = message;
     if let Some(timestamp) = timestamp {
-        let click = PointerClick { target, message, x, y, timestamp };
+        let click = PointerClick { target, message: message | ((extra as u32) << 16), x, y, timestamp };
         let previous = LAST_POINTER_CLICK.take();
         let wants_double_click = class_atom.is_some_and(|atom| {
             CLASSES.lock().unwrap().iter().any(|class| class.atom == atom && class.style & 8 != 0)
@@ -5816,7 +6000,7 @@ fn post_pointer(root: usize, message: u32, x: i32, y: i32, state: u32, timestamp
             LAST_POINTER_CLICK.set(Some(click));
         }
     }
-    post_queued(target, message, buttons, pack_mouse_lparam(x - left, y - top));
+    post_queued(target, message, buttons | (extra << 16), pack_mouse_lparam(x - left, y - top));
 }
 
 /// `SetCapture` / `ReleaseCapture` — use native capture for the host HWND.
@@ -5989,11 +6173,57 @@ pub extern "win64" fn SetCursorPos(x: i32, y: i32) -> i32 {
         refresh_guest_tls_after_host_call();
         return result;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        if !linux_desktop::interactive() {
+            rt::set_guest_last_error(5);
+            return 0;
+        }
+        let point = clamp_cursor_position([x, y]);
+        let moved = mead_host::linux_x11::set_pointer_position(point);
+        linux_send_input::remember_pointer(point, !moved);
+        1
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (x, y);
         1
     }
+}
+
+#[cfg(target_os = "linux")]
+static CURSOR_CLIP: std::sync::Mutex<Option<[i32; 4]>> = std::sync::Mutex::new(None);
+
+#[cfg(target_os = "linux")]
+fn cursor_clip_rect() -> [i32; 4] {
+    let (width, height) = guest_screen_size();
+    CURSOR_CLIP.lock().unwrap().unwrap_or([0, 0, width, height])
+}
+
+#[cfg(target_os = "linux")]
+fn clamp_cursor_position([x, y]: [i32; 2]) -> [i32; 2] {
+    let [left, top, right, bottom] = cursor_clip_rect();
+    [x.clamp(left, right - 1), y.clamp(top, bottom - 1)]
+}
+
+#[cfg(target_os = "linux")]
+fn clip_host_pointer_event(hwnd: usize, screen: [i32; 2]) -> [i32; 2] {
+    let Some([left, top, right, bottom]) = *CURSOR_CLIP.lock().unwrap() else {
+        return screen;
+    };
+    let clamp = |[x, y]: [i32; 2]| [x.clamp(left, right - 1), y.clamp(top, bottom - 1)];
+    let position = clamp(screen);
+    if position == screen || mead_host::linux_x11::focused_guest_window() != Some(hwnd) {
+        return screen;
+    }
+    // The actual pointer may have moved since this event was queued.
+    if let Some(current) = mead_host::linux_x11::pointer_position() {
+        let bounded = clamp(current);
+        if current != bounded {
+            mead_host::linux_x11::set_pointer_position(bounded);
+        }
+    }
+    position
 }
 
 pub unsafe extern "win64" fn GetClipCursor(rect: *mut u8) -> i32 {
@@ -6003,7 +6233,16 @@ pub unsafe extern "win64" fn GetClipCursor(rect: *mut u8) -> i32 {
         refresh_guest_tls_after_host_call();
         return result;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        if rect.is_null() {
+            rt::set_guest_last_error(87);
+            return 0;
+        }
+        unsafe { rect.cast::<[i32; 4]>().write_unaligned(cursor_clip_rect()) };
+        1
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         unsafe { fill_rect(rect, 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT) };
         1
@@ -6017,7 +6256,32 @@ pub unsafe extern "win64" fn ClipCursor(rect: *const u8) -> i32 {
         refresh_guest_tls_after_host_call();
         return result;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        if !linux_desktop::interactive() {
+            rt::set_guest_last_error(5);
+            return 0;
+        }
+        let clip = if rect.is_null() {
+            None
+        } else {
+            let [left, top, right, bottom] = unsafe { rect.cast::<[i32; 4]>().read_unaligned() };
+            let (width, height) = guest_screen_size();
+            let bounds = [left.max(0), top.max(0), right.min(width), bottom.min(height)];
+            if bounds[0] >= bounds[2] || bounds[1] >= bounds[3] {
+                rt::set_guest_last_error(87);
+                return 0;
+            }
+            Some(bounds)
+        };
+        *CURSOR_CLIP.lock().unwrap() = clip;
+        if clip.is_some() {
+            let [x, y] = linux_send_input::cursor_position();
+            return SetCursorPos(x, y);
+        }
+        1
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = rect;
         1
@@ -6031,7 +6295,18 @@ pub extern "win64" fn ShowCursor(show: i32) -> i32 {
         refresh_guest_tls_after_host_call();
         return result;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let previous = CURSOR_COUNT.get();
+        let count = previous.saturating_add(if show != 0 { 1 } else { -1 });
+        CURSOR_COUNT.set(count);
+        if (previous < 0) != (count < 0) {
+            DISPLAY_CURSOR_HIDDEN.store(count < 0, std::sync::atomic::Ordering::Relaxed);
+            refresh_thread_cursor();
+        }
+        count
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = show;
         0
@@ -6041,11 +6316,36 @@ pub extern "win64" fn ShowCursor(show: i32) -> i32 {
 #[cfg(target_os = "linux")]
 thread_local! {
     static CURRENT_CURSOR: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static CURSOR_COUNT: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(target_os = "linux")]
 static DISPLAY_CURSOR: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0x1006_0000);
+
+#[cfg(target_os = "linux")]
+static DISPLAY_CURSOR_HIDDEN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+fn apply_current_cursor(windows: &[usize]) {
+    let handle = if CURSOR_COUNT.get() < 0 {
+        0
+    } else {
+        CURRENT_CURSOR.get().unwrap_or(linux_cursor::INHERITED_CURSOR)
+    };
+    linux_cursor::apply(windows, handle);
+}
+
+#[cfg(target_os = "linux")]
+fn refresh_thread_cursor() {
+    let thread = crate::kernel32::GetCurrentThreadId();
+    let windows: Vec<_> = WINDOWS.lock().unwrap().iter()
+        .filter(|window| window.parent.is_none() && window.owner_thread == thread && !window.destroying)
+        .map(|window| window.hwnd)
+        .collect();
+    apply_current_cursor(&windows);
+}
 
 #[cfg(any(windows, target_os = "linux"))]
 pub unsafe extern "win64" fn GetCursorInfo(info: *mut u8) -> i32 {
@@ -6063,7 +6363,8 @@ pub unsafe extern "win64" fn GetCursorInfo(info: *mut u8) -> i32 {
         }
         let cursor = DISPLAY_CURSOR.load(std::sync::atomic::Ordering::Relaxed);
         unsafe {
-            info.add(4).cast::<u32>().write_unaligned(u32::from(cursor != 0));
+            let visible = cursor != 0 && !DISPLAY_CURSOR_HIDDEN.load(std::sync::atomic::Ordering::Relaxed);
+            info.add(4).cast::<u32>().write_unaligned(u32::from(visible));
             info.add(8).cast::<usize>().write_unaligned(cursor);
             GetCursorPos(info.add(16))
         }
@@ -6108,15 +6409,13 @@ pub extern "win64" fn SetCursor(cursor: usize) -> usize {
     }
     #[cfg(target_os = "linux")]
     {
-        DISPLAY_CURSOR.store(cursor, std::sync::atomic::Ordering::Relaxed);
+        use std::sync::atomic::Ordering;
+
+        DISPLAY_CURSOR.store(cursor, Ordering::Relaxed);
+        DISPLAY_CURSOR_HIDDEN.store(CURSOR_COUNT.get() < 0, Ordering::Relaxed);
         let previous = CURRENT_CURSOR.replace(Some(cursor));
         if previous != Some(cursor) {
-            let thread = crate::kernel32::GetCurrentThreadId();
-            let handles: Vec<_> = WINDOWS.lock().unwrap().iter()
-                .filter(|window| window.parent.is_none() && window.owner_thread == thread && !window.destroying)
-                .map(|window| window.hwnd)
-                .collect();
-            linux_cursor::apply(&handles, cursor);
+            refresh_thread_cursor();
         }
         previous.unwrap_or(0)
     }
@@ -8228,6 +8527,44 @@ pub unsafe extern "win64" fn CharNextW(lpsz: *const u16) -> *mut u16 {
     }
 }
 
+pub unsafe extern "win64" fn CharUpperA(text: *mut u8) -> *mut u8 {
+    let raw = text as usize;
+    if raw <= u16::MAX as usize {
+        let bytes = (raw as u16).to_le_bytes();
+        let length = if bytes[1] == 0 { 1 } else { 2 };
+        let mut mapped = bytes;
+        uppercase_ansi(&mut mapped[..length]);
+        return u16::from_le_bytes(mapped) as usize as *mut u8;
+    }
+    let length = unsafe { std::ffi::CStr::from_ptr(text.cast()) }.to_bytes().len();
+    uppercase_ansi(unsafe { std::slice::from_raw_parts_mut(text, length) });
+    text
+}
+
+fn uppercase_ansi(mut bytes: &mut [u8]) {
+    while !bytes.is_empty() {
+        // Mead's guest ANSI code page is UTF-8. Leave incomplete sequences
+        // and mappings that change the encoded width in place.
+        let width = match bytes[0] {
+            0..=0x7f => 1,
+            0xc2..=0xdf => 2,
+            0xe0..=0xef => 3,
+            0xf0..=0xf4 => 4,
+            _ => 1,
+        };
+        let width = std::str::from_utf8(&bytes[..width.min(bytes.len())]).ok()
+            .and_then(|text| text.chars().next()).map_or(1, |character| {
+                let mut uppercase = character.to_uppercase();
+                let first = uppercase.next().unwrap_or(character);
+                if uppercase.next().is_none() && first.len_utf8() == width {
+                    first.encode_utf8(&mut bytes[..width]);
+                }
+                width
+            });
+        bytes = &mut bytes[width..];
+    }
+}
+
 pub unsafe extern "win64" fn CharUpperW(lpsz: *mut u16) -> *mut u16 {
     let raw = lpsz as usize;
     if raw <= 0xFFFF {
@@ -9555,7 +9892,7 @@ const WS_EX_LAYERED: isize = 0x0008_0000;
 
 #[cfg(target_os = "linux")]
 pub extern "win64" fn SetLayeredWindowAttributes(
-    hwnd: usize, _color_key: u32, alpha: u8, flags: u32,
+    hwnd: usize, color_key: u32, alpha: u8, flags: u32,
 ) -> i32 {
     let mut windows = WINDOWS.lock().unwrap();
     let Some(window) = windows.iter_mut().find(|window| window.hwnd == hwnd) else {
@@ -9568,12 +9905,16 @@ pub extern "win64" fn SetLayeredWindowAttributes(
         rt::set_guest_last_error(87);
         return 0;
     }
-    if flags & 1 != 0 || window.style & WS_CHILD != 0 {
+    if window.style & WS_CHILD != 0 {
         rt::set_guest_last_error(50);
         return 0;
     }
-    window.ui.layered_alpha = Some(alpha);
-    mead_host::linux_x11::set_guest_window_opacity(hwnd, alpha);
+    let attributes = linux_layered::Attributes { color_key, alpha, flags };
+    window.ui.layered_attributes = Some(attributes);
+    window.ui.layered_image = None;
+    window.ui.dirty = true;
+    mead_host::linux_x11::set_guest_window_shape(hwnd, window.ui.shape);
+    mead_host::linux_x11::set_guest_window_opacity(hwnd, attributes.opacity());
     1
 }
 
@@ -9586,14 +9927,14 @@ pub unsafe extern "win64" fn GetLayeredWindowAttributes(
         rt::set_guest_last_error(1400);
         return 0;
     };
-    let Some(value) = window.ui.layered_alpha else {
+    let Some(attributes) = window.ui.layered_attributes else {
         rt::set_guest_last_error(87);
         return 0;
     };
     unsafe {
-        if !color_key.is_null() { color_key.write_unaligned(0); }
-        if !alpha.is_null() { alpha.write(value); }
-        if !flags.is_null() { flags.write_unaligned(2); }
+        if !color_key.is_null() { color_key.write_unaligned(attributes.color_key); }
+        if !alpha.is_null() { alpha.write(attributes.alpha); }
+        if !flags.is_null() { flags.write_unaligned(attributes.flags); }
     }
     1
 }
@@ -9910,7 +10251,7 @@ pub extern "win64" fn EnableThemeDialogTexture(window: usize, flags: u32) -> i32
 }
 
 #[cfg(target_os = "linux")]
-mod linux_cursor;
+pub(crate) mod linux_cursor;
 #[cfg(target_os = "linux")]
 pub use linux_cursor::{CreateCursor, DestroyCursor};
 
@@ -9933,3 +10274,99 @@ pub use linux_desktop::{
     GetProcessWindowStation, GetThreadDesktop, GetUserObjectInformationW,
     SetProcessWindowStation, SetThreadDesktop,
 };
+
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn x11_side_buttons_deliver_distinct_win32_identifiers() {
+    let class: Vec<_> = "STATIC".encode_utf16().chain([0]).collect();
+    let hwnd = unsafe {
+        CreateWindowExW(0, class.as_ptr(), std::ptr::null(), 0, 0, 0, 60, 40, 0, 0, 0, 0)
+    };
+    assert_ne!(hwnd, 0);
+    assert!(post_host_extra_button(hwnd, [4, 8], 0, 8, Some(10)));
+    assert!(post_host_extra_button(hwnd, [4, 8], 0, 9, Some(11)));
+    assert!(post_host_extra_button(hwnd, [4, 8], 0, 8, None));
+    assert!(post_host_extra_button(hwnd, [4, 8], 0, 9, None));
+    for (id, wp) in [(0x20b, 0x10020), (0x20b, 0x20060), (0x20c, 0x10040), (0x20c, 0x20000)] {
+        let message = queued_message(hwnd, id, id, true).unwrap();
+        assert_eq!(message.wp, wp);
+        assert_eq!(message.lp, pack_mouse_lparam(4, 8));
+    }
+    assert_eq!(DestroyWindow(hwnd), 1);
+}
+
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn x11_wheel_messages_preserve_delta_and_screen_coordinates() {
+    let class: Vec<_> = "STATIC".encode_utf16().chain([0]).collect();
+    let hwnd = unsafe {
+        CreateWindowExW(0, class.as_ptr(), std::ptr::null(), 0, 0, 0, 60, 40, 0, 0, 0, 0)
+    };
+    assert_ne!(hwnd, 0);
+    for (button, id, delta) in [(4, 0x20a, 120i16), (5, 0x20a, -120), (6, 0x20e, -120), (7, 0x20e, 120)] {
+        assert!(post_host_wheel(hwnd, [-4, 8], 1 | 4, button));
+        let message = queued_message(hwnd, id, id, true).unwrap();
+        assert_eq!(message.wp, (usize::from(delta as u16) << 16) | 0x0c);
+        assert_eq!(message.lp, pack_mouse_lparam(-4, 8));
+    }
+    assert_eq!(DestroyWindow(hwnd), 1);
+}
+
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn set_cursor_pos_is_visible_to_headless_guest() {
+    if mead_host::linux_x11::display_size().is_some() {
+        return;
+    }
+    let before = pointer_position();
+    assert_eq!(SetCursorPos(73, 41), 1);
+    let mut point = [0i32; 2];
+    assert_eq!(unsafe { GetCursorPos(point.as_mut_ptr().cast()) }, 1);
+    assert_eq!(point, [73, 41]);
+    assert_eq!(SetCursorPos(-5, i32::MAX), 1);
+    assert_eq!(unsafe { GetCursorPos(point.as_mut_ptr().cast()) }, 1);
+    assert_eq!(point, [0, guest_screen_size().1 - 1]);
+    linux_send_input::remember_pointer(before, false);
+}
+
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn clip_cursor_bounds_guest_position() {
+    if mead_host::linux_x11::display_size().is_some() {
+        return;
+    }
+    let before = pointer_position();
+    let bounds = [10i32, 20, 30, 40];
+    let mut reported = [0i32; 4];
+    assert_eq!(unsafe { ClipCursor(bounds.as_ptr().cast()) }, 1);
+    assert_eq!(unsafe { GetClipCursor(reported.as_mut_ptr().cast()) }, 1);
+    assert_eq!(reported, bounds);
+    assert_eq!(SetCursorPos(100, -20), 1);
+    assert_eq!(linux_send_input::cursor_position(), [29, 20]);
+    assert_eq!(unsafe { ClipCursor(std::ptr::null()) }, 1);
+    assert_eq!(SetCursorPos(100, 100), 1);
+    assert_eq!(linux_send_input::cursor_position(), [100, 100]);
+    linux_send_input::remember_pointer(before, false);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn show_cursor_balances_visibility_without_replacing_selection() {
+    let mut info = [0u8; 24];
+    info[..4].copy_from_slice(&24u32.to_le_bytes());
+    let previous = SetCursor(0x12345);
+    assert_eq!(ShowCursor(0), -1);
+    assert_eq!(ShowCursor(0), -2);
+    assert_eq!(ShowCursor(1), -1);
+    assert_eq!(unsafe { GetCursorInfo(info.as_mut_ptr()) }, 1);
+    assert_eq!(u32::from_le_bytes(info[4..8].try_into().unwrap()), 0);
+    assert_eq!(GetCursor(), 0x12345);
+    assert_eq!(ShowCursor(1), 0);
+    assert_eq!(unsafe { GetCursorInfo(info.as_mut_ptr()) }, 1);
+    assert_eq!(u32::from_le_bytes(info[4..8].try_into().unwrap()), 1);
+    SetCursor(previous);
+}

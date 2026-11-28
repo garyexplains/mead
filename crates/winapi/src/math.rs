@@ -344,10 +344,20 @@ mod scalar {
     forward_math!(atanh, f64, value: f64);
     forward_math!(expm1, f64, value: f64);
     forward_math!(fabs, f64, value: f64);
+    forward_math!(fmax, f64, left: f64, right: f64);
     forward_math!(fmaxf, f32, left: f32, right: f32);
+    forward_math!(fmin, f64, left: f64, right: f64);
     forward_math!(fminf, f32, left: f32, right: f32);
     forward_math!(frexp, f64, value: f64, exponent: *mut i32);
+    forward_math!(scalbn, f64, value: f64, exponent: i32);
+    forward_math!(j0, f64, value: f64);
+    forward_math!(j1, f64, value: f64);
+    forward_math!(jn, f64, order: i32, value: f64);
+    forward_math!(y0, f64, value: f64);
+    forward_math!(y1, f64, value: f64);
+    forward_math!(yn, f64, order: i32, value: f64);
     forward_math!(ldexp, f64, value: f64, exponent: i32);
+    forward_math!(llrintf, i64, value: f32);
     forward_math!(llrint, i64, value: f64);
     forward_math!(llround, i64, value: f64);
     forward_math!(llroundf, i64, value: f32);
@@ -391,4 +401,8 @@ fn scalar_exports_preserve_pe_long_width_and_float_results() {
     assert_eq!(unsafe { nextafterf(1.0, 2.0) }.to_bits(), 1.0f32.to_bits() + 1);
     assert_eq!(unsafe { lround(2_147_483_648.0) }, i32::MIN);
     assert_eq!(unsafe { lround(-2.5) }, -3);
+    assert_eq!(unsafe { fmax(f64::NAN, 4.0) }, 4.0);
+    assert_eq!(unsafe { fmin(-3.0, f64::NAN) }, -3.0);
+    assert_eq!(unsafe { scalbn(-0.75, 4) }, -12.0);
+    assert_eq!(unsafe { llrintf(3.0) }, 3);
 }

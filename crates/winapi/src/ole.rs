@@ -7,6 +7,14 @@ pub mod site;
 pub(crate) mod libraries;
 #[cfg(target_os = "linux")]
 pub(crate) mod compound;
+#[cfg(target_os = "linux")]
+pub(crate) mod embedded_file;
+#[cfg(target_os = "linux")]
+pub(crate) mod property_frame;
+#[cfg(target_os = "linux")]
+pub(crate) mod type_library;
+#[cfg(target_os = "linux")]
+pub(crate) mod menu;
 pub mod strret;
 #[cfg(target_os = "linux")]
 pub mod automation_date;
@@ -67,6 +75,8 @@ pub use drop_data::{ReleaseStgMedium, shell_id_list_format, shell_id_list_paths,
 #[cfg(target_os = "linux")]
 pub(crate) mod file_stream;
 #[cfg(target_os = "linux")]
+pub use file_stream::{CoGetInterfaceAndReleaseStream, CoMarshalInterThreadInterfaceInStream};
+#[cfg(target_os = "linux")]
 pub use file_stream::{MemoryStream as RegistryStreamMemory, open_registry_stream_memory, open_shell_stream_file, shell_stream_copy_result};
 #[cfg(target_os = "linux")]
 pub(crate) mod property_store;
@@ -77,7 +87,7 @@ pub use property_store::{
     canonical_property_name, PSGetNameFromPropertyKey, PSGetPropertyKeyFromName,
     PSPropertyKeyFromString, PSStringFromPropertyKey, PropVariantCopy, PSCreateMemoryPropertyStore,
     PSRefreshPropertySchema, PSRegisterPropertySchema, PSUnregisterPropertySchema,
-    property_display_into, property_display_text, PSEnumeratePropertyDescriptions, PSGetPropertySystem, PSFormatForDisplay, PSFormatForDisplayAlloc, PSGetPropertyDescription, PSGetPropertyDescriptionByName, PSGetPropertyDescriptionListFromString,
+    property_display_into, property_display_text, PSEnumeratePropertyDescriptions, PSGetPropertySystem, PSFormatForDisplay, PSFormatForDisplayAlloc, PSCoerceToCanonicalValue, PSGetPropertyDescription, PSGetPropertyDescriptionByName, PSGetPropertyDescriptionListFromString,
 };
 
 #[cfg(target_os = "linux")]
@@ -123,6 +133,8 @@ struct Apartments {
     mta_cookies: std::collections::BTreeSet<u32>,
     next_mta_cookie: u32,
     mta_token: u32,
+    shutdown: std::collections::BTreeMap<usize, (u32, ApartmentShutdownCallback)>,
+    next_shutdown_cookie: usize,
 }
 
 static APARTMENTS: std::sync::Mutex<Apartments> =
@@ -132,6 +144,8 @@ static APARTMENTS: std::sync::Mutex<Apartments> =
         mta_cookies: std::collections::BTreeSet::new(),
         next_mta_cookie: 1,
         mta_token: 0,
+        shutdown: std::collections::BTreeMap::new(),
+        next_shutdown_cookie: 1,
     });
 
 impl Apartments {
@@ -139,10 +153,65 @@ impl Apartments {
         self.mta_threads != 0 || !self.mta_cookies.is_empty()
     }
 
-    fn clear_inactive_mta_token(&mut self) {
-        if !self.mta_active() {
-            self.mta_token = 0;
+    fn take_inactive_mta_token(&mut self) -> u32 {
+        if self.mta_active() {
+            0
+        } else {
+            std::mem::take(&mut self.mta_token)
         }
+    }
+
+    fn take_shutdown_callbacks(&mut self, token: u32) -> Vec<ApartmentShutdownCallback> {
+        if token == 0 {
+            return Vec::new();
+        }
+        self.shutdown
+            .extract_if(.., |_, (apartment, _)| *apartment == token)
+            .map(|(_, (_, callback))| callback)
+            .collect()
+    }
+}
+
+struct ApartmentShutdownCallback(usize);
+
+impl ApartmentShutdownCallback {
+    unsafe fn add_ref(pointer: usize) -> Self {
+        let table = unsafe { *(pointer as *const *const usize) };
+        let add_ref: unsafe extern "win64" fn(usize) -> u32 =
+            unsafe { std::mem::transmute(*table.add(1)) };
+        unsafe { add_ref(pointer) };
+        Self(pointer)
+    }
+
+    fn notify(&self, token: u32) {
+        unsafe {
+            let table = *(self.0 as *const *const usize);
+            let callback: unsafe extern "win64" fn(usize, u64) =
+                std::mem::transmute(*table.add(3));
+            callback(self.0, u64::from(token));
+        }
+    }
+}
+
+impl Drop for ApartmentShutdownCallback {
+    fn drop(&mut self) {
+        unsafe {
+            let table = *(self.0 as *const *const usize);
+            let release: unsafe extern "win64" fn(usize) -> u32 =
+                std::mem::transmute(*table.add(2));
+            release(self.0);
+        }
+    }
+}
+
+fn notify_apartment_shutdown(
+    mut apartments: std::sync::MutexGuard<'_, Apartments>,
+    token: u32,
+) {
+    let callbacks = apartments.take_shutdown_callbacks(token);
+    drop(apartments);
+    for callback in callbacks.into_iter().rev() {
+        callback.notify(token);
     }
 }
 
@@ -155,14 +224,16 @@ struct ApartmentRegistration {
 impl Drop for ApartmentRegistration {
     fn drop(&mut self) {
         let mut apartments = APARTMENTS.lock().unwrap();
-        if self.sta {
+        let token = if self.sta {
             if apartments.main_sta == self.id {
                 apartments.main_sta = 0;
             }
+            self.token
         } else {
             apartments.mta_threads -= 1;
-            apartments.clear_inactive_mta_token();
-        }
+            apartments.take_inactive_mta_token()
+        };
+        notify_apartment_shutdown(apartments, token);
     }
 }
 
@@ -176,6 +247,23 @@ thread_local! {
     static COM_THREAD_ID: u32 = allocate_com_thread_id();
     static APARTMENT: std::cell::RefCell<Option<ApartmentRegistration>> = const { std::cell::RefCell::new(None) };
     static COM_STATE: std::cell::Cell<(u32, bool)> = const { std::cell::Cell::new((0, false)) };
+}
+
+static SERVER_PROCESS_REFERENCES: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+pub extern "win64" fn CoAddRefServerProcess() -> u32 {
+    use std::sync::atomic::Ordering;
+    SERVER_PROCESS_REFERENCES
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |count| count.checked_add(1))
+        .map_or(u32::MAX, |old| old + 1)
+}
+
+pub extern "win64" fn CoReleaseServerProcess() -> u32 {
+    use std::sync::atomic::Ordering;
+    SERVER_PROCESS_REFERENCES
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |count| count.checked_sub(1))
+        .map_or(0, |old| old - 1)
 }
 
 pub extern "win64" fn CoGetCurrentProcess() -> u32 {
@@ -210,7 +298,8 @@ pub unsafe extern "win64" fn CoIncrementMTAUsage(output: *mut u8) -> i32 {
 pub extern "win64" fn CoDecrementMTAUsage(cookie: usize) -> i32 {
     let mut apartments = APARTMENTS.lock().unwrap();
     if u32::try_from(cookie).is_ok_and(|cookie| apartments.mta_cookies.remove(&cookie)) {
-        apartments.clear_inactive_mta_token();
+        let token = apartments.take_inactive_mta_token();
+        notify_apartment_shutdown(apartments, token);
         0
     } else {
         0x8007_0057u32 as i32 // E_INVALIDARG
@@ -227,10 +316,10 @@ pub unsafe fn get_context_token(output: *mut u8, x86: bool) -> i32 {
     if output.is_null() {
         return 0x8000_4003u32 as i32; // E_POINTER
     }
-    let sta_token = APARTMENT.with(|registration| {
+    let sta_token = APARTMENT.try_with(|registration| {
         registration.borrow().as_ref().filter(|registration| registration.sta)
             .map(|registration| registration.token)
-    });
+    }).ok().flatten();
     let token = if let Some(token) = sta_token {
         token
     } else {
@@ -1994,22 +2083,137 @@ pub unsafe extern "win64" fn WindowsStringHasEmbeddedNull(string: usize, output:
 #[cfg(target_os = "linux")]
 mod ui_settings;
 
+struct ActivationFactories {
+    next_cookie: usize,
+    classes: std::collections::BTreeMap<Vec<u16>, (usize, usize)>,
+}
+
+static ACTIVATION_FACTORIES: std::sync::Mutex<ActivationFactories> =
+    std::sync::Mutex::new(ActivationFactories {
+        next_cookie: 1,
+        classes: std::collections::BTreeMap::new(),
+    });
+
+unsafe fn activation_class_name(handle: usize) -> &'static [u16] {
+    let mut length = 0;
+    let data = unsafe { WindowsGetStringRawBuffer(handle, &mut length) };
+    unsafe { std::slice::from_raw_parts(data, length as usize) }
+}
+
+pub unsafe extern "win64" fn RoRegisterActivationFactories(
+    classes: *const usize,
+    callbacks: *const usize,
+    count: u32,
+    cookie: *mut usize,
+) -> i32 {
+    if cookie.is_null() {
+        return 0x8000_4003u32 as i32; // E_POINTER
+    }
+    unsafe { cookie.write_unaligned(0) };
+    if classes.is_null() || callbacks.is_null() || count == 0 {
+        return 0x8007_0057u32 as i32;
+    }
+    let mut apartment = 0;
+    let status = unsafe { RoGetApartmentIdentifier(&mut apartment) };
+    if status != 0 {
+        return status;
+    }
+    let mut batch = std::collections::BTreeMap::new();
+    for index in 0..count as usize {
+        let class = unsafe { activation_class_name(classes.add(index).read_unaligned()) };
+        let callback = unsafe { callbacks.add(index).read_unaligned() };
+        if class.is_empty() || class.contains(&0) || callback == 0 {
+            return 0x8007_0057u32 as i32;
+        }
+        if batch.insert(class.to_vec(), callback).is_some() {
+            return 0x8004_01f1u32 as i32; // CO_E_ALREADYINITIALIZED
+        }
+    }
+    let mut registration = ACTIVATION_FACTORIES.lock().unwrap();
+    if batch
+        .keys()
+        .any(|class| registration.classes.contains_key(class))
+    {
+        return 0x8004_01f1u32 as i32;
+    }
+    let key = registration.next_cookie;
+    let Some(next) = key.checked_add(1) else {
+        return 0x8007_000eu32 as i32;
+    };
+    registration.next_cookie = next;
+    registration.classes.extend(
+        batch
+            .into_iter()
+            .map(|(class, callback)| (class, (key, callback))),
+    );
+    unsafe { cookie.write_unaligned(key) };
+    0
+}
+
+pub extern "win64" fn RoRevokeActivationFactories(cookie: usize) {
+    ACTIVATION_FACTORIES
+        .lock()
+        .unwrap()
+        .classes
+        .retain(|_, (key, _)| *key != cookie);
+}
+
+unsafe fn registered_activation_factory(class_id: usize) -> Option<Result<usize, i32>> {
+    let class = unsafe { activation_class_name(class_id) };
+    let address = ACTIVATION_FACTORIES
+        .lock()
+        .unwrap()
+        .classes
+        .get(class)
+        .map(|&(_, address)| address)?;
+    let callback: unsafe extern "win64" fn(usize, *mut usize) -> i32 =
+        unsafe { std::mem::transmute(address) };
+    let mut factory = 0;
+    let status = unsafe { callback(class_id, &mut factory) };
+    Some(if status < 0 {
+        Err(status)
+    } else if factory == 0 {
+        Err(0x8000_4005u32 as i32) // E_FAIL
+    } else {
+        Ok(factory)
+    })
+}
+
+unsafe fn release_activation_factory(factory: usize, table: *const usize) {
+    let release: unsafe extern "win64" fn(usize) -> u32 =
+        unsafe { std::mem::transmute(*table.add(2)) };
+    unsafe { release(factory) };
+}
+
 pub unsafe extern "win64" fn RoGetActivationFactory(
-    _activatable_class_id: usize,
-    _iid: *const u8,
+    class_id: usize,
+    iid: *const u8,
     factory: *mut usize,
 ) -> i32 {
+    if factory.is_null() || iid.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    unsafe { factory.write_unaligned(0) };
+    if let Some(registered) = unsafe { registered_activation_factory(class_id) } {
+        let factory_object = match registered {
+            Ok(value) => value,
+            Err(status) => return status,
+        };
+        let table = unsafe { *(factory_object as *const *const usize) };
+        let query: unsafe extern "win64" fn(usize, *const u8, *mut usize) -> i32 =
+            unsafe { std::mem::transmute(*table) };
+        let status = unsafe { query(factory_object, iid, factory) };
+        unsafe { release_activation_factory(factory_object, table) };
+        return status;
+    }
     #[cfg(target_os = "linux")]
     {
         let mut length = 0;
-        let data = unsafe { WindowsGetStringRawBuffer(_activatable_class_id, &mut length) };
+        let data = unsafe { WindowsGetStringRawBuffer(class_id, &mut length) };
         let name = unsafe { std::slice::from_raw_parts(data, length as usize) };
         if ui_settings::is_class(name) {
-            return unsafe { ui_settings::get_factory(_iid, factory) };
+            return unsafe { ui_settings::get_factory(iid, factory) };
         }
-    }
-    if !factory.is_null() {
-        factory.write(0);
     }
     0x8004_0154u32 as i32 // REGDB_E_CLASSNOTREG (triggers classic Win32 fallback in Notepad)
 }
@@ -2020,6 +2224,18 @@ pub unsafe extern "win64" fn RoActivateInstance(class_id: usize, instance: *mut 
         return 0x8007_0057u32 as i32;
     }
     unsafe { instance.write_unaligned(0) };
+    if let Some(registered) = unsafe { registered_activation_factory(class_id) } {
+        let factory = match registered {
+            Ok(value) => value,
+            Err(status) => return status,
+        };
+        let table = unsafe { *(factory as *const *const usize) };
+        let activate: unsafe extern "win64" fn(usize, *mut usize) -> i32 =
+            unsafe { std::mem::transmute(*table.add(6)) };
+        let status = unsafe { activate(factory, instance) };
+        unsafe { release_activation_factory(factory, table) };
+        return status;
+    }
     let mut length = 0;
     let data = unsafe { WindowsGetStringRawBuffer(class_id, &mut length) };
     let name = unsafe { std::slice::from_raw_parts(data, length as usize) };
@@ -2027,6 +2243,66 @@ pub unsafe extern "win64" fn RoActivateInstance(class_id: usize, instance: *mut 
         return unsafe { ui_settings::activate(0, instance) };
     }
     0x8004_0154u32 as i32 // REGDB_E_CLASSNOTREG
+}
+
+pub unsafe extern "win64" fn RoGetApartmentIdentifier(output: *mut u64) -> i32 {
+    if output.is_null() {
+        return 0x8007_0057u32 as i32; // E_INVALIDARG
+    }
+    // Mead allocates one token per STA and one shared token for the MTA.
+    let mut token = 0;
+    let status = unsafe { CoGetContextToken(&mut token) };
+    if status == 0 {
+        unsafe { output.write_unaligned(token as u64) };
+    }
+    status
+}
+
+pub unsafe extern "win64" fn RoRegisterForApartmentShutdown(
+    callback: usize,
+    identifier: *mut u64,
+    cookie: *mut usize,
+) -> i32 {
+    if callback == 0 || identifier.is_null() || cookie.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    let callback = unsafe { ApartmentShutdownCallback::add_ref(callback) };
+    let mut token = 0;
+    let status = unsafe { RoGetApartmentIdentifier(&mut token) };
+    if status != 0 {
+        return status;
+    }
+    let mut apartments = APARTMENTS.lock().unwrap();
+    let is_current_sta = APARTMENT.try_with(|registration| {
+        registration.borrow().as_ref().is_some_and(|registration| {
+            registration.sta && u64::from(registration.token) == token
+        })
+    }).unwrap_or(false);
+    if !is_current_sta && (!apartments.mta_active() || u64::from(apartments.mta_token) != token) {
+        drop(apartments);
+        return 0x8004_01f0u32 as i32;
+    }
+    let key = apartments.next_shutdown_cookie;
+    let Some(next) = key.checked_add(1) else {
+        drop(apartments);
+        return 0x8007_000eu32 as i32;
+    };
+    apartments.next_shutdown_cookie = next;
+    apartments.shutdown.insert(key, (token as u32, callback));
+    unsafe {
+        identifier.write_unaligned(token);
+        cookie.write_unaligned(key);
+    }
+    0
+}
+
+pub extern "win64" fn RoUnregisterForApartmentShutdown(cookie: usize) -> i32 {
+    let removed = APARTMENTS.lock().unwrap().shutdown.remove(&cookie);
+    if removed.is_some() {
+        0
+    } else {
+        0x8007_0057u32 as i32
+    }
 }
 
 pub extern "win64" fn RoInitialize(init_type: u32) -> i32 {
@@ -3473,35 +3749,9 @@ pub extern "win64" fn OleUninitialize() {
 }
 
 #[cfg(target_os = "linux")]
-static DROP_TARGETS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<usize, usize>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-
+mod drag_drop;
 #[cfg(target_os = "linux")]
-unsafe fn drop_target_ref(target: usize, method: usize) {
-    let vtable = unsafe { (target as *const *const usize).read() };
-    let callback: unsafe extern "win64" fn(usize) -> u32 = unsafe { std::mem::transmute(vtable.add(method).read()) };
-    unsafe { callback(target) };
-}
-
-#[cfg(target_os = "linux")]
-pub unsafe extern "win64" fn RegisterDragDrop(window: usize, target: usize) -> i32 {
-    if crate::user32::IsWindow(window) == 0 { return 0x8004_0102u32 as i32; }
-    if target == 0 { return 0x8007_0057u32 as i32; }
-    let mut targets = DROP_TARGETS.lock().unwrap();
-    if targets.contains_key(&window) { return 0x8004_0101u32 as i32; }
-    targets.insert(window, target);
-    drop(targets);
-    unsafe { drop_target_ref(target, 1) };
-    0
-}
-
-#[cfg(target_os = "linux")]
-pub unsafe extern "win64" fn RevokeDragDrop(window: usize) -> i32 {
-    let target = DROP_TARGETS.lock().unwrap().remove(&window);
-    let Some(target) = target else { return 0x8004_0100u32 as i32; };
-    unsafe { drop_target_ref(target, 2) };
-    0
-}
+pub use drag_drop::{DoDragDrop, RegisterDragDrop, RevokeDragDrop};
 
 #[cfg(target_os = "linux")]
 pub(crate) mod picture;

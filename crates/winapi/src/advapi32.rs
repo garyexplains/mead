@@ -33,6 +33,140 @@ macro_rules! native_account_lookup {
 }
 
 #[cfg(windows)]
+native_account_lookup!(LookupPrivilegeValueA(
+    system: *const u8, name: *const u8, luid: *mut u64
+));
+#[cfg(windows)]
+native_account_lookup!(LookupPrivilegeValueW(
+    system: *const u16, name: *const u16, luid: *mut u64
+));
+
+#[cfg(target_os = "linux")]
+fn is_local_security_system(system: &str) -> bool {
+    let name = system.strip_prefix(r"\\").unwrap_or(system);
+    name.is_empty() || name.eq_ignore_ascii_case(crate::kernel32::COMPUTER_NAME)
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn security_ansi_string(input: *const u8) -> String {
+    if input.is_null() {
+        return String::new();
+    }
+    let bytes = unsafe { std::ffi::CStr::from_ptr(input.cast()) }.to_bytes();
+    crate::kernel32::decode_code_page(bytes, crate::kernel32::GetACP())
+        .0
+        .into_owned()
+}
+
+#[cfg(target_os = "linux")]
+fn lookup_privilege_value(system: &str, name: &str, luid: *mut u64) -> i32 {
+    const PRIVILEGES: &[&str] = &[
+        "SeCreateTokenPrivilege",
+        "SeAssignPrimaryTokenPrivilege",
+        "SeLockMemoryPrivilege",
+        "SeIncreaseQuotaPrivilege",
+        "SeMachineAccountPrivilege",
+        "SeTcbPrivilege",
+        "SeSecurityPrivilege",
+        "SeTakeOwnershipPrivilege",
+        "SeLoadDriverPrivilege",
+        "SeSystemProfilePrivilege",
+        "SeSystemtimePrivilege",
+        "SeProfileSingleProcessPrivilege",
+        "SeIncreaseBasePriorityPrivilege",
+        "SeCreatePagefilePrivilege",
+        "SeCreatePermanentPrivilege",
+        "SeBackupPrivilege",
+        "SeRestorePrivilege",
+        "SeShutdownPrivilege",
+        "SeDebugPrivilege",
+        "SeAuditPrivilege",
+        "SeSystemEnvironmentPrivilege",
+        "SeChangeNotifyPrivilege",
+        "SeRemoteShutdownPrivilege",
+        "SeUndockPrivilege",
+        "SeSyncAgentPrivilege",
+        "SeEnableDelegationPrivilege",
+        "SeManageVolumePrivilege",
+        "SeImpersonatePrivilege",
+        "SeCreateGlobalPrivilege",
+        "SeTrustedCredManAccessPrivilege",
+        "SeRelabelPrivilege",
+        "SeIncreaseWorkingSetPrivilege",
+        "SeTimeZonePrivilege",
+        "SeCreateSymbolicLinkPrivilege",
+        "SeDelegateSessionUserImpersonatePrivilege",
+    ];
+    if !is_local_security_system(system) {
+        rt::set_guest_last_error(1722); // RPC_S_SERVER_UNAVAILABLE
+        return 0;
+    }
+    if luid.is_null() {
+        rt::set_guest_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    let Some(index) = PRIVILEGES.iter().position(|entry| entry.eq_ignore_ascii_case(name)) else {
+        rt::set_guest_last_error(1313); // ERROR_NO_SUCH_PRIVILEGE
+        return 0;
+    };
+    // Standard privilege identifiers start at 2. The high LUID word is zero.
+    unsafe { luid.write_unaligned(index as u64 + 2) };
+    1
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn LookupPrivilegeValueW(
+    system: *const u16,
+    name: *const u16,
+    luid: *mut u64,
+) -> i32 {
+    let system = unsafe { rt::wide_to_string(system) }.unwrap_or_default();
+    let name = unsafe { rt::wide_to_string(name) }.unwrap_or_default();
+    lookup_privilege_value(&system, &name, luid)
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn LookupPrivilegeValueA(
+    system: *const u8,
+    name: *const u8,
+    luid: *mut u64,
+) -> i32 {
+    let system = unsafe { security_ansi_string(system) };
+    let name = unsafe { security_ansi_string(name) };
+    lookup_privilege_value(&system, &name, luid)
+}
+
+#[cfg(target_os = "linux")]
+fn deny_guest_shutdown(system: &str) -> i32 {
+    // Mead's guest tokens lack SeShutdownPrivilege. System-wide shutdown
+    // requests have no authority over the Linux host.
+    let error = if is_local_security_system(system) {
+        1314 // ERROR_PRIVILEGE_NOT_HELD
+    } else {
+        1722 // RPC_S_SERVER_UNAVAILABLE
+    };
+    rt::set_guest_last_error(error);
+    0
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn InitiateSystemShutdownA(
+    system: *const u8,
+    _message: *const u8,
+    _timeout: u32,
+    _force_apps_closed: i32,
+    _reboot: i32,
+) -> i32 {
+    deny_guest_shutdown(&unsafe { security_ansi_string(system) })
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn AbortSystemShutdownA(system: *const u8) -> i32 {
+    deny_guest_shutdown(&unsafe { security_ansi_string(system) })
+}
+
+
+#[cfg(windows)]
 native_account_lookup!(LookupAccountSidW(
     system: *const u16, sid: *const u8, name: *mut u16, name_size: *mut u32,
     domain: *mut u16, domain_size: *mut u32, use_type: *mut u32

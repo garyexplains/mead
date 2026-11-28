@@ -30,13 +30,14 @@ const TEXT: u32 = 0x202020;
 #[derive(Default)]
 pub(super) struct WindowUi {
     pub(super) clipboard_listener: bool,
-    pub(super) layered_alpha: Option<u8>,
+    pub(super) layered_attributes: Option<super::linux_layered::Attributes>,
     pub(super) layered_image: Option<super::linux_layered::LayeredImage>,
     pub(super) touch_registration: Option<u32>,
     pub(super) shape: Option<Option<[i32; 4]>>,
     pub(super) theme: (Option<String>, Option<String>),
     pub(super) theme_texture: u32,
     pub(super) suppress_caption: bool,
+    pub(super) dwm_dark_frame: bool,
     pub(super) dwm_margins: [i32; 4],
     pub(super) dwm_blur: Option<Vec<[i32; 4]>>,
     pub(super) nonclient_dpi: Option<u32>,
@@ -1509,7 +1510,7 @@ pub(super) fn present_dirty() {
         let host = linux_x11::HostWindow { xid };
         if !has_ui {
             if let Some(surface) = surface.filter(|surface| surface.size == (width, height)) {
-                linux_x11::present_rgb(host, width, height, &surface.pixels);
+                super::linux_layered::present(window, host, (width, height), &surface.pixels);
                 window.ui.painted = false;
                 window.ui.menu_headers.clear();
                 continue;
@@ -1620,7 +1621,7 @@ pub(super) fn present_dirty() {
         if let Some(caret) = caret {
             caret.draw(&mut pixels, width, height);
         }
-        linux_x11::present_rgb(host, width, height, &pixels);
+        super::linux_layered::present(window, host, (width, height), &pixels);
         window.ui.painted = has_ui;
         window.ui.menu_headers = headers;
         window.ui.open_popups = popups;
@@ -1673,6 +1674,13 @@ impl WindowUi {
             })
     }
 
+    fn post_menu_notice(&self, hwnd: usize, index: Option<usize>, message: u32, wp: usize, lp: isize) {
+        if let Some(active) = crate::ole::menu::object_window(hwnd, self.menu, index) {
+            post_queued(active, message, wp, lp);
+        }
+        post_queued(hwnd, message, wp, lp);
+    }
+
     fn hover_popup(&mut self, hwnd: usize, menus: &Menus, hovered: Option<(usize, usize)>) {
         self.dirty |= self.hovered_row != hovered;
         self.hovered_row = hovered;
@@ -1693,7 +1701,7 @@ impl WindowUi {
         self.open_popups.truncate(level + 1);
         if opens_popup {
             self.submenu_rows.push(row);
-            post_queued(hwnd, 0x0117, item.id, row as isize); // WM_INITMENUPOPUP
+            self.post_menu_notice(hwnd, self.open_header, 0x0117, item.id, row as isize); // WM_INITMENUPOPUP
         }
     }
 
@@ -1708,10 +1716,10 @@ impl WindowUi {
                 if item.enabled() {
                     if menus.popup_items(item).is_some() && self.open_header != Some(index) {
                         if self.open_header.is_none() {
-                            post_queued(hwnd, 0x0116, self.menu, 0); // WM_INITMENU
+                            self.post_menu_notice(hwnd, None, 0x0116, self.menu, 0); // WM_INITMENU
                         }
                         self.set_open_header(Some(index));
-                        post_queued(hwnd, 0x0117, item.id, index as isize);
+                        self.post_menu_notice(hwnd, Some(index), 0x0117, item.id, index as isize);
                         self.menu_press = Some(MenuPress::Popup);
                     } else {
                         self.set_open_header(None);
@@ -1738,6 +1746,11 @@ impl WindowUi {
             return false;
         };
         let popup_row = self.row_at(x, y);
+        let command_header = if let MenuPress::CommandHeader(index) = press {
+            Some(index)
+        } else {
+            self.open_header
+        };
         let selected = match (press, items) {
             (MenuPress::CommandHeader(index), Some(items)) if header == Some(index) => {
                 items.get(index)
@@ -1751,8 +1764,11 @@ impl WindowUi {
         if let Some(item) =
             selected.filter(|item| item.enabled() && item.is_text() && item.flags & MF_POPUP == 0)
         {
+            let target = command_header.and_then(|index| {
+                crate::ole::menu::object_window(hwnd, self.menu, Some(index))
+            }).unwrap_or(hwnd);
             self.set_open_header(None);
-            post_queued(hwnd, WM_COMMAND, item.id as u16 as usize, 0);
+            post_queued(target, WM_COMMAND, item.id as u16 as usize, 0);
         } else if popup_row.is_some() {
             self.hover_popup(hwnd, &menus, popup_row);
         } else if header.is_none() {
@@ -1780,7 +1796,7 @@ pub(super) fn menu_motion(hwnd: usize, x: i32, y: i32) -> bool {
         {
             if item.enabled() && menus.popup_items(item).is_some() {
                 ui.set_open_header(Some(header));
-                post_queued(hwnd, 0x0117, item.id, header as isize);
+                ui.post_menu_notice(hwnd, Some(header), 0x0117, item.id, header as isize);
             }
         }
     }

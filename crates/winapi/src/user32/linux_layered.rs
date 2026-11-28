@@ -22,6 +22,51 @@ pub(super) struct LayeredImage {
     pub pixels: Vec<u32>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Attributes {
+    pub color_key: u32,
+    pub alpha: u8,
+    pub flags: u32,
+}
+
+impl Attributes {
+    pub(super) fn opacity(self) -> u8 {
+        if self.flags & 2 != 0 { self.alpha } else { 255 }
+    }
+}
+
+fn colorref_to_rgb(color: u32) -> u32 {
+    ((color & 0xff) << 16) | (color & 0xff00) | ((color >> 16) & 0xff)
+}
+
+pub(super) fn present(
+    window: &super::Window,
+    host: linux_x11::HostWindow,
+    (width, height): (u32, u32),
+    pixels: &[u32],
+) {
+    if let Some(attributes) = window.ui.layered_attributes.filter(|attributes| attributes.flags & 1 != 0) {
+        let key = colorref_to_rgb(attributes.color_key);
+        let stride = (width as usize).div_ceil(8);
+        let mut mask = vec![0; stride * height as usize];
+        let bounds = window.ui.shape.unwrap_or(Some([0, 0, width as i32, height as i32]));
+        if let Some([left, top, right, bottom]) = bounds {
+            for (y, row) in pixels.chunks_exact(width as usize).enumerate() {
+                if !(top..bottom).contains(&(y as i32)) {
+                    continue;
+                }
+                for (x, pixel) in row.iter().enumerate() {
+                    if (left..right).contains(&(x as i32)) && pixel & 0xffffff != key {
+                        mask[y * stride + x / 8] |= 1 << (x % 8);
+                    }
+                }
+            }
+        }
+        linux_x11::set_guest_window_bitmap_shape(window.hwnd, width, height, &mask);
+    }
+    linux_x11::present_rgb(host, width, height, pixels);
+}
+
 fn fail(error: u32) -> i32 {
     rt::set_guest_last_error(error);
     0
@@ -66,7 +111,7 @@ unsafe fn update(hwnd: usize, params: &Update) -> i32 {
             return fail(1400);
         };
         if window.window_longs.get(&-20).copied().unwrap_or(0) & WS_EX_LAYERED == 0
-            || window.ui.layered_alpha.is_some()
+            || window.ui.layered_attributes.is_some()
         {
             return fail(87);
         }
@@ -127,7 +172,7 @@ unsafe fn update(hwnd: usize, params: &Update) -> i32 {
     } else {
         (255, false)
     };
-    let key = ((params.key & 0xff) << 16) | (params.key & 0xff00) | ((params.key >> 16) & 0xff);
+    let key = colorref_to_rgb(params.key);
     let mut pixels;
     let dirty;
     if let Some((w, h, previous)) = old_image.filter(|(w, h, _)| (*w, *h) == size) {
@@ -187,7 +232,7 @@ unsafe fn update(hwnd: usize, params: &Update) -> i32 {
         return fail(1400);
     };
     if window.window_longs.get(&-20).copied().unwrap_or(0) & WS_EX_LAYERED == 0
-        || window.ui.layered_alpha.is_some()
+        || window.ui.layered_attributes.is_some()
     {
         return fail(87);
     }

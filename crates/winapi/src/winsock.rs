@@ -58,6 +58,10 @@ extern "win64" fn WSAGetLastError() -> i32 {
     LAST_ERROR.get()
 }
 
+extern "win64" fn WSASetLastError(code: i32) {
+    LAST_ERROR.set(code);
+}
+
 unsafe extern "win64" fn WSAStartup(version: u16, data: *mut u8) -> i32 {
     if data.is_null() {
         return 10014;
@@ -112,10 +116,7 @@ unsafe extern "C" {
     fn host_inet_addr(name: *const u8) -> u32;
     #[link_name = "inet_ntoa"]
     fn host_inet_ntoa(address: u32) -> *const u8;
-    #[link_name = "gethostbyname"]
-    fn host_gethostbyname(name: *const u8) -> *mut c_void;
-    #[link_name = "getservbyname"]
-    fn host_getservbyname(name: *const u8, protocol: *const u8) -> *mut c_void;
+
 }
 
 fn family(family: i32) -> i32 {
@@ -142,10 +143,18 @@ extern "win64" fn WSASocketW(
 ) -> usize {
     const OVERLAPPED: u32 = 1;
     const NO_HANDLE_INHERIT: u32 = 0x80;
-    if !provider.is_null() || group != 0 || flags & !(OVERLAPPED | NO_HANDLE_INHERIT) != 0 {
+    if group != 0 || flags & !(OVERLAPPED | NO_HANDLE_INHERIT) != 0 {
         failed(10022);
         return usize::MAX;
     }
+    let (af, kind, protocol) = if provider.is_null() {
+        (af, kind, protocol)
+    } else if let Some(parameters) = unsafe { catalog::socket_parameters(provider, af, kind, protocol) } {
+        parameters
+    } else {
+        failed(10022);
+        return usize::MAX;
+    };
     socket(af, kind, protocol)
 }
 
@@ -454,16 +463,23 @@ pub(crate) fn resolve_ordinal(ordinal: u16) -> Option<usize> {
         14 => "ntohl",
         15 => "ntohs",
         16 => "recv",
+        17 => "recvfrom",
         19 => "send",
+        20 => "sendto",
         21 => "setsockopt",
         22 => "shutdown",
         23 => "socket",
+        51 => "gethostbyaddr",
         52 => "gethostbyname",
+        53 => "getprotobyname",
+        54 => "getprotobynumber",
         55 => "getservbyname",
+        56 => "getservbyport",
         57 => "gethostname",
         115 => "WSAStartup",
         116 => "WSACleanup",
         111 => "WSAGetLastError",
+        112 => "WSASetLastError",
         _ => return None,
     };
     resolve(name)
@@ -571,16 +587,6 @@ unsafe extern "win64" fn GetHostNameW(name: *mut u16, length: i32) -> i32 {
     }
     0
 }
-unsafe extern "win64" fn gethostbyname(name: *const u8) -> *mut c_void {
-    let entry = unsafe { host_gethostbyname(name) };
-    if entry.is_null() {
-        failed(11001);
-    }
-    entry
-}
-unsafe extern "win64" fn getservbyname(name: *const u8, protocol: *const u8) -> *mut c_void {
-    unsafe { host_getservbyname(name, protocol) }
-}
 unsafe extern "win64" fn inet_addr(name: *const u8) -> u32 {
     unsafe { host_inet_addr(name) }
 }
@@ -588,10 +594,14 @@ extern "win64" fn inet_ntoa(address: u32) -> *const u8 {
     unsafe { host_inet_ntoa(address) }
 }
 
+mod catalog;
+use catalog::WSCEnumProtocols;
 mod events;
+mod legacy_lookup;
+use legacy_lookup::{gethostbyaddr, gethostbyname, getprotobyname, getprotobynumber, getservbyname, getservbyport};
 mod names;
 pub(crate) mod overlapped;
-use overlapped::{WSAGetOverlappedResult, WSAIoctl, WSARecv, WSARecvFrom, WSASend, WSASendTo};
+use overlapped::{WSAGetOverlappedResult, WSAIoctl, WSARecv, WSARecvFrom, WSASend, WSASendTo, recvfrom, sendto};
 
 pub(crate) fn is_socket(fd: usize) -> bool {
     events::known(fd)
@@ -602,7 +612,10 @@ use events::{
     connected, connecting, listening, rearm, select, WSAAsyncSelect, WSAEnumNetworkEvents,
     WSAEventSelect,
 };
-use names::{freeaddrinfo, getaddrinfo, getnameinfo, inet_ntop, WSAAddressToStringA};
+use names::{
+    freeaddrinfo, getaddrinfo, getnameinfo, inet_ntop, WSAAddressToStringA, WSAStringToAddressA,
+    WSAStringToAddressW,
+};
 
 pub(crate) unsafe extern "win64" fn __WSAFDIsSet(socket: usize, set: *const u8) -> i32 {
     if set.is_null() {
@@ -634,6 +647,8 @@ pub(crate) fn resolve(name: &str) -> Option<usize> {
         WSAStartup,
         WSACleanup,
         WSAGetLastError,
+        WSCEnumProtocols,
+        WSASetLastError,
         WSAHtonl,
         WSAHtons,
         WSANtohl,
@@ -662,7 +677,9 @@ pub(crate) fn resolve(name: &str) -> Option<usize> {
         getpeername,
         getsockname,
         send,
+        sendto,
         recv,
+        recvfrom,
         shutdown,
         ioctlsocket,
         getsockopt,
@@ -671,8 +688,12 @@ pub(crate) fn resolve(name: &str) -> Option<usize> {
         htons,
         gethostname,
         GetHostNameW,
+        gethostbyaddr,
         gethostbyname,
+        getprotobyname,
+        getprotobynumber,
         getservbyname,
+        getservbyport,
         inet_addr,
         inet_ntoa,
         getaddrinfo,
@@ -681,6 +702,8 @@ pub(crate) fn resolve(name: &str) -> Option<usize> {
         select,
         freeaddrinfo,
         inet_ntop,
-        WSAAddressToStringA
+        WSAAddressToStringA,
+        WSAStringToAddressA,
+        WSAStringToAddressW
     )
 }

@@ -1,5 +1,28 @@
 //! PKCS#7 content queries. Parsing signed data does not verify its trust.
 
+mod pfx;
+pub use pfx::PFXImportCertStore;
+
+mod chain;
+pub use chain::{CertFreeCertificateChain, CertGetCertificateChain};
+
+mod self_sign;
+pub use self_sign::CertCreateSelfSignCertificate;
+
+mod name;
+pub use name::{CertStrToNameA, CertStrToNameW};
+
+mod encode;
+pub use encode::{CryptEncodeObject, CryptEncodeObjectEx};
+
+mod certificate;
+pub(crate) use certificate::{associate_peer_intermediates, tls_identity};
+pub use certificate::CryptAcquireCertificatePrivateKey;
+pub use certificate::{CertAddStoreToCollection, CertOpenStore, CertAddCertificateContextToStore, CertFindCertificateInStore, CertCreateCertificateContext, CertDuplicateCertificateContext, CertFreeCertificateContext, CertGetCertificateContextProperty, CertSetCertificateContextProperty};
+
+mod string_binary;
+pub use string_binary::{CryptStringToBinaryA, CryptStringToBinaryW};
+
 use mead_rt as rt;
 use std::collections::HashMap;
 use std::sync::{
@@ -85,6 +108,81 @@ static STORES: LazyLock<Mutex<HashMap<usize, Arc<[u8]>>>> =
 struct Blob {
     len: u32,
     data: *const u8,
+}
+
+// The leading fields of the Win64 CERT_INFO structure.
+#[repr(C)]
+struct CertInfoPrefix {
+    version: u32,
+    serial: Blob,
+    signature_oid: *const u8,
+    signature_parameters: Blob,
+    issuer: Blob,
+    not_before: u64,
+    not_after: u64,
+}
+
+unsafe fn cert_blob_bytes<'a>(blob: *const Blob) -> Option<&'a [u8]> {
+    let Blob { len, data } = unsafe { blob.read_unaligned() };
+    if len == 0 {
+        Some(&[])
+    } else if data.is_null() {
+        None
+    } else {
+        Some(unsafe { std::slice::from_raw_parts(data, len as usize) })
+    }
+}
+
+fn significant_serial(mut bytes: &[u8]) -> &[u8] {
+    while let [.., next, last] = bytes {
+        let extension = if next & 0x80 == 0 { 0 } else { 0xff };
+        if *last != extension {
+            break;
+        }
+        bytes = &bytes[..bytes.len() - 1];
+    }
+    bytes
+}
+
+pub unsafe extern "win64" fn CertCompareCertificate(
+    _encoding: u32,
+    first: *const u8,
+    second: *const u8,
+) -> i32 {
+    if first.is_null() || second.is_null() {
+        rt::set_guest_last_error(87);
+        return 0;
+    }
+    let first = first.cast::<CertInfoPrefix>();
+    let second = second.cast::<CertInfoPrefix>();
+    let issuer_first = unsafe { cert_blob_bytes(&raw const (*first).issuer) };
+    let issuer_second = unsafe { cert_blob_bytes(&raw const (*second).issuer) };
+    if issuer_first.is_none() || issuer_first != issuer_second {
+        return 0;
+    }
+    let serial_first = unsafe { cert_blob_bytes(&raw const (*first).serial) }.map(significant_serial);
+    let serial_second = unsafe { cert_blob_bytes(&raw const (*second).serial) }.map(significant_serial);
+    i32::from(serial_first.is_some() && serial_first == serial_second)
+}
+
+pub unsafe extern "win64" fn CertVerifyTimeValidity(time: *const u64, certificate: *const u8) -> i32 {
+    if certificate.is_null() {
+        rt::set_guest_last_error(87);
+        return -1;
+    }
+    let certificate = certificate.cast::<CertInfoPrefix>();
+    let time = if time.is_null() {
+        crate::kernel32::guest_filetime_now()
+    } else {
+        unsafe { time.read_unaligned() }
+    };
+    let before = unsafe { (&raw const (*certificate).not_before).read_unaligned() };
+    let after = unsafe { (&raw const (*certificate).not_after).read_unaligned() };
+    if time < before {
+        -1
+    } else {
+        i32::from(time > after)
+    }
 }
 
 fn der_element(data: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
@@ -261,7 +359,10 @@ pub extern "win64" fn CryptMsgClose(message: usize) -> i32 {
     i32::from(message == 0 || MESSAGES.lock().unwrap().remove(&message).is_some())
 }
 
-pub extern "win64" fn CertCloseStore(store: usize, _flags: u32) -> i32 {
+pub extern "win64" fn CertCloseStore(store: usize, flags: u32) -> i32 {
+    if let Some(result) = certificate::close_memory_store(store, flags) {
+        return result;
+    }
     i32::from(store == 0 || STORES.lock().unwrap().remove(&store).is_some())
 }
 

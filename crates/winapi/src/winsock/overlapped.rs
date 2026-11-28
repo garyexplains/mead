@@ -421,6 +421,45 @@ pub(super) unsafe extern "win64" fn WSARecv(
     }
 }
 
+pub(super) unsafe extern "win64" fn sendto(
+    socket: usize, data: *const u8, length: i32, flags: i32,
+    target: *const u8, target_length: i32,
+) -> i32 {
+    if length < 0 || flags & !5 != 0 {
+        return failed(10022);
+    }
+    let buffer = Buffer { length: length as u32, data: data.cast_mut().cast() };
+    let mut sent = 0;
+    let status = unsafe {
+        WSASendTo(socket, &buffer, 1, &mut sent, flags as u32, target, target_length, 0, 0)
+    };
+    if status == 0 { sent as i32 } else { status }
+}
+
+pub(super) unsafe extern "win64" fn recvfrom(
+    socket: usize, data: *mut u8, length: i32, flags: i32,
+    source: *mut u8, source_length: *mut i32,
+) -> i32 {
+    if length < 0 || flags & !0xb != 0 {
+        return failed(10022);
+    }
+    if !source.is_null() && (source_length.is_null() || unsafe { source_length.read_unaligned() } < 16) {
+        return failed(10014);
+    }
+    let buffer = Buffer { length: length as u32, data: data.cast() };
+    let (mut received, mut flags) = (0, flags as u32);
+    let status = unsafe {
+        WSARecvFrom(socket, &buffer, 1, &mut received, &mut flags, source, source_length.cast(), 0, 0)
+    };
+    if status != 0 {
+        status
+    } else if flags & 0x8000 != 0 {
+        failed(10040) // WSAEMSGSIZE: the buffer still contains the received prefix.
+    } else {
+        received as i32
+    }
+}
+
 pub(super) unsafe extern "win64" fn WSASendTo(
     fd: usize,
     buffers: *const Buffer,
@@ -432,7 +471,7 @@ pub(super) unsafe extern "win64" fn WSASendTo(
     overlapped: usize,
     completion: usize,
 ) -> i32 {
-    if flags & !1 != 0 {
+    if flags & !5 != 0 {
         return failed(10045);
     }
     let address = if target.is_null() && target_length == 0 {
@@ -630,6 +669,27 @@ mod tests {
     use super::*;
     use crate::sync::io_completion::{CreateIoCompletionPort, GetQueuedCompletionStatus};
     use std::io::{Read, Write};
+
+    #[test]
+    fn datagram_ordinals_report_truncation_and_preserve_received_prefix() {
+        let mut pair = [0i32; 2];
+        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, pair.as_mut_ptr()) }, 0);
+        let [sender, receiver] = pair.map(|fd| fd as usize);
+        events::track(sender);
+        events::track(receiver);
+        assert_eq!(super::super::resolve_ordinal(17), Some(recvfrom as *const () as usize));
+        assert_eq!(super::super::resolve_ordinal(20), Some(sendto as *const () as usize));
+
+        let mut short = [0u8; 2];
+        unsafe {
+            assert_eq!(sendto(sender, b"abc".as_ptr(), 3, 0, ptr::null(), 0), 3);
+            assert_eq!(recvfrom(receiver, short.as_mut_ptr(), 2, 0, ptr::null_mut(), ptr::null_mut()), -1);
+        }
+        assert_eq!(super::super::LAST_ERROR.get(), 10040);
+        assert_eq!(short, *b"ab");
+        assert_eq!(super::super::closesocket(sender), 0);
+        assert_eq!(super::super::closesocket(receiver), 0);
+    }
 
     #[test]
     fn datagram_scatter_gather_returns_the_sender_address() {

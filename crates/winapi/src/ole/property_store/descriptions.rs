@@ -511,6 +511,10 @@ unsafe extern "win64" fn aggregation_type(this: &Object<Entry>, out: *mut u32) -
 }
 
 unsafe extern "win64" fn is_canonical(this: &Object<Entry>, value: *const u16) -> i32 {
+    unsafe { is_canonical_type(this.value.2, value) }
+}
+
+unsafe fn is_canonical_type(target: u16, value: *const u16) -> i32 {
     if value.is_null() {
         return POINTER;
     }
@@ -518,7 +522,7 @@ unsafe extern "win64" fn is_canonical(this: &Object<Entry>, value: *const u16) -
     if kind == 0 {
         return 0;
     }
-    if kind != this.value.2 {
+    if kind != target {
         return 1;
     }
     match kind {
@@ -540,15 +544,29 @@ fn trim_property_text(text: &[u16]) -> &[u16] {
     &text[start..end]
 }
 
+pub unsafe extern "win64" fn PSCoerceToCanonicalValue(key: *const u8, value: *mut u8) -> i32 {
+    if key.is_null() || value.is_null() {
+        return POINTER;
+    }
+    let key = unsafe { key.cast::<Key>().read_unaligned() };
+    let Some(entry) = entry_for_key(key) else {
+        return ELEMENT_NOT_FOUND;
+    };
+    unsafe { coerce_to_type(entry.2, value) }
+}
+
 unsafe extern "win64" fn coerce_to_canonical_value(this: &Object<Entry>, value: *mut u8) -> i32 {
+    unsafe { coerce_to_type(this.value.2, value) }
+}
+
+unsafe fn coerce_to_type(target: u16, value: *mut u8) -> i32 {
     if value.is_null() {
         return POINTER;
     }
     let kind = unsafe { value.cast::<u16>().read_unaligned() };
-    if unsafe { is_canonical(this, value.cast()) } == 0 {
+    if unsafe { is_canonical_type(target, value.cast()) } == 0 {
         return 0;
     }
-    let target = this.value.2;
     let replacement = unsafe { canonical_data(value, kind, target) };
     super::super::PropVariantClear(value);
     let (kind, data) = match replacement {
@@ -1519,7 +1537,12 @@ mod tests {
                 let input = allocate_text(" 42 ").unwrap();
                 value[8..16].copy_from_slice(&input.to_le_bytes());
                 assert_eq!(is_canonical(description, value.as_ptr().cast()), 1);
-                assert_eq!(coerce_to_canonical_value(description, value.as_mut_ptr()), 0);
+                let status = if key == SIZE {
+                    PSCoerceToCanonicalValue(ptr::from_ref(&key).cast(), value.as_mut_ptr())
+                } else {
+                    coerce_to_canonical_value(description, value.as_mut_ptr())
+                };
+                assert_eq!(status, 0);
                 assert_eq!(u16::from_le_bytes(value[..2].try_into().unwrap()), expected_type);
                 assert_eq!(is_canonical(description, value.as_ptr().cast()), 0);
                 let data = u64::from_le_bytes(value[8..16].try_into().unwrap());

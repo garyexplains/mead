@@ -99,7 +99,7 @@ fn message(byte: &mut u8, io: &mut IoVec, control: &mut Control) -> MsgHdr {
 pub(crate) struct Gate {
     socket: UnixStream,
     impersonation: Option<Arc<Mutex<super::linux_tokens::Token>>>,
-    suspended: bool,
+    suspend_count: u32,
 }
 
 impl Gate {
@@ -125,11 +125,15 @@ impl Gate {
     }
 
     fn from_socket(socket: UnixStream) -> Self {
-        Self { socket, impersonation: None, suspended: true }
+        Self { socket, impersonation: None, suspend_count: 1 }
     }
 
     pub(super) fn is_suspended(&self) -> bool {
-        self.suspended
+        self.suspend_count != 0
+    }
+
+    pub(super) fn suspend_count_mut(&mut self) -> &mut u32 {
+        &mut self.suspend_count
     }
 
     pub(crate) fn send_object(
@@ -274,7 +278,7 @@ impl Gate {
 
     pub(crate) fn release(&mut self) -> io::Result<()> {
         self.socket.write_all(&[RESUME])?;
-        self.suspended = false;
+        self.suspend_count = 0;
         self.impersonation = None;
         Ok(())
     }
