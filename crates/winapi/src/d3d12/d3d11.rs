@@ -4038,6 +4038,20 @@ mod tests {
         }
     }
 
+    fn wait_for_query(query: &DeviceQuery) {
+        let state = query.state.lock().unwrap();
+        let QueryState::Submitted(Ok(submission)) = &*state else {
+            panic!("query was never submitted successfully");
+        };
+        let result = match submission {
+            QuerySubmission::Value(fence, _) | QuerySubmission::Disjoint(fence, _) => {
+                fence.wait_for_test()
+            }
+            QuerySubmission::Timestamp(timestamp) => timestamp.wait_for_test(),
+        };
+        assert_eq!(result, 0, "Vulkan query fence wait failed");
+    }
+
     unsafe fn check_event_query(device: *const Interface, context: *const Interface) {
         type Create = unsafe extern "win64" fn(*const Interface, *const [u32; 2], *mut usize) -> i32;
         type End = unsafe extern "win64" fn(*const Interface, *const DeviceQuery);
@@ -4057,16 +4071,9 @@ mod tests {
             assert_eq!(value, u32::MAX);
             for _ in 0..2 {
                 end(context, query);
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-                loop {
-                    let status = get(context, query, ptr::null_mut(), 0, 1);
-                    if status == 0 {
-                        break;
-                    }
-                    assert_eq!(status, 1);
-                    assert!(std::time::Instant::now() < deadline);
-                    std::thread::yield_now();
-                }
+                let status = get(context, query, ptr::null_mut(), 0, 1);
+                assert!(matches!(status, 0 | 1));
+                wait_for_query(&*query);
                 assert_eq!(get(context, query, &mut value, 4, 0), 0);
                 assert_eq!(value, 1);
             }
@@ -4082,17 +4089,8 @@ mod tests {
             assert_eq!(query_release(predicate), 1);
             begin_query(context, predicate);
             end(context, predicate);
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            value = u32::MAX;
-            loop {
-                let status = get(context, predicate, &mut value, 4, 1);
-                if status == 0 {
-                    break;
-                }
-                assert_eq!(status, 1);
-                assert!(std::time::Instant::now() < deadline);
-                std::thread::yield_now();
-            }
+            wait_for_query(&*predicate);
+            assert_eq!(get(context, predicate, &mut value, 4, 1), 0);
             assert_eq!(value, 0);
             let set: unsafe extern "win64" fn(*const Interface, *const DeviceQuery, u32) =
                 std::mem::transmute(CONTEXT_TABLE[30]);
@@ -4118,16 +4116,12 @@ mod tests {
                 begin_query(context, query);
                 end(context, query);
                 let mut counters = [u64::MAX; 11];
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-                loop {
-                    let status = get_query_data(context, query, counters.as_mut_ptr().cast(), size, 1);
-                    if status == 0 {
-                        break;
-                    }
-                    assert_eq!(status, 1);
+                let status = get_query_data(context, query, counters.as_mut_ptr().cast(), size, 1);
+                assert!(matches!(status, 0 | 1));
+                if status == 1 {
                     assert_eq!(counters, [u64::MAX; 11]);
-                    assert!(std::time::Instant::now() < deadline);
-                    std::thread::yield_now();
+                    wait_for_query(&*query);
+                    assert_eq!(get_query_data(context, query, counters.as_mut_ptr().cast(), size, 1), 0);
                 }
                 assert!(counters[..count].iter().all(|&counter| counter == 0));
                 assert!(counters[count..].iter().all(|&counter| counter == u64::MAX));
@@ -4150,27 +4144,15 @@ mod tests {
                     let query = object as *mut DeviceQuery;
                     assert_eq!(query_data_size(query), 8);
                     end(context, query);
-                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-                    loop {
-                        let status = get_query_data(context, query, std::ptr::from_mut(value).cast(), 8, 1);
-                        if status == 0 { break; }
-                        assert_eq!(status, 1);
-                        assert!(std::time::Instant::now() < deadline);
-                        std::thread::yield_now();
-                    }
+                    wait_for_query(&*query);
+                    assert_eq!(get_query_data(context, query, std::ptr::from_mut(value).cast(), 8, 1), 0);
                     assert_eq!(query_release(query), 0);
                 }
                 assert!(timestamps[1] >= timestamps[0]);
                 end(context, disjoint);
                 let mut result = [u64::MAX; 2];
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-                loop {
-                    let status = get_query_data(context, disjoint, result.as_mut_ptr().cast(), 16, 1);
-                    if status == 0 { break; }
-                    assert_eq!(status, 1);
-                    assert!(std::time::Instant::now() < deadline);
-                    std::thread::yield_now();
-                }
+                wait_for_query(&*disjoint);
+                assert_eq!(get_query_data(context, disjoint, result.as_mut_ptr().cast(), 16, 1), 0);
                 assert_eq!(result, [frequency, 0]);
                 assert_eq!(query_release(disjoint), 0);
             }

@@ -4,8 +4,7 @@
 mod linux {
     use std::{
         io,
-        sync::{Condvar, Mutex, MutexGuard},
-        time::Duration,
+        sync::{Mutex, MutexGuard},
     };
 
     #[repr(C)]
@@ -25,7 +24,8 @@ mod linux {
 
     static PENDING: Mutex<std::collections::VecDeque<Record>> =
         Mutex::new(std::collections::VecDeque::new());
-    static AVAILABLE: Condvar = Condvar::new();
+    static AVAILABLE: std::sync::LazyLock<Option<crate::linux_wake::Wake>> =
+        std::sync::LazyLock::new(|| crate::linux_wake::Wake::new().ok());
 
     fn key_records(unit: u16) -> [Record; 2] {
         let (character, virtual_key, controls) = match unit {
@@ -177,11 +177,13 @@ mod linux {
             {
                 return Ok(pending);
             }
-            // The wait releases the input queue for WriteConsoleInput.
-            pending = AVAILABLE
-                .wait_timeout(pending, Duration::from_millis(15))
-                .unwrap()
-                .0;
+            let wake = AVAILABLE.as_ref().ok_or(8u32)?;
+            // Clear under the input lock so a concurrent injection cannot
+            // arrive between the queue check and preparing to wait.
+            wake.clear();
+            drop(pending);
+            wake.wait(fd, libc::POLLIN).map_err(file_error)?;
+            pending = PENDING.lock().unwrap();
         }
     }
 
@@ -220,7 +222,7 @@ mod linux {
             record
         }));
         unsafe { out.write_unaligned(count) };
-        AVAILABLE.notify_all();
+        if let Some(wake) = AVAILABLE.as_ref() { wake.signal(); }
         1
     }
 

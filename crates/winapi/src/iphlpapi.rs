@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr::{null_mut, write_unaligned};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Duration;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 const AF_INET: u16 = 2;
 const AF_INET6: u16 = 23;
@@ -660,17 +660,62 @@ fn address_snapshot() -> Result<Vec<(u32, [u8; 28], u8)>, u32> {
     Ok(addresses)
 }
 
-static ADDRESS_WATCHES: LazyLock<Mutex<HashMap<usize, Arc<usize>>>> =
+struct AddressWatch {
+    event: usize,
+    cancel: crate::linux_wake::Wake,
+}
+
+static ADDRESS_WATCHES: LazyLock<Mutex<HashMap<usize, Arc<AddressWatch>>>> =
     LazyLock::new(Default::default);
 
+fn address_change_socket() -> std::io::Result<OwnedFd> {
+    let fd = unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, libc::NETLINK_ROUTE) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut address: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+    address.nl_family = libc::AF_NETLINK as u16;
+    address.nl_groups = (libc::RTMGRP_IPV4_IFADDR | libc::RTMGRP_IPV6_IFADDR) as u32;
+    if unsafe { libc::bind(fd.as_raw_fd(), std::ptr::from_ref(&address).cast(), std::mem::size_of_val(&address) as u32) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(fd)
+}
+
+fn receive_address_change(socket: &OwnedFd) -> Result<(), u32> {
+    let mut buffer = [0u8; 4096];
+    loop {
+        if unsafe { libc::recv(socket.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len(), 0) } >= 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::ENOBUFS) => return Ok(()), // Rebuild after dropped notifications.
+            _ => return Err(crate::storage::file_error(&error)),
+        }
+    }
+}
+
 pub unsafe extern "win64" fn NotifyAddrChange(handle: *mut usize, overlapped: *mut usize) -> u32 {
+    if !overlapped.is_null() && handle.is_null() {
+        return 87;
+    }
+    // Subscribe before sampling so a concurrent address update is queued.
+    let socket = match address_change_socket() {
+        Ok(socket) => socket,
+        Err(error) => return crate::storage::file_error(&error),
+    };
     let baseline = match address_snapshot() {
         Ok(addresses) => addresses,
         Err(error) => return error,
     };
     if overlapped.is_null() {
         loop {
-            std::thread::sleep(Duration::from_millis(500));
+            if let Err(error) = receive_address_change(&socket) {
+                return error;
+            }
             match address_snapshot() {
                 Ok(current) if current == baseline => {}
                 Ok(_) => return 0,
@@ -678,9 +723,10 @@ pub unsafe extern "win64" fn NotifyAddrChange(handle: *mut usize, overlapped: *m
             }
         }
     }
-    if handle.is_null() {
-        return 87;
-    }
+    let cancel = match crate::linux_wake::Wake::new() {
+        Ok(wake) => wake,
+        Err(error) => return crate::storage::file_error(&error),
+    };
     let guest_event = unsafe { overlapped.add(3).read_unaligned() } & !1;
     let created = guest_event == 0;
     let mut watches = ADDRESS_WATCHES.lock().unwrap();
@@ -702,14 +748,17 @@ pub unsafe extern "win64" fn NotifyAddrChange(handle: *mut usize, overlapped: *m
             return error;
         }
     };
-    let registration = Arc::new(event);
+    let registration = Arc::new(AddressWatch { event, cancel });
     let worker_registration = registration.clone();
     let worker = std::thread::Builder::new()
         .name("mead-address-watch".into())
         .spawn(move || {
             loop {
-                std::thread::sleep(Duration::from_millis(500));
-                let current = address_snapshot();
+                let current = match worker_registration.cancel.wait(socket.as_raw_fd(), libc::POLLIN) {
+                    Ok(true) => receive_address_change(&socket).and_then(|()| address_snapshot()),
+                    Ok(false) => break,
+                    Err(error) => Err(crate::storage::file_error(&error)),
+                };
                 let mut watches = ADDRESS_WATCHES.lock().unwrap();
                 if !watches
                     .get(&request)
@@ -753,17 +802,19 @@ pub unsafe extern "win64" fn CancelIPChangeNotify(overlapped: *mut usize) -> i32
         return 0;
     };
     unsafe { overlapped.write_unaligned(0xc000_0120) }; // STATUS_CANCELLED
-    crate::sync::SetEvent(*event);
+    crate::sync::SetEvent(event.event);
+    event.cancel.signal();
     1
 }
 
 #[cfg(test)]
 #[test]
 fn address_notification_can_be_cancelled_while_pending() {
+    let earlier = unsafe { crate::sync::CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
     let event = unsafe { crate::sync::CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
     assert_ne!(event, 0);
     let mut handle = 0;
-    let mut overlapped = [0, 0, 0, event];
+    let mut overlapped = [0, 0, 0, event | 1];
     assert_eq!(
         unsafe { NotifyAddrChange(&mut handle, overlapped.as_mut_ptr()) },
         997
@@ -773,5 +824,7 @@ fn address_notification_can_be_cancelled_while_pending() {
     assert_eq!(unsafe { CancelIPChangeNotify(overlapped.as_mut_ptr()) }, 1);
     assert_eq!(crate::sync::WaitForSingleObject(event, 0), 0);
     assert_eq!(overlapped[0], 0xc000_0120);
+    assert_eq!(crate::sync::WaitForSingleObject(earlier, 0), 0x102);
     assert_eq!(crate::storage::CloseHandle(event), 1);
+    assert_eq!(crate::storage::CloseHandle(earlier), 1);
 }

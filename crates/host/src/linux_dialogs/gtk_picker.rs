@@ -1,13 +1,15 @@
 //! GTK 3 file picker for guests that customize the filename label.
 
 use std::ffi::{CStr, CString, c_char, c_void};
-use std::os::unix::ffi::OsStringExt;
+use std::os::{
+    fd::AsRawFd,
+    unix::{ffi::OsStringExt, net::UnixStream},
+};
 use std::path::PathBuf;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
-use std::time::Duration;
 
+use super::DialogCancellation;
 use crate::linux_x11::HostLibrary;
 
 type Widget = *mut c_void;
@@ -73,7 +75,7 @@ gtk_api! {
     gtk_file_filter_set_name: unsafe extern "C" fn(Widget, *const c_char),
     gtk_file_filter_add_pattern: unsafe extern "C" fn(Widget, *const c_char),
     gtk_file_chooser_add_filter: unsafe extern "C" fn(Widget, Widget),
-    g_timeout_add: unsafe extern "C" fn(u32, unsafe extern "C" fn(Widget) -> i32, Widget) -> u32,
+    g_unix_fd_add: unsafe extern "C" fn(i32, u32, unsafe extern "C" fn(i32, u32, Widget) -> i32, Widget) -> u32,
     g_source_remove: unsafe extern "C" fn(u32) -> i32,
 }
 
@@ -94,14 +96,16 @@ pub(super) struct Picker {
 type Result = Option<Option<Vec<PathBuf>>>;
 struct Request {
     picker: Picker,
-    cancelled: Arc<AtomicBool>,
+    cancelled: Option<Arc<DialogCancellation>>,
+    // Closing this end wakes the caller after the reply has been sent.
+    _completion: Option<UnixStream>,
     result: mpsc::Sender<Result>,
 }
 
 static WORKER: OnceLock<Option<mpsc::Sender<Request>>> = OnceLock::new();
 
-pub(super) fn choose(picker: Picker, closed: &dyn Fn() -> bool) -> Result {
-    if closed() {
+pub(super) fn choose(picker: Picker, closed: Option<Arc<DialogCancellation>>) -> Result {
+    if closed.as_deref().is_some_and(DialogCancellation::is_cancelled) {
         return Some(None);
     }
     let worker = WORKER
@@ -121,26 +125,27 @@ pub(super) fn choose(picker: Picker, closed: &dyn Fn() -> bool) -> Result {
             Some(sender)
         })
         .as_ref()?;
-    let cancelled = Arc::new(AtomicBool::new(false));
+    let (completion, worker_completion) = if closed.is_some() {
+        let (reader, writer) = UnixStream::pair().ok()?;
+        (Some(reader), Some(writer))
+    } else {
+        (None, None)
+    };
     let (result, reply) = mpsc::channel();
     worker
         .send(Request {
             picker,
-            cancelled: cancelled.clone(),
+            cancelled: closed.clone(),
+            _completion: worker_completion,
             result,
         })
         .ok()?;
-    loop {
-        match reply.recv_timeout(Duration::from_millis(10)) {
-            Ok(result) => return if closed() { Some(None) } else { result },
-            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
-            Err(mpsc::RecvTimeoutError::Timeout) if closed() => {
-                cancelled.store(true, Ordering::Relaxed);
-                return Some(None);
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
+    if let (Some(closed), Some(completion)) = (&closed, completion) {
+        if !closed.wait_for(completion.as_raw_fd()) {
+            return Some(None);
         }
     }
+    reply.recv().ok()?
 }
 
 const ACCEPT: i32 = -3;
@@ -149,14 +154,11 @@ const CANCEL: i32 = -6;
 struct Close<'a> {
     gtk: &'a Gtk,
     dialog: Widget,
-    cancelled: &'a AtomicBool,
 }
 
-unsafe extern "C" fn check_close(data: Widget) -> i32 {
+unsafe extern "C" fn check_close(_fd: i32, _condition: u32, data: Widget) -> i32 {
     let close = unsafe { &*data.cast::<Close<'_>>() };
-    if close.cancelled.load(Ordering::Relaxed) {
-        unsafe { (close.gtk.gtk_dialog_response)(close.dialog, CANCEL) };
-    }
+    unsafe { (close.gtk.gtk_dialog_response)(close.dialog, CANCEL) };
     1
 }
 
@@ -167,7 +169,7 @@ fn cstring(value: &str) -> CString {
 
 impl Gtk {
     unsafe fn choose(&self, request: &Request) -> Result {
-        if request.cancelled.load(Ordering::Relaxed) {
+        if request.cancelled.as_deref().is_some_and(DialogCancellation::is_cancelled) {
             return Some(None);
         }
         let dialog = unsafe { self.open(&request.picker) }?;
@@ -175,14 +177,21 @@ impl Gtk {
         let mut close = Close {
             gtk: self,
             dialog,
-            cancelled: &request.cancelled,
         };
-        let source =
-            unsafe { (self.g_timeout_add)(10, check_close, (&mut close as *mut Close<'_>).cast()) };
+        let source = request.cancelled.as_ref().map(|cancelled| unsafe {
+            (self.g_unix_fd_add)(
+                cancelled.fd.as_raw_fd(),
+                libc::POLLIN as u32,
+                check_close,
+                (&mut close as *mut Close<'_>).cast(),
+            )
+        });
         let response = unsafe { (self.gtk_dialog_run)(dialog) };
         let paths = (response == ACCEPT).then(|| unsafe { self.paths(dialog) });
         unsafe {
-            (self.g_source_remove)(source);
+            if let Some(source) = source {
+                (self.g_source_remove)(source);
+            }
             (self.gtk_widget_destroy)(dialog);
         }
         Some(paths)
@@ -410,16 +419,17 @@ mod tests {
                 (gtk.gtk_widget_destroy)(dialog);
 
                 let (result, _reply) = mpsc::channel();
-                let cancelled = Arc::new(AtomicBool::new(false));
+                let cancelled = Arc::new(DialogCancellation::new().unwrap());
                 let request = Request {
                     picker,
-                    cancelled: cancelled.clone(),
+                    cancelled: Some(cancelled.clone()),
+                    _completion: None,
                     result,
                 };
                 std::thread::scope(|scope| {
                     scope.spawn(|| {
-                        std::thread::sleep(Duration::from_millis(50));
-                        cancelled.store(true, Ordering::Relaxed);
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        cancelled.cancel();
                     });
                     assert_eq!(gtk.choose(&request), Some(None));
                 });

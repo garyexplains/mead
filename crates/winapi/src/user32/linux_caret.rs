@@ -42,6 +42,7 @@ pub extern "win64" fn GetCaretBlinkTime() -> u32 {
 pub extern "win64" fn SetCaretBlinkTime(milliseconds: u32) -> i32 {
     BLINK_TIME.store(milliseconds, Ordering::Relaxed);
     tick();
+    super::linux_message_wait::notify();
     1
 }
 
@@ -152,6 +153,25 @@ pub(super) fn forget(window: usize) {
     if current().is_some_and(|caret| caret.window == window) {
         CARET.replace(None);
     }
+}
+
+pub(super) fn next_blink_delay_ms() -> Option<u64> {
+    let interval = GetCaretBlinkTime();
+    if matches!(interval, 0 | u32::MAX) {
+        return None;
+    }
+    CARET.with(|state| {
+        let state = state.borrow();
+        let caret = state.as_ref().filter(|caret| caret.shown > 0)?;
+        let interval = u128::from(interval) * 1_000_000;
+        let elapsed = caret.since.elapsed().as_nanos();
+        let lit = (elapsed / interval).is_multiple_of(2);
+        Some(if lit != caret.lit {
+            0
+        } else {
+            ((interval - elapsed % interval).div_ceil(1_000_000)) as u64
+        })
+    })
 }
 
 pub(super) fn tick() {

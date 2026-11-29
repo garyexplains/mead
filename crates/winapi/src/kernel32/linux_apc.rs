@@ -1,9 +1,10 @@
 //! Process-local APC queues shared by native and PE32 guest threads.
 
+use crate::user32::linux_message_wait::ObjectWake;
 use super::{CURRENT_THREAD, GetCurrentProcessId, child_thread_handle};
 use std::{
     collections::VecDeque,
-    sync::{Arc, Condvar, Mutex},
+    sync::{Arc, Condvar, Mutex, Weak},
     time::Duration,
 };
 
@@ -17,6 +18,7 @@ pub struct Apc {
 struct QueueState {
     pending: VecDeque<Apc>,
     closed: bool,
+    waiters: Vec<Weak<ObjectWake>>,
 }
 
 #[derive(Default)]
@@ -48,6 +50,14 @@ impl Queue {
         }
         state.pending.push_back(entry);
         self.changed.notify_one();
+        state.waiters.retain(|entry| {
+            if let Some(wake) = entry.upgrade() {
+                wake.signal();
+                true
+            } else {
+                false
+            }
+        });
         true
     }
 
@@ -86,7 +96,6 @@ pub extern "win64" fn QueueUserAPC(callback: usize, thread: usize, data: usize) 
             handle.thread.apc.clone().ok_or(6u32)?
         };
         if queue.push(Apc { callback, data }) {
-            crate::sync::notify_apc();
             Ok(())
         } else {
             Err(31)
@@ -99,6 +108,14 @@ pub extern "win64" fn QueueUserAPC(callback: usize, thread: usize, data: usize) 
             0
         }
     }
+}
+
+pub(crate) fn subscribe(wake: &Arc<ObjectWake>) {
+    CURRENT.with(|queue| {
+        let mut state = queue.state.lock().unwrap();
+        state.waiters.retain(|entry| entry.strong_count() != 0);
+        state.waiters.push(Arc::downgrade(wake));
+    });
 }
 
 pub(crate) fn has_pending_apc() -> bool {

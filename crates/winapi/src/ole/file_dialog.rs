@@ -2,6 +2,7 @@
 
 mod customize;
 
+use mead_host::linux_dialogs::DialogCancellation;
 use std::path::PathBuf;
 use std::sync::{
     Arc, LazyLock, Mutex,
@@ -40,6 +41,7 @@ struct Object {
     table: *const usize,
     references: AtomicU32,
     show_status: AtomicI64,
+    cancellation: Mutex<Option<Arc<DialogCancellation>>>,
     kind: Kind,
     customize: DialogInterface,
     extended: DialogInterface,
@@ -185,6 +187,7 @@ fn object(kind: Kind) -> usize {
         table,
         references: AtomicU32::new(1),
         show_status: AtomicI64::new(DIALOG_IDLE),
+        cancellation: Mutex::new(None),
         kind,
         customize: DialogInterface { table: customize::TABLE.as_ptr() },
         extended: DialogInterface { table: EXTENDED_TABLE.as_ptr() },
@@ -726,40 +729,53 @@ unsafe extern "win64" fn show(this: usize, _parent: usize) -> i32 {
     unsafe { show_with(this, |closed| show_dialog(this, closed)) }
 }
 
-unsafe fn show_with(this: usize, run: impl FnOnce(&dyn Fn() -> bool) -> i32) -> i32 {
-    let status = unsafe { &(*(this as *const Object)).show_status };
-    if status
-        .compare_exchange(DIALOG_IDLE, DIALOG_SHOWING, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
+unsafe fn show_with(this: usize, run: impl FnOnce(&Arc<DialogCancellation>) -> i32) -> i32 {
+    let object = this as *const Object;
+    let status = unsafe { &(*object).show_status };
+    let cancellation = unsafe { &(*object).cancellation };
+    let mut active = cancellation.lock().unwrap();
+    if status.load(Ordering::Acquire) != DIALOG_IDLE {
         return FAIL;
     }
-    unsafe { add_ref(this) };
-    let closed = || status.load(Ordering::Acquire) != DIALOG_SHOWING;
-    let result = run(&closed);
-    let result = match status.compare_exchange(
-        DIALOG_SHOWING, DIALOG_IDLE, Ordering::AcqRel, Ordering::Acquire,
-    ) {
-        Ok(_) => result,
-        Err(code) => {
-            unsafe { dialog(this) }.result = None;
-            status.store(DIALOG_IDLE, Ordering::Release);
-            code as i32
-        }
+    let Ok(closed) = DialogCancellation::new().map(Arc::new) else {
+        return FAIL;
     };
+    *active = Some(closed.clone());
+    status.store(DIALOG_SHOWING, Ordering::Release);
+    unsafe { add_ref(this) };
+    drop(active);
+
+    let result = run(&closed);
+    let mut active = cancellation.lock().unwrap();
+    let code = status.load(Ordering::Acquire);
+    let result = if code == DIALOG_SHOWING {
+        result
+    } else {
+        unsafe { dialog(this) }.result = None;
+        code as i32
+    };
+    *active = None;
+    status.store(DIALOG_IDLE, Ordering::Release);
+    drop(active);
     unsafe { release(this) };
     result
 }
 
 unsafe extern "win64" fn close(this: usize, result: i32) -> i32 {
-    let status = unsafe { &(*(this as *const Object)).show_status };
-    match status.compare_exchange(DIALOG_SHOWING, i64::from(result), Ordering::AcqRel, Ordering::Acquire) {
-        Ok(_) => 0,
-        Err(_) => FAIL,
+    let object = this as *const Object;
+    let status = unsafe { &(*object).show_status };
+    let active = unsafe { &(*object).cancellation }.lock().unwrap();
+    if status.load(Ordering::Acquire) != DIALOG_SHOWING {
+        return FAIL;
     }
+    status.store(i64::from(result), Ordering::Release);
+    if let Some(closed) = active.as_ref() {
+        closed.cancel();
+    }
+    0
 }
 
-unsafe fn show_dialog(this: usize, closed: &dyn Fn() -> bool) -> i32 {
+unsafe fn show_dialog(this: usize, closed: &Arc<DialogCancellation>) -> i32 {
     let dialog = unsafe { dialog(this) };
     dialog.result = None;
     let pick_folders = dialog.options & FOS_PICKFOLDERS != 0;
@@ -808,23 +824,23 @@ unsafe fn show_dialog(this: usize, closed: &dyn Fn() -> bool) -> i32 {
             &places, Some(closed),
         )
     };
-    if closed() {
+    if closed.is_cancelled() {
         return CANCELLED;
     }
     let Some(selected) = selected else {
         return CANCELLED;
     };
-    let Some(results) = selected_paths(dialog, selected, pick_folders, closed) else {
+    let Some(results) = selected_paths(dialog, selected, pick_folders, Some(closed)) else {
         return CANCELLED;
     };
-    if closed() {
+    if closed.is_cancelled() {
         return CANCELLED;
     }
     dialog.result = Some(results.clone());
     let listeners = dialog.listeners.clone();
     for (_, listener) in listeners {
         let status = unsafe { event_method(listener, 3, this) } as i32;
-        if closed() {
+        if closed.is_cancelled() {
             return CANCELLED;
         }
         if status != 0 {
@@ -854,7 +870,7 @@ fn selected_paths(
     dialog: &Dialog,
     selected: Vec<PathBuf>,
     pick_folders: bool,
-    closed: &dyn Fn() -> bool,
+    closed: Option<&Arc<DialogCancellation>>,
 ) -> Option<Arc<[String]>> {
     if selected.is_empty() {
         return None;
@@ -872,7 +888,7 @@ fn selected_paths(
         }
         if dialog.save && dialog.options & FOS_OVERWRITEPROMPT != 0 && path.exists()
             && mead_host::linux_dialogs::message_with_close(
-                "Save As", &format!("Replace {}?", path.display()), 0x34, Some(closed),
+                "Save As", &format!("Replace {}?", path.display()), 0x34, closed,
             ) != Some(6)
         {
             return None;
@@ -2317,8 +2333,8 @@ mod tests {
             assert_eq!(release(folder), 0);
             let state = dialog(picker);
             assert!(state.in_navigation_root(&root.join("new.txt"), true));
-            assert!(selected_paths(state, vec![outside.clone()], false, &|| false).is_none());
-            assert!(selected_paths(state, vec![link], false, &|| false).is_none());
+            assert!(selected_paths(state, vec![outside.clone()], false, None).is_none());
+            assert!(selected_paths(state, vec![link], false, None).is_none());
             assert_eq!(set_root(extended, 0), 0);
             assert!(dialog(picker).in_navigation_root(&outside, false));
             assert_eq!(release(picker), 1);
@@ -2455,10 +2471,10 @@ mod tests {
             assert_eq!(close(picker, 0), FAIL);
             for code in [0, CANCELLED] {
                 let result = show_with(picker, |closed| {
-                    assert!(!closed());
+                    assert!(!closed.is_cancelled());
                     dialog(picker).result = Some(Arc::from([r"C:\selected.txt".into()]));
                     assert_eq!(close(picker, code), 0);
-                    assert!(closed());
+                    assert!(closed.is_cancelled());
                     let mut selection = usize::MAX;
                     assert_eq!(get_results(picker, &mut selection), FAIL);
                     assert_eq!(selection, 0);
@@ -2660,7 +2676,7 @@ mod tests {
             assert_eq!(selected(picker, &mut array), FAIL);
             assert_eq!(array, 0);
             let state = dialog(picker);
-            state.result = selected_paths(state, paths.to_vec(), false, &|| false);
+            state.result = selected_paths(state, paths.to_vec(), false, None);
             assert_eq!(get_result(picker, &mut array), FAIL);
             for get in [selected, results] {
                 assert_eq!(get(picker, &mut array), 0);

@@ -199,32 +199,29 @@ pub extern "win64" fn UnregisterWaitEx(handle: usize, completion: usize) -> i32 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::mpsc;
 
     unsafe extern "win64" fn record(context: usize, timed_out: u8) {
-        let result = unsafe { &*(context as *const AtomicU8) };
-        result.store(1 + timed_out, Ordering::Release);
+        let result = unsafe { &*(context as *const mpsc::Sender<u8>) };
+        result.send(1 + timed_out).unwrap();
     }
 
     #[test]
     fn wait_callback_runs_once_with_timeout_status() {
         for (signaled, timeout, expected) in [(1, u32::MAX, 1), (0, 0, 2)] {
             let event = unsafe { super::super::CreateEventW(null(), 1, signaled, null()) };
-            let result = AtomicU8::new(0);
+            let (send, result) = mpsc::channel::<u8>();
             let mut wait = 0;
-            let context = &result as *const AtomicU8 as usize;
+            let context = std::ptr::from_ref(&send) as usize;
             assert_eq!(
                 unsafe {
                     RegisterWaitForSingleObject(&mut wait, event, Some(record), context, timeout, 8)
                 },
                 1
             );
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-            while result.load(Ordering::Acquire) == 0 && std::time::Instant::now() < deadline {
-                std::thread::yield_now();
-            }
+            let outcome = result.recv_timeout(std::time::Duration::from_secs(2));
             assert_eq!(UnregisterWaitEx(wait, usize::MAX), 1);
-            assert_eq!(result.load(Ordering::Acquire), expected);
+            assert_eq!(outcome, Ok(expected));
             assert_eq!(CloseHandle(event), 1);
         }
     }

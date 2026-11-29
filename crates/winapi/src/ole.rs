@@ -3749,7 +3749,7 @@ pub extern "win64" fn OleUninitialize() {
 }
 
 #[cfg(target_os = "linux")]
-mod drag_drop;
+pub(crate) mod drag_drop;
 #[cfg(target_os = "linux")]
 pub use drag_drop::{DoDragDrop, RegisterDragDrop, RevokeDragDrop};
 

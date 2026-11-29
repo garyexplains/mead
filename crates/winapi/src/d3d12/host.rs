@@ -353,8 +353,8 @@ fn backend() -> Option<&'static Backend> {
 }
 
 impl Adapter {
-    pub(super) fn memory_budget(&self, segment: u32) -> u64 {
-        let fallback = if segment == 0 { self.local_memory } else { self.nonlocal_memory };
+    pub(super) fn memory_budgets(&self) -> [u64; 2] {
+        let fallback = [self.local_memory, self.nonlocal_memory];
         let Some(query) = backend().and_then(|backend| backend.vk.memory2)
             .filter(|_| self.has_memory_budget)
         else {
@@ -375,16 +375,15 @@ impl Adapter {
         if properties.properties.heap_count == 0 {
             return fallback;
         }
-        let mut total = 0u64;
+        let mut totals = [0u64; 2];
         for (heap, amount) in properties.properties.heaps.iter()
             .take(properties.properties.heap_count as usize)
             .zip(budget.budgets)
         {
-            if u32::from(heap.flags & 1 == 0) == segment {
-                total = total.saturating_add(amount);
-            }
+            let segment = usize::from(heap.flags & 1 == 0);
+            totals[segment] = totals[segment].saturating_add(amount);
         }
-        total
+        totals
     }
 }
 

@@ -5,8 +5,8 @@ use super::{
 use std::{
     collections::BTreeMap,
     ptr,
-    sync::{Arc, Condvar, Mutex, Weak, mpsc},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{Arc, Condvar, Mutex, mpsc},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 type Work = Box<dyn FnOnce() + Send>;
@@ -14,8 +14,28 @@ type Work = Box<dyn FnOnce() + Send>;
 #[derive(Default)]
 pub(super) struct QueueWork {
     sender: Mutex<Option<mpsc::Sender<Work>>>,
-    lifetime: Arc<()>,
+    lifetime: Arc<QueueLifetime>,
     pending: Arc<AtomicUsize>,
+}
+
+#[derive(Default)]
+struct QueueLifetime {
+    stopped: AtomicBool,
+    active_fence: Mutex<Option<Arc<FenceProgress>>>,
+}
+
+impl Drop for QueueWork {
+    fn drop(&mut self) {
+        let active = {
+            let mut active = self.lifetime.active_fence.lock().unwrap();
+            self.lifetime.stopped.store(true, Ordering::Release);
+            active.take()
+        };
+        if let Some(fence) = active {
+            let _state = fence.state.lock().unwrap();
+            fence.changed.notify_all();
+        }
+    }
 }
 
 struct PendingWork(Arc<AtomicUsize>);
@@ -68,11 +88,11 @@ impl QueueWork {
         }
         if sender.is_none() {
             let (tx, rx) = mpsc::channel::<Work>();
-            let queue = Arc::downgrade(&self.lifetime);
+            let queue = Arc::clone(&self.lifetime);
             if std::thread::Builder::new().name("mead-d3d12-queue".into())
                 .spawn(move || {
                     for work in rx {
-                        if queue.strong_count() == 0 {
+                        if queue.stopped.load(Ordering::Acquire) {
                             break;
                         }
                         work();
@@ -83,9 +103,18 @@ impl QueueWork {
             }
             *sender = Some(tx);
         }
-        let lifetime = Arc::downgrade(&self.lifetime);
+        let lifetime = Arc::clone(&self.lifetime);
         if self.send(sender.as_ref().unwrap(), move || {
-            get(&fence).progress.wait(threshold, &lifetime);
+            let progress = &get(&fence).progress;
+            {
+                let mut active = lifetime.active_fence.lock().unwrap();
+                if lifetime.stopped.load(Ordering::Acquire) {
+                    return;
+                }
+                *active = Some(Arc::clone(progress));
+            }
+            progress.wait(threshold, &lifetime);
+            lifetime.active_fence.lock().unwrap().take();
         }) { 0 } else { 0x8000_4005u32 as i32 }
     }
 }
@@ -125,13 +154,10 @@ pub(super) struct FenceProgress {
 }
 
 impl FenceProgress {
-    fn wait(&self, threshold: u64, queue: &Weak<()>) {
-        let mut state = self.state.lock().unwrap();
-        while state.completed < threshold && queue.strong_count() != 0 {
-            // Wake periodically to observe destruction of the queue.
-            state = self.changed.wait_timeout(state, std::time::Duration::from_millis(100))
-                .unwrap().0;
-        }
+    fn wait(&self, threshold: u64, queue: &QueueLifetime) {
+        drop(self.changed.wait_while(self.state.lock().unwrap(), |state| {
+            state.completed < threshold && !queue.stopped.load(Ordering::Acquire)
+        }).unwrap());
     }
 }
 

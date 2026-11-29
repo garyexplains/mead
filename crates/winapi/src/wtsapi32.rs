@@ -1,44 +1,31 @@
 //! Interactive guest session notifications.
 
 #[cfg(target_os = "linux")]
+mod logind;
+
+#[cfg(target_os = "linux")]
 mod linux {
-    use std::{
-        collections::BTreeSet,
-        process::Command,
-        sync::{Condvar, Mutex},
-        time::Duration,
-    };
+    use super::logind::Session;
+    use crate::linux_wake::Wake;
+    use std::collections::BTreeSet;
+    use std::sync::{Arc, Mutex};
 
     const WM_WTSSESSION_CHANGE: u32 = 0x02b1;
     const WTS_SESSION_LOCK: usize = 7;
     const WTS_SESSION_UNLOCK: usize = 8;
-    const POLL_INTERVAL: Duration = Duration::from_secs(1);
-
-    #[derive(Default)]
-    struct Subscriptions {
-        windows: BTreeSet<usize>,
-        running: bool,
-    }
 
     static SUBSCRIPTIONS: Mutex<Subscriptions> = Mutex::new(Subscriptions {
         windows: BTreeSet::new(),
-        running: false,
+        wake: None,
     });
-    static CHANGED: Condvar = Condvar::new();
+
+    struct Subscriptions {
+        windows: BTreeSet<usize>,
+        wake: Option<Arc<Wake>>,
+    }
 
     pub(super) fn locked_hint() -> Option<bool> {
-        let output = Command::new("loginctl")
-            .args(["show-session", "self", "--property=LockedHint", "--value"])
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        match str::from_utf8(&output.stdout).ok()?.trim() {
-            "yes" => Some(true),
-            "no" => Some(false),
-            _ => None,
-        }
+        Session::open()?.locked()
     }
 
     fn notification(previous: bool, current: bool) -> Option<usize> {
@@ -49,34 +36,24 @@ mod linux {
         })
     }
 
-    fn monitor(mut locked: bool) {
-        let mut subscriptions = SUBSCRIPTIONS.lock().unwrap();
-        loop {
-            if subscriptions.windows.is_empty() {
-                subscriptions.running = false;
+    fn monitor(mut session: Session, mut locked: bool, wake: Arc<Wake>) {
+        while let Some(current) = session.next(&wake) {
+            let subscriptions = SUBSCRIPTIONS.lock().unwrap();
+            if !subscriptions.wake.as_ref().is_some_and(|active| Arc::ptr_eq(active, &wake)) {
                 return;
             }
-            let (next, wait) = CHANGED.wait_timeout(subscriptions, POLL_INTERVAL).unwrap();
-            subscriptions = next;
-            if !wait.timed_out() {
-                continue;
-            }
-            drop(subscriptions);
-            let current = locked_hint();
-            subscriptions = SUBSCRIPTIONS.lock().unwrap();
-            if let Some(current) = current {
-                if let Some(event) = notification(locked, current) {
-                    for &window in &subscriptions.windows {
-                        crate::user32::PostMessageW(
-                            window,
-                            WM_WTSSESSION_CHANGE,
-                            event,
-                            super::INTERACTIVE_SESSION as isize,
-                        );
-                    }
+            if let Some(event) = notification(locked, current) {
+                for &window in &subscriptions.windows {
+                    crate::user32::PostMessageW(
+                        window, WM_WTSSESSION_CHANGE, event, super::INTERACTIVE_SESSION as isize,
+                    );
                 }
-                locked = current;
             }
+            locked = current;
+        }
+        let mut subscriptions = SUBSCRIPTIONS.lock().unwrap();
+        if subscriptions.wake.as_ref().is_some_and(|active| Arc::ptr_eq(active, &wake)) {
+            subscriptions.wake = None;
         }
     }
 
@@ -88,22 +65,32 @@ mod linux {
             return Err(1400);
         }
         let mut subscriptions = SUBSCRIPTIONS.lock().unwrap();
-        if !subscriptions.running {
-            let locked = locked_hint().ok_or(1722u32)?; // RPC_S_SERVER_UNAVAILABLE
+        if subscriptions.wake.is_none() {
+            const RPC_S_SERVER_UNAVAILABLE: u32 = 1722;
+            let mut session = Session::open().ok_or(RPC_S_SERVER_UNAVAILABLE)?;
+            if !session.subscribe() {
+                return Err(RPC_S_SERVER_UNAVAILABLE);
+            }
+            let locked = session.locked().ok_or(RPC_S_SERVER_UNAVAILABLE)?;
+            let wake = Arc::new(Wake::new().map_err(|_| 8u32)?);
+            let worker_wake = wake.clone();
             std::thread::Builder::new()
                 .name("mead-session".into())
-                .spawn(move || monitor(locked))
+                .spawn(move || monitor(session, locked, worker_wake))
                 .map_err(|_| 8u32)?;
-            subscriptions.running = true;
+            subscriptions.wake = Some(wake);
         }
         subscriptions.windows.insert(window);
         Ok(())
     }
 
     pub(crate) fn forget(window: usize) -> bool {
-        let removed = SUBSCRIPTIONS.lock().unwrap().windows.remove(&window);
-        if removed {
-            CHANGED.notify_one();
+        let mut subscriptions = SUBSCRIPTIONS.lock().unwrap();
+        let removed = subscriptions.windows.remove(&window);
+        if subscriptions.windows.is_empty() {
+            if let Some(wake) = subscriptions.wake.take() {
+                wake.signal();
+            }
         }
         removed
     }

@@ -1784,18 +1784,20 @@ mod tests {
             assert_eq!(resize_target(target, &mode), 0);
             let mut rectangle = [0i32; 4];
             let mut message = [0usize; 8];
-            let mut extent = (0, 0);
+            let waiter = crate::user32::linux_message_wait::Waiter::new().unwrap();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-            while std::time::Instant::now() < deadline {
+            loop {
+                waiter.clear();
                 crate::user32::PeekMessageW(message.as_mut_ptr().cast(), hwnd, 0, 0, 1);
                 assert_eq!(crate::user32::GetWindowRect(hwnd, rectangle.as_mut_ptr().cast()), 1);
-                extent = (rectangle[2] - rectangle[0], rectangle[3] - rectangle[1]);
+                let extent = (rectangle[2] - rectangle[0], rectangle[3] - rectangle[1]);
                 if extent == (48, 36) {
                     break;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(10));
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(!remaining.is_zero(), "window did not resize: {extent:?}");
+                waiter.wait(remaining.as_nanos().div_ceil(1_000_000) as u64);
             }
-            assert_eq!(extent, (48, 36));
             let mut back_buffer = std::mem::MaybeUninit::uninit();
             assert_eq!(get_desc(target, back_buffer.as_mut_ptr()), 0);
             let back_buffer = back_buffer.assume_init();

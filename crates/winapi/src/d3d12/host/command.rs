@@ -137,6 +137,14 @@ impl Completion {
     }
 }
 
+#[cfg(test)]
+impl Completion {
+    pub(in crate::d3d12) fn wait_for_test(&self) -> i32 {
+        const TIMEOUT_NS: u64 = 5_000_000_000;
+        unsafe { (self.api.wait_fences)(self.device, 1, &self.fence, 1, TIMEOUT_NS) }
+    }
+}
+
 impl Drop for Completion {
     fn drop(&mut self) {
         unsafe {
@@ -244,6 +252,11 @@ impl TimestampSubmission {
         }
         let completion = Completion::submit_commands(device, &[recording.handle])?;
         Ok(Self { completion, pool, _recording: recording })
+    }
+
+    #[cfg(test)]
+    pub(in crate::d3d12) fn wait_for_test(&self) -> i32 {
+        self.completion.wait_for_test()
     }
 
     pub(in crate::d3d12) fn read(&self) -> Result<Option<u64>, i32> {

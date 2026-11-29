@@ -12,7 +12,7 @@ use std::{
     ptr::NonNull,
     sync::{
         Arc, LazyLock, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
 };
 
@@ -55,6 +55,7 @@ struct Mapping {
     file: File,
     pointer: NonNull<c_void>,
     retain_on_drop: AtomicBool,
+    remote: AtomicBool,
 }
 
 // The address stays mapped for the lifetime of the Arc. pthread synchronizes its state.
@@ -99,6 +100,27 @@ pub(super) struct Mutex {
     _named: Option<NamedFile>,
 }
 
+#[derive(Clone)]
+pub(super) struct MutexWatch(Arc<Mapping>);
+
+impl MutexWatch {
+    #[cfg(target_env = "gnu")]
+    pub(super) fn owner_word(&self) -> u32 {
+        // The first word of glibc's x86-64 robust mutex is the kernel
+        // futex word. Only pthread and the kernel change ownership.
+        self.futex_word().load(Ordering::Acquire)
+    }
+
+    #[cfg(target_env = "gnu")]
+    pub(super) fn futex_word(&self) -> &AtomicU32 {
+        unsafe { &*self.0.pointer.as_ptr().cast::<AtomicU32>() }
+    }
+
+    pub(super) fn file_fd(&self) -> i32 {
+        self.0.file.as_raw_fd()
+    }
+}
+
 impl Mutex {
     fn map(file: File, access: u32) -> io::Result<Self> {
         let raw = unsafe { mmap(std::ptr::null_mut(), SIZE, 3, 1, file.as_raw_fd(), 0) };
@@ -111,6 +133,7 @@ impl Mutex {
                 file,
                 pointer,
                 retain_on_drop: AtomicBool::new(false),
+                remote: AtomicBool::new(false),
             }),
             access,
             _named: None,
@@ -170,6 +193,7 @@ impl Mutex {
             Some(mutex) => mutex,
             None => Self::map_named(&file.file, access)?,
         };
+        mutex.mapping.remote.store(true, Ordering::Release);
         mutex._named = Some(file);
         Ok((mutex, created))
     }
@@ -196,11 +220,19 @@ impl Mutex {
         if access & !RIGHTS != 0 || file.metadata()?.len() != SIZE as u64 {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        Self::map_named(&file, access)
+        let mutex = Self::map_named(&file, access)?;
+        mutex.mapping.remote.store(true, Ordering::Release);
+        Ok(mutex)
     }
 
     pub(super) fn export(&self) -> io::Result<OwnedFd> {
-        self.mapping.file.try_clone().map(Into::into)
+        let descriptor = self.mapping.file.try_clone()?;
+        self.mapping.remote.store(true, Ordering::Release);
+        Ok(descriptor.into())
+    }
+
+    pub(super) fn watch(&self) -> MutexWatch {
+        MutexWatch(self.mapping.clone())
     }
 
     // Returns whether the newly acquired mutex was abandoned.
@@ -240,16 +272,26 @@ impl Mutex {
         if unsafe { pthread_mutex_unlock(pointer) } != 0 {
             return false;
         }
-        OWNED.with(|owned| {
+        let outermost = OWNED.with(|owned| {
             let mut owned = owned.borrow_mut();
             if let Some(entry) = owned.get_mut(&(pointer as usize)) {
                 entry.count -= 1;
                 if entry.count == 0 {
                     entry.mapping.take();
                     owned.remove(&(pointer as usize));
+                    return true;
                 }
             }
+            false
         });
+        if outermost && self.mapping.remote.load(Ordering::Acquire) {
+            let fd = self.mapping.file.as_raw_fd();
+            // Other processes wait on metadata for an ordinary unlock and
+            // on the owner's pidfd for kernel-driven abandonment.
+            while unsafe { libc::futimens(fd, std::ptr::null()) } < 0
+                && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+            {}
+        }
         true
     }
 }
@@ -277,4 +319,92 @@ mod tests {
         assert!(mutex.release());
         assert!(!mutex.release());
     }
+    #[test]
+    fn shared_mutex_waits_for_remote_release_and_thread_exit() {
+        use crate::sync::{MsgWaitForMultipleObjectsEx, ReleaseMutex, WAIT_OBJECT_0, WAIT_TIMEOUT, restore_mutex, wait_single};
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::process::{Command, Stdio};
+        use std::time::Duration;
+
+        const CHILD: &str = "MEAD_TEST_SHARED_MUTEX_CHILD";
+        const TEST: &str = "sync::shared_mutex::tests::shared_mutex_waits_for_remote_release_and_thread_exit";
+        if let Some(mode) = std::env::var_os(CHILD) {
+            let abandon = mode == "abandon";
+            let owner = std::thread::spawn(move || {
+                let mutex = Mutex::create(true).unwrap();
+                // Mark the mutex exported and keep the descriptor live.
+                let file = mutex.export().unwrap();
+                println!("ready {}", file.as_raw_fd());
+                std::io::stdout().flush().unwrap();
+                std::io::stdin().read_exact(&mut [0]).unwrap();
+                if !abandon {
+                    assert!(mutex.release());
+                    // Force the parent to observe release while the owner lives.
+                    std::io::stdin().read_exact(&mut [0]).unwrap();
+                }
+            });
+            owner.join().unwrap();
+            if abandon {
+                // A thread pidfd must wake the waiter before this process exits.
+                std::io::stdin().read_exact(&mut [0]).unwrap();
+            }
+            return;
+        }
+        let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, libc::getpid(), libc::O_EXCL) };
+        if pidfd >= 0 {
+            unsafe { libc::close(pidfd as i32) };
+        }
+        for abandon in [false, true] {
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD, if abandon { "abandon" } else { "release" })
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut writer = child.stdin.take().unwrap();
+            let mut stdout = BufReader::new(child.stdout.take().unwrap());
+            let file = (&mut stdout)
+                .lines()
+                .find_map(|line| line.unwrap().split_once("ready ")?.1.parse::<u32>().ok())
+                .unwrap();
+            let file = File::options().read(true).write(true)
+                .open(format!("/proc/{}/fd/{file}", child.id())).unwrap();
+            let handle = restore_mutex(file.into(), RIGHTS).unwrap();
+            assert_eq!(wait_single(handle, 20), WAIT_TIMEOUT);
+            let (entered, check) = std::sync::mpsc::channel();
+            let waiter = std::thread::spawn(move || {
+                entered.send(unsafe { libc::syscall(libc::SYS_gettid) }).unwrap();
+                let status = if abandon {
+                    unsafe { MsgWaitForMultipleObjectsEx(1, &handle, 2_000, 8, 0) }
+                } else {
+                    wait_single(handle, 2_000)
+                };
+                if matches!(status, WAIT_OBJECT_0 | 0x80) {
+                    assert_eq!(ReleaseMutex(handle), 1);
+                }
+                status
+            });
+            let tid = check.recv().unwrap();
+            let switches = || {
+                std::fs::read_to_string(format!("/proc/self/task/{tid}/status")).unwrap()
+                    .lines().find_map(|line| line.strip_prefix("voluntary_ctxt_switches:"))
+                    .unwrap().trim().parse::<u64>().unwrap()
+            };
+            std::thread::sleep(Duration::from_millis(40));
+            let before = switches();
+            std::thread::sleep(Duration::from_millis(250));
+            let idle = switches() - before;
+            writer.write_all(&[0]).unwrap();
+            assert_eq!(waiter.join().unwrap(), if abandon { 0x80 } else { WAIT_OBJECT_0 });
+            writer.write_all(&[0]).unwrap();
+            assert!(child.wait().unwrap().success());
+            assert_eq!(crate::storage::CloseHandle(handle), 1);
+            println!("shared mutex abandon={abandon}: {idle} idle wakeups over 250 ms");
+            if cfg!(target_env = "gnu") && pidfd >= 0 {
+                assert!(idle <= 3);
+            }
+        }
+    }
+
 }

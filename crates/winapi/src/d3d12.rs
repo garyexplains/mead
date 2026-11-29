@@ -1146,7 +1146,7 @@ unsafe extern "win64" fn query_video_memory(
         unreachable!();
     };
     let adapter = &host::adapters()[*index];
-    let budget = adapter.memory_budget(segment);
+    let budget = budget::query(*index)[segment as usize];
     use std::sync::atomic::Ordering::Relaxed;
     let usage = adapter.memory_usage[segment as usize].load(Relaxed);
     let reservation = adapter.memory_reservation[segment as usize].load(Relaxed);
@@ -1167,7 +1167,7 @@ unsafe extern "win64" fn set_video_memory_reservation(
         unreachable!();
     };
     let adapter = &host::adapters()[*index];
-    if reservation > adapter.memory_budget(segment) {
+    if reservation > budget::query(*index)[segment as usize] {
         return DXGI_UNSUPPORTED;
     }
     // DXGI reservations are application working-set hints. Vulkan provides

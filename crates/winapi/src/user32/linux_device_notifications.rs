@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{CStr, c_char};
+use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -20,6 +21,7 @@ type DeviceString = unsafe extern "C" fn(Ptr) -> *const c_char;
 
 struct Monitor {
     monitor: Ptr,
+    close: unsafe extern "C" fn(Ptr) -> Ptr,
     receive: unsafe extern "C" fn(Ptr) -> Ptr,
     release: unsafe extern "C" fn(Ptr) -> Ptr,
     action: DeviceString,
@@ -47,6 +49,7 @@ impl Monitor {
             let mut result = Self {
                 monitor: 0,
                 fd: -1,
+                close,
                 receive: std::mem::transmute(lib.symbol("udev_monitor_receive_device")?),
                 release: std::mem::transmute(lib.symbol("udev_device_unref")?),
                 action: std::mem::transmute(lib.symbol("udev_device_get_action")?),
@@ -74,15 +77,29 @@ impl Monitor {
         }
     }
 
-    fn next(&self) -> Option<Option<DeviceEvent>> {
-        let mut poll = libc::pollfd {
+    fn run(self) {
+        let mut descriptor = libc::pollfd {
             fd: self.fd,
             events: libc::POLLIN,
             revents: 0,
         };
-        if unsafe { libc::poll(&mut poll, 1, 0) } <= 0 || poll.revents & libc::POLLIN == 0 {
-            return None;
+        loop {
+            let ready = unsafe { libc::poll(&mut descriptor, 1, -1) };
+            if ready < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if ready <= 0
+                || descriptor.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
+            {
+                return;
+            }
+            if let Some(event) = self.receive_event() {
+                enqueue(event);
+            }
         }
+    }
+
+    fn receive_event(&self) -> Option<DeviceEvent> {
         let device = unsafe { (self.receive)(self.monitor) };
         if device == 0 {
             return None;
@@ -108,7 +125,15 @@ impl Monitor {
             Some(DeviceEvent { code, class, name })
         })();
         unsafe { (self.release)(device) };
-        Some(event)
+        event
+    }
+}
+
+impl Drop for Monitor {
+    fn drop(&mut self) {
+        if self.monitor != 0 {
+            unsafe { (self.close)(self.monitor) };
+        }
     }
 }
 
@@ -146,7 +171,7 @@ struct Registration {
 }
 
 static REGISTRATIONS: Mutex<BTreeMap<usize, Registration>> = Mutex::new(BTreeMap::new());
-static MONITOR: OnceLock<Option<Mutex<Monitor>>> = OnceLock::new();
+static MONITOR: OnceLock<Option<()>> = OnceLock::new();
 static NEXT: AtomicUsize = AtomicUsize::new(0x1061_0000);
 
 fn fail(error: u32) -> usize {
@@ -190,7 +215,14 @@ pub unsafe extern "win64" fn RegisterDeviceNotificationW(
         Err(error) => return fail(error),
     };
     if MONITOR
-        .get_or_init(|| Monitor::open().map(Mutex::new))
+        .get_or_init(|| {
+            let monitor = Monitor::open()?;
+            std::thread::Builder::new()
+                .name("mead-device-notifications".into())
+                .spawn(move || monitor.run())
+                .ok()?;
+            Some(())
+        })
         .is_none()
     {
         return fail(50);
@@ -229,28 +261,35 @@ pub(super) fn forget(window: usize) {
         .retain(|_, entry| entry.window != window);
 }
 
+fn enqueue(event: DeviceEvent) {
+    let mut registrations = REGISTRATIONS.lock().unwrap();
+    let mut broadcast = None;
+    for entry in registrations.values_mut().filter(|entry| {
+        entry.pending.len() < 128 && entry.class.is_none_or(|class| class == event.class)
+    }) {
+        let data = broadcast.get_or_insert_with(|| event.broadcast());
+        entry.pending.push_back((event.code, data.clone()));
+    }
+    drop(registrations);
+    if broadcast.is_some() {
+        super::linux_message_wait::notify();
+    }
+}
+
 pub(super) fn pump() {
-    let Some(Some(monitor)) = MONITOR.get() else {
+    if !matches!(MONITOR.get(), Some(Some(()))) {
         return;
-    };
-    if let Ok(monitor) = monitor.try_lock() {
-        for _ in 0..32 {
-            let Some(event) = monitor.next() else { break };
-            let Some(event) = event else { continue };
-            let mut registrations = REGISTRATIONS.lock().unwrap();
-            let broadcast = event.broadcast();
-            for entry in registrations
-                .values_mut()
-                .filter(|entry| entry.class.is_none_or(|class| class == event.class))
-            {
-                if entry.pending.len() < 128 {
-                    entry.pending.push_back((event.code, broadcast.clone()));
-                }
-            }
-        }
     }
     let thread = crate::kernel32::GetCurrentThreadId();
-    for _ in 0..32 {
+    // Bound dispatch to the queued snapshot. Later arrivals signal the waiter.
+    let queued: usize = REGISTRATIONS
+        .lock()
+        .unwrap()
+        .values()
+        .filter(|entry| entry.thread == thread)
+        .map(|entry| entry.pending.len())
+        .sum();
+    for _ in 0..queued {
         let pending = REGISTRATIONS
             .lock()
             .unwrap()
@@ -263,7 +302,7 @@ pub(super) fn pump() {
                     .map(|(code, data)| (entry.window, code, data))
             });
         let Some((window, code, data)) = pending else {
-            break;
+            return;
         };
         super::SendMessageW(window, WM_DEVICECHANGE, code, data.as_ptr() as isize);
     }

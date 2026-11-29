@@ -85,6 +85,10 @@ impl Event {
         unsafe { self.state.as_ref() }
     }
 
+    pub(super) fn file_fd(&self) -> std::os::fd::RawFd {
+        self.file.as_raw_fd()
+    }
+
     pub(super) fn export(&self) -> io::Result<OwnedFd> {
         self.file.try_clone().map(Into::into)
     }
@@ -100,12 +104,23 @@ impl Event {
         };
         if signaled && previous & SIGNALED == 0 {
             self.wake();
+            // Mapped atomic writes do not emit inotify events. Touch the
+            // memfd metadata to wake mixed waits without changing its layout.
+            loop {
+                if unsafe { libc::futimens(self.file_fd(), std::ptr::null()) } == 0 {
+                    break;
+                }
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(crate::storage::file_error(&error));
+                }
+            }
         }
         Ok(previous & SIGNALED != 0)
     }
 
     fn waiters(&self) -> Option<&AtomicU32> {
-        // Older four-byte descriptors retain the polling path.
+        // Older four-byte descriptors use the inotify wakeup path.
         (self.size == 8).then(|| unsafe { &*self.state.as_ptr().add(1) })
     }
 
@@ -196,7 +211,10 @@ impl Drop for Event {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{restore_event, wait_single, SetEvent, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use super::super::{
+        restore_event, wait_single, CreateEventW, MsgWaitForMultipleObjectsEx, SetEvent,
+        WaitForMultipleObjects, WaitForSingleObjectEx, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
     use super::*;
     use std::io::{BufRead, BufReader, Write};
     use std::process::{Command, Stdio};
@@ -205,6 +223,7 @@ mod tests {
     fn shared_event_waits_across_processes() {
         const TEST: &str = "sync::shared_event::tests::shared_event_waits_across_processes";
         const DESCRIPTOR: &str = "MEAD_TEST_SHARED_EVENT_DESCRIPTOR";
+        const MODE: &str = "MEAD_TEST_SHARED_EVENT_MODE";
         let restore = |file: File| restore_event(file.into(), EVENT_RIGHTS).unwrap();
         if let Some(path) = std::env::var_os(DESCRIPTOR) {
             let event = restore(File::options().read(true).write(true).open(path).unwrap());
@@ -212,11 +231,29 @@ mod tests {
             let tid = unsafe { libc::syscall(libc::SYS_gettid) };
             println!("ready {tid}");
             std::io::stdout().flush().unwrap();
-            assert_eq!(wait_single(event, 5_000), WAIT_OBJECT_0);
+            let result = match std::env::var(MODE).unwrap().as_str() {
+                "mixed" => {
+                    let other = unsafe {
+                        CreateEventW(std::ptr::null(), 1, 0, std::ptr::null())
+                    };
+                    unsafe { WaitForMultipleObjects(2, [event, other].as_ptr(), 0, 5_000) }
+                }
+                "message" => unsafe { MsgWaitForMultipleObjectsEx(1, &event, 5_000, 8, 0) },
+                "alertable" => WaitForSingleObjectEx(event, 5_000, 1),
+                _ => wait_single(event, 5_000),
+            };
+            assert_eq!(result, WAIT_OBJECT_0);
             return;
         }
 
-        for (manual, legacy) in [(false, false), (true, false), (false, true)] {
+        for (manual, legacy, mode) in [
+            (false, false, "single"),
+            (true, false, "single"),
+            (false, true, "single"),
+            (false, false, "mixed"),
+            (false, false, "message"),
+            (false, false, "alertable"),
+        ] {
             let event = if legacy {
                 let fd = unsafe { memfd_create(c"mead-legacy-test-event".as_ptr(), 1) };
                 assert!(fd >= 0);
@@ -237,6 +274,7 @@ mod tests {
             let mut child = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", TEST, "--nocapture"])
                 .env(DESCRIPTOR, descriptor)
+                .env(MODE, mode)
                 .stdout(Stdio::piped())
                 .spawn()
                 .unwrap();
@@ -262,10 +300,11 @@ mod tests {
             std::thread::sleep(Duration::from_millis(30));
             let before = switches();
             std::thread::sleep(Duration::from_millis(300));
+            let idle_wakeups = switches() - before;
             println!(
-                "shared event legacy={legacy} manual={manual}: {} idle wakeups over 300 ms",
-                switches() - before
+                "shared event {mode} legacy={legacy} manual={manual}: {idle_wakeups} idle wakeups over 300 ms"
             );
+            assert!(idle_wakeups <= 3);
             assert_eq!(SetEvent(handle), 1);
             assert!(child.wait().unwrap().success());
             assert_eq!(

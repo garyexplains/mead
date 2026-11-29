@@ -12,6 +12,12 @@ use mead_rt as rt;
 #[cfg(target_os = "linux")]
 mod named_event;
 #[cfg(target_os = "linux")]
+mod object_changes;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod mutex_futex;
+#[cfg(target_os = "linux")]
+pub(crate) use object_changes::ObjectWaitFiles;
+#[cfg(target_os = "linux")]
 mod named_semaphore;
 #[cfg(target_os = "linux")]
 mod shared_event;
@@ -32,10 +38,6 @@ pub const WAIT_INFINITE: u32 = 0xFFFF_FFFF;
 /// First handle in the kernel-object namespace.
 #[cfg(not(windows))]
 const OBJECT_HANDLE_BASE: usize = 0x3_0000;
-
-/// Poll interval for message and address waits without a native wake source.
-#[cfg(not(windows))]
-const MAX_UNSIGNALED_SLEEP: Duration = Duration::from_millis(15);
 
 /// Per-address wait state for hosts without a native WaitOnAddress API.
 #[cfg(not(windows))]
@@ -219,7 +221,8 @@ pub fn close_sync_handle(handle: usize) -> Option<i32> {
     }
     #[cfg(not(windows))]
     if OBJECTS.lock().unwrap().close(handle) {
-        notify_object_changed();
+        #[cfg(not(target_os = "linux"))]
+        OBJECT_CHANGED.notify_all();
         return Some(1);
     }
     let _ = handle;
@@ -243,8 +246,7 @@ unsafe fn address_value(address: *const u8, size: usize) -> Option<u64> {
 ///
 /// On Windows, delegate the blocking primitive to the host's kernel wait
 /// (same process/address space; this is a runtime synchronization primitive,
-/// not a guest service). Other hosts poll with a short sleep until a wake or
-/// timeout.
+/// not a guest service). Other hosts wait for a wake or timeout.
 pub unsafe extern "win64" fn WaitOnAddress(
     address: *const u8,
     compare_address: *const u8,
@@ -304,13 +306,18 @@ pub unsafe extern "win64" fn WaitOnAddress(
                 rt::set_guest_last_error(1460); // ERROR_TIMEOUT
                 break 0;
             }
-            let wait = remaining
-                .unwrap_or(MAX_UNSIGNALED_SLEEP)
-                .min(MAX_UNSIGNALED_SLEEP);
-            let (new_guard, wake) = condition.wait_timeout(guard, wait).unwrap();
-            guard = new_guard;
-            if !wake.timed_out() {
-                break 1;
+            match remaining {
+                None => {
+                    guard = condition.wait(guard).unwrap();
+                    break 1;
+                }
+                Some(wait) => {
+                    let (next, wake) = condition.wait_timeout(guard, wait).unwrap();
+                    guard = next;
+                    if !wake.timed_out() {
+                        break 1;
+                    }
+                }
             }
         };
         drop(guard);
@@ -408,6 +415,8 @@ impl KernelObject {
 struct ObjectTable {
     handles: std::collections::HashMap<usize, usize>,
     objects: std::collections::HashMap<usize, (KernelObject, usize)>,
+    #[cfg(target_os = "linux")]
+    wakes: std::collections::HashMap<usize, Vec<std::sync::Weak<crate::user32::linux_message_wait::ObjectWake>>>,
 }
 
 #[cfg(not(windows))]
@@ -426,10 +435,43 @@ impl ObjectTable {
         }
         let _ = object;
         *count -= 1;
-        if *count == 0 {
+        let last = *count == 0;
+        #[cfg(target_os = "linux")]
+        self.notify(id);
+        if last {
             self.objects.remove(&id);
+            #[cfg(target_os = "linux")]
+            self.wakes.remove(&id);
         }
         true
+    }
+
+    #[cfg(target_os = "linux")]
+    fn subscribe(
+        &mut self, handles: &[usize], wake: &std::sync::Arc<crate::user32::linux_message_wait::ObjectWake>,
+    ) {
+        let weak = std::sync::Arc::downgrade(wake);
+        for id in handles.iter().filter_map(|handle| self.handles.get(handle)) {
+            let list = self.wakes.entry(*id).or_default();
+            list.retain(|entry| entry.strong_count() != 0);
+            if !list.iter().any(|entry| entry.ptr_eq(&weak)) {
+                list.push(weak.clone());
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn notify(&mut self, id: usize) {
+        if let Some(list) = self.wakes.get_mut(&id) {
+            list.retain(|entry| {
+                if let Some(wake) = entry.upgrade() {
+                    wake.signal();
+                    true
+                } else {
+                    false
+                }
+            });
+        }
     }
 
     fn get(&self, handle: &usize) -> Option<&KernelObject> {
@@ -498,15 +540,19 @@ pub(crate) fn export_event(
     handle: usize, access: u32, same_access: bool,
 ) -> Result<(std::os::fd::OwnedFd, u32), u32> {
     let mut table = OBJECTS.lock().unwrap();
-    let object = table.get_mut(&handle).ok_or(6u32)?;
+    let id = *table.handles.get(&handle).ok_or(6u32)?;
     if !same_access && access & !shared_event::EVENT_RIGHTS != 0 {
         return Err(5);
     }
+    let object = &mut table.objects.get_mut(&id).ok_or(6u32)?.0;
     if let KernelObject::Event { manual_reset, signaled } = object {
         let event = shared_event::Event::create(*manual_reset, *signaled)
             .map_err(|error| crate::storage::file_error(&error))?;
         *object = KernelObject::SharedEvent(std::sync::Arc::new(event));
+        object_changes::event_exported();
+        table.notify(id);
     }
+    let object = table.get_mut(&handle).ok_or(6u32)?;
     let KernelObject::SharedEvent(event) = object else { return Err(50) };
     let access = if same_access { event.access } else { access };
     if access & !event.access != 0 {
@@ -546,14 +592,29 @@ pub(crate) fn restore_mutex(fd: std::os::fd::OwnedFd, access: u32) -> std::io::R
     Ok(handle)
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 static OBJECT_CHANGED: std::sync::Condvar = std::sync::Condvar::new();
 
+#[cfg(target_os = "linux")]
+pub(crate) fn subscribe_object_wait(
+    handles: &[usize], waiter: &crate::user32::linux_message_wait::Waiter,
+) -> std::sync::Arc<crate::user32::linux_message_wait::ObjectWake> {
+    let wake = waiter.object_wake();
+    OBJECTS.lock().unwrap().subscribe(handles, &wake);
+    wake
+}
+
 #[cfg(not(windows))]
-fn notify_object_changed() {
+fn notify_object_changed(_handle: usize) {
+    #[cfg(not(target_os = "linux"))]
     OBJECT_CHANGED.notify_all();
     #[cfg(target_os = "linux")]
-    crate::user32::linux_message_wait::notify();
+    {
+        let mut table = OBJECTS.lock().unwrap();
+        if let Some(id) = table.handles.get(&_handle).copied() {
+            table.notify(id);
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -561,7 +622,8 @@ fn next_handle() -> usize {
     use std::sync::atomic::Ordering;
     static NEXT: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(OBJECT_HANDLE_BASE);
-    NEXT.fetch_add(1, Ordering::SeqCst)
+    // OVERLAPPED.hEvent uses the low bit as a flag.
+    NEXT.fetch_add(4, Ordering::SeqCst)
 }
 
 #[cfg(not(windows))]
@@ -729,9 +791,15 @@ pub(crate) fn update_event(handle: usize, state: bool) -> Result<bool, u32> {
         "UpdateEvent",
         format_args!("handle={handle:#x} signaled={state}"),
     );
-    let previous = with_object(handle, |object| set_event_state(object, state)).ok_or(6u32)??;
-    if state {
-        notify_object_changed();
+    let mut objects = OBJECTS.lock().unwrap();
+    let previous = set_event_state(objects.get_mut(&handle).ok_or(6u32)?, state)?;
+    if state && !previous {
+        #[cfg(target_os = "linux")]
+        if let Some(id) = objects.handles.get(&handle).copied() {
+            objects.notify(id);
+        }
+        #[cfg(not(target_os = "linux"))]
+        notify_object_changed(handle);
     }
     Ok(previous)
 }
@@ -897,7 +965,7 @@ pub(crate) fn release_mutant(handle: usize) -> Result<i32, i32> {
         _ => Err(0xc000_0024u32 as i32), // STATUS_OBJECT_TYPE_MISMATCH
     }).ok_or(0xc000_0008u32 as i32)?;
     if result.is_ok() {
-        notify_object_changed();
+        notify_object_changed(handle);
     }
     result
 }
@@ -930,7 +998,7 @@ pub extern "win64" fn ReleaseMutex(handle: usize) -> i32 {
         _ => 0,
     }) {
         Some(1) => {
-            notify_object_changed();
+            notify_object_changed(handle);
             1
         }
         Some(result) => result,
@@ -1054,7 +1122,7 @@ pub unsafe extern "win64" fn SetWaitableTimer(
         });
         match updated {
             Some(1) => {
-                notify_object_changed();
+                notify_object_changed(handle);
                 rt::log!(format_args!(
                 "SetWaitableTimer(handle 0x{handle:X}) due in {delay_ms:?} ms, period={period_ms}",
                 delay_ms = due.saturating_duration_since(Instant::now()).as_millis()
@@ -1125,6 +1193,16 @@ fn timer_remaining(object: &KernelObject) -> Option<Duration> {
         }
         _ => None,
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn message_object_delay(handles: &[usize]) -> Option<u64> {
+    let objects = OBJECTS.lock().unwrap();
+    handles.iter().filter_map(|handle| {
+        let object = objects.get(handle)?;
+        let remaining = timer_remaining(object)?;
+        (!remaining.is_zero()).then(|| remaining.as_nanos().div_ceil(1_000_000) as u64)
+    }).min()
 }
 
 /// Consume the signaled state the way Windows does: an auto-reset event
@@ -1198,6 +1276,11 @@ fn wait_objects_with_signal(
     }
     #[cfg(target_os = "linux")]
     let mut futex_unavailable = false;
+    #[cfg(target_os = "linux")]
+    let mut file_wait: Option<(
+        ObjectWaitFiles, crate::user32::linux_message_wait::Waiter,
+        std::sync::Arc<crate::user32::linux_message_wait::ObjectWake>,
+    )> = None;
     loop {
         if handles.iter().any(|handle| objects.get(handle).is_none()) {
             rt::set_guest_last_error(6); // ERROR_INVALID_HANDLE
@@ -1222,6 +1305,14 @@ fn wait_objects_with_signal(
         }) {
             rt::set_guest_last_error(50);
             return WAIT_FAILED;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some((changes, waiter, _)) = &mut file_wait {
+            if let Err(error) = changes.refresh_locked(&objects, handles) {
+                rt::set_guest_last_error(crate::storage::file_error(&error));
+                return WAIT_FAILED;
+            }
+            waiter.clear();
         }
         if let Some(handle) = signal.take() {
             let result = match objects.get_mut(&handle) {
@@ -1254,12 +1345,23 @@ fn wait_objects_with_signal(
                 rt::set_guest_last_error(error);
                 return WAIT_FAILED;
             }
-            notify_object_changed();
+            #[cfg(target_os = "linux")]
+            if let Some(id) = objects.handles.get(&handle).copied() {
+                objects.notify(id);
+            }
+            #[cfg(not(target_os = "linux"))]
+            notify_object_changed(handle);
         }
         #[cfg(target_os = "linux")]
         if _alertable && crate::kernel32::linux_apc::has_pending_apc() {
             return 0xc0; // WAIT_IO_COMPLETION
         }
+        // Snapshot future deadlines before probing readiness so a timer that
+        // becomes due between the two checks cannot lose its wakeup.
+        let timer = handles.iter()
+            .filter_map(|handle| timer_remaining(objects.get(handle).unwrap()))
+            .filter(|remaining| !remaining.is_zero())
+            .min();
         if wait_all && handles.len() > 1 {
             if handles.iter().all(|handle| signaled(objects.get(handle).unwrap())) {
                 for handle in handles {
@@ -1298,25 +1400,42 @@ fn wait_objects_with_signal(
                 continue;
             }
         }
-        let timer = handles.iter().filter_map(|handle| {
-            let object = objects.get(handle).unwrap();
-            if signaled(object) {
-                None
-            } else {
-                timer_remaining(object)
-            }
-        }).min();
-        #[cfg(target_os = "linux")]
-        let timer = if handles.iter().any(|handle| matches!(objects.get(handle), Some(KernelObject::NamedEvent(_) | KernelObject::SharedEvent(_) | KernelObject::SharedMutex(_) | KernelObject::NamedSemaphore(_)))) {
-            Some(timer.map_or(MAX_UNSIGNALED_SLEEP, |delay| delay.min(MAX_UNSIGNALED_SLEEP)))
-        } else {
-            timer
-        };
         let delay = remaining.into_iter().chain(timer).min();
-        objects = match delay {
-            Some(delay) => OBJECT_CHANGED.wait_timeout(objects, delay).unwrap().0,
-            None => OBJECT_CHANGED.wait(objects).unwrap(),
-        };
+        #[cfg(target_os = "linux")]
+        {
+            if file_wait.is_none() {
+                let changes = match ObjectWaitFiles::install(&objects, handles) {
+                    Ok(changes) => changes,
+                    Err(error) => {
+                        rt::set_guest_last_error(crate::storage::file_error(&error));
+                        return WAIT_FAILED;
+                    }
+                };
+                let Ok(waiter) = crate::user32::linux_message_wait::Waiter::for_objects(_alertable) else {
+                    rt::set_guest_last_error(8);
+                    return WAIT_FAILED;
+                };
+                let wake = waiter.object_wake();
+                objects.subscribe(handles, &wake);
+                file_wait = Some((changes, waiter, wake));
+                continue; // Recheck now that the wakeups are armed.
+            }
+            let (changes, waiter, _) = file_wait.as_ref().unwrap();
+            if changes.changed() {
+                continue;
+            }
+            let fd = changes.fd();
+            drop(objects);
+            waiter.wait_on(fd, delay);
+            objects = OBJECTS.lock().unwrap();
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            objects = match delay {
+                Some(delay) => OBJECT_CHANGED.wait_timeout(objects, delay).unwrap().0,
+                None => OBJECT_CHANGED.wait(objects).unwrap(),
+            };
+        }
     }
 }
 
@@ -1339,13 +1458,6 @@ pub extern "win64" fn WaitForSingleObject(handle: usize, timeout_ms: u32) -> u32
         ));
         result
     }
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn notify_apc() {
-    // Pair the wakeup with the APC check under the object table lock.
-    let _objects = OBJECTS.lock().unwrap();
-    notify_object_changed();
 }
 
 #[cfg(not(windows))]
@@ -1475,17 +1587,19 @@ pub unsafe extern "win64" fn MsgWaitForMultipleObjectsEx(
     }
     #[cfg(not(windows))]
     {
+        let alertable = i32::from(_flags & 2 != 0);
         if count != 0 {
-            return unsafe { WaitForMultipleObjects(count, handles, (_flags & 1) as i32, timeout_ms) };
+            return unsafe { WaitForMultipleObjectsEx(count, handles, (_flags & 1) as i32, timeout_ms, alertable) };
         }
-        // No handles: bounded sleep so a ControlFlow::Wait loop stays responsive.
-        if timeout_ms != 0 {
-            let limit = if timeout_ms == WAIT_INFINITE {
-                MAX_UNSIGNALED_SLEEP
-            } else {
-                Duration::from_millis(u64::from(timeout_ms)).min(MAX_UNSIGNALED_SLEEP)
-            };
-            std::thread::sleep(limit);
+        #[cfg(target_os = "linux")]
+        if crate::kernel32::linux_apc::SleepEx(timeout_ms, alertable) != 0 {
+            return 0xc0; // WAIT_IO_COMPLETION
+        }
+        #[cfg(not(target_os = "linux"))]
+        if timeout_ms == WAIT_INFINITE {
+            loop { std::thread::park(); }
+        } else if timeout_ms != 0 {
+            std::thread::sleep(Duration::from_millis(u64::from(timeout_ms)));
         }
         WAIT_TIMEOUT
     }
@@ -2032,7 +2146,7 @@ pub unsafe extern "win64" fn ReleaseSemaphore(
                 crate::hang_trace::event(format_args!(
                     "ReleaseSemaphore handle={handle:#x} count={release_count} previous={previous}"
                 ));
-                notify_object_changed();
+                notify_object_changed(handle);
                 1
             }
             Err(error) => {

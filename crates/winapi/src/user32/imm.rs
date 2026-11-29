@@ -276,6 +276,7 @@ mod linux {
             return Err(INVALID_PARAMETER);
         }
         let thread = GetCurrentThreadId();
+        let focused = GetFocus();
         let windows = WINDOWS.lock().unwrap();
         let Some(entry) = windows
             .iter()
@@ -302,7 +303,6 @@ mod linux {
             context
         };
 
-        let focused = GetFocus();
         let mut activation = None;
         let mut previous = 0;
         let mut update = |hwnd| {

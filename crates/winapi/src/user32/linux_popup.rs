@@ -14,38 +14,55 @@ const RETURNCMD: u32 = 0x100;
 const RIGHTBUTTON: u32 = 2;
 static TRACKING: Mutex<()> = Mutex::new(());
 static ACTIVE_XID: AtomicUsize = AtomicUsize::new(0);
-static EVENTS: Mutex<Option<(usize, VecDeque<HostEvent>)>> = Mutex::new(None);
+struct PopupEvents {
+    xid: usize,
+    owner: u32,
+    queue: VecDeque<HostEvent>,
+}
+static EVENTS: Mutex<Option<PopupEvents>> = Mutex::new(None);
+#[cfg(test)]
+static ROUTE_READY: std::sync::Condvar = std::sync::Condvar::new();
 
 pub(in crate::user32) fn route(event: HostEvent) -> bool {
     if ACTIVE_XID.load(Ordering::Acquire) != event.xid || event.xid == 0 {
         return false;
     }
     let mut events = EVENTS.lock().unwrap();
-    if let Some((_, queue)) = events.as_mut().filter(|(xid, _)| *xid == event.xid) {
-        if matches!(event.kind, HostEventKind::MouseMove { .. })
-            && queue
-                .back()
-                .is_some_and(|prior| matches!(prior.kind, HostEventKind::MouseMove { .. }))
-        {
-            queue.pop_back();
-        }
-        queue.push_back(event);
-        true
-    } else {
-        false
+    let Some(active) = events.as_mut().filter(|active| active.xid == event.xid) else {
+        return false;
+    };
+    if matches!(event.kind, HostEventKind::MouseMove { .. })
+        && active
+            .queue
+            .back()
+            .is_some_and(|prior| matches!(prior.kind, HostEventKind::MouseMove { .. }))
+    {
+        active.queue.pop_back();
     }
+    active.queue.push_back(event);
+    let owner = active.owner;
+    drop(events);
+    user32::linux_message_wait::notify_thread(owner);
+    true
 }
 
 struct EventRoute;
 impl EventRoute {
     fn new(window: &PopupWindow) -> Self {
-        *EVENTS.lock().unwrap() = Some((window.0.xid, VecDeque::new()));
+        let mut events = EVENTS.lock().unwrap();
+        *events = Some(PopupEvents {
+            xid: window.0.xid,
+            owner: crate::kernel32::GetCurrentThreadId(),
+            queue: VecDeque::new(),
+        });
         ACTIVE_XID.store(window.0.xid, Ordering::Release);
+        #[cfg(test)]
+        ROUTE_READY.notify_all();
         Self
     }
 
     fn next(&self) -> Option<HostEvent> {
-        EVENTS.lock().unwrap().as_mut()?.1.pop_front()
+        EVENTS.lock().unwrap().as_mut()?.queue.pop_front()
     }
 }
 
@@ -148,6 +165,11 @@ fn track(
     flags: u32,
     has_parent: bool,
 ) -> Option<Action> {
+    let waiter = user32::linux_message_wait::Waiter::new()
+        .map_err(|_| {
+            mead_rt::set_guest_last_error(8);
+        })
+        .ok()?;
     let window = PopupWindow::open(
         origin[0],
         origin[1],
@@ -158,6 +180,7 @@ fn track(
     let mut hovered = None;
     paint(&window, items, layout, hovered);
     loop {
+        waiter.clear();
         user32::drain_host_events();
         while let Some(event) = route.next() {
             let row = layout
@@ -239,7 +262,7 @@ fn track(
                 }
             }
         } else {
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            waiter.wait(u64::MAX);
         }
     }
 }
@@ -381,15 +404,15 @@ fn popup_returns_the_selected_command_on_x11() {
         1
     );
     let input = std::thread::spawn(|| {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        let xid = loop {
-            let xid = ACTIVE_XID.load(Ordering::Acquire);
-            if xid != 0 {
-                break xid;
-            }
-            assert!(std::time::Instant::now() < deadline, "popup did not open");
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        };
+        let (events, _) = ROUTE_READY
+            .wait_timeout_while(
+                EVENTS.lock().unwrap(),
+                std::time::Duration::from_secs(3),
+                |events| events.is_none(),
+            )
+            .unwrap();
+        let xid = events.as_ref().expect("popup did not open").xid;
+        drop(events);
         for param in [0x28, 0x0d] {
             assert!(route(HostEvent {
                 kind: HostEventKind::KeyDown {

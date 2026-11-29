@@ -133,7 +133,7 @@ extern "win64" fn socket(af: i32, kind: i32, protocol: i32) -> usize {
     }
     let fd = result(unsafe { host_socket(family(af), kind | 0x80000, protocol) });
     if fd >= 0 {
-        events::track(fd as usize);
+        events::track(fd as usize, kind == 2);
     }
     fd as isize as usize
 }
@@ -284,8 +284,8 @@ unsafe fn output_address(addr: *mut u8, len: *mut u32) {
 }
 
 unsafe extern "win64" fn accept(fd: usize, addr: *mut u8, len: *mut u32) -> usize {
-    rearm(fd, 8);
     let value = result(unsafe { host_accept(fd as i32, addr, len, 0x80000) });
+    rearm(fd, 8);
     if value >= 0 {
         unsafe { output_address(addr, len) };
         connected(value as usize);
@@ -544,7 +544,7 @@ extern "win64" fn WSANtohs(socket: usize, value: u16, output: *mut u16) -> i32 {
 fn winsock_byte_order_converts_both_widths_and_rejects_bad_arguments() {
     // These APIs use the tracked socket identity without performing socket I/O.
     let fd = usize::MAX - 1;
-    events::track(fd);
+    events::track(fd, false);
     let mut long = 0;
     let mut short = 0;
     assert_eq!(WSAHtonl(fd, 0x1234_5678, &mut long), 0);
@@ -607,7 +607,6 @@ pub(crate) fn is_socket(fd: usize) -> bool {
     events::known(fd)
 }
 
-pub(crate) use events::pump;
 use events::{
     connected, connecting, listening, rearm, select, WSAAsyncSelect, WSAEnumNetworkEvents,
     WSAEventSelect,

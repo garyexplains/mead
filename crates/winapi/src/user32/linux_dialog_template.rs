@@ -187,6 +187,7 @@ pub(super) fn end(hwnd: usize, result: isize) -> bool {
         return false;
     };
     modal.result = Some(result);
+    super::linux_message_wait::notify();
     true
 }
 
@@ -197,12 +198,17 @@ pub(crate) unsafe fn show_modal(
     procedure: usize,
     parameter: isize,
 ) -> isize {
+    let Ok(waiter) = super::linux_message_wait::Waiter::new() else {
+        mead_rt::set_guest_last_error(8);
+        return -1;
+    };
     let focus = super::linux_edit::focus();
     let hwnd = unsafe { create(template, instance, parent, procedure, parameter, true) };
     if hwnd == 0 {
         return -1;
     }
     let result = loop {
+        waiter.clear();
         let result = MODALS
             .lock()
             .unwrap()
@@ -227,7 +233,7 @@ pub(crate) unsafe fn show_modal(
                 super::DispatchMessageW(msg);
             }
         } else {
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            waiter.wait(u64::MAX);
         }
     };
     MODALS.lock().unwrap().retain(|modal| modal.hwnd != hwnd);

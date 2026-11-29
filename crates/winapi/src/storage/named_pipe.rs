@@ -19,6 +19,14 @@ pub(super) mod overlapped;
 static NEXT: AtomicUsize = AtomicUsize::new(0x6100_0000);
 static PIPES: LazyLock<Mutex<HashMap<usize, Arc<Pipe>>>> = LazyLock::new(Default::default);
 
+static AVAILABILITY: (Mutex<u64>, std::sync::Condvar) = (Mutex::new(0), std::sync::Condvar::new());
+
+fn availability_changed() {
+    let mut generation = AVAILABILITY.0.lock().unwrap();
+    *generation = generation.wrapping_add(1);
+    AVAILABILITY.1.notify_all();
+}
+
 struct Server {
     listener: Arc<BoundListener>,
     overlapped: bool,
@@ -92,6 +100,7 @@ impl Connection {
 fn push(pipe: Pipe) -> usize {
     let handle = NEXT.fetch_add(1, Ordering::Relaxed);
     PIPES.lock().unwrap().insert(handle, Arc::new(pipe));
+    availability_changed();
     handle
 }
 
@@ -238,21 +247,33 @@ fn wait_for_availability(
     timeout: u32,
     mut availability: impl FnMut() -> Result<(bool, u32), u32>,
 ) -> Result<(), u32> {
-    let (ready, default_timeout) = availability()?;
-    if ready { return Ok(()); }
+    let started = Instant::now();
+    let mut generation = *AVAILABILITY.0.lock().unwrap();
+    let (mut ready, default_timeout) = availability()?;
     let timeout = if timeout == 0 { default_timeout } else { timeout };
     let deadline = (timeout != u32::MAX)
-        .then(|| Instant::now() + Duration::from_millis(u64::from(timeout)));
+        .then(|| started + Duration::from_millis(u64::from(timeout)));
     loop {
-        let interval = Duration::from_millis(5);
-        let delay = deadline.map_or(interval, |end| end.saturating_duration_since(Instant::now()).min(interval));
-        if delay.is_zero() {
-            return Err(121); // ERROR_SEM_TIMEOUT
-        }
-        std::thread::sleep(delay);
-        if availability()?.0 {
+        if ready {
             return Ok(());
         }
+        let current = AVAILABILITY.0.lock().unwrap();
+        let current = if let Some(deadline) = deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(121); // ERROR_SEM_TIMEOUT
+            }
+            let (current, _) = AVAILABILITY.1.wait_timeout_while(current, remaining, |current| *current == generation).unwrap();
+            if *current == generation {
+                return Err(121);
+            }
+            current
+        } else {
+            AVAILABILITY.1.wait_while(current, |current| *current == generation).unwrap()
+        };
+        generation = *current;
+        drop(current);
+        ready = availability()?.0;
     }
 }
 
@@ -280,7 +301,10 @@ fn named_pipe_wait_reports_busy_timeout_and_existing_availability() {
     let mut observations = 0;
     assert_eq!(wait_for_availability(50, || {
         observations += 1;
-        Ok((observations == 2, 0))
+        if observations == 1 {
+            availability_changed();
+        }
+        Ok((observations >= 2, 0))
     }), Ok(()));
     assert_eq!(wait_for_availability(u32::MAX, || Err(2)), Err(2));
 }
@@ -468,6 +492,7 @@ pub fn close(handle: usize) -> bool {
     let pipe = PIPES.lock().unwrap().remove(&handle);
     if let Some(pipe) = pipe {
         pipe.closed.store(true, Ordering::Release);
+        availability_changed();
         overlapped::cancel(handle, 0, None);
         super::inherited_files::forget(handle);
         true

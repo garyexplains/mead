@@ -100,6 +100,7 @@ pub(in crate::d3d12) struct HeapMemory {
     mapped: usize,
     pub(super) device_local: bool,
     usage: Option<&'static AtomicU64>,
+    dynamic_budget: bool,
 }
 
 impl HeapMemory {
@@ -145,9 +146,8 @@ impl HeapMemory {
         };
         let heap_index = memory.types[index as usize][1] as usize;
         let segment = usize::from(memory.heaps[heap_index].flags & 1 == 0);
-        let usage = super::adapters().iter()
-            .find(|adapter| adapter.physical == physical)
-            .map(|adapter| &adapter.memory_usage[segment]);
+        let adapter = super::adapters().iter().find(|adapter| adapter.physical == physical);
+        let usage = adapter.map(|adapter| &adapter.memory_usage[segment]);
         let mut memory = Self {
             api,
             device: device,
@@ -157,8 +157,13 @@ impl HeapMemory {
             mapped: 0,
             device_local: memory.types[index as usize][0] & 1 != 0,
             usage: None,
+            dynamic_budget: adapter.is_some_and(|adapter| adapter.has_memory_budget),
         };
-        check(unsafe { (api.allocate)(device, &info, ptr::null(), &mut memory.handle) })?;
+        let result = check(unsafe { (api.allocate)(device, &info, ptr::null(), &mut memory.handle) });
+        if result == Err(OUT_OF_MEMORY) && memory.dynamic_budget {
+            crate::d3d12::budget::allocation_changed();
+        }
+        result?;
         if heap != 1 {
             let mut mapping = ptr::null_mut();
             check(unsafe { (api.map)(device, memory.handle, 0, size, 0, &mut mapping) })?;
@@ -168,6 +173,9 @@ impl HeapMemory {
         if let Some(usage) = usage {
             usage.fetch_add(size, Ordering::Relaxed);
             memory.usage = Some(usage);
+        }
+        if memory.dynamic_budget {
+            crate::d3d12::budget::allocation_changed();
         }
         Ok(Arc::new(memory))
     }
@@ -202,6 +210,9 @@ impl Drop for HeapMemory {
         }
         if let Some(usage) = self.usage {
             usage.fetch_sub(self.size, Ordering::Relaxed);
+        }
+        if self.handle != 0 && self.dynamic_budget {
+            crate::d3d12::budget::allocation_changed();
         }
     }
 }

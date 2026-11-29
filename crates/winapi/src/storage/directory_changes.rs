@@ -17,14 +17,6 @@ unsafe extern "C" {
     fn inotify_init1(flags: i32) -> i32;
     fn inotify_add_watch(fd: i32, path: *const std::ffi::c_char, mask: u32) -> i32;
     fn inotify_rm_watch(fd: i32, watch: i32) -> i32;
-    fn poll(fds: *mut PollFd, count: usize, timeout: i32) -> i32;
-}
-
-#[repr(C)]
-struct PollFd {
-    fd: i32,
-    events: i16,
-    ready: i16,
 }
 
 const ACCESS: u32 = 1;
@@ -59,6 +51,7 @@ struct Request {
     capacity: usize,
     overlapped: usize,
     owner: u32,
+    wake: crate::linux_wake::Wake,
 }
 
 struct Directory {
@@ -302,13 +295,20 @@ fn worker(handle: usize, watch: Arc<Mutex<Watch>>, request: Arc<Request>) {
             Ok(None) => {
                 drop(directories);
                 let fd = watch.lock().unwrap().queue.as_raw_fd();
-                let mut descriptor = PollFd {
-                    fd,
-                    events: 1,
-                    ready: 0,
-                }; // POLLIN
-                // Bound the wait so an idle worker can notice cancellation.
-                unsafe { poll(&mut descriptor, 1, 100) };
+                match request.wake.wait(fd, libc::POLLIN) {
+                    Ok(true) => {}
+                    Ok(false) => return,
+                    Err(_) => {
+                        let mut directories = DIRECTORIES.lock().unwrap();
+                        if let Some(directory) = directories.get_mut(&handle) {
+                            if directory.pending.as_ref().is_some_and(|current| Arc::ptr_eq(current, &request)) {
+                                directory.pending.take();
+                                unsafe { finish(handle, &request, &[], IO_ERROR) };
+                            }
+                        }
+                        return;
+                    }
+                }
             }
             result => {
                 directory.pending.take();
@@ -343,6 +343,7 @@ pub(super) fn cancel(handle: usize, overlapped: usize, owner: Option<u32>) -> bo
         return false;
     }
     let request = directory.pending.take().unwrap();
+    request.wake.signal();
     unsafe { finish(handle, &request, &[], CANCELLED) };
     true
 }
@@ -353,6 +354,7 @@ pub(super) fn close(handle: usize) {
         .remove(&handle)
         .and_then(|directory| directory.pending)
     {
+        request.wake.signal();
         unsafe { finish(handle, &request, &[], CANCELLED) };
     }
 }
@@ -404,7 +406,12 @@ pub unsafe extern "win64" fn ReadDirectoryChangesW(
     } else {
         overlapped
     };
+    let wake = match crate::linux_wake::Wake::new() {
+        Ok(wake) => wake,
+        Err(error) => return fail(file_error(&error)),
+    };
     let request = Arc::new(Request {
+        wake,
         buffer: buffer as usize,
         capacity: capacity as usize,
         overlapped: overlapped as usize,
@@ -583,6 +590,7 @@ struct Notification {
     handle: usize,
     state: Mutex<NotificationState>,
     changed: Condvar,
+    wake: crate::linux_wake::Wake,
 }
 
 static NOTIFICATIONS: LazyLock<Mutex<HashMap<usize, Arc<Notification>>>> =
@@ -615,11 +623,16 @@ pub unsafe extern "win64" fn FindFirstChangeNotificationW(
         Ok(watch) => watch,
         Err(error) => return fail(file_error(&error)),
     };
+    let wake = match crate::linux_wake::Wake::new() {
+        Ok(wake) => wake,
+        Err(error) => return fail(file_error(&error)),
+    };
     let handle = unsafe { crate::sync::CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
     if handle == 0 {
         return usize::MAX;
     }
     let notification = Arc::new(Notification {
+        wake,
         handle,
         state: Mutex::new(NotificationState::Armed),
         changed: Condvar::new(),
@@ -639,11 +652,6 @@ pub unsafe extern "win64" fn FindFirstChangeNotificationW(
 }
 
 fn notify_changes(notification: Arc<Notification>, mut watch: Watch) {
-    let mut descriptor = PollFd {
-        fd: watch.queue.as_raw_fd(),
-        events: 1,
-        ready: 0,
-    };
     loop {
         let mut state = notification
             .changed
@@ -657,7 +665,18 @@ fn notify_changes(notification: Arc<Notification>, mut watch: Watch) {
         match watch.read(65536) {
             Ok(None) => {
                 drop(state);
-                unsafe { poll(&mut descriptor, 1, 100) };
+                match notification.wake.wait(watch.queue.as_raw_fd(), libc::POLLIN) {
+                    Ok(true) => {}
+                    Ok(false) => return,
+                    Err(error) => {
+                        let mut state = notification.state.lock().unwrap();
+                        if matches!(*state, NotificationState::Armed) {
+                            *state = NotificationState::Failed(file_error(&error));
+                            crate::sync::SetEvent(notification.handle);
+                        }
+                        return;
+                    }
+                }
             }
             Ok(Some(_)) => {
                 *state = NotificationState::Signaled;
@@ -699,6 +718,7 @@ pub(super) fn close_notification(handle: usize) -> Option<i32> {
     let notification = NOTIFICATIONS.lock().unwrap().remove(&handle)?;
     let mut state = notification.state.lock().unwrap();
     *state = NotificationState::Closed;
+    notification.wake.signal();
     notification.changed.notify_one();
     crate::sync::close_sync_handle(handle)
 }

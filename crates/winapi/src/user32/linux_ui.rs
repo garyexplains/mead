@@ -832,7 +832,10 @@ pub(super) fn invalidate(windows: &mut [Window], mut hwnd: usize) -> bool {
         if let Some(parent) = window.parent {
             hwnd = parent;
         } else {
-            window.ui.dirty = true;
+            if !window.ui.dirty {
+                window.ui.dirty = true;
+                super::linux_message_wait::notify();
+            }
             return true;
         }
     }

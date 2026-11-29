@@ -89,7 +89,7 @@ pub(crate) fn close(handle: usize) -> Option<i32> {
 
 fn terminate_member(member: &JobMember, exit_code: u32) -> std::io::Result<()> {
     let mut child = member.child.lock().unwrap();
-    if child.process.try_wait()?.is_none() {
+    if !child.has_exited()? {
         child.process.kill()?;
         child.termination_code = Some(exit_code);
     }
@@ -369,8 +369,8 @@ fn assign(handle: usize, child: Arc<Mutex<super::ChildProcess>>, pid: u32) -> Re
     {
         return Err(5);
     }
-    let mut running = child.lock().unwrap();
-    if running.process.try_wait().map_err(|error| crate::storage::file_error(&error))?.is_some() {
+    let running = child.lock().unwrap();
+    if running.has_exited().map_err(|error| crate::storage::file_error(&error))? {
         return Err(5);
     }
     job.add(child.clone(), pid);

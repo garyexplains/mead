@@ -1035,6 +1035,17 @@ fn double_click_uses_target_button_distance_and_wrapping_event_time() {
 /// Enqueue a message for `GetMessageW` to deliver.
 #[cfg(not(windows))]
 fn post_queued(hwnd: usize, message: u32, wp: usize, lp: isize) {
+    enqueue_message(hwnd, message, wp, lp);
+    #[cfg(target_os = "linux")]
+    if hwnd == 0 {
+        linux_message_wait::notify_thread(crate::kernel32::GetCurrentThreadId());
+    } else {
+        linux_message_wait::notify();
+    }
+}
+
+#[cfg(not(windows))]
+fn enqueue_message(hwnd: usize, message: u32, wp: usize, lp: isize) {
     #[cfg(target_os = "linux")]
     let (time, extra) = linux_send_input::queued_metadata();
     MESSAGE_QUEUE
@@ -1060,8 +1071,6 @@ fn post_queued(hwnd: usize, message: u32, wp: usize, lp: isize) {
             #[cfg(target_os = "linux")]
             pointer: None,
         });
-    #[cfg(target_os = "linux")]
-    linux_message_wait::notify();
 }
 
 #[cfg(not(windows))]
@@ -1147,7 +1156,6 @@ fn host_alt_and_f10_messages_have_distinct_accelerator_contexts() {
 /// Translate raw host X11 events into queued guest messages.
 #[cfg(target_os = "linux")]
 fn drain_host_events() {
-    crate::winsock::pump();
     linux_timers::pump();
     linux_power_notifications::pump();
     linux_device_notifications::pump();
@@ -1159,7 +1167,9 @@ fn drain_host_events() {
     linux_ui::present_dirty();
     let mut occlusion_changed = false;
     for event in mead_host::linux_x11::poll_events() {
-        if linux_ui::popup::route(event) || crate::shell32::tray::route(event) {
+        if linux_ui::popup::route(event) || crate::shell32::tray::route(event)
+            || crate::ole::drag_drop::route(event)
+        {
             continue;
         }
         let Some(hwnd) = mead_host::linux_x11::hwnd_for_xid(event.xid) else {
@@ -2212,6 +2222,7 @@ pub extern "win64" fn DestroyWindow(window: usize) -> i32 {
         linux_gdi::destroy_window(window);
         crate::opengl::forget_window(window);
         mead_host::linux_x11::unregister_guest_window(window);
+        linux_message_wait::notify();
     }
     #[cfg(windows)]
     {
@@ -4417,7 +4428,7 @@ pub extern "win64" fn PostThreadMessageW(thread: u32, message: u32, wp: usize, l
         point: pointer_position(),
         pointer: None,
     });
-    linux_message_wait::notify();
+    linux_message_wait::notify_thread(thread);
     1
 }
 
@@ -4442,11 +4453,28 @@ pub(crate) unsafe fn wait_for_objects_or_messages(
     if mask == 0 && count != 0 {
         return unsafe { crate::sync::WaitForMultipleObjects(count, handles, i32::from(all), timeout) };
     }
+    let handles_slice = if count == 0 { &[] } else {
+        unsafe { std::slice::from_raw_parts(handles, count as usize) }
+    };
     let start = std::time::Instant::now();
-    let waiter = (timeout != 0).then(linux_message_wait::Waiter::new);
+    let mut waiter: Option<linux_message_wait::Waiter> = None;
+    let mut _object_wake = None;
+    let mut file_changes: Option<crate::sync::ObjectWaitFiles> = None;
     loop {
         if let Some(waiter) = &waiter { waiter.clear(); }
+        if let Some(changes) = &mut file_changes {
+            if let Err(error) = changes.refresh(handles_slice) {
+                rt::set_guest_last_error(crate::storage::file_error(&error));
+                return crate::sync::WAIT_FAILED;
+            }
+        }
         drain_host_events();
+        if flags & 2 != 0 && crate::kernel32::linux_apc::dispatch_apcs(0) {
+            return 0xc0; // WAIT_IO_COMPLETION
+        }
+        let objects_delay = (timeout != 0 && count != 0)
+            .then(|| crate::sync::message_object_delay(handles_slice))
+            .flatten();
         let (present, changed) = message_queue_status(mask, false);
         let input = if flags & INPUT_AVAILABLE != 0 { present } else { changed } != 0;
         if count != 0 && (!all || input) {
@@ -4463,7 +4491,32 @@ pub(crate) unsafe fn wait_for_objects_or_messages(
             if remaining == 0 { return crate::sync::WAIT_TIMEOUT; }
             remaining
         };
-        if let Some(waiter) = &waiter { waiter.wait(delay); }
+        let Some(active) = &waiter else {
+            let Ok(wake) = linux_message_wait::Waiter::for_messages(flags & 2 != 0) else {
+                rt::set_guest_last_error(8);
+                return crate::sync::WAIT_FAILED;
+            };
+            if count != 0 {
+                _object_wake = Some(crate::sync::subscribe_object_wait(handles_slice, &wake));
+            }
+            match crate::sync::ObjectWaitFiles::open(handles_slice) {
+                Ok(changes) => file_changes = Some(changes),
+                Err(error) => {
+                    rt::set_guest_last_error(crate::storage::file_error(&error));
+                    return crate::sync::WAIT_FAILED;
+                }
+            }
+            waiter = Some(wake);
+            continue; // Recheck the queue and objects with their wakeups armed.
+        };
+        if file_changes.as_ref().is_some_and(crate::sync::ObjectWaitFiles::changed) {
+            continue;
+        }
+        let delay = objects_delay.map_or(delay, |deadline| deadline.min(delay));
+        active.wait_with_file(
+            delay,
+            file_changes.as_ref().map_or(-1, crate::sync::ObjectWaitFiles::fd),
+        );
     }
 }
 
@@ -4484,6 +4537,20 @@ fn queue_status_distinguishes_new_and_existing_messages() {
         assert!(queued_message(0, MESSAGE, MESSAGE, true).is_some());
         assert_eq!(GetQueueStatus(POSTED), 0);
     }).join().unwrap();
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn message_wait_wakes_at_a_waitable_timer_deadline() {
+    use crate::sync::{CreateWaitableTimerW, SetWaitableTimer, WAIT_OBJECT_0};
+    use std::ptr::{null, null_mut};
+
+    let timer = unsafe { CreateWaitableTimerW(null(), 0, null()) };
+    assert_ne!(timer, 0);
+    let due = -300_000i64; // 30 ms in 100 ns ticks.
+    assert_eq!(unsafe { SetWaitableTimer(timer, &due, 0, 0, null_mut(), 0) }, 1);
+    assert_eq!(unsafe { wait_for_objects_or_messages(1, &timer, 1_000, 0x0008, 0) }, WAIT_OBJECT_0);
+    assert_eq!(crate::storage::CloseHandle(timer), 1);
 }
 
 /// `PeekMessageW` — drain host events and pop one queued message without blocking.
@@ -4551,9 +4618,11 @@ pub unsafe extern "win64" fn GetMessageW(
             rt::set_guest_last_error(87); // ERROR_INVALID_PARAMETER
             return -1;
         }
-        let waiter = linux_message_wait::Waiter::new();
+        let mut waiter: Option<linux_message_wait::Waiter> = None;
         loop {
-            waiter.clear();
+            if let Some(waiter) = &waiter {
+                waiter.clear();
+            }
             note_message_activity();
             drain_host_events();
             linux_win_events::pump();
@@ -4566,7 +4635,17 @@ pub unsafe extern "win64" fn GetMessageW(
                 }
                 return if queued.message == WM_QUIT { 0 } else { 1 };
             }
-            waiter.wait(u64::MAX);
+            if let Some(active) = &waiter {
+                active.wait(u64::MAX);
+            } else {
+                match linux_message_wait::Waiter::new() {
+                    Ok(active) => waiter = Some(active),
+                    Err(_) => {
+                        rt::set_guest_last_error(8);
+                        return -1;
+                    }
+                }
+            }
         }
     }
     #[cfg(not(any(windows, target_os = "linux")))]

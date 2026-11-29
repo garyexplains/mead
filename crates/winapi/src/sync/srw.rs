@@ -133,6 +133,8 @@ mod backend {
     // word, and wake operations. A wake cannot land in the gap between
     // unlocking the caller's SRW lock and parking on the condition variable.
     static GATE: LazyLock<Mutex<WaitQueues>> = LazyLock::new(Default::default);
+    #[cfg(test)]
+    static LOCK_WAITER_REGISTERED: Condvar = Condvar::new();
 
     #[derive(Clone, Copy)]
     enum Word<'a> {
@@ -205,6 +207,8 @@ mod backend {
         let key = word.address();
         let waiters = gate.locks.entry(key).or_default();
         waiters.count += 1;
+        #[cfg(test)]
+        LOCK_WAITER_REGISTERED.notify_all();
         let released = waiters.released.clone();
         gate = released
             .wait_while(gate, |_| !try_acquire(word, mode))
@@ -423,7 +427,6 @@ mod backend {
     mod tests {
         use super::*;
         use std::sync::mpsc;
-        use std::time::Instant;
 
         #[test]
         fn srw_waiters_are_registered_per_lock_and_removed_after_acquisition() {
@@ -452,21 +455,22 @@ mod backend {
             .collect();
             let first_key = first.as_ptr() as usize;
             let second_key = second.as_ptr() as usize;
-            let deadline = Instant::now() + Duration::from_secs(3);
-            loop {
-                let gate = GATE.lock().unwrap();
-                if let (Some(a), Some(b)) =
-                    (gate.locks.get(&first_key), gate.locks.get(&second_key))
-                {
-                    if a.count == 2 && b.count == 1 {
-                        assert!(!Arc::ptr_eq(&a.released, &b.released));
-                        break;
-                    }
-                }
-                drop(gate);
-                assert!(Instant::now() < deadline, "waiters did not enroll");
-                std::thread::yield_now();
-            }
+            let (gate, timeout) = LOCK_WAITER_REGISTERED
+                .wait_timeout_while(
+                    GATE.lock().unwrap(),
+                    Duration::from_secs(3),
+                    |gate| {
+                        gate.locks.get(&first_key).map(|waiters| waiters.count) != Some(2)
+                            || gate.locks.get(&second_key).map(|waiters| waiters.count) != Some(1)
+                    },
+                )
+                .unwrap();
+            assert!(!timeout.timed_out(), "waiters did not enroll");
+            assert!(!Arc::ptr_eq(
+                &gate.locks[&first_key].released,
+                &gate.locks[&second_key].released,
+            ));
+            drop(gate);
             unsafe { ReleaseSRWLockExclusive(first.as_ptr()) };
             let mut awakened = [
                 rx.recv_timeout(Duration::from_secs(3)).unwrap(),

@@ -672,6 +672,15 @@ pub(super) fn forget_animations(window: usize) {
     });
 }
 
+pub(super) fn next_animation_delay_ms() -> Option<u64> {
+    ACTIVE.with(|active| {
+        let now = std::time::Instant::now();
+        active.borrow().values().map(|animation| {
+            animation.next.saturating_duration_since(now).as_nanos().div_ceil(1_000_000) as u64
+        }).min()
+    })
+}
+
 pub(super) fn pump_animations() {
     ACTIVE.with(|active| {
         let now = std::time::Instant::now();

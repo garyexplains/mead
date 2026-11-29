@@ -11,6 +11,10 @@ pub(super) struct Event {
 }
 
 impl Event {
+    pub(super) fn file_fd(&self) -> std::os::fd::RawFd {
+        std::os::fd::AsRawFd::as_raw_fd(&self.file.file)
+    }
+
     pub(super) fn open(name: &str, initial: Option<(bool, bool)>, access: u32) -> io::Result<(Self, bool)> {
         let (file, created) = NamedFile::open(
             "event-",

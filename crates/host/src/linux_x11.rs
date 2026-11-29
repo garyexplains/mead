@@ -124,6 +124,10 @@ struct Xlib {
     XSync: unsafe extern "C" fn(display: usize, discard: i32) -> i32,
     XDestroyWindow: unsafe extern "C" fn(display: usize, window: usize) -> i32,
     XSelectInput: unsafe extern "C" fn(display: usize, window: usize, mask: i64) -> i32,
+    XEventsQueued: unsafe extern "C" fn(usize, i32) -> i32,
+    XSetAfterFunction: unsafe extern "C" fn(
+        usize, unsafe extern "C" fn(usize) -> i32,
+    ) -> Option<unsafe extern "C" fn(usize) -> i32>,
     XPending: unsafe extern "C" fn(display: usize) -> i32,
     XNextEvent: unsafe extern "C" fn(display: usize, event: *mut u8),
     XInternAtom:
@@ -205,6 +209,8 @@ fn resolve() -> Option<Xlib> {
         XSync: transmute_symbol(&library, "XSync")?,
         XDestroyWindow: transmute_symbol(&library, "XDestroyWindow")?,
         XSelectInput: transmute_symbol(&library, "XSelectInput")?,
+        XEventsQueued: transmute_symbol(&library, "XEventsQueued")?,
+        XSetAfterFunction: transmute_symbol(&library, "XSetAfterFunction")?,
         XPending: transmute_symbol(&library, "XPending")?,
         XNextEvent: transmute_symbol(&library, "XNextEvent")?,
         XInternAtom: transmute_symbol(&library, "XInternAtom")?,
@@ -364,7 +370,7 @@ pub fn create_window(title: &str, width: u32, height: u32, visible: bool) -> Opt
     if visible {
         unsafe { (state.lib.XMapWindow)(state.display, xid) };
     }
-    unsafe { (state.lib.XFlush)(state.display) };
+    flush(state);
     Some(HostWindow { xid })
 }
 
@@ -428,6 +434,89 @@ impl Drop for PopupWindow {
     }
 }
 
+/// Captures the input that drives a modal OLE drag, including outside Mead windows.
+pub struct DragCapture {
+    root: usize,
+}
+
+impl DragCapture {
+    pub fn open() -> Option<Self> {
+        let state = state()?;
+        unsafe {
+            // Use the same X11 client as the initiating button press so this
+            // grab can replace the server's implicit grab for that press.
+            let status = (state.lib.XGrabPointer)(state.display, state.root, 0, 0x4c, 1, 1, 0, 0, 0);
+            if status != 0 {
+                return None;
+            }
+            if (state.lib.XGrabKeyboard)(state.display, state.root, 0, 1, 1, 0) != 0 {
+                (state.lib.XUngrabPointer)(state.display, 0);
+                flush(state);
+                return None;
+            }
+        }
+        Some(Self { root: state.root })
+    }
+
+    pub fn root(&self) -> usize {
+        self.root
+    }
+}
+
+impl Drop for DragCapture {
+    fn drop(&mut self) {
+        if let Some(state) = state() {
+            unsafe {
+                (state.lib.XUngrabKeyboard)(state.display, 0);
+                (state.lib.XUngrabPointer)(state.display, 0);
+                flush(state);
+            }
+        }
+    }
+}
+
+static EVENT_WAKE: OnceLock<fn()> = OnceLock::new();
+static EVENT_WAKE_INSTALLED: OnceLock<()> = OnceLock::new();
+
+/// Wake message pumps when a synchronous Xlib request has queued input.
+pub fn set_event_wake(wake: fn()) {
+    EVENT_WAKE_INSTALLED.get_or_init(|| {
+        if let Some(state) = state() {
+            let _ = EVENT_WAKE.set(wake);
+            unsafe { (state.lib.XSetAfterFunction)(state.display, after_request) };
+        }
+    });
+}
+
+unsafe extern "C" fn after_request(display: usize) -> i32 {
+    if let (Some(wake), Some(state)) = (EVENT_WAKE.get(), STATE.get().and_then(Option::as_ref)) {
+        const QUEUED_ALREADY: i32 = 0;
+        if unsafe { (state.lib.XEventsQueued)(display, QUEUED_ALREADY) } > 0 {
+            wake();
+        }
+    }
+    0
+}
+
+fn flush(state: &X11State) {
+    unsafe {
+        (state.lib.XFlush)(state.display);
+        after_request(state.display);
+    }
+}
+
+fn sync_display(state: &X11State) {
+    unsafe {
+        (state.lib.XSync)(state.display, 0);
+        after_request(state.display);
+    }
+}
+
+/// Xlib can read input into its own queue while processing a synchronous reply.
+pub fn input_pending() -> bool {
+    state().is_some_and(|state| unsafe { (state.lib.XPending)(state.display) > 0 })
+}
+
 // Public XImage fields through the channel masks, in Xlib's native layout.
 #[repr(C)]
 struct XImage {
@@ -453,7 +542,7 @@ pub fn present_rgb(window: HostWindow, width: u32, height: u32, pixels: &[u32]) 
     let Some(state) = state() else { return false };
     let presented = upload_rgb(state, window.xid, width, height, pixels);
     if presented {
-        unsafe { (state.lib.XFlush)(state.display) };
+        flush(state);
     }
     presented
 }
@@ -493,7 +582,7 @@ pub fn move_resize_window(window: HostWindow, x: i32, y: i32, width: u32, height
     if let Some(state) = state() {
         unsafe {
             (state.lib.XMoveResizeWindow)(state.display, window.xid, x, y, width.max(1), height.max(1));
-            (state.lib.XFlush)(state.display);
+            flush(state);
         }
     }
 }
@@ -506,7 +595,7 @@ pub fn show_window(window: HostWindow, visible: bool) {
             } else {
                 (state.lib.XUnmapWindow)(state.display, window.xid);
             }
-            (state.lib.XFlush)(state.display);
+            flush(state);
         }
     }
 }
@@ -517,14 +606,14 @@ pub fn set_title(window: HostWindow, title: &str) {
     let mut title_bytes = title.as_bytes().to_vec();
     title_bytes.push(0);
     unsafe { (state.lib.XStoreName)(state.display, window.xid, title_bytes.as_ptr()) };
-    unsafe { (state.lib.XFlush)(state.display) };
+    flush(state);
 }
 
 /// Flush pending X requests without blocking (keeps the window alive while
 /// the guest spins its message loop).
 pub fn pump() {
     let Some(state) = state() else { return };
-    unsafe { (state.lib.XFlush)(state.display) };
+    flush(state);
 }
 
 /// Request the desktop bell at its configured volume.
@@ -532,7 +621,7 @@ pub fn bell() -> bool {
     let Some(state) = state() else { return false };
     unsafe {
         (state.lib.XBell)(state.display, 0);
-        (state.lib.XFlush)(state.display);
+        flush(state);
     }
     true
 }
@@ -541,13 +630,13 @@ pub fn bell() -> bool {
 pub fn destroy_window(window: HostWindow) {
     let Some(state) = state() else { return };
     unsafe { (state.lib.XDestroyWindow)(state.display, window.xid) };
-    unsafe { (state.lib.XFlush)(state.display) };
+    flush(state);
 }
 
 /// Flush and block until the X server has processed everything.
 pub fn sync() {
     let Some(state) = state() else { return };
-    unsafe { (state.lib.XSync)(state.display, 0) };
+    sync_display(state);
 }
 
 /// The screen and visual used when creating the X11 window.
@@ -589,7 +678,7 @@ impl RetainedFrame {
             let gc = (state.lib.XDefaultGC)(state.display, state.screen);
             (state.lib.XCopyArea)(state.display, self.pixmap, window.xid, gc,
                 0, 0, self.width, self.height, 0, 0);
-            (state.lib.XFlush)(state.display);
+            flush(state);
         }
     }
 }
@@ -686,7 +775,7 @@ fn define_guest_cursor(state: &X11State, handles: &[usize], cursor: usize) {
         // The server retains the cursor for every window that references it.
         unsafe { (lib.XFreeCursor)(display, cursor) };
     }
-    unsafe { (lib.XFlush)(display) };
+    flush(state);
 }
 
 /// Request uniform opacity from the X11 compositor.
@@ -710,7 +799,7 @@ pub fn set_guest_window_opacity(hwnd: usize, alpha: u8) {
                 std::ptr::from_ref(&opacity).cast(), 1,
             );
         }
-        (state.lib.XFlush)(state.display);
+        flush(state);
     }
 }
 
@@ -733,7 +822,7 @@ pub fn set_guest_window_dark_frame(hwnd: usize, dark: bool) {
         } else {
             (state.lib.XDeleteProperty)(state.display, xid, property);
         }
-        (state.lib.XFlush)(state.display);
+        flush(state);
     }
 }
 
@@ -762,7 +851,7 @@ pub fn set_guest_window_blur(hwnd: usize, region: Option<&[[i32; 4]]>) -> bool {
         } else {
             (state.lib.XDeleteProperty)(state.display, xid, property);
         }
-        (state.lib.XFlush)(state.display);
+        flush(state);
     }
     true
 }
@@ -824,7 +913,7 @@ fn apply_guest_window_shape(
         unsafe {
             (extension.mask)(state.display, xid, BOUNDING, 0, 0, pixmap, SET);
             (state.lib.XFreePixmap)(state.display, pixmap);
-            (state.lib.XFlush)(state.display);
+            flush(state);
         }
         return true;
     }
@@ -849,34 +938,39 @@ fn apply_guest_window_shape(
             };
         }
     }
-    unsafe { (state.lib.XFlush)(state.display) };
+    flush(state);
     true
 }
 
-/// A display with no DPMS support is treated as powered on.
-pub fn monitor_power_on() -> bool {
+/// The current display power, if this server exposes DPMS state.
+pub fn monitor_power_on() -> Option<bool> {
     type Info = unsafe extern "C" fn(usize, *mut u16, *mut u8) -> i32;
     type Query = unsafe extern "C" fn(usize, *mut i32, *mut i32) -> i32;
-    static DPMS: OnceLock<Option<(Query, Info)>> = OnceLock::new();
-    let Some(state) = state() else { return true };
-    let Some((query, info)) = DPMS.get_or_init(|| {
+    type Capable = unsafe extern "C" fn(usize) -> i32;
+    static DPMS: OnceLock<Option<Info>> = OnceLock::new();
+    let state = state()?;
+    let info = DPMS.get_or_init(|| {
         let library = HostLibrary::load("libXext.so.6")?;
-        Some((transmute_symbol(&library, "DPMSQueryExtension")?, transmute_symbol(&library, "DPMSInfo")?))
-    }) else { return true };
-    let (mut event, mut error) = (0, 0);
+        let query: Query = transmute_symbol(&library, "DPMSQueryExtension")?;
+        let capable: Capable = transmute_symbol(&library, "DPMSCapable")?;
+        let (mut event, mut error) = (0, 0);
+        if unsafe { query(state.display, &mut event, &mut error) == 0 || capable(state.display) == 0 } {
+            return None;
+        }
+        transmute_symbol(&library, "DPMSInfo")
+    }).as_ref()?;
     let (mut level, mut enabled) = (0, 0);
-    unsafe {
-        query(state.display, &mut event, &mut error) == 0
-            || info(state.display, &mut level, &mut enabled) == 0
-            || enabled == 0 || level == 0
+    if unsafe { info(state.display, &mut level, &mut enabled) } == 0 {
+        return None;
     }
+    Some(enabled == 0 || level == 0)
 }
 
 pub fn minimize_window(window: HostWindow) {
     if let Some(state) = state() {
         unsafe {
             (state.lib.XIconifyWindow)(state.display, window.xid, state.screen);
-            (state.lib.XFlush)(state.display);
+            flush(state);
         }
     }
 }
@@ -941,7 +1035,7 @@ pub fn allow_guest_foreground(pid: u32) -> bool {
             state.display, state.root, state.foreground_grant, XA_CARDINAL, 32, 0,
             values.as_ptr().cast(), values.len() as i32,
         );
-        (state.lib.XFlush)(state.display);
+        flush(state);
     }
     if delegated.is_none() {
         LOCAL_GRANTOR.store(owner, Ordering::Release);
@@ -960,7 +1054,7 @@ fn expire_foreground_grant(state: &X11State, focus_lost: Option<usize>) {
         }
         unsafe {
             (state.lib.XDeleteProperty)(state.display, state.root, state.foreground_grant);
-            (state.lib.XFlush)(state.display);
+            flush(state);
         }
     }
     LOCAL_GRANTOR.store(0, Ordering::Release);
@@ -981,7 +1075,7 @@ pub fn set_pointer_position([x, y]: [i32; 2]) -> bool {
     let Some(state) = state() else { return false };
     unsafe {
         (state.lib.XWarpPointer)(state.display, 0, state.root, 0, 0, 0, 0, x, y);
-        (state.lib.XFlush)(state.display);
+        flush(state);
     }
     true
 }
@@ -1013,7 +1107,7 @@ pub fn raise_guest_window(hwnd: usize) {
     let Some(window) = windows.get(&hwnd) else { return };
     unsafe {
         (state.lib.XRaiseWindow)(state.display, window.host.xid);
-        (state.lib.XFlush)(state.display);
+        flush(state);
     }
 }
 
@@ -1069,7 +1163,7 @@ pub fn set_tray_icon_visible(window: HostWindow, visible: bool) {
     unsafe {
         (state.lib.XChangeProperty)(state.display, window.xid, xembed, xembed, 32, 0,
             mapped.as_ptr().cast(), 2);
-        (state.lib.XFlush)(state.display);
+        flush(state);
     }
 }
 
@@ -1154,7 +1248,7 @@ fn send_client_message(
     let sent = unsafe {
         let sent = (state.lib.XSendEvent)(state.display, target, 0, mask,
             std::ptr::from_mut(&mut message).cast());
-        (state.lib.XFlush)(state.display);
+        flush(state);
         sent
     };
     sent != 0
@@ -1563,7 +1657,7 @@ pub fn has_guest_windows() -> bool {
 
 pub fn sync_guest_frames() {
     if let Some(state) = state() {
-        unsafe { (state.lib.XSync)(state.display, 0) };
+        sync_display(state);
     }
 }
 

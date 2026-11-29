@@ -19,13 +19,6 @@ const STATUS_INSUFFICIENT_RESOURCES: usize = 0xc000_009a;
 unsafe extern "C" {
     fn recv(fd: i32, buffer: *mut u8, length: usize, flags: i32) -> isize;
     fn send(fd: i32, buffer: *const u8, length: usize, flags: i32) -> isize;
-    fn poll(fds: *mut PollFd, count: usize, timeout: i32) -> i32;
-}
-#[repr(C)]
-struct PollFd {
-    fd: i32,
-    events: i16,
-    returned: i16,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -46,6 +39,7 @@ struct Request {
     buffer: usize,
     length: usize,
     transferred: usize,
+    wake: Option<Arc<crate::linux_wake::Wake>>,
 }
 type Key = (usize, Direction);
 static REQUESTS: LazyLock<Mutex<HashMap<Key, Request>>> = LazyLock::new(Default::default);
@@ -148,24 +142,23 @@ pub(in crate::storage) unsafe fn result(
     0
 }
 
-fn worker(key: Key, id: usize, pipe: Arc<Pipe>, connection: Option<Arc<Connection>>) {
+fn worker(key: Key, id: usize, pipe: Arc<Pipe>, connection: Option<Arc<Connection>>, wake: Arc<crate::linux_wake::Wake>) {
     let fd = if key.1 == Direction::Connect {
         pipe.server.as_ref().unwrap().listener.socket.as_raw_fd()
     } else {
         connection.as_ref().unwrap().control.as_raw_fd()
     };
-    let mut poll_fd = PollFd {
-        fd,
-        events: if key.1 == Direction::Write { 4 } else { 1 },
-        returned: 0,
-    };
+    let events = if key.1 == Direction::Write { libc::POLLOUT } else { libc::POLLIN };
     loop {
-        let ready = unsafe { poll(&mut poll_fd, 1, 25) };
+        let ready = wake.wait(fd, events);
+        if matches!(ready, Ok(false)) {
+            return;
+        }
         let mut requests = REQUESTS.lock().unwrap();
         let Some(request) = requests.get_mut(&key).filter(|request| request.id == id) else {
             return;
         };
-        let status = if ready > 0 {
+        let status = if ready.is_ok() {
             if key.1 == Direction::Connect {
                 match accept(&pipe) {
                     Ok(()) => Some(0),
@@ -175,10 +168,8 @@ fn worker(key: Key, id: usize, pipe: Arc<Pipe>, connection: Option<Arc<Connectio
             } else {
                 unsafe { attempt(request, fd, key.1) }
             }
-        } else if ready < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-            Some(STATUS_PIPE_BROKEN)
         } else {
-            None
+            Some(STATUS_PIPE_BROKEN)
         };
         if let Some(status) = status {
             unsafe { finish(key.0, requests.remove(&key).unwrap(), status) };
@@ -237,8 +228,13 @@ pub(super) unsafe fn connect(handle: usize, overlapped: *mut u8) -> i32 {
     if event != 0 {
         crate::sync::ResetEvent(event);
     }
+    let Ok(wake) = crate::linux_wake::Wake::new().map(Arc::new) else {
+        rt::set_guest_last_error(8);
+        return 0;
+    };
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let request = Request {
+        wake: Some(Arc::clone(&wake)),
         id,
         thread: crate::kernel32::GetCurrentThreadId(),
         overlapped: overlapped as usize,
@@ -251,7 +247,7 @@ pub(super) unsafe fn connect(handle: usize, overlapped: *mut u8) -> i32 {
         overlapped.add(8).cast::<usize>().write_unaligned(0);
     }
     requests.insert(key, request);
-    if std::thread::Builder::new().spawn(move || worker(key, id, pipe, None)).is_err() {
+    if std::thread::Builder::new().spawn(move || worker(key, id, pipe, None, wake)).is_err() {
         requests.remove(&key);
         unsafe { overlapped.cast::<usize>().write_unaligned(STATUS_INSUFFICIENT_RESOURCES) };
         rt::set_guest_last_error(8);
@@ -292,6 +288,7 @@ unsafe fn submit(
         return 0;
     }
     let mut request = Request {
+        wake: None,
         id: NEXT.fetch_add(1, Ordering::Relaxed),
         thread: crate::kernel32::GetCurrentThreadId(),
         overlapped: overlapped as usize,
@@ -325,6 +322,15 @@ unsafe fn submit(
         return 1;
     }
 
+    let Ok(wake) = crate::linux_wake::Wake::new().map(Arc::new) else {
+        unsafe {
+            overlapped.cast::<usize>().write_unaligned(STATUS_INSUFFICIENT_RESOURCES);
+            overlapped.add(8).cast::<usize>().write_unaligned(request.transferred);
+        }
+        rt::set_guest_last_error(8);
+        return 0;
+    };
+    request.wake = Some(Arc::clone(&wake));
     unsafe {
         overlapped.cast::<usize>().write_unaligned(STATUS_PENDING);
         overlapped.add(8).cast::<usize>().write_unaligned(0);
@@ -332,7 +338,7 @@ unsafe fn submit(
     let id = request.id;
     requests.insert(key, request);
     if std::thread::Builder::new()
-        .spawn(move || worker(key, id, pipe, Some(connection)))
+        .spawn(move || worker(key, id, pipe, Some(connection), wake))
         .is_err()
     {
         let request = requests.remove(&key).unwrap();
@@ -397,8 +403,10 @@ pub(super) fn disconnect(handle: usize, pipe: &Pipe) -> bool {
     let mut current = pipe.connection.lock().unwrap();
     let Some(connection) = current.take() else { return false };
     let _ = connection.control.shutdown(std::net::Shutdown::Both);
+    super::availability_changed();
     for direction in [Direction::Read, Direction::Write] {
         if let Some(request) = requests.remove(&(handle, direction)) {
+            if let Some(wake) = &request.wake { wake.signal(); }
             unsafe { finish(handle, request, STATUS_PIPE_BROKEN) };
         }
     }
@@ -414,7 +422,9 @@ pub(super) fn cancel(handle: usize, overlapped: usize, thread: Option<u32>) -> b
             (overlapped == 0 || request.overlapped == overlapped)
                 && thread.is_none_or(|id| id == request.thread)
         }) {
-            unsafe { finish(handle, requests.remove(&key).unwrap(), STATUS_CANCELLED) };
+            let request = requests.remove(&key).unwrap();
+            if let Some(wake) = &request.wake { wake.signal(); }
+            unsafe { finish(handle, request, STATUS_CANCELLED) };
             cancelled = true;
         }
     }

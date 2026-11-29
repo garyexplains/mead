@@ -182,18 +182,21 @@ pub(super) fn suspend(thread: &ChildThread) -> Result<u32, u32> {
         if state == PARKED {
             break;
         }
-        if Instant::now() >= deadline
-            && slot
-                .state
-                .compare_exchange(REQUESTED, FREE, AcqRel, Acquire)
-                .is_ok()
-        {
-            slot.tid.store(0, Release);
-            return Err(50);
+        if state == CAPTURING {
+            wait(&slot.state, state, ptr::null());
+            continue;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            if slot.state.compare_exchange(REQUESTED, FREE, AcqRel, Acquire).is_ok() {
+                slot.tid.store(0, Release);
+                return Err(50);
+            }
+            continue;
         }
         let timeout = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 5_000_000,
+            tv_sec: remaining.as_secs() as libc::time_t,
+            tv_nsec: remaining.subsec_nanos().into(),
         };
         wait(&slot.state, state, &timeout);
     }

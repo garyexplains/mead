@@ -66,6 +66,7 @@ fn intersection(a: Rect, b: Rect) -> Option<Rect> {
 pub(super) fn invalidate(window: &mut Window, rect: Option<Rect>, erase: bool) {
     let client = client_rect(window);
     if let Some(rect) = intersection(client, rect.unwrap_or(client)) {
+        let wake = window.paint.update.is_none() || window.paint.observed;
         let [l, t, r, b] = rect;
         window.paint.update = Some(
             window
@@ -77,6 +78,9 @@ pub(super) fn invalidate(window: &mut Window, rect: Option<Rect>, erase: bool) {
         );
         window.paint.erase |= erase;
         window.paint.observed = false;
+        if wake {
+            super::linux_message_wait::notify_thread(window.owner_thread);
+        }
     }
 }
 
@@ -170,6 +174,7 @@ pub(super) fn redraw(hwnd: usize, rect: Option<Rect>, region: usize, flags: u32)
     } else if flags & 0x0002 != 0 {
         // RDW_INTERNALPAINT
         window.paint.internal = true;
+        super::linux_message_wait::notify_thread(window.owner_thread);
         window.paint.observed = false;
     }
     if flags & 0x0020 != 0 {

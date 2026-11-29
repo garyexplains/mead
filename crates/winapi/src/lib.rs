@@ -6,6 +6,9 @@
 mod hang_trace;
 
 #[cfg(target_os = "linux")]
+mod linux_wake;
+
+#[cfg(target_os = "linux")]
 mod avrt;
 #[cfg(target_os = "linux")]
 mod avicap32;

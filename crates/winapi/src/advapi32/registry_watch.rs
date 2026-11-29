@@ -7,11 +7,13 @@ use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 
 const RESOLVER: &str = "/etc/resolv.conf";
 static HUB: Mutex<Option<Hub>> = Mutex::new(None);
+#[cfg(test)]
+static KEY_REGISTERED: std::sync::Condvar = std::sync::Condvar::new();
 
 struct Hub {
     store: Arc<Registry>,
@@ -55,7 +57,7 @@ fn with_hub<T>(operation: impl FnOnce(&mut Hub) -> Result<T, i32>) -> Result<T, 
     if slot.is_none() {
         let directory = crate::storage::config_dir().map_err(|_| 1016)?;
         fs::create_dir_all(&directory).map_err(|_| 1016)?;
-        let sources = Sources::new(directory, PathBuf::from(RESOLVER));
+        let sources = Sources::new(directory, PathBuf::from(RESOLVER)).map_err(|_| 1016)?;
         let store = registry_file::snapshot()?;
         let resolver = fs::read_to_string(RESOLVER).unwrap_or_default();
         std::thread::Builder::new()
@@ -119,6 +121,8 @@ pub(super) fn register_key(
             baseline,
             completion,
         });
+        #[cfg(test)]
+        KEY_REGISTERED.notify_all();
         Ok(receiver)
     });
     match receiver {
@@ -144,6 +148,14 @@ fn observe(mut sources: Sources) {
     loop {
         let changes = sources.wait();
         let mut slot = HUB.lock().unwrap();
+        let Ok(changes) = changes else {
+            if let Some(hub) = slot.take() {
+                for watch in hub.keys {
+                    watch.completion.signal(1016); // ERROR_REGISTRY_IO_FAILED
+                }
+            }
+            return;
+        };
         let hub = slot.as_mut().unwrap();
         let store = if changes.registry {
             registry_file::snapshot()
@@ -234,78 +246,65 @@ impl Changes {
 }
 
 struct Sources {
-    fd: Option<OwnedFd>,
+    fd: OwnedFd,
     registry: PathBuf,
     resolver: PathBuf,
     watches: Vec<Watch>,
-    retry: Changes,
+}
+
+fn inotify() -> io::Result<OwnedFd> {
+    let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 impl Sources {
-    fn new(directory: PathBuf, resolver: PathBuf) -> Self {
+    fn new(directory: PathBuf, resolver: PathBuf) -> io::Result<Self> {
         let mut sources = Self {
-            fd: None,
+            fd: inotify()?,
             registry: directory.join("registry.dat"),
             resolver,
             watches: Vec::new(),
-            retry: Changes::default(),
         };
-        sources.arm();
-        sources
+        sources.install()?;
+        Ok(sources)
     }
 
-    fn arm(&mut self) {
-        // Build the replacement queue before dropping the old one. The caller
-        // takes a new baseline after rearming to cover changes during setup.
-        let raw = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+    fn install(&mut self) -> io::Result<()> {
+        let fd = self.fd.as_raw_fd();
+        watch_file(fd, &mut self.watches, &self.registry, true)?;
+        watch_file(fd, &mut self.watches, &self.resolver, false)
+    }
+
+    fn rearm(&mut self) -> io::Result<Changes> {
+        let replacement = inotify()?;
+        let previous = std::mem::replace(&mut self.fd, replacement);
         self.watches.clear();
-        self.retry = Changes::BOTH;
-        if raw < 0 {
-            self.fd = None;
-            return;
-        }
-        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-        self.retry.registry = !watch_file(raw, &mut self.watches, &self.registry, true);
-        let mut resolver_ready = watch_file(raw, &mut self.watches, &self.resolver, false);
-        if let Ok(target) = fs::canonicalize(&self.resolver) {
-            if target != self.resolver {
-                resolver_ready &= watch_file(raw, &mut self.watches, &target, false);
-            }
-        } else if fs::symlink_metadata(&self.resolver).is_ok() {
-            // A temporarily dangling resolver symlink can acquire a target
-            // without a change in the symlink's own directory.
-            resolver_ready = false;
-        }
-        self.retry.resolver = !resolver_ready;
-        self.fd = Some(fd);
+        self.install()?;
+        drop(previous);
+        // Refresh both snapshots after the new queue is armed.
+        Ok(Changes::BOTH)
     }
 
-    fn wait(&mut self) -> Changes {
-        const RETRY_MS: i32 = 100;
+    fn wait(&mut self) -> io::Result<Changes> {
         loop {
-            let Some(fd) = self.fd.as_ref().map(AsRawFd::as_raw_fd) else {
-                std::thread::sleep(std::time::Duration::from_millis(RETRY_MS as u64));
-                self.arm();
-                return Changes::BOTH;
-            };
-            let timeout = if self.retry.any() { RETRY_MS } else { -1 };
+            let fd = self.fd.as_raw_fd();
             let mut poll = libc::pollfd {
                 fd,
                 events: libc::POLLIN,
                 revents: 0,
             };
-            match unsafe { libc::poll(&mut poll, 1, timeout) } {
-                result
-                    if result < 0
-                        && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted =>
-                {
-                    continue
+            if unsafe { libc::poll(&mut poll, 1, -1) } < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
                 }
-                result if result <= 0 || poll.revents & libc::POLLIN == 0 => {
-                    self.arm();
-                    return Changes::BOTH;
-                }
-                _ => {}
+                return Err(error);
+            }
+            if poll.revents & libc::POLLIN == 0 {
+                return Err(io::Error::from_raw_os_error(libc::EIO));
             }
 
             let mut changes = Changes::default();
@@ -321,8 +320,11 @@ impl Sources {
                 {
                     continue;
                 }
-                self.arm();
-                return Changes::BOTH;
+                return Err(if size < 0 {
+                    io::Error::last_os_error()
+                } else {
+                    io::Error::from_raw_os_error(libc::EIO)
+                });
             }
             let mut bytes = &buffer[..size as usize];
             let header = std::mem::size_of::<libc::inotify_event>();
@@ -363,18 +365,17 @@ impl Sources {
                 }
             }
             if rearm {
-                self.arm();
-                return Changes::BOTH;
+                return self.rearm();
             }
             if changes.any() {
-                return changes;
+                return Ok(changes);
             }
         }
     }
 }
 
-fn watch_file(fd: i32, watches: &mut Vec<Watch>, path: &Path, registry: bool) -> bool {
-    let descriptor = |path: &Path, mask| {
+fn watch_file(fd: i32, watches: &mut Vec<Watch>, path: &Path, registry: bool) -> io::Result<()> {
+    let add = |path: &Path, mask| {
         let path = CString::new(path.as_os_str().as_bytes())?;
         let wd = unsafe { libc::inotify_add_watch(fd, path.as_ptr(), mask | libc::IN_MASK_ADD) };
         if wd < 0 {
@@ -383,27 +384,79 @@ fn watch_file(fd: i32, watches: &mut Vec<Watch>, path: &Path, registry: bool) ->
             Ok(wd)
         }
     };
-    let (Some(directory), Some(name)) = (path.parent(), path.file_name()) else {
-        return false;
+    let missing = |error: &io::Error| {
+        matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
     };
-    let Ok(parent) = descriptor(directory, DIRECTORY_EVENTS) else {
-        return false;
-    };
-    watches.push(Watch {
-        descriptor: parent,
-        name: Some(name.as_bytes().to_vec()),
-        registry,
-    });
-    match descriptor(path, FILE_EVENTS) {
-        Ok(wd) => {
+
+    // Watch each parent before examining its child. If a component is absent,
+    // its parent wakes us when it appears. Follow symlinks explicitly so this
+    // also covers missing directories and files at a dangling link target.
+    let mut remaining = std::path::absolute(path)?;
+    let mut links = 0;
+    'resolve: loop {
+        let mut resolved = PathBuf::from("/");
+        let mut components = remaining.components().peekable();
+        while let Some(component) = components.next() {
+            let name = match component {
+                Component::Normal(name) => name,
+                Component::ParentDir => {
+                    resolved.pop();
+                    continue;
+                }
+                _ => continue,
+            };
+            let parent = match add(&resolved, DIRECTORY_EVENTS | libc::IN_ONLYDIR) {
+                Ok(wd) => wd,
+                Err(error) if missing(&error) => return Ok(()),
+                Err(error) => return Err(error),
+            };
             watches.push(Watch {
-                descriptor: wd,
-                name: None,
+                descriptor: parent,
+                name: Some(name.as_bytes().to_vec()),
                 registry,
             });
-            true
+
+            let path = resolved.join(name);
+            let metadata = match fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(error) if missing(&error) => return Ok(()),
+                Err(error) => return Err(error),
+            };
+            if metadata.is_symlink() {
+                links += 1;
+                if links > 40 {
+                    return Ok(());
+                }
+                let target = match fs::read_link(&path) {
+                    Ok(target) => target,
+                    Err(error) if missing(&error) || error.raw_os_error() == Some(libc::EINVAL) => {
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error),
+                };
+                let suffix = components.map(Component::as_os_str).collect::<PathBuf>();
+                remaining = resolved.join(target).join(suffix);
+                continue 'resolve;
+            }
+
+            if components.peek().is_none() {
+                match add(&path, FILE_EVENTS) {
+                    Ok(wd) => watches.push(Watch {
+                        descriptor: wd,
+                        name: None,
+                        registry,
+                    }),
+                    Err(error) if missing(&error) => {}
+                    Err(error) => return Err(error),
+                }
+                return Ok(());
+            }
+            if !metadata.is_dir() {
+                return Ok(());
+            }
+            resolved = path;
         }
-        Err(error) => error.kind() == io::ErrorKind::NotFound,
+        return Ok(());
     }
 }
 
@@ -412,7 +465,7 @@ mod tests {
     use super::*;
     use crate::sync::{wait_single, CreateEventW, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use std::process::Command;
-    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     fn temp_path() -> PathBuf {
         std::env::temp_dir().join(format!(
@@ -488,11 +541,15 @@ mod tests {
                     send.send(super::super::RegNotifyChangeKeyValue(key, 0, 4, 0, 0))
                         .unwrap();
                 });
-                let deadline = Instant::now() + Duration::from_secs(2);
-                while HUB.lock().unwrap().as_ref().unwrap().keys.len() != 2 {
-                    assert!(Instant::now() < deadline);
-                    std::thread::sleep(Duration::from_millis(1));
-                }
+                let (hub, timeout) = KEY_REGISTERED
+                    .wait_timeout_while(
+                        HUB.lock().unwrap(),
+                        Duration::from_secs(2),
+                        |hub| hub.as_ref().unwrap().keys.len() != 2,
+                    )
+                    .unwrap();
+                assert!(!timeout.timed_out(), "synchronous registry watch was not registered");
+                drop(hub);
                 assert_eq!(super::super::RegCloseKey(key), 0);
                 assert_eq!(wait_single(event, 0), WAIT_OBJECT_0);
                 assert_eq!(recv.recv_timeout(Duration::from_secs(2)).unwrap(), 0);
@@ -523,21 +580,47 @@ mod tests {
         fs::write(&original, "nameserver 192.0.2.1\n").unwrap();
         fs::write(&replacement, "nameserver 192.0.2.2\n").unwrap();
         symlink(&original, &resolver).unwrap();
-        let mut sources = Sources::new(directory.clone(), resolver.clone());
-        assert!(!sources.retry.any());
+        let mut sources = Sources::new(directory.clone(), resolver.clone()).unwrap();
 
         let link = resolver.with_extension("new");
         symlink(&replacement, &link).unwrap();
         fs::rename(link, &resolver).unwrap();
         let (send, recv) = mpsc::channel();
         let thread = std::thread::spawn(move || {
-            send.send(sources.wait().resolver).unwrap();
-            send.send(sources.wait().resolver).unwrap();
+            send.send(sources.wait().unwrap().resolver).unwrap();
+            send.send(sources.wait().unwrap().resolver).unwrap();
         });
         let timeout = Duration::from_secs(2);
         assert!(recv.recv_timeout(timeout).unwrap());
         fs::write(&replacement, "nameserver 192.0.2.3\n").unwrap();
         assert!(recv.recv_timeout(timeout).unwrap());
+        thread.join().unwrap();
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn resolver_watch_recovers_when_a_dangling_target_directory_appears() {
+        use std::os::unix::fs::symlink;
+
+        let directory = temp_path();
+        let resolver = directory.join("etc/resolv.conf");
+        let target = directory.join("run/generated/resolv.conf");
+        fs::create_dir_all(resolver.parent().unwrap()).unwrap();
+        symlink("../run/generated/resolv.conf", &resolver).unwrap();
+        let mut sources = Sources::new(directory.clone(), resolver).unwrap();
+        let (send, recv) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            send.send(sources.wait().unwrap().resolver).unwrap();
+            send.send(sources.wait().unwrap().resolver).unwrap();
+        });
+
+        let staged = directory.join("staged/generated/resolv.conf");
+        fs::create_dir_all(staged.parent().unwrap()).unwrap();
+        fs::write(staged, "nameserver 192.0.2.1\n").unwrap();
+        fs::rename(directory.join("staged"), directory.join("run")).unwrap();
+        assert!(recv.recv_timeout(Duration::from_secs(2)).unwrap());
+        fs::write(&target, "nameserver 192.0.2.2\n").unwrap();
+        assert!(recv.recv_timeout(Duration::from_secs(2)).unwrap());
         thread.join().unwrap();
         fs::remove_dir_all(directory).unwrap();
     }

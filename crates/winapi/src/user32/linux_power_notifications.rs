@@ -1,10 +1,12 @@
 //! Window subscriptions to the display's power state.
 
-use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, Instant};
+mod dpms;
 
-use super::{WINDOWS, dispatch_window_message};
+use crate::linux_wake::Wake;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
+
+use super::{dispatch_window_message, WINDOWS};
 
 const MONITOR_POWER: u128 = 0xea1abd7ea1e5e699_4526451002731015;
 
@@ -18,8 +20,69 @@ struct Subscription {
 struct State {
     subscriptions: HashMap<usize, Subscription>,
     next: usize,
-    last_poll: Option<Instant>,
+    source: Source,
     monitor_on: bool,
+}
+
+#[derive(Default)]
+enum Source {
+    #[default]
+    Idle,
+    Snapshot,
+    Events(Arc<Wake>),
+}
+
+impl State {
+    fn start(&mut self) {
+        let monitor = dpms::Monitor::open();
+        // Subscribe before sampling the initial value so changes can wake us
+        // as soon as the source starts. Older servers provide only a snapshot.
+        self.monitor_on = mead_host::linux_x11::monitor_power_on().unwrap_or(true);
+        self.source = Source::Snapshot;
+        let Some(monitor) = monitor else {
+            return;
+        };
+        let Ok(stop) = Wake::new().map(Arc::new) else {
+            return;
+        };
+        let worker_stop = stop.clone();
+        if std::thread::Builder::new()
+            .name("mead-display-power".into())
+            .spawn(move || watch(monitor, worker_stop))
+            .is_ok()
+        {
+            self.source = Source::Events(stop);
+        }
+    }
+
+    fn stop_if_empty(&mut self) {
+        if self.subscriptions.is_empty() {
+            if let Source::Events(stop) = std::mem::take(&mut self.source) {
+                stop.signal();
+            }
+        }
+    }
+}
+
+fn watch(monitor: dpms::Monitor, stop: Arc<Wake>) {
+    let current = |state: &State| matches!(&state.source, Source::Events(active) if Arc::ptr_eq(active, &stop));
+    monitor.run(&stop, |on| {
+        let mut state = STATE.lock().unwrap();
+        if !current(&state) {
+            return false;
+        }
+        let changed = state.monitor_on != on;
+        state.monitor_on = on;
+        drop(state);
+        if changed {
+            super::linux_message_wait::notify();
+        }
+        true
+    });
+    let mut state = STATE.lock().unwrap();
+    if current(&state) {
+        state.source = Source::Snapshot;
+    }
 }
 
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::default()));
@@ -46,6 +109,9 @@ pub unsafe extern "win64" fn RegisterPowerSettingNotification(
         return 0;
     };
     let mut state = STATE.lock().unwrap();
+    if state.subscriptions.is_empty() {
+        state.start();
+    }
     state.next += 1;
     let handle = 0x1451_0000 + state.next;
     state.subscriptions.insert(
@@ -56,17 +122,15 @@ pub unsafe extern "win64" fn RegisterPowerSettingNotification(
             last_value: None,
         },
     );
+    drop(state);
+    super::linux_message_wait::notify();
     handle
 }
 
 pub extern "win64" fn UnregisterPowerSettingNotification(handle: usize) -> i32 {
-    if STATE
-        .lock()
-        .unwrap()
-        .subscriptions
-        .remove(&handle)
-        .is_some()
-    {
+    let mut state = STATE.lock().unwrap();
+    if state.subscriptions.remove(&handle).is_some() {
+        state.stop_if_empty();
         1
     } else {
         mead_rt::set_guest_last_error(6);
@@ -75,26 +139,17 @@ pub extern "win64" fn UnregisterPowerSettingNotification(handle: usize) -> i32 {
 }
 
 pub(super) fn forget(window: usize) {
-    STATE
-        .lock()
-        .unwrap()
+    let mut state = STATE.lock().unwrap();
+    state
         .subscriptions
         .retain(|_, registration| registration.window != window);
+    state.stop_if_empty();
 }
 
 pub(super) fn pump() {
     let mut state = STATE.lock().unwrap();
     if state.subscriptions.is_empty() {
-        state.last_poll = None;
         return;
-    }
-    let now = Instant::now();
-    if state
-        .last_poll
-        .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(500))
-    {
-        state.monitor_on = mead_host::linux_x11::monitor_power_on();
-        state.last_poll = Some(now);
     }
     let value = u32::from(state.monitor_on);
     let thread = crate::kernel32::GetCurrentThreadId();
@@ -127,4 +182,17 @@ pub(super) fn pump() {
         payload[5] = value;
         dispatch_window_message(window, 0x0218, 0x8013, payload.as_ptr() as isize);
     }
+}
+
+#[test]
+fn display_without_dpms_uses_an_initial_snapshot() {
+    if mead_host::linux_x11::monitor_power_on().is_some() {
+        return;
+    }
+    let mut state = State::default();
+    state.start();
+    assert!(state.monitor_on);
+    assert!(matches!(state.source, Source::Snapshot));
+    state.stop_if_empty();
+    assert!(matches!(state.source, Source::Idle));
 }

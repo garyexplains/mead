@@ -3,11 +3,78 @@
 mod gtk_picker;
 
 use std::{
-    io::Read,
+    io::{self, Read},
+    os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+    os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
-    time::Duration,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
+
+/// A one-shot cancellation signal shared by a guest dialog and its host picker.
+pub struct DialogCancellation {
+    fd: OwnedFd,
+    cancelled: AtomicBool,
+}
+
+impl DialogCancellation {
+    pub fn new() -> io::Result<Self> {
+        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            fd: unsafe { OwnedFd::from_raw_fd(fd) },
+            cancelled: AtomicBool::new(false),
+        })
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    pub fn cancel(&self) {
+        if self.cancelled.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let signal = 1u64.to_ne_bytes();
+        loop {
+            let result = unsafe {
+                libc::write(self.fd.as_raw_fd(), signal.as_ptr().cast(), signal.len())
+            };
+            if result >= 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                return;
+            }
+        }
+    }
+
+    fn wait_for(&self, completion: RawFd) -> bool {
+        let mut descriptors = [
+            libc::pollfd {
+                fd: self.fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: completion,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        loop {
+            let result = unsafe { libc::poll(descriptors.as_mut_ptr(), 2, -1) };
+            if result > 0 {
+                return !self.is_cancelled() && descriptors[1].revents & libc::POLLNVAL == 0;
+            }
+            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                return false;
+            }
+        }
+    }
+}
 
 pub fn choose_file(
     save: bool,
@@ -43,7 +110,7 @@ pub fn choose_paths(
     save: bool, directories: bool, multiple: bool, title: &str, initial_path: &str,
     filters: &[(String, String)], accept_label: &str, cancel_label: &str,
     file_name_label: Option<&str>, places: &[(PathBuf, bool)],
-    closed: Option<&dyn Fn() -> bool>,
+    closed: Option<&Arc<DialogCancellation>>,
 ) -> Option<Vec<PathBuf>> {
     if let Some(file_name_label) = file_name_label {
         let picker = gtk_picker::Picker {
@@ -58,7 +125,7 @@ pub fn choose_paths(
             file_name_label: file_name_label.into(),
             places: places.iter().map(|(path, _)| path.clone()).collect(),
         };
-        if let Some(result) = gtk_picker::choose(picker, closed.unwrap_or(&|| false)) {
+        if let Some(result) = gtk_picker::choose(picker, closed.cloned()) {
             return result;
         }
     }
@@ -172,8 +239,8 @@ fn folder_uri(path: &Path) -> String {
     uri
 }
 
-fn picker_output(command: &mut Command, closed: &dyn Fn() -> bool) -> Option<Vec<u8>> {
-    if closed() {
+fn picker_output(command: &mut Command, closed: &DialogCancellation) -> Option<Vec<u8>> {
+    if closed.is_cancelled() {
         return None;
     }
     let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
@@ -191,24 +258,57 @@ fn picker_output(command: &mut Command, closed: &dyn Fn() -> bool) -> Option<Vec
     })
 }
 
-fn wait_for_dialog(child: &mut Child, closed: &dyn Fn() -> bool) -> Option<ExitStatus> {
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return (!closed()).then_some(status),
-            Ok(None) if !closed() => std::thread::sleep(Duration::from_millis(10)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
+fn wait_for_dialog(child: &mut Child, closed: &DialogCancellation) -> Option<ExitStatus> {
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0u32) };
+    let exited = if fd >= 0 {
+        let fd = unsafe { OwnedFd::from_raw_fd(fd as RawFd) };
+        closed.wait_for(fd.as_raw_fd())
+    } else {
+        wait_for_dialog_without_pidfd(child, closed)
+    };
+    if exited {
+        let status = child.wait().ok()?;
+        return (!closed.is_cancelled()).then_some(status);
     }
+    let _ = child.kill();
+    let _ = child.wait();
+    None
+}
+
+fn wait_for_dialog_without_pidfd(child: &mut Child, closed: &DialogCancellation) -> bool {
+    let Ok((completion, watcher)) = UnixStream::pair() else {
+        return false;
+    };
+    let pid = child.id();
+    std::thread::scope(|scope| {
+        let Ok(watcher) = std::thread::Builder::new().spawn_scoped(scope, move || {
+            let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
+            // Leave the child waitable so its PID can't be reused before cancellation.
+            let observed = loop {
+                let result = unsafe {
+                    libc::waitid(libc::P_PID, pid, info.as_mut_ptr(), libc::WEXITED | libc::WNOWAIT)
+                };
+                if result == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                    break result == 0;
+                }
+            };
+            drop(watcher);
+            observed
+        }) else {
+            return false;
+        };
+        let exited = closed.wait_for(completion.as_raw_fd());
+        if !exited {
+            let _ = child.kill();
+        }
+        watcher.join().unwrap_or(false) && exited
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
+    use std::time::Duration;
 
     #[test]
     fn picker_bookmarks_encode_paths_and_are_removed_on_drop() {
@@ -228,14 +328,29 @@ mod tests {
     fn picker_reads_stdout_and_terminates_on_close() {
         let mut accepted = Command::new("sh");
         accepted.args(["-c", "printf '%s\\n' /selected"]);
-        assert_eq!(picker_output(&mut accepted, &|| false).as_deref(), Some(b"/selected\n".as_slice()));
+        let closed = DialogCancellation::new().unwrap();
+        assert_eq!(picker_output(&mut accepted, &closed).as_deref(), Some(b"/selected\n".as_slice()));
 
-        let mut running = Command::new("sleep");
-        running.arg("30");
-        let polled = Cell::new(false);
-        let started = std::time::Instant::now();
-        assert_eq!(picker_output(&mut running, &|| polled.replace(true)), None);
-        assert!(started.elapsed() < Duration::from_secs(5));
+        let mut exited = Command::new("true").spawn().unwrap();
+        assert!(wait_for_dialog_without_pidfd(&mut exited, &closed));
+        assert!(exited.wait().unwrap().success());
+
+        let wait_for_exit: fn(&mut Child, &DialogCancellation) -> bool =
+            |child, closed| wait_for_dialog(child, closed).is_some();
+        for wait in [
+            wait_for_exit,
+            wait_for_dialog_without_pidfd,
+        ] {
+            let closed = DialogCancellation::new().unwrap();
+            let started = std::time::Instant::now();
+            let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+            std::thread::scope(|scope| {
+                scope.spawn(|| closed.cancel());
+                assert!(!wait(&mut child, &closed));
+            });
+            assert!(!child.wait().unwrap().success());
+            assert!(started.elapsed() < Duration::from_secs(5));
+        }
     }
 }
 
@@ -270,7 +385,7 @@ pub fn message_with_close(
     title: &str,
     body: &str,
     kind: u32,
-    closed: Option<&dyn Fn() -> bool>,
+    closed: Option<&Arc<DialogCancellation>>,
 ) -> Option<i32> {
     let buttons = kind & 0xf;
     let mode = if matches!(buttons, 1 | 4) {
@@ -302,7 +417,7 @@ pub fn message_with_close(
         _ => {}
     }
     let status = if let Some(closed) = closed {
-        if closed() {
+        if closed.is_cancelled() {
             return None;
         }
         let mut child = command

@@ -1130,9 +1130,9 @@ pub extern "win64" fn TerminateProcess(_handle: usize, exit_code: u32) -> i32 {
                 return 0;
             };
             let mut child = child.lock().unwrap();
-            match child.process.try_wait() {
-                Ok(None) => {}
-                Ok(Some(_)) => {
+            match child.has_exited() {
+                Ok(false) => {}
+                Ok(true) => {
                     rt::set_guest_last_error(5);
                     return 0;
                 }
@@ -5879,12 +5879,39 @@ struct GuestProcess {
     times: std::sync::Arc<std::sync::Mutex<Option<ProcessTimes>>>,
     #[cfg(target_os = "linux")]
     primary_thread: Option<std::sync::Arc<ChildThread>>,
+    #[cfg(target_os = "linux")]
+    _parent_watch: Option<std::sync::Arc<std::os::unix::net::UnixStream>>,
+}
+
+#[cfg(target_os = "linux")]
+fn observe_child_exit(pid: u32, nonblocking: bool) -> std::io::Result<bool> {
+    let flags = libc::WEXITED | libc::WNOWAIT | if nonblocking { libc::WNOHANG } else { 0 };
+    loop {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        if unsafe { libc::waitid(libc::P_PID, pid, &mut info, flags) } == 0 {
+            return Ok(unsafe { info.si_pid() } != 0);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
 struct ChildProcess {
     process: std::process::Child,
     termination_code: Option<u32>,
+}
+
+#[cfg(target_os = "linux")]
+impl ChildProcess {
+    fn has_exited(&self) -> std::io::Result<bool> {
+        match observe_child_exit(self.process.id(), true) {
+            Err(error) if error.raw_os_error() == Some(libc::ECHILD) => Ok(true),
+            result => result,
+        }
+    }
 }
 
 impl GuestProcess {
@@ -5903,6 +5930,8 @@ impl GuestProcess {
             times: std::sync::Arc::new(std::sync::Mutex::new(read_process_times(pid))),
             #[cfg(target_os = "linux")]
             primary_thread: None,
+            #[cfg(target_os = "linux")]
+            _parent_watch: None,
         }
     }
 }
@@ -6440,25 +6469,22 @@ unsafe fn create_process(
         let signal = crate::sync::duplicate_sync_handle(process).unwrap();
         let thread_signal = crate::sync::duplicate_sync_handle(thread).unwrap();
         std::thread::spawn(move || {
-            let code = loop {
-                {
-                    let mut child = child.lock().unwrap();
-                    if let Some(sample) = read_process_times(child_pid) {
-                        *times.lock().unwrap() = Some(sample);
-                    }
-                    if let Some(sample) = read_thread_times(child_pid) {
-                        *child_thread.times.lock().unwrap() = Some(sample);
-                    }
-                    match child.process.try_wait() {
-                        Ok(Some(result)) => {
-                            rt::log!(format_args!("CreateProcessW: pid={child_pid} host status {result}"));
-                            break child.termination_code.unwrap_or_else(|| result.code().unwrap_or(1) as u32);
-                        }
-                        Err(error) if error.kind() != std::io::ErrorKind::Interrupted => break 1,
-                        _ => {}
-                    }
+            // Leave the process waitable while taking its final accounting.
+            // The blocking wait does not hold the lock used by TerminateProcess.
+            let code = if observe_child_exit(child_pid, false).is_ok() {
+                if let Some(sample) = read_process_times(child_pid) {
+                    *times.lock().unwrap() = Some(sample);
                 }
-                std::thread::sleep(std::time::Duration::from_millis(10));
+                if let Some(sample) = read_thread_times(child_pid) {
+                    *child_thread.times.lock().unwrap() = Some(sample);
+                }
+                let mut child = child.lock().unwrap();
+                match child.process.wait() {
+                    Ok(result) => child.termination_code.unwrap_or_else(|| result.code().unwrap_or(1) as u32),
+                    Err(_) => 1,
+                }
+            } else {
+                1
             };
             child_thread.startup_gate.lock().unwrap().take();
             rt::log!(format_args!("CreateProcessW: pid={child_pid} exited with code {code:#x}"));
@@ -7646,25 +7672,71 @@ pub unsafe extern "win64" fn OpenProcess(_access: u32, inherit: i32, pid: u32) -
         rt::set_guest_last_error(87);
         return 0;
     }
-    let handle = crate::sync::CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
-    let status = GuestProcess::new(pid, 259);
-    CHILD_EXIT_CODES.lock().unwrap().insert(handle, status.clone());
-    if pid != GetCurrentProcessId() {
-        let signal = crate::sync::duplicate_sync_handle(handle).unwrap();
-        std::thread::spawn(move || {
-            let path = format!("/proc/{pid}/stat");
-            while std::fs::read_to_string(&path).is_ok_and(|data| {
-                data.rsplit_once(") ").is_some_and(|(_, fields)| !fields.starts_with('Z'))
-            }) {
-                if !CHILD_EXIT_CODES.lock().unwrap().contains_key(&handle) { break; }
-                std::thread::sleep(std::time::Duration::from_millis(25));
+    let parent_watch = if pid == GetCurrentProcessId() {
+        None
+    } else {
+        match parent_exit_descriptors(pid) {
+            Ok(watch) => Some(watch),
+            Err(error) => {
+                rt::set_guest_last_error(if error.raw_os_error() == Some(libc::ENOSYS) { 50 } else {
+                    crate::storage::file_error(&error)
+                });
+                return 0;
             }
-            status.exit_code.store(0, std::sync::atomic::Ordering::Release);
-            crate::sync::SetEvent(signal);
+        }
+    };
+    let handle = crate::sync::CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
+    let mut status = GuestProcess::new(pid, 259);
+    if let Some((pidfd, cancel, owner)) = parent_watch {
+        status._parent_watch = Some(std::sync::Arc::new(owner));
+        let signal = crate::sync::duplicate_sync_handle(handle).unwrap();
+        let code = status.exit_code.clone();
+        std::thread::spawn(move || {
+            if wait_for_parent_exit(&pidfd, &cancel) {
+                code.store(0, std::sync::atomic::Ordering::Release);
+                crate::sync::SetEvent(signal);
+            }
             crate::storage::CloseHandle(signal);
         });
     }
+    CHILD_EXIT_CODES.lock().unwrap().insert(handle, status);
     handle
+}
+
+#[cfg(target_os = "linux")]
+fn parent_exit_descriptors(pid: u32) -> std::io::Result<(
+    std::os::fd::OwnedFd, std::os::unix::net::UnixStream, std::os::unix::net::UnixStream,
+)> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+    if unsafe { libc::getppid() } as u32 != pid {
+        return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+    }
+    let (cancel, owner) = std::os::unix::net::UnixStream::pair()?;
+    Ok((fd, cancel, owner))
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_parent_exit(
+    pidfd: &std::os::fd::OwnedFd, cancel: &std::os::unix::net::UnixStream,
+) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut descriptors = [
+        libc::pollfd { fd: pidfd.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+        libc::pollfd { fd: cancel.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+    ];
+    loop {
+        if unsafe { libc::poll(descriptors.as_mut_ptr(), 2, -1) } > 0 {
+            return descriptors[0].revents & libc::POLLIN != 0;
+        }
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return false;
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -9951,16 +10023,34 @@ pub unsafe extern "win64" fn SetCriticalSectionSpinCount(cs: *mut u8, count: u32
 
 type CriticalSectionOwners = std::collections::HashMap<usize, (std::thread::ThreadId, usize)>;
 
-static CRITICAL_SECTIONS: std::sync::LazyLock<(
-    std::sync::Mutex<CriticalSectionOwners>,
-    std::sync::Condvar,
-)> = std::sync::LazyLock::new(Default::default);
+#[derive(Default)]
+struct CriticalSections {
+    owners: CriticalSectionOwners,
+    waiters: std::collections::HashMap<usize, std::sync::Weak<std::sync::Condvar>>,
+}
+
+impl CriticalSections {
+    fn release(&mut self, key: usize, all: bool) {
+        if self.owners.remove(&key).is_some() {
+            if let Some(wake) = self.waiters.get(&key).and_then(std::sync::Weak::upgrade) {
+                if all {
+                    wake.notify_all();
+                } else {
+                    wake.notify_one();
+                }
+            }
+        }
+    }
+}
+
+static CRITICAL_SECTIONS: std::sync::LazyLock<std::sync::Mutex<CriticalSections>> =
+    std::sync::LazyLock::new(Default::default);
 
 pub(crate) fn critical_section_owner(cs: *mut u8) -> Option<std::thread::ThreadId> {
     CRITICAL_SECTIONS
-        .0
         .lock()
         .unwrap()
+        .owners
         .get(&(cs as usize))
         .map(|&(owner, _)| owner)
 }
@@ -9983,53 +10073,51 @@ fn acquire_critical_section(
 }
 
 pub extern "win64" fn EnterCriticalSection(cs: *mut u8) {
-    let (owners, changed) = &*CRITICAL_SECTIONS;
     let thread = std::thread::current().id();
-    let mut owners = owners.lock().unwrap();
+    let mut state = CRITICAL_SECTIONS.lock().unwrap();
     let key = cs as usize;
-    if acquire_critical_section(&mut owners, key, thread) {
+    if acquire_critical_section(&mut state.owners, key, thread) {
         return;
     }
     #[cfg(all(target_os = "linux", debug_assertions))]
     let _span = crate::hang_trace::Span::begin(
         "EnterCriticalSection",
-        format_args!("address={cs:p} owner={:?}", owners.get(&key).map(|entry| entry.0)),
+        format_args!("address={cs:p} owner={:?}", state.owners.get(&key).map(|entry| entry.0)),
     );
-    let spins = CRITICAL_SECTION_SPINS.lock().unwrap().get(&key).copied().unwrap_or(0);
-    if spins != 0 {
-        drop(owners);
-        let owners_lock = &CRITICAL_SECTIONS.0;
-        for _ in 0..spins {
-            std::hint::spin_loop();
-            if let Ok(mut state) = owners_lock.try_lock() {
-                if acquire_critical_section(&mut state, key, thread) {
-                    return;
-                }
+    // Keep the guest spin count for API compatibility. A contended section
+    // sleeps on its own condition variable until its owner leaves.
+    let slot = state.waiters.entry(key).or_default();
+    let changed = slot.upgrade().unwrap_or_else(|| {
+        let changed = std::sync::Arc::new(std::sync::Condvar::new());
+        *slot = std::sync::Arc::downgrade(&changed);
+        changed
+    });
+    loop {
+        state = changed.wait(state).unwrap();
+        if acquire_critical_section(&mut state.owners, key, thread) {
+            if std::sync::Arc::strong_count(&changed) == 1 {
+                state.waiters.remove(&key);
             }
+            return;
         }
-        owners = owners_lock.lock().unwrap();
-    }
-    while !acquire_critical_section(&mut owners, key, thread) {
-        owners = changed.wait(owners).unwrap();
     }
 }
 
 pub extern "win64" fn TryEnterCriticalSection(cs: *mut u8) -> i32 {
-    let (owners, _) = &*CRITICAL_SECTIONS;
     let thread = std::thread::current().id();
-    i32::from(acquire_critical_section(&mut owners.lock().unwrap(), cs as usize, thread))
+    i32::from(acquire_critical_section(
+        &mut CRITICAL_SECTIONS.lock().unwrap().owners, cs as usize, thread,
+    ))
 }
 
 pub extern "win64" fn LeaveCriticalSection(cs: *mut u8) {
-    let (owners, changed) = &*CRITICAL_SECTIONS;
     let key = cs as usize;
-    let mut owners = owners.lock().unwrap();
-    if let Some((owner, depth)) = owners.get_mut(&key) {
+    let mut state = CRITICAL_SECTIONS.lock().unwrap();
+    if let Some((owner, depth)) = state.owners.get_mut(&key) {
         if *owner == std::thread::current().id() {
             *depth -= 1;
             if *depth == 0 {
-                owners.remove(&key);
-                changed.notify_all();
+                state.release(key, false);
             }
         }
     }
@@ -10037,22 +10125,18 @@ pub extern "win64" fn LeaveCriticalSection(cs: *mut u8) {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn release_critical_section_for_wait(cs: *mut u8) -> bool {
-    let (owners, changed) = &*CRITICAL_SECTIONS;
-    let mut owners = owners.lock().unwrap();
-    if owners.get(&(cs as usize)) != Some(&(std::thread::current().id(), 1)) {
+    let mut state = CRITICAL_SECTIONS.lock().unwrap();
+    let key = cs as usize;
+    if state.owners.get(&key) != Some(&(std::thread::current().id(), 1)) {
         return false;
     }
-    owners.remove(&(cs as usize));
-    changed.notify_all();
+    state.release(key, false);
     true
 }
 
 pub extern "win64" fn DeleteCriticalSection(cs: *mut u8) {
     CRITICAL_SECTION_SPINS.lock().unwrap().remove(&(cs as usize));
-    let (owners, changed) = &*CRITICAL_SECTIONS;
-    if owners.lock().unwrap().remove(&(cs as usize)).is_some() {
-        changed.notify_all();
-    }
+    CRITICAL_SECTIONS.lock().unwrap().release(cs as usize, true);
 }
 
 #[cfg(test)]
@@ -10081,6 +10165,36 @@ fn try_enter_critical_section_shares_recursion_and_ownership_with_enter() {
     assert_eq!(try_other_thread(), 0);
     LeaveCriticalSection(cs);
     assert_eq!(try_other_thread(), 1);
+    DeleteCriticalSection(cs);
+}
+
+#[test]
+fn critical_section_with_spin_hint_wakes_on_final_release() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let mut storage = [0u64; 5];
+    let cs = storage.as_mut_ptr().cast::<u8>();
+    let key = cs as usize;
+    unsafe { InitializeCriticalSectionAndSpinCount(cs, 1_000_000) };
+    EnterCriticalSection(cs);
+    EnterCriticalSection(cs);
+    let (started, starting) = mpsc::channel();
+    let (acquired, result) = mpsc::channel();
+    let other = std::thread::spawn(move || {
+        started.send(()).unwrap();
+        EnterCriticalSection(key as *mut u8);
+        LeaveCriticalSection(key as *mut u8);
+        acquired.send(()).unwrap();
+    });
+    starting.recv().unwrap();
+    LeaveCriticalSection(cs);
+    let after_first_release = result.recv_timeout(Duration::from_millis(30));
+    LeaveCriticalSection(cs);
+    assert_eq!(after_first_release, Err(mpsc::RecvTimeoutError::Timeout));
+    assert_eq!(result.recv_timeout(Duration::from_secs(2)), Ok(()));
+    other.join().unwrap();
+    assert!(!CRITICAL_SECTIONS.lock().unwrap().waiters.contains_key(&key));
     DeleteCriticalSection(cs);
 }
 
@@ -12197,6 +12311,16 @@ fn memory_status_uses_the_guest_architecture_layout_and_virtual_extent() {
 #[cfg(all(test, target_os = "linux"))]
 mod process_query_handle_tests {
     use super::*;
+
+    #[test]
+    fn child_exit_observation_leaves_accounting_and_exit_status_waitable() {
+        let mut child = std::process::Command::new("/bin/sh").args(["-c", "exit 42"]).spawn().unwrap();
+        let pid = child.id();
+        assert!(observe_child_exit(pid, false).unwrap());
+        assert!(observe_child_exit(pid, true).unwrap());
+        assert!(read_process_times(pid).is_some());
+        assert_eq!(child.wait().unwrap().code(), Some(42));
+    }
 
     #[test]
     fn terminate_process_signals_only_the_requested_child() {

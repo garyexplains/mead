@@ -9,6 +9,10 @@ pub(super) struct Semaphore {
 }
 
 impl Semaphore {
+    pub(super) fn file_fd(&self) -> std::os::fd::RawFd {
+        std::os::fd::AsRawFd::as_raw_fd(&self.file.file)
+    }
+
     pub(super) fn open(
         name: &str,
         initial: Option<(i32, i32)>,

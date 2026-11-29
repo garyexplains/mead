@@ -15,17 +15,6 @@ pub(super) struct Buffer {
     data: *mut c_void,
 }
 
-#[repr(C)]
-struct PollFd {
-    fd: i32,
-    events: i16,
-    ready: i16,
-}
-
-unsafe extern "C" {
-    fn poll(fds: *mut PollFd, count: usize, timeout: i32) -> i32;
-}
-
 #[derive(Clone, Copy)]
 enum Direction {
     Send,
@@ -52,7 +41,12 @@ struct Request {
     address: Address,
 }
 
-type Requests = HashMap<(usize, usize), Arc<Request>>;
+struct PendingRequest {
+    owner: u32,
+    wake: Arc<crate::linux_wake::Wake>,
+}
+
+type Requests = HashMap<(usize, usize), PendingRequest>;
 static REQUESTS: LazyLock<Mutex<Requests>> = LazyLock::new(Default::default);
 static COMPLETED: Condvar = Condvar::new();
 
@@ -159,31 +153,41 @@ fn finish(fd: usize, overlapped: usize, bytes: usize, status: usize) {
     COMPLETED.notify_all();
 }
 
-fn worker(fd: usize, request: Arc<Request>) {
+fn worker(fd: usize, request: Request, wake: Arc<crate::linux_wake::Wake>) {
     let key = (fd, request.overlapped);
-    let mut poll_fd = PollFd {
-        fd: fd as i32,
-        events: match request.direction {
-            Direction::Send => 4,
-            Direction::Receive => 1,
-        },
-        ready: 0,
+    let events = match request.direction {
+        Direction::Send => libc::POLLOUT,
+        Direction::Receive => libc::POLLIN,
     };
     loop {
         let mut requests = REQUESTS.lock().unwrap();
         if !requests
             .get(&key)
-            .is_some_and(|entry| Arc::ptr_eq(entry, &request))
+            .is_some_and(|entry| Arc::ptr_eq(&entry.wake, &wake))
         {
             return;
         }
         match request.attempt(fd, true) {
             Err(10035) => {
                 drop(requests);
-                unsafe { poll(&mut poll_fd, 1, 100) };
+                match wake.wait(fd as i32, events) {
+                    Ok(true) => {}
+                    Ok(false) => return,
+                    Err(_) => {
+                        let mut requests = REQUESTS.lock().unwrap();
+                        if requests.get(&key).is_some_and(|entry| Arc::ptr_eq(&entry.wake, &wake)) {
+                            requests.remove(&key);
+                            finish(fd, request.overlapped, 0, 0xc007_0000 | 10038);
+                        }
+                        return;
+                    }
+                }
             }
             result => {
                 requests.remove(&key);
+                if matches!(request.direction, Direction::Receive) {
+                    events::recheck_close(fd);
+                }
                 let (bytes, status) = match result {
                     Ok((bytes, _)) => (bytes, 0),
                     Err(error) => (0, 0xc007_0000 | error as usize),
@@ -207,6 +211,7 @@ fn cancel_requests(
             && (overlapped == 0 || address == overlapped)
             && owner.is_none_or(|owner| request.owner == owner)
         {
+            request.wake.signal();
             finish(fd, address, 0, CANCELLED);
             cancelled = true;
             false
@@ -322,7 +327,13 @@ unsafe fn submit(
         return failed(10022);
     }
     let words = overlapped as *mut usize;
-    match request.attempt(fd, true) {
+    let result = request.attempt(fd, true);
+    match direction {
+        Direction::Receive => rearm(fd, 1 | 4),
+        Direction::Send if result == Err(10035) => rearm(fd, 2),
+        Direction::Send => {}
+    }
+    match result {
         Ok((count, flags)) => {
             unsafe {
                 if !bytes.is_null() {
@@ -336,6 +347,9 @@ unsafe fn submit(
             0
         }
         Err(10035) => {
+            let Ok(wake) = crate::linux_wake::Wake::new().map(Arc::new) else {
+                return failed(10055);
+            };
             unsafe {
                 words.write_unaligned(PENDING);
                 words.add(1).write_unaligned(0);
@@ -344,10 +358,9 @@ unsafe fn submit(
                     crate::sync::ResetEvent(event);
                 }
             }
-            let request = Arc::new(request);
-            requests.insert(key, request.clone());
+            requests.insert(key, PendingRequest { owner: request.owner, wake: Arc::clone(&wake) });
             if std::thread::Builder::new()
-                .spawn(move || worker(fd, request))
+                .spawn(move || worker(fd, request, wake))
                 .is_err()
             {
                 requests.remove(&key);
@@ -675,8 +688,8 @@ mod tests {
         let mut pair = [0i32; 2];
         assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, pair.as_mut_ptr()) }, 0);
         let [sender, receiver] = pair.map(|fd| fd as usize);
-        events::track(sender);
-        events::track(receiver);
+        events::track(sender, true);
+        events::track(receiver, true);
         assert_eq!(super::super::resolve_ordinal(17), Some(recvfrom as *const () as usize));
         assert_eq!(super::super::resolve_ordinal(20), Some(sendto as *const () as usize));
 

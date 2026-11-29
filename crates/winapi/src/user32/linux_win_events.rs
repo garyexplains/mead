@@ -160,6 +160,7 @@ pub(super) fn notify(code: u32, hwnd: usize, object: i32, child: i32) {
         time: message_ticks(),
     };
     let mut synchronous = Vec::new();
+    let mut recipients = Vec::new();
     for hook in targets {
         if hook.flags & IN_CONTEXT != 0 {
             synchronous.push(hook);
@@ -167,9 +168,15 @@ pub(super) fn notify(code: u32, hwnd: usize, object: i32, child: i32) {
             let queue = registry.queues.entry(hook.owner).or_default();
             queue.pending.push_back((hook, event));
             queue.changed = QUEUE_BITS;
+            recipients.push(hook.owner);
         }
     }
     drop(registry);
+    recipients.sort_unstable();
+    recipients.dedup();
+    for owner in recipients {
+        super::linux_message_wait::notify_thread(owner);
+    }
     for hook in synchronous {
         if REGISTRY
             .lock()

@@ -725,29 +725,41 @@ fn dtls_empty_continuation_retransmits_the_dropped_client_hello() {
         let first_hello = std::slice::from_raw_parts(token.data, token.size as usize).to_vec();
         assert!(free_buffer(token.data as usize));
         let prior = handle;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        loop {
+        const DTLS_GET_TIMEOUT: i32 = 73;
+        let mut timeout = libc::timeval { tv_sec: 0, tv_usec: 0 };
+        {
+            let contexts = CONTEXTS.lock().unwrap();
+            let context = &contexts[&handle[0]];
             assert_eq!(
-                initialize(
-                    &credential,
-                    &prior,
-                    None,
-                    false,
-                    ALLOCATE | 0x400,
-                    null_mut(),
-                    &mut handle,
-                    &mut output,
-                    null_mut(),
-                    null_mut(),
+                (context.tls.ssl_control)(
+                    context.ssl,
+                    DTLS_GET_TIMEOUT,
+                    0,
+                    std::ptr::from_mut(&mut timeout).cast(),
                 ),
-                CONTINUE
+                1
             );
-            if token.size != 0 {
-                break;
-            }
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::sleep(std::time::Duration::from_millis(50));
         }
+        let delay = std::time::Duration::from_secs(timeout.tv_sec.try_into().unwrap())
+            + std::time::Duration::from_micros(timeout.tv_usec.try_into().unwrap());
+        assert!(delay <= std::time::Duration::from_secs(3));
+        std::thread::sleep(delay);
+        assert_eq!(
+            initialize(
+                &credential,
+                &prior,
+                None,
+                false,
+                ALLOCATE | 0x400,
+                null_mut(),
+                &mut handle,
+                &mut output,
+                null_mut(),
+                null_mut(),
+            ),
+            CONTINUE
+        );
+        assert!(token.size > 13);
         let resent = std::slice::from_raw_parts(token.data, token.size as usize);
         assert_eq!(resent[13], 1); // ClientHello
         assert_ne!(&resent[5..11], &first_hello[5..11]); // Fresh DTLS record sequence.
