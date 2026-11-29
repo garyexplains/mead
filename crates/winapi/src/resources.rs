@@ -69,7 +69,7 @@ pub fn install_string_resources(root: Option<&ResourceDirectory<'_>>) -> usize {
         resources.clear();
         merge_raw_resources(&mut resources, root)
     };
-    rt::log(format_args!("installed {count} guest RT_STRING entries"));
+    rt::log!(format_args!("installed {count} guest RT_STRING entries"));
     count
 }
 

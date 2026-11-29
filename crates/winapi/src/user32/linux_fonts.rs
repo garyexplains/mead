@@ -235,8 +235,8 @@ unsafe fn enumerate_catalog(
         }
         (String::from_utf16_lossy(&units), charset)
     };
-    if std::env::var_os("MEAD_TRACE_FONTS").is_some() {
-        mead_rt::log(format_args!(
+    if mead_rt::trace_enabled("MEAD_TRACE_FONTS") {
+        mead_rt::log!(format_args!(
             "EnumFontFamiliesExW({family:?}, charset={requested_charset}) found {} font files",
             catalog.len()
         ));

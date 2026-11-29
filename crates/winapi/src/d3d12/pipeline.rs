@@ -79,7 +79,7 @@ pub(super) unsafe extern "win64" fn create(
         return E_INVALIDARG;
     }
     let code = unsafe { std::slice::from_raw_parts(desc.shader.data, desc.shader.size) };
-    super::trace(format_args!(
+    super::trace!(format_args!(
         "D3D12 CreateComputePipelineState(bytes={})",
         code.len()
     ));

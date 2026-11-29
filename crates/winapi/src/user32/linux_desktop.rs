@@ -468,8 +468,8 @@ pub(crate) unsafe fn set_label(handle: usize, sacl: *const u8) -> u32 {
         return 5;
     }
     object.label = Some(MandatoryLabel { integrity, policy });
-    if std::env::var_os("MEAD_TRACE_ISOLATED_CHILD").is_some() {
-        rt::log(format_args!("Desktop {handle:#x} integrity={integrity:#x}, policy={policy:#x}"));
+    if mead_rt::trace_enabled("MEAD_TRACE_ISOLATED_CHILD") {
+        rt::log!(format_args!("Desktop {handle:#x} integrity={integrity:#x}, policy={policy:#x}"));
     }
     0
 }
@@ -790,7 +790,7 @@ pub(crate) fn launch_isolated(
 
     let filename = image.file_name().ok_or(123u32)?;
     let guest_image = std::path::Path::new("/image").join(filename);
-    let trace_child = std::env::var_os("MEAD_TRACE_ISOLATED_CHILD").is_some();
+    let trace_child = mead_rt::trace_enabled("MEAD_TRACE_ISOLATED_CHILD");
     let mut command = Command::new("/usr/bin/bwrap");
     command.env_clear().current_dir("/").args([
         "--unshare-user",
@@ -863,7 +863,7 @@ pub(crate) fn launch_isolated(
     if trace_child {
         command.args(["--setenv", "MEAD_TRACE_ISOLATED_CHILD", "1"]);
     }
-    if trace_child && std::env::var_os("MEAD_TRACE_VIRTUAL_MEMORY").is_some() {
+    if trace_child && mead_rt::trace_enabled("MEAD_TRACE_VIRTUAL_MEMORY") {
         command.args(["--setenv", "MEAD_TRACE_VIRTUAL_MEMORY", "1"]);
     }
     if ui_restrictions != 0 {
@@ -904,7 +904,7 @@ pub(crate) fn launch_isolated(
         .args(arguments)
         .stdin(stdin)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(if cfg!(debug_assertions) { Stdio::piped() } else { Stdio::inherit() });
 
     // Keep only the selected read-only asset descriptors across exec.
     // Rust's spawn error channel still works until exec.
@@ -926,9 +926,10 @@ pub(crate) fn launch_isolated(
         });
     }
     let mut child = command.spawn().map_err(|error| {
-        rt::log(format_args!("Cannot start isolated Mead process: {error}"));
+        eprintln!("error: cannot start isolated Mead process: {error}");
         50u32
     })?;
+    #[cfg(debug_assertions)]
     let mut diagnostics = BufReader::new(child.stderr.take().unwrap());
     let mut status = BufReader::new(child.stdout.take().unwrap());
     let mut setup_message = String::new();
@@ -937,10 +938,11 @@ pub(crate) fn launch_isolated(
     if !ready {
         let _ = child.kill();
         let _ = child.wait();
+        #[cfg(debug_assertions)]
         if setup_message.trim().is_empty() {
             let _ = diagnostics.read_line(&mut setup_message);
         }
-        rt::log(format_args!("Cannot set up isolated Mead process: {}", setup_message.trim()));
+        eprintln!("error: cannot set up isolated Mead process: {}", setup_message.trim());
         return Err(50);
     }
     // Drain the setup JSON without waiting for the runner to exit.
@@ -952,16 +954,19 @@ pub(crate) fn launch_isolated(
             return Err(50);
         }
     }
-    let child_id = child.id();
-    std::thread::spawn(move || {
-        if trace_child {
-            for line in diagnostics.lines().map_while(Result::ok) {
-                eprintln!("[isolated {child_id}] {line}");
+    #[cfg(debug_assertions)]
+    {
+        let child_id = child.id();
+        std::thread::spawn(move || {
+            if trace_child {
+                for line in diagnostics.lines().map_while(Result::ok) {
+                    eprintln!("[isolated {child_id}] {line}");
+                }
+            } else {
+                let _ = std::io::copy(&mut diagnostics, &mut std::io::sink());
             }
-        } else {
-            let _ = std::io::copy(&mut diagnostics, &mut std::io::sink());
-        }
-    });
+        });
+    }
     let mut peb = 0;
     if let Some(channel) = &mut gate {
         let prepared = token.map_or(Ok(()), |token| channel.send_primary_token(token))

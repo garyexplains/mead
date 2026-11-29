@@ -84,7 +84,7 @@ pub fn run(image_path: &Path, guest_args: &[String]) -> i32 {
     mead_winapi::version::set_version_resource(version_resource);
     install_guest_string_resources(image_path, &img);
 
-    rt::log(format_args!(
+    rt::log!(format_args!(
         "guest {} ({} bytes, SizeOfImage 0x{:X}, entry RVA 0x{:X})",
         image_path.display(),
         bytes.len(),
@@ -102,20 +102,18 @@ pub fn run(image_path: &Path, guest_args: &[String]) -> i32 {
             None => {
                 let fallback = allocate_at(0, img.optional.size_of_image as usize);
                 let Some(ptr) = fallback else {
-                    rt::log(format_args!(
-                        "VirtualAlloc failed on both preferred and OS-chosen base"
-                    ));
+                    eprintln!("error: VirtualAlloc failed on both preferred and OS-chosen base");
                     return 3;
                 };
                 let actual = ptr as u64;
                 let mapped = match MappedImage::rebased(&img, actual) {
                     Ok(m) => m,
                     Err(err) => {
-                        rt::log(format_args!("rebase to 0x{actual:X} failed: {err}"));
+                        eprintln!("error: rebase to 0x{actual:X} failed: {err}");
                         return 3;
                     }
                 };
-                rt::log(format_args!("preferred base busy; rebased to 0x{actual:X}"));
+                rt::log!(format_args!("preferred base busy; rebased to 0x{actual:X}"));
                 (ptr, actual, mapped)
             }
         };
@@ -144,7 +142,7 @@ pub fn run(image_path: &Path, guest_args: &[String]) -> i32 {
         (((region_ptr as usize) + rva as usize) as *mut u64).write(value);
     });
     if delay_status.bound > 0 {
-        rt::log(format_args!(
+        rt::log!(format_args!(
             "pre-bound {} delay-load imports ({} missed)",
             delay_status.bound,
             delay_status.missed.len()
@@ -163,9 +161,7 @@ pub fn run(image_path: &Path, guest_args: &[String]) -> i32 {
         match allocate_pool(size) {
             Some(pool) => Some(pool),
             None => {
-                rt::log(format_args!(
-                    "cannot allocate import-trap pool ({size} bytes)"
-                ));
+                eprintln!("error: cannot allocate import-trap pool ({size} bytes)");
                 return 3;
             }
         }
@@ -207,7 +203,7 @@ pub fn run(image_path: &Path, guest_args: &[String]) -> i32 {
         }
     }
     if trap_count > 0 {
-        rt::log(format_args!(
+        rt::log!(format_args!(
             "UNBOUND imports ({}): {}",
             trap_count,
             status
@@ -218,7 +214,7 @@ pub fn run(image_path: &Path, guest_args: &[String]) -> i32 {
                 .join(", ")
         ));
     }
-    rt::log(format_args!(
+    rt::log!(format_args!(
         "bound {bound} implemented imports; installed {trap_count} diagnostic traps ({} total) into IAT at 0x{actual_base:X}",
         img.imported_symbol_count()
     ));
@@ -234,7 +230,7 @@ pub fn run(image_path: &Path, guest_args: &[String]) -> i32 {
             let count = entry.size / 12;
             let table = ((region_ptr as usize) + entry.rva as usize) as *mut u8;
             let ok = RtlAddFunctionTable(table, count, actual_base);
-            rt::log(format_args!(
+            rt::log!(format_args!(
                 "registered .pdata with unwinder: {count} entries (RtlAddFunctionTable={ok})"
             ));
         }
@@ -243,7 +239,7 @@ pub fn run(image_path: &Path, guest_args: &[String]) -> i32 {
     let guest_tls = match prepare_windows_tls(&img, &mapped, actual_base) {
         Ok(tls) => tls,
         Err(error) => {
-            rt::log(format_args!("TLS setup failed: {error}"));
+            eprintln!("error: TLS setup failed: {error}");
             return 3;
         }
     };
@@ -253,13 +249,14 @@ pub fn run(image_path: &Path, guest_args: &[String]) -> i32 {
     //     needed for debugging — some hangs only reproduce on spawned threads)
     //   default → a spawned thread with a big stack, joined for the result.
     let entry_va = actual_base + img.optional.entry_rva as u64;
-    rt::log(format_args!(
+    rt::log!(format_args!(
         "entering entry point at 0x{entry_va:X} (native x86-64)"
     ));
 
     // Optional cdb breakpoints for guest forensics. Start the process under
     // cdb when this is set; otherwise INT3 is an unhandled breakpoint.
     // Example: MEAD_BREAK_GUEST_RVAS=8039f.
+    #[cfg(debug_assertions)]
     if let Ok(spec) = std::env::var("MEAD_BREAK_GUEST_RVAS") {
         for item in spec
             .split(',')
@@ -272,19 +269,19 @@ pub fn run(image_path: &Path, guest_args: &[String]) -> i32 {
                     (region_ptr as *mut u8)
                         .add(rva as usize)
                         .write_volatile(0xCC);
-                    rt::log(format_args!("armed cdb int3 at guest rva 0x{rva:X}"));
+                    rt::log!(format_args!("armed cdb int3 at guest rva 0x{rva:X}"));
                 },
-                Ok(rva) => rt::log(format_args!(
+                Ok(rva) => rt::log!(format_args!(
                     "ignored cdb breakpoint rva 0x{rva:X} outside image"
                 )),
-                Err(_) => rt::log(format_args!("invalid MEAD_BREAK_GUEST_RVAS item {item:?}")),
+                Err(_) => rt::log!(format_args!("invalid MEAD_BREAK_GUEST_RVAS item {item:?}")),
             }
         }
     }
 
     if std::env::var_os("MEAD_MAIN_THREAD").is_some() {
         let code = run_guest_thread(entry_va, actual_base, guest_tls);
-        rt::log(format_args!("entry returned 0x{code:X}"));
+        rt::log!(format_args!("entry returned 0x{code:X}"));
         return rt::guest_exit_code();
     }
 
@@ -301,7 +298,7 @@ pub fn run(image_path: &Path, guest_args: &[String]) -> i32 {
         rx.recv().expect("guest thread finished")
     };
 
-    rt::log(format_args!(
+    rt::log!(format_args!(
         "entry returned 0x{entry_code:X}; recorded exit code {}",
         rt::guest_exit_code()
     ));
@@ -471,7 +468,7 @@ unsafe extern "win64" fn guest_tls_layout_callback(
             1
         }
         Err(error) => {
-            rt::log(format_args!("host TLS enumeration failed: {error}"));
+            rt::log!(format_args!("host TLS enumeration failed: {error}"));
             0
         }
     }
@@ -552,7 +549,7 @@ fn prepare_windows_tls(
         .iter()
         .map(|rva| image_base as usize + *rva as usize)
         .collect();
-    rt::log(format_args!(
+    rt::log!(format_args!(
         "prepared guest static TLS: slot {index} (host vector has {host_tls_slots} entries), template {} bytes + {} zero-fill, {} callbacks",
         template.len(),
         tls.size_of_zero_fill,
@@ -580,7 +577,7 @@ fn run_guest_thread(entry_va: u64, image_base: u64, tls: Option<GuestTls>) -> u3
         let teb_tls_vector = unsafe { current_teb_tls_vector() };
         let host_vector = unsafe { teb_tls_vector.read() };
         if tls.host_tls_slots != 0 && host_vector.is_null() {
-            rt::log(format_args!("host TEB has no static TLS vector"));
+            eprintln!("error: host TEB has no static TLS vector");
             return 3;
         }
         let vector_len = tls.index as usize + 1;
@@ -605,7 +602,7 @@ fn run_guest_thread(entry_va: u64, image_base: u64, tls: Option<GuestTls>) -> u3
                 guest_tls_layout_callback,
             );
         }
-        rt::log(format_args!(
+        rt::log!(format_args!(
             "installed guest static TLS block at TEB vector slot {}",
             tls.index
         ));
@@ -684,14 +681,14 @@ fn install_guest_string_resources(image_path: &Path, image: &Image<'_>) {
         };
         let count = mead_winapi::resources::merge_string_resources(mui_image.resources());
         if count > 0 {
-            rt::log(format_args!(
+            rt::log!(format_args!(
                 "loaded {count} resource entries from MUI satellite {}",
                 candidate.display()
             ));
             return;
         }
     }
-    rt::log(format_args!(
+    rt::log!(format_args!(
         "no embedded or discoverable MUI RT_STRING resources for {} (set MEAD_MUI_DIR / MEAD_UI_LANGUAGE)",
         image_path.display()
     ));

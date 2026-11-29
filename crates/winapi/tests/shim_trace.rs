@@ -1,3 +1,4 @@
+#![cfg(debug_assertions)]
 //! Observe a generated shim's entry state with the int3 tracer.
 #![cfg(target_os = "linux")]
 

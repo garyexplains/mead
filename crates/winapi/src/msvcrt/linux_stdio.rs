@@ -488,6 +488,10 @@ pub(crate) fn open(path: &str, mode: &str) -> usize {
             return 0;
         }
     };
+    if path.is_dir() {
+        set_errno(13); // EACCES
+        return 0;
+    }
     let Ok(native) = CString::new(path.as_os_str().as_encoded_bytes()) else {
         set_errno(22);
         return 0;
@@ -501,7 +505,7 @@ pub(crate) fn open(path: &str, mode: &str) -> usize {
     }
     let token = allocate_stream_token();
     STREAMS.lock().unwrap().push(DiskStream { token, descriptor: None, host: stream, text, text_eof: false, low_surrogate: None, pushed_wide: None });
-    mead_rt::log(format_args!("CRT open({path:?}) -> {token:#x}"));
+    mead_rt::log!(format_args!("CRT open({path:?}) -> {token:#x}"));
     token
 }
 

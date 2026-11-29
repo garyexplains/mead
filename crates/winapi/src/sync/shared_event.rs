@@ -7,6 +7,7 @@ use std::{
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     ptr::NonNull,
     sync::atomic::{AtomicU32, Ordering},
+    time::Duration,
 };
 
 const SIGNALED: u32 = 1;
@@ -19,11 +20,14 @@ pub(super) const WAIT: u32 = 0x0010_0000;
 pub(super) struct Event {
     file: File,
     state: NonNull<AtomicU32>,
+    size: usize,
     pub(super) access: u32,
 }
 
-// The mapping is shared and its entire mutable state is a single atomic word.
+// The shared mapping is accessed through atomic words and remains mapped
+// while any waiter retains the Event.
 unsafe impl Send for Event {}
+unsafe impl Sync for Event {}
 
 unsafe extern "C" {
     fn memfd_create(name: *const i8, flags: u32) -> i32;
@@ -45,8 +49,8 @@ impl Event {
             return Err(io::Error::last_os_error());
         }
         let file = unsafe { File::from_raw_fd(fd) };
-        file.set_len(4)?;
-        let event = Self::map(file, EVENT_RIGHTS)?;
+        file.set_len(8)?;
+        let event = Self::map(file, EVENT_RIGHTS, 8)?;
         event.state().store(
             u32::from(signaled) | (u32::from(manual) << 1),
             Ordering::Release,
@@ -56,14 +60,15 @@ impl Event {
 
     pub(super) fn restore(fd: OwnedFd, access: u32) -> io::Result<Self> {
         let file = File::from(fd);
-        if access & !EVENT_RIGHTS != 0 || file.metadata()?.len() != 4 {
+        let size = file.metadata()?.len();
+        if access & !EVENT_RIGHTS != 0 || !matches!(size, 4 | 8) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        Self::map(file, access)
+        Self::map(file, access, size as usize)
     }
 
-    fn map(file: File, access: u32) -> io::Result<Self> {
-        let pointer = unsafe { mmap(std::ptr::null_mut(), 4, 3, 1, file.as_raw_fd(), 0) };
+    fn map(file: File, access: u32, size: usize) -> io::Result<Self> {
+        let pointer = unsafe { mmap(std::ptr::null_mut(), size, 3, 1, file.as_raw_fd(), 0) };
         if pointer as usize == usize::MAX {
             return Err(io::Error::last_os_error());
         }
@@ -71,6 +76,7 @@ impl Event {
         Ok(Self {
             file,
             state,
+            size,
             access,
         })
     }
@@ -88,11 +94,84 @@ impl Event {
             return Err(5);
         }
         let previous = if signaled {
-            self.state().fetch_or(SIGNALED, Ordering::AcqRel)
+            self.state().fetch_or(SIGNALED, Ordering::SeqCst)
         } else {
             self.state().fetch_and(!SIGNALED, Ordering::AcqRel)
         };
+        if signaled && previous & SIGNALED == 0 {
+            self.wake();
+        }
         Ok(previous & SIGNALED != 0)
+    }
+
+    fn waiters(&self) -> Option<&AtomicU32> {
+        // Older four-byte descriptors retain the polling path.
+        (self.size == 8).then(|| unsafe { &*self.state.as_ptr().add(1) })
+    }
+
+    pub(super) fn wait_value(&self) -> u32 {
+        self.state().load(Ordering::Acquire)
+    }
+
+    pub(super) fn wait(&self, value: u32, timeout: Option<Duration>) -> bool {
+        let Some(waiters) = self.waiters() else {
+            return false;
+        };
+        if value & SIGNALED != 0 {
+            return true;
+        }
+        let time = timeout.map(|time| libc::timespec {
+            tv_sec: time.as_secs() as libc::time_t,
+            tv_nsec: time.subsec_nanos().into(),
+        });
+        // Publish waiter interest before the kernel compares the state word.
+        // The signaler's sequentially consistent operations ensure it either
+        // sees us or the comparison sees the signal.
+        waiters.fetch_add(1, Ordering::SeqCst);
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_futex,
+                self.state.as_ptr(),
+                libc::FUTEX_WAIT,
+                value,
+                time.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
+            )
+        };
+        let error = (result < 0).then(io::Error::last_os_error);
+        waiters.fetch_sub(1, Ordering::SeqCst);
+        error.is_none_or(|error| {
+            matches!(
+                error.raw_os_error(),
+                Some(libc::EAGAIN | libc::EINTR | libc::ETIMEDOUT)
+            )
+        })
+    }
+
+    pub(super) fn handle_closed(&self) {
+        if self.waiters().is_some() {
+            // Change the comparison word so a waiter entering the kernel
+            // after the wake also rechecks its handle. Keep the flag bits.
+            self.state().fetch_add(4, Ordering::SeqCst);
+            self.wake();
+        }
+    }
+
+    fn wake(&self) {
+        if self
+            .waiters()
+            .is_some_and(|waiters| waiters.load(Ordering::SeqCst) != 0)
+        {
+            // Waiters recheck the signal under the existing object logic.
+            // Only one can consume an auto-reset event.
+            unsafe {
+                libc::syscall(
+                    libc::SYS_futex,
+                    self.state.as_ptr(),
+                    libc::FUTEX_WAKE,
+                    i32::MAX,
+                );
+            }
+        }
     }
 
     pub(super) fn snapshot(&self) -> (bool, bool) {
@@ -111,6 +190,89 @@ impl Event {
 
 impl Drop for Event {
     fn drop(&mut self) {
-        unsafe { munmap(self.state.as_ptr().cast(), 4) };
+        unsafe { munmap(self.state.as_ptr().cast(), self.size) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{restore_event, wait_single, SetEvent, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    #[test]
+    fn shared_event_waits_across_processes() {
+        const TEST: &str = "sync::shared_event::tests::shared_event_waits_across_processes";
+        const DESCRIPTOR: &str = "MEAD_TEST_SHARED_EVENT_DESCRIPTOR";
+        let restore = |file: File| restore_event(file.into(), EVENT_RIGHTS).unwrap();
+        if let Some(path) = std::env::var_os(DESCRIPTOR) {
+            let event = restore(File::options().read(true).write(true).open(path).unwrap());
+            assert_eq!(wait_single(event, 10), WAIT_TIMEOUT);
+            let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+            println!("ready {tid}");
+            std::io::stdout().flush().unwrap();
+            assert_eq!(wait_single(event, 5_000), WAIT_OBJECT_0);
+            return;
+        }
+
+        for (manual, legacy) in [(false, false), (true, false), (false, true)] {
+            let event = if legacy {
+                let fd = unsafe { memfd_create(c"mead-legacy-test-event".as_ptr(), 1) };
+                assert!(fd >= 0);
+                let file = unsafe { File::from_raw_fd(fd) };
+                file.set_len(4).unwrap();
+                Event::map(file, EVENT_RIGHTS, 4).unwrap()
+            } else {
+                Event::create(manual, false).unwrap()
+            };
+            let descriptor = format!("/proc/{}/fd/{}", std::process::id(), event.file.as_raw_fd());
+            let handle = restore(
+                File::options()
+                    .read(true)
+                    .write(true)
+                    .open(&descriptor)
+                    .unwrap(),
+            );
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(DESCRIPTOR, descriptor)
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut stdout = BufReader::new(child.stdout.take().unwrap());
+            let tid = (&mut stdout)
+                .lines()
+                .find_map(|line| {
+                    let line = line.unwrap();
+                    line.split_once("ready ")?.1.parse::<u32>().ok()
+                })
+                .expect("child entered the shared event wait");
+            let status_path = format!("/proc/{}/task/{tid}/status", child.id());
+            let switches = || {
+                std::fs::read_to_string(&status_path)
+                    .unwrap()
+                    .lines()
+                    .find_map(|line| line.strip_prefix("voluntary_ctxt_switches:"))
+                    .unwrap()
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap()
+            };
+            std::thread::sleep(Duration::from_millis(30));
+            let before = switches();
+            std::thread::sleep(Duration::from_millis(300));
+            println!(
+                "shared event legacy={legacy} manual={manual}: {} idle wakeups over 300 ms",
+                switches() - before
+            );
+            assert_eq!(SetEvent(handle), 1);
+            assert!(child.wait().unwrap().success());
+            assert_eq!(
+                wait_single(handle, 0),
+                if manual { WAIT_OBJECT_0 } else { WAIT_TIMEOUT }
+            );
+            super::super::close_sync_handle(handle).unwrap();
+        }
     }
 }

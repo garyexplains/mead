@@ -2,6 +2,9 @@
 #![allow(non_snake_case)] // stubs deliberately carry the exact Windows API names
 #![allow(clippy::missing_safety_doc)] // guest-ABI stubs; safety model is documented in lib.rs
 
+#[cfg(all(target_os = "linux", debug_assertions))]
+mod hang_trace;
+
 #[cfg(target_os = "linux")]
 mod avrt;
 #[cfg(target_os = "linux")]

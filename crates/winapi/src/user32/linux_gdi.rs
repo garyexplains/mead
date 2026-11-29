@@ -1842,8 +1842,8 @@ pub(super) unsafe fn create_dib_section(
         return create_object(Object::Bitmap(bitmap));
     }
     if width <= 0 || planes != 1 || depth != 32 {
-        if x86 && std::env::var_os("MEAD_TRACE_X86").is_some() {
-            mead_rt::log(format_args!(
+        if x86 && mead_rt::trace_enabled("MEAD_TRACE_X86") {
+            mead_rt::log!(format_args!(
                 "CreateDIBSection: unsupported {width}x{height}, depth {depth}, planes {planes}"
             ));
         }
@@ -2335,12 +2335,17 @@ pub(super) unsafe fn get_dibits(
         return 0;
     }
     let gdi = gdi().lock().unwrap();
-    if !gdi.dcs.contains_key(&hdc) || gdi.dcs.values().any(|dc| dc.bitmap == handle) {
+    if !gdi.dcs.contains_key(&hdc) {
         return 0;
     }
     let Some(Object::Bitmap(bitmap)) = gdi.objects.get(&handle) else {
         return 0;
     };
+    // A DIB section has directly readable backing storage even while selected.
+    // Qt uses this to read back an icon it just drew into a memory DC.
+    if bitmap.dib_compression.is_none() && gdi.dcs.values().any(|dc| dc.bitmap == handle) {
+        return 0;
+    }
     if bits.is_null() {
         // A null output asks for the format, even when the scan-line count is zero.
         let fields = [
@@ -2950,8 +2955,8 @@ pub(super) unsafe fn ext_text_out(
     let Some(text) = (unsafe { read_text(text, i32::try_from(count).unwrap_or(-2)) }) else {
         return false;
     };
-    if std::env::var_os("MEAD_TRACE_WINDOW").is_some() && !text.trim().is_empty() {
-        super::rt::log(format_args!(
+    if mead_rt::trace_enabled("MEAD_TRACE_WINDOW") && !text.trim().is_empty() {
+        super::rt::log!(format_args!(
             "ExtTextOut hdc={hdc:x} ({x},{y}) options={options:x} text={text:?}"
         ));
     }
@@ -3805,6 +3810,7 @@ mod bitmap_tests {
     fn add_test_window(hwnd: usize) {
         WINDOWS.lock().unwrap().push(Window {
             owner_thread: crate::kernel32::GetCurrentThreadId(),
+            shutdown_block_reason: None,
             dpi_context: -1,
             message_activity: super::super::MESSAGE_ACTIVITY.with(std::sync::Arc::clone),
             owner_window: 0,

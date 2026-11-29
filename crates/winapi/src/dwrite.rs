@@ -266,8 +266,8 @@ unsafe extern "win64" fn query(this: *mut Object, iid: *const u128, out: *mut *m
         && !(own == format::layout::IID && iid == format::IID)
         && !(own == LOCAL_LOADER && iid == LOADER)
     {
-        if std::env::var_os("MEAD_TRACE_ISOLATED_CHILD").is_some() {
-            mead_rt::log(format_args!("DirectWrite QueryInterface({own:032x}, {iid:032x}) unavailable"));
+        if mead_rt::trace_enabled("MEAD_TRACE_ISOLATED_CHILD") {
+            mead_rt::log!(format_args!("DirectWrite QueryInterface({own:032x}, {iid:032x}) unavailable"));
         }
         return E_NOINTERFACE;
     }
@@ -304,8 +304,8 @@ pub(crate) unsafe extern "win64" fn DWriteCreateFactory(
         return E_INVALIDARG;
     }
     let requested = unsafe { iid.read_unaligned() };
-    if std::env::var_os("MEAD_TRACE_ISOLATED_CHILD").is_some() {
-        mead_rt::log(format_args!("DWriteCreateFactory(kind={kind}, iid={requested:032x})"));
+    if mead_rt::trace_enabled("MEAD_TRACE_ISOLATED_CHILD") {
+        mead_rt::log!(format_args!("DWriteCreateFactory(kind={kind}, iid={requested:032x})"));
     }
     if !matches!(requested, FACTORY | UNKNOWN) {
         return E_NOINTERFACE;
@@ -349,8 +349,8 @@ unsafe extern "win64" fn find_family(
     let name = unsafe { mead_rt::wide_to_string(name) }.unwrap_or_default().to_lowercase();
     let families = unsafe { collection_families(this) };
     let found = families.iter().position(|family| family.name.to_lowercase() == name);
-    if std::env::var_os("MEAD_TRACE_ISOLATED_CHILD").is_some() {
-        mead_rt::log(format_args!("DirectWrite FindFamilyName({name:?}) -> {found:?} among {} families", families.len()));
+    if mead_rt::trace_enabled("MEAD_TRACE_ISOLATED_CHILD") {
+        mead_rt::log!(format_args!("DirectWrite FindFamilyName({name:?}) -> {found:?} among {} families", families.len()));
     }
     unsafe {
         index.write_unaligned(found.map_or(u32::MAX, |value| value as u32));

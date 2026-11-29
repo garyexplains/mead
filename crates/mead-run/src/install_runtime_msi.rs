@@ -287,7 +287,7 @@ pub fn run(guest_path: &str) -> io::Result<()> {
         }
         return Err(error);
     }
-    mead_rt::log(format_args!(
+    mead_rt::log!(format_args!(
         "installed {edition} {version_text} into {location}"
     ));
     Ok(())

@@ -424,7 +424,7 @@ unsafe fn read_parameters(desc: &RootDesc, version: u32) -> Result<Vec<Table>, i
     let mut tables = Vec::with_capacity(desc.count as usize);
     for i in 0..desc.count as usize {
         let parameter = unsafe { &*desc.parameters.add(i) };
-        super::trace(format_args!(
+        super::trace!(format_args!(
             "D3D12 root parameter {i}: kind={}, visibility={}",
             parameter.kind, parameter.visibility
         ));
@@ -466,7 +466,7 @@ unsafe fn read_parameters(desc: &RootDesc, version: u32) -> Result<Vec<Table>, i
             let [kind, count, register, space] = [range[0], range[1], range[2], range[3]];
             let offset = range[range.len() - 1];
             let flags = if version == 2 { range[4] } else { 0 };
-            super::trace(format_args!(
+            super::trace!(format_args!(
                 "D3D12 range: kind={kind}, count={count}, register={register}, space={space}, offset={offset}"
             ));
             if kind > 3 {
@@ -819,11 +819,11 @@ pub(super) unsafe extern "win64" fn create(
     let Some(chunk) = root_chunk(unsafe { std::slice::from_raw_parts(bytes, size) }) else {
         return E_INVALIDARG;
     };
-    super::trace(format_args!("D3D12 CreateRootSignature({size})"));
+    super::trace!(format_args!("D3D12 CreateRootSignature({size})"));
     let (mut tables, samplers) = match parse(chunk) {
         Ok(signature) => signature,
         Err(error) => {
-            super::trace(format_args!(
+            super::trace!(format_args!(
                 "D3D12 root signature parse failed: {error:#x}"
             ));
             return error;
@@ -842,7 +842,7 @@ pub(super) unsafe extern "win64" fn create(
     };
     let flags = read_word(chunk, 20).unwrap();
     let Some(native) = host::layout::Layout::new(&device.native, &tables, &samplers, flags) else {
-        super::trace(format_args!("D3D12 Vulkan pipeline layout creation failed"));
+        super::trace!(format_args!("D3D12 Vulkan pipeline layout creation failed"));
         return E_NOTIMPL;
     };
     let device = unsafe {

@@ -410,7 +410,9 @@ pub fn run(path: &Path, args: &[String]) -> io::Result<()> {
         let _ = fs::remove_dir(&destination);
         return Err(error);
     }
+    #[cfg(debug_assertions)]
     println!("Installed {} PuTTY files in {target}", plan.len());
+    #[cfg(debug_assertions)]
     println!("MSI shortcut, PATH, and maintenance actions are outside this profile.");
     Ok(())
 }

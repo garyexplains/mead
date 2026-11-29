@@ -224,7 +224,7 @@ pub(super) unsafe extern "win64" fn committed(
     }
     let mut desc = unsafe { desc.read_unaligned() };
     let properties = unsafe { heap.read_unaligned() };
-    super::trace(format_args!(
+    super::trace!(format_args!(
         "D3D12 CreateCommittedResource(dim={}, width={}, heap={}, page={}, pool={}, state={:#x})",
         desc.dimension,
         desc.width,
@@ -740,7 +740,7 @@ pub(super) unsafe extern "win64" fn allocation_info(
         size: u64::MAX,
         alignment: 65536,
     });
-    super::trace(format_args!(
+    super::trace!(format_args!(
         "D3D12 GetResourceAllocationInfo(count={count}) -> size={}, alignment={}",
         info.size, info.alignment
     ));
@@ -764,7 +764,7 @@ pub(super) unsafe extern "win64" fn custom_heap_properties(
         3 => (3, 1),
         _ => (0, 0),
     };
-    super::trace(format_args!(
+    super::trace!(format_args!(
         "D3D12 GetCustomHeapProperties(node={node}, type={kind})"
     ));
     let properties = HeapProperties {
@@ -848,7 +848,7 @@ pub(super) unsafe extern "win64" fn create_heap(
         return E_NOINTERFACE;
     }
     let mut desc = *desc;
-    super::trace(format_args!(
+    super::trace!(format_args!(
         "D3D12 CreateHeap(size={}, alignment={}, type={}, page={}, pool={}, flags={:#x})",
         desc.size,
         desc.alignment,
@@ -891,7 +891,7 @@ pub(super) unsafe extern "win64" fn create_heap(
     ) {
         Ok(memory) => memory,
         Err(error) => {
-            super::trace(format_args!(
+            super::trace!(format_args!(
                 "D3D12 CreateHeap allocation failed: {error:#x}"
             ));
             return error;
@@ -965,7 +965,7 @@ pub(super) unsafe extern "win64" fn placed(
         return E_INVALIDARG;
     }
     let heap_type = heap.desc.properties.kind;
-    super::trace(format_args!(
+    super::trace!(format_args!(
         "D3D12 CreatePlacedResource(offset={offset}, width={}, state={initial:#x})",
         desc.width
     ));

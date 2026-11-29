@@ -641,7 +641,7 @@ pub(super) unsafe extern "win64" fn WSAIoctl(
         0x4004_667f if !output.is_null() && output_size >= 4 => (0, 4),
         SIO_KEEPALIVE_VALS | 0x8004_667e | 0x4004_667f => return failed(10014),
         _ => {
-            mead_rt::log(format_args!(
+            mead_rt::log!(format_args!(
                 "WSAIoctl unsupported code={code:#010x}, input={input_size}, output={output_size}"
             ));
             return failed(10045);

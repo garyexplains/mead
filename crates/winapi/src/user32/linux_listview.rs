@@ -403,8 +403,8 @@ pub(super) fn refresh_visible_text() {
                     }
                 })
                 .collect();
-            if std::env::var_os("MEAD_TRACE_WINDOW").is_some() {
-                mead_rt::log(format_args!(
+            if mead_rt::trace_enabled("MEAD_TRACE_WINDOW") {
+                mead_rt::log!(format_args!(
                     "listview row {index} param={param} text={text:?}"
                 ));
             }

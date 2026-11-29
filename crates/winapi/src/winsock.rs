@@ -220,7 +220,7 @@ extern "win64" fn connect(fd: usize, addr: *const u8, len: i32) -> i32 {
         return failed(10035);
     }
     let result = result(code);
-    if result < 0 && std::env::var_os("MEAD_TRACE_NETWORK").is_some() {
+    if result < 0 && mead_rt::trace_enabled("MEAD_TRACE_NETWORK") {
         let port = u16::from_be_bytes([addr[2], addr[3]]);
         let address = if len == 16 {
             std::net::IpAddr::V4(std::net::Ipv4Addr::new(addr[4], addr[5], addr[6], addr[7]))
@@ -228,7 +228,7 @@ extern "win64" fn connect(fd: usize, addr: *const u8, len: i32) -> i32 {
             let octets: [u8; 16] = addr[8..24].try_into().unwrap();
             std::net::IpAddr::V6(std::net::Ipv6Addr::from(octets))
         };
-        mead_rt::log(format_args!(
+        mead_rt::log!(format_args!(
             "Winsock connect({address}, port={port}) failed: {}",
             LAST_ERROR.get()
         ));
@@ -398,8 +398,8 @@ unsafe extern "win64" fn recv(fd: usize, data: *mut u8, len: i32, flags: i32) ->
         return failed(10022);
     }
     let value = result(unsafe { host_recv(fd as i32, data, len as usize, flags) } as i32);
-    if std::env::var_os("MEAD_TRACE_INPUT").is_some() {
-        mead_rt::log(format_args!(
+    if mead_rt::trace_enabled("MEAD_TRACE_INPUT") {
+        mead_rt::log!(format_args!(
             "Winsock recv(socket={fd}, bytes={len}) -> {value}"
         ));
     }

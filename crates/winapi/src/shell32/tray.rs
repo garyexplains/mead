@@ -250,14 +250,14 @@ pub(crate) fn route(event: HostEvent) -> bool {
             paint(icon);
             return true;
         }
-        HostEventKind::MouseMove { screen } => (0x0200, screen),
+        HostEventKind::MouseMove { screen, .. } => (0x0200, screen),
         HostEventKind::MouseDown { screen, .. } => match event.param {
             1 => (0x0201, screen),
             2 => (0x0207, screen),
             3 => (0x0204, screen),
             _ => return true,
         },
-        HostEventKind::MouseUp { screen } => match (event.param, icon.version) {
+        HostEventKind::MouseUp { screen, .. } => match (event.param, icon.version) {
             (1, 4) => (0x0400, screen), // NIN_SELECT
             (1, _) => (0x0202, screen),
             (2, _) => (0x0208, screen),

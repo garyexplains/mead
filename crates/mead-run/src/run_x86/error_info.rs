@@ -655,7 +655,7 @@ pub(super) unsafe fn dispatch(
         "RoFailFastWithErrorContext" => {
             if let Ok(contexts) = runtime.error_contexts.try_lock() {
                 if let Some(frames) = contexts.get(&ERROR_INFO.get().wrapping_sub(4)) {
-                    mead_rt::log(format_args!("WinRT fail-fast stack: {frames:08x?}"));
+                    mead_rt::log!(format_args!("WinRT fail-fast stack: {frames:08x?}"));
                 }
             }
             mead_winapi::ole::terminate_winrt_error(args[0])
@@ -666,7 +666,7 @@ pub(super) unsafe fn dispatch(
             if (status as i32) >= 0 && classic != 0 {
                 replace(runtime, classic)?;
                 if let Some(error) = unsafe { reported_status(runtime, args[0]) }? {
-                    mead_rt::log(format_args!(
+                    mead_rt::log!(format_args!(
                         "Unhandled WinRT error (HRESULT {error:#010x})"
                     ));
                 }

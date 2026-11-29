@@ -648,7 +648,7 @@ unsafe extern "win64" fn query(this: usize, iid_ptr: *const u8, out: *mut usize)
             Kind::Array(_) => iid == ARRAY_IID,
             Kind::Enumerator(..) => iid == ENUM_IID,
         };
-    mead_rt::log(format_args!(
+    mead_rt::log!(format_args!(
         "File dialog QueryInterface({iid}) -> {supported}"
     ));
     unsafe { out.write_unaligned(if supported { this } else { 0 }) };
@@ -764,7 +764,7 @@ unsafe fn show_dialog(this: usize, closed: &dyn Fn() -> bool) -> i32 {
     dialog.result = None;
     let pick_folders = dialog.options & FOS_PICKFOLDERS != 0;
     let multiple = !dialog.save && dialog.options & FOS_ALLOWMULTISELECT != 0;
-    mead_rt::log(format_args!("File dialog Show(save={})", dialog.save));
+    mead_rt::log!(format_args!("File dialog Show(save={})", dialog.save));
     let selected = if let Some(path) = std::env::var_os("MEAD_FILE_DIALOG_PATH") {
         let path = PathBuf::from(path);
         if path.is_absolute() {

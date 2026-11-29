@@ -199,7 +199,7 @@ fn with_state<T>(f: impl FnOnce(&mut State) -> T) -> T {
 
 /// One-time init log, so `mead run` narrates console attach.
 pub fn attach() {
-    rt::log(format_args!(
+    rt::log!(format_args!(
         "console attached: stdio routed to host process (in=out-of-band streaming)"
     ));
 }

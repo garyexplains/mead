@@ -684,10 +684,10 @@ unsafe extern "win64" fn guest_window_proc_proxy(
             procedures.push((window, guest_proc));
         }
     }
-    if std::env::var_os("MEAD_TRACE_INPUT").is_some()
+    if mead_rt::trace_enabled("MEAD_TRACE_INPUT")
         && ((0x0200..=0x020E).contains(&message) || (0x0100..=0x0109).contains(&message))
     {
-        rt::log(format_args!(
+        rt::log!(format_args!(
             "GuestWndProc(hwnd=0x{window:X}, msg=0x{message:X}, wp=0x{wp:X}, lp=0x{lp:X})"
         ));
     }
@@ -755,6 +755,8 @@ mod linux_treeview;
 #[cfg(target_os = "linux")]
 mod linux_timers;
 #[cfg(target_os = "linux")]
+pub(crate) mod linux_message_wait;
+#[cfg(target_os = "linux")]
 pub(crate) mod linux_keyboard;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux_bars;
@@ -812,6 +814,8 @@ struct Window {
     hwnd: usize,
     #[cfg(target_os = "linux")]
     owner_thread: u32,
+    #[cfg(target_os = "linux")]
+    shutdown_block_reason: Option<String>,
     #[cfg(target_os = "linux")]
     dpi_context: isize,
     #[cfg(target_os = "linux")]
@@ -1056,6 +1060,8 @@ fn post_queued(hwnd: usize, message: u32, wp: usize, lp: isize) {
             #[cfg(target_os = "linux")]
             pointer: None,
         });
+    #[cfg(target_os = "linux")]
+    linux_message_wait::notify();
 }
 
 #[cfg(not(windows))]
@@ -1172,8 +1178,8 @@ fn drain_host_events() {
             continue;
         }
         let mut mouse_screen = None;
-        if let HostEventKind::MouseMove { screen } | HostEventKind::MouseDown { screen, .. }
-            | HostEventKind::MouseUp { screen } = kind
+        if let HostEventKind::MouseMove { screen, .. } | HostEventKind::MouseDown { screen, .. }
+            | HostEventKind::MouseUp { screen, .. } = kind
         {
             let position = clip_host_pointer_event(hwnd, screen);
             x = x.saturating_add(position[0].saturating_sub(screen[0]));
@@ -1258,9 +1264,9 @@ fn drain_host_events() {
                 let (message, bits) = host_key_message(button_or_vk, alt, true);
                 post_queued(linux_edit::key_target(hwnd), message, button_or_vk as usize, bits as u32 as i32 as isize);
             }
-            HostEventKind::MouseMove { .. } => {
+            HostEventKind::MouseMove { timestamp, .. } => {
                 if POINTER_CAPTURE.get() != 0 || LEFT_DRAG_TARGET.get() != 0 || !linux_ui::menu_motion(hwnd, x, y) && !linux_edit::mouse(hwnd, x, y, PointerAction::Move) {
-                    post_pointer(hwnd, WM_MOUSEMOVE, x, y, modifiers, None);
+                    post_host_pointer(hwnd, WM_MOUSEMOVE, x, y, modifiers, timestamp, false);
                 }
             }
             HostEventKind::MouseDown { timestamp, screen } => {
@@ -1295,9 +1301,9 @@ fn drain_host_events() {
                     3 => WM_RBUTTONDOWN,
                     _ => continue,
                 };
-                post_pointer(hwnd, message, x, y, modifiers, Some(timestamp));
+                post_host_pointer(hwnd, message, x, y, modifiers, timestamp, true);
             }
-            HostEventKind::MouseUp { .. } => {
+            HostEventKind::MouseUp { timestamp, .. } => {
                 if post_host_extra_button(hwnd, [x, y], modifiers, button_or_vk, None) {
                     continue;
                 }
@@ -1316,7 +1322,7 @@ fn drain_host_events() {
                     3 => WM_RBUTTONUP,
                     _ => continue,
                 };
-                post_pointer(hwnd, message, x, y, modifiers, None);
+                post_host_pointer(hwnd, message, x, y, modifiers, timestamp, false);
             }
         }
     }
@@ -1478,7 +1484,7 @@ fn dispatch_window_message(hwnd: usize, message: u32, wp: usize, lp: isize) -> i
         if message == WM_PAINT {
             return DefWindowProcW(hwnd, message, wp, lp);
         }
-        rt::log(format_args!(
+        rt::log!(format_args!(
             "DispatchMessageW(hwnd=0x{hwnd:X}, msg=0x{message:X}) -> 0 (no wndproc)"
         ));
         return 0;
@@ -1601,7 +1607,7 @@ pub unsafe extern "win64" fn RegisterClassExW(wnd_class: *const u8) -> u16 {
         } else {
             // The class may already be registered by a previous event loop;
             // CreateWindowExW resolves it by the stored class name as usual.
-            rt::log(format_args!(
+            rt::log!(format_args!(
                 "host RegisterClassExW({name:?}) failed; retain mead atom"
             ));
             synthetic_atom
@@ -1630,7 +1636,7 @@ pub unsafe extern "win64" fn RegisterClassExW(wnd_class: *const u8) -> u16 {
             registration,
         });
     }
-    rt::log(format_args!(
+    rt::log!(format_args!(
         "RegisterClassExW(name={name:?}, style=0x{style:X}, wndproc=0x{window_proc:X}) -> atom 0x{atom:X}"
     ));
     atom as u16
@@ -1818,7 +1824,7 @@ pub unsafe extern "win64" fn CreateWindowExW(
     }
     let class = unsafe { find_class(class_name) };
     let Some(class) = class else {
-        rt::log(format_args!(
+        rt::log!(format_args!(
             "CreateWindowExW(class 0x{:X}) -> 0 (unregistered class)",
             class_name as usize
         ));
@@ -1869,7 +1875,7 @@ pub unsafe extern "win64" fn CreateWindowExW(
     #[cfg(not(windows))]
     let window = NEXT_HWND.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     if window == 0 {
-        rt::log(format_args!(
+        rt::log!(format_args!(
             "host CreateWindowExW({:?}) failed",
             class.name
         ));
@@ -1885,10 +1891,10 @@ pub unsafe extern "win64" fn CreateWindowExW(
     }
 
     #[cfg(windows)]
-    if std::env::var_os("MEAD_TRACE_WINDOW").is_some() && !title.is_empty() {
+    if mead_rt::trace_enabled("MEAD_TRACE_WINDOW") && !title.is_empty() {
         let mut rect = [0i32; 4];
         let result = unsafe { host_get_client_rect(window, rect.as_mut_ptr().cast()) };
-        rt::log(format_args!(
+        rt::log!(format_args!(
             "host client rect after CreateWindowExW({title:?}): result={result}, {}x{}",
             rect[2] - rect[0],
             rect[3] - rect[1]
@@ -1910,6 +1916,8 @@ pub unsafe extern "win64" fn CreateWindowExW(
         hwnd: window,
         #[cfg(target_os = "linux")]
         owner_thread: crate::kernel32::GetCurrentThreadId(),
+        #[cfg(target_os = "linux")]
+        shutdown_block_reason: None,
         #[cfg(target_os = "linux")]
         dpi_context: GetThreadDpiAwarenessContext(),
         #[cfg(target_os = "linux")]
@@ -2083,14 +2091,14 @@ pub unsafe extern "win64" fn CreateWindowExW(
                 apply_current_cursor(&[window]);
             }
             linux_ui::post_size(entry);
-            rt::log(format_args!(
+            rt::log!(format_args!(
                 "  host window xid 0x{:X} ({}x{})",
                 host_window.xid, host_w, host_h
             ));
         }
     }
 
-    rt::log(format_args!(
+    rt::log!(format_args!(
         "CreateWindowExW(class={:?}, title={title:?}, style=0x{style:X}, ex=0x{ex_style:X}, {width}x{height} @ ({x},{y})) -> hwnd 0x{window:X}",
         class.name
     ));
@@ -2271,8 +2279,8 @@ pub extern "win64" fn ShowWindow(_window: usize, _command: i32) -> i32 {
         let cmd = if _command == 10 { 1 } else { _command };
         let result = unsafe { host_show_window(_window, cmd) };
         refresh_guest_tls_after_host_call();
-        if std::env::var_os("MEAD_TRACE_WINDOW").is_some() {
-            rt::log(format_args!(
+        if mead_rt::trace_enabled("MEAD_TRACE_WINDOW") {
+            rt::log!(format_args!(
                 "ShowWindow(hwnd=0x{_window:X}, command={_command}) -> {result}"
             ));
         }
@@ -2288,8 +2296,8 @@ pub extern "win64" fn ShowWindow(_window: usize, _command: i32) -> i32 {
         const MAXIMIZED: u32 = 0x0100_0000;
         let mut windows = WINDOWS.lock().unwrap();
         let Some(window) = windows.iter_mut().find(|window| window.hwnd == _window) else { return 0; };
-        if std::env::var_os("MEAD_TRACE_WINDOW").is_some() {
-            rt::log(format_args!("ShowWindow(hwnd=0x{_window:X}, command={_command}, bounds={:?})", window.bounds));
+        if mead_rt::trace_enabled("MEAD_TRACE_WINDOW") {
+            rt::log!(format_args!("ShowWindow(hwnd=0x{_window:X}, command={_command}, bounds={:?})", window.bounds));
         }
         let previous = window.style & VISIBLE != 0;
         let visible = _command != 0;
@@ -2426,8 +2434,8 @@ pub extern "win64" fn SetWindowPos(
     }
     #[cfg(target_os = "linux")]
     {
-        if std::env::var_os("MEAD_TRACE_WINDOW").is_some() {
-            rt::log(format_args!("SetWindowPos(hwnd=0x{_window:X}, x={_x}, y={_y}, w={_width}, h={_height}, flags=0x{_flags:X})"));
+        if mead_rt::trace_enabled("MEAD_TRACE_WINDOW") {
+            rt::log!(format_args!("SetWindowPos(hwnd=0x{_window:X}, x={_x}, y={_y}, w={_width}, h={_height}, flags=0x{_flags:X})"));
         }
         let bounds = WINDOWS.lock().unwrap().iter()
             .find(|entry| entry.hwnd == _window).map(|entry| entry.bounds);
@@ -2508,13 +2516,13 @@ pub unsafe extern "win64" fn GetClientRect(_window: usize, rect: *mut u8) -> i32
     {
         let result = unsafe { host_get_client_rect(_window, rect) };
         refresh_guest_tls_after_host_call();
-        if result != 0 && !rect.is_null() && std::env::var_os("MEAD_TRACE_WINDOW").is_some() {
+        if result != 0 && !rect.is_null() && mead_rt::trace_enabled("MEAD_TRACE_WINDOW") {
             let fields = rect.cast::<i32>();
             let left = unsafe { fields.read() };
             let top = unsafe { fields.add(1).read() };
             let right = unsafe { fields.add(2).read() };
             let bottom = unsafe { fields.add(3).read() };
-            rt::log(format_args!(
+            rt::log!(format_args!(
                 "GetClientRect(hwnd=0x{_window:X}) -> {}x{}",
                 right - left,
                 bottom - top
@@ -3112,6 +3120,36 @@ pub extern "win64" fn WindowFromDC(dc: usize) -> usize {
 #[cfg(target_os = "linux")]
 pub extern "win64" fn GetDesktopWindow() -> usize {
     0x1001_ffff
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe extern "win64" fn ShutdownBlockReasonCreate(window: usize, reason: *const u16) -> i32 {
+    let Some(reason) = (unsafe { rt::wide_to_string(reason) }) else {
+        rt::set_guest_last_error(87);
+        return 0;
+    };
+    let reason = reason.encode_utf16().take(255).collect::<Vec<_>>();
+    set_shutdown_block_reason(window, Some(String::from_utf16_lossy(&reason)))
+}
+
+#[cfg(target_os = "linux")]
+pub extern "win64" fn ShutdownBlockReasonDestroy(window: usize) -> i32 {
+    set_shutdown_block_reason(window, None)
+}
+
+#[cfg(target_os = "linux")]
+fn set_shutdown_block_reason(window: usize, reason: Option<String>) -> i32 {
+    let mut windows = WINDOWS.lock().unwrap();
+    let Some(entry) = windows.iter_mut().find(|entry| entry.hwnd == window && !entry.destroying) else {
+        rt::set_guest_last_error(1400);
+        return 0;
+    };
+    if entry.owner_thread != crate::kernel32::GetCurrentThreadId() {
+        rt::set_guest_last_error(5);
+        return 0;
+    }
+    entry.shutdown_block_reason = reason;
+    1
 }
 
 #[cfg(target_os = "linux")]
@@ -4251,7 +4289,7 @@ pub extern "win64" fn DefWindowProcW(_window: usize, message: u32, wp: usize, _l
             }
             0x0014 => 1, // WM_ERASEBKGND: claim to have erased the background
             _ => {
-                rt::log(format_args!(
+                rt::log!(format_args!(
                     "DefWindowProcW(msg=0x{message:X}, wp=0x{wp:X})"
                 ));
                 0
@@ -4379,6 +4417,7 @@ pub extern "win64" fn PostThreadMessageW(thread: u32, message: u32, wp: usize, l
         point: pointer_position(),
         pointer: None,
     });
+    linux_message_wait::notify();
     1
 }
 
@@ -4404,7 +4443,9 @@ pub(crate) unsafe fn wait_for_objects_or_messages(
         return unsafe { crate::sync::WaitForMultipleObjects(count, handles, i32::from(all), timeout) };
     }
     let start = std::time::Instant::now();
+    let waiter = (timeout != 0).then(linux_message_wait::Waiter::new);
     loop {
+        if let Some(waiter) = &waiter { waiter.clear(); }
         drain_host_events();
         let (present, changed) = message_queue_status(mask, false);
         let input = if flags & INPUT_AVAILABLE != 0 { present } else { changed } != 0;
@@ -4416,13 +4457,13 @@ pub(crate) unsafe fn wait_for_objects_or_messages(
             return count;
         }
         let delay = if timeout == u32::MAX {
-            10
+            u64::MAX
         } else {
             let remaining = u64::from(timeout).saturating_sub(start.elapsed().as_millis() as u64);
             if remaining == 0 { return crate::sync::WAIT_TIMEOUT; }
-            remaining.min(10)
+            remaining
         };
-        std::thread::sleep(std::time::Duration::from_millis(delay));
+        if let Some(waiter) = &waiter { waiter.wait(delay); }
     }
 }
 
@@ -4510,7 +4551,9 @@ pub unsafe extern "win64" fn GetMessageW(
             rt::set_guest_last_error(87); // ERROR_INVALID_PARAMETER
             return -1;
         }
+        let waiter = linux_message_wait::Waiter::new();
         loop {
+            waiter.clear();
             note_message_activity();
             drain_host_events();
             linux_win_events::pump();
@@ -4523,8 +4566,7 @@ pub unsafe extern "win64" fn GetMessageW(
                 }
                 return if queued.message == WM_QUIT { 0 } else { 1 };
             }
-            mead_host::linux_x11::pump();
-            std::thread::sleep(std::time::Duration::from_millis(15));
+            waiter.wait(u64::MAX);
         }
     }
     #[cfg(not(any(windows, target_os = "linux")))]
@@ -4610,13 +4652,13 @@ pub unsafe extern "win64" fn TranslateMessage(_message: *const u8) -> i32 {
 pub unsafe extern "win64" fn DispatchMessageW(message: *const u8) -> isize {
     #[cfg(windows)]
     {
-        if !message.is_null() && std::env::var_os("MEAD_TRACE_INPUT").is_some() {
+        if !message.is_null() && mead_rt::trace_enabled("MEAD_TRACE_INPUT") {
             let message_id = unsafe { message.add(8).cast::<u32>().read_unaligned() };
             if (0x0200..=0x020E).contains(&message_id) || (0x0100..=0x0109).contains(&message_id) {
                 let window = unsafe { message.cast::<usize>().read_unaligned() };
                 let wp = unsafe { message.add(0x10).cast::<usize>().read_unaligned() };
                 let lp = unsafe { message.add(0x18).cast::<isize>().read_unaligned() };
-                rt::log(format_args!(
+                rt::log!(format_args!(
                     "DispatchMessageW(hwnd=0x{window:X}, msg=0x{message_id:X}, wp=0x{wp:X}, lp=0x{lp:X})"
                 ));
             }
@@ -4637,11 +4679,18 @@ pub unsafe extern "win64" fn DispatchMessageW(message: *const u8) -> isize {
         }
         let wp = unsafe { message.add(0x10).cast::<usize>().read_unaligned() };
         let lp = unsafe { message.add(0x18).cast::<isize>().read_unaligned() };
-        if std::env::var_os("MEAD_TRACE_INPUT").is_some() {
-            rt::log(format_args!(
-                "DispatchMessageW(hwnd=0x{hwnd:X}, msg=0x{message_id:X}, wp=0x{wp:X}, lp=0x{lp:X})"
+        if mead_rt::trace_enabled("MEAD_TRACE_INPUT") {
+            let time = unsafe { message.add(0x20).cast::<u32>().read_unaligned() };
+            let last_time = LAST_MESSAGE_TIME.get();
+            rt::log!(format_args!(
+                "DispatchMessageW(hwnd=0x{hwnd:X}, msg=0x{message_id:X}, wp=0x{wp:X}, lp=0x{lp:X}, time={time}, last_time={last_time})"
             ));
         }
+        #[cfg(debug_assertions)]
+        let _span = crate::hang_trace::Span::begin(
+            "DispatchMessageW",
+            format_args!("hwnd={hwnd:#x} msg={message_id:#x} wp={wp:#x} lp={lp:#x}"),
+        );
         if message_id == 0x0113 && lp != 0 {
             let time = unsafe { message.add(0x20).cast::<u32>().read_unaligned() };
             unsafe { call_guest_win64(lp as usize, hwnd, message_id as usize, wp, time as usize) };
@@ -4678,7 +4727,7 @@ fn registered_message(name: &str) -> u32 {
 pub unsafe extern "win64" fn RegisterWindowMessageA(name: *const u8) -> u32 {
     let text = unsafe { crate::kernel32::ms_string(name) };
     let id = registered_message(&text);
-    rt::log(format_args!("RegisterWindowMessageA({text:?}) -> 0x{id:X}"));
+    rt::log!(format_args!("RegisterWindowMessageA({text:?}) -> 0x{id:X}"));
     id
 }
 
@@ -4686,7 +4735,7 @@ pub unsafe extern "win64" fn RegisterWindowMessageA(name: *const u8) -> u32 {
 pub unsafe extern "win64" fn RegisterWindowMessageW(name: *const u16) -> u32 {
     let text = unsafe { rt::wide_to_string(name) }.unwrap_or_default();
     let id = registered_message(&text);
-    rt::log(format_args!("RegisterWindowMessageW({text:?}) -> 0x{id:X}"));
+    rt::log!(format_args!("RegisterWindowMessageW({text:?}) -> 0x{id:X}"));
     id
 }
 
@@ -4734,7 +4783,7 @@ pub unsafe extern "win64" fn MessageBoxW(
     if let Some(result) = mead_host::linux_dialogs::message(&caption, &body, _kind) {
         return result;
     }
-    rt::log(format_args!(
+    rt::log!(format_args!(
         "MessageBoxW({caption:?}) — blocking until dismissed"
     ));
     mead_console::write_text_stdout(&format!(
@@ -5220,8 +5269,8 @@ pub extern "win64" fn PostMessageW(_window: usize, message: u32, wp: usize, _lp:
     {
         let result = unsafe { host_post_message_w(_window, message, wp, _lp) };
         refresh_guest_tls_after_host_call();
-        if std::env::var_os("MEAD_TRACE_INPUT").is_some() {
-            rt::log(format_args!(
+        if mead_rt::trace_enabled("MEAD_TRACE_INPUT") {
+            rt::log!(format_args!(
                 "PostMessageW(hwnd=0x{_window:X}, msg=0x{message:X}, wp=0x{wp:X}, lp=0x{_lp:X}) -> {result}"
             ));
         }
@@ -5230,8 +5279,8 @@ pub extern "win64" fn PostMessageW(_window: usize, message: u32, wp: usize, _lp:
     #[cfg(not(windows))]
     {
         post_queued(_window, message, wp, _lp);
-        if std::env::var_os("MEAD_TRACE_INPUT").is_some() {
-            rt::log(format_args!(
+        if mead_rt::trace_enabled("MEAD_TRACE_INPUT") {
+            rt::log!(format_args!(
                 "PostMessageW(hwnd=0x{_window:X}, msg=0x{message:X}, wp=0x{wp:X}, lp=0x{_lp:X}) -> 1"
             ));
         }
@@ -5294,11 +5343,16 @@ pub extern "win64" fn SendMessageW(_window: usize, message: u32, wp: usize, _lp:
     }
     #[cfg(not(windows))]
     {
+        #[cfg(all(target_os = "linux", debug_assertions))]
+        let _span = crate::hang_trace::Span::begin(
+            "SendMessageW",
+            format_args!("hwnd={_window:#x} msg={message:#x} wp={wp:#x} lp={_lp:#x}"),
+        );
         #[cfg(target_os = "linux")]
         linux_hooks::call_window_proc(_window, message, wp, _lp);
         let result = dispatch_to_wndproc(_window, message, wp, _lp);
-        if std::env::var_os("MEAD_TRACE_INPUT").is_some() {
-            rt::log(format_args!(
+        if mead_rt::trace_enabled("MEAD_TRACE_INPUT") {
+            rt::log!(format_args!(
                 "SendMessageW(hwnd=0x{_window:X}, msg=0x{message:X}, wp=0x{wp:X}) -> 0x{result:X}"
             ));
         }
@@ -5327,10 +5381,10 @@ pub extern "win64" fn CallWindowProcW(
     {
         let result = unsafe { host_call_window_proc_w(_prev, _window, _message, _wp, _lp) };
         refresh_guest_tls_after_host_call();
-        if std::env::var_os("MEAD_TRACE_INPUT").is_some()
+        if mead_rt::trace_enabled("MEAD_TRACE_INPUT")
             && ((0x0200..=0x020E).contains(&_message) || (0x0100..=0x0109).contains(&_message))
         {
-            rt::log(format_args!(
+            rt::log!(format_args!(
                 "CallWindowProcW(hwnd=0x{_window:X}, msg=0x{_message:X}, prev=0x{_prev:X}) -> 0x{result:X}"
             ));
         }
@@ -5540,13 +5594,13 @@ pub unsafe extern "win64" fn GetPropW(window: usize, key: *const u16) -> usize {
     {
         let value = unsafe { host_get_prop_w(window, key) };
         refresh_guest_tls_after_host_call();
-        if std::env::var_os("MEAD_TRACE_WINDOW").is_some() {
+        if mead_rt::trace_enabled("MEAD_TRACE_WINDOW") {
             let name = if (key as usize) <= 0xFFFF {
                 format!("#{}", key as usize)
             } else {
                 format!("{:?}", unsafe { rt::wide_to_string(key) })
             };
-            rt::log(format_args!(
+            rt::log!(format_args!(
                 "GetPropW(hwnd=0x{window:X}, key={name}) -> 0x{value:X}"
             ));
         }
@@ -5578,13 +5632,13 @@ pub unsafe extern "win64" fn SetPropW(window: usize, key: *const u16, value: usi
     {
         let result = unsafe { host_set_prop_w(window, key, value) };
         refresh_guest_tls_after_host_call();
-        if std::env::var_os("MEAD_TRACE_WINDOW").is_some() {
+        if mead_rt::trace_enabled("MEAD_TRACE_WINDOW") {
             let name = if (key as usize) <= 0xFFFF {
                 format!("#{}", key as usize)
             } else {
                 format!("{:?}", unsafe { rt::wide_to_string(key) })
             };
-            rt::log(format_args!(
+            rt::log!(format_args!(
                 "SetPropW(hwnd=0x{window:X}, key={name}, value=0x{value:X}) -> {result}"
             ));
         }
@@ -5615,8 +5669,8 @@ pub unsafe extern "win64" fn RemovePropW(window: usize, key: *const u16) -> usiz
     {
         let value = unsafe { host_remove_prop_w(window, key) };
         refresh_guest_tls_after_host_call();
-        if std::env::var_os("MEAD_TRACE_WINDOW").is_some() {
-            rt::log(format_args!(
+        if mead_rt::trace_enabled("MEAD_TRACE_WINDOW") {
+            rt::log!(format_args!(
                 "RemovePropW(hwnd=0x{window:X}, key=0x{:X}) -> 0x{value:X}",
                 key as usize
             ));
@@ -5651,7 +5705,7 @@ pub unsafe extern "win64" fn LoadCursorW(_instance: usize, name: *const u16) -> 
         let cursor = unsafe { host_load_cursor_w(_instance, name) };
         refresh_guest_tls_after_host_call();
         if (name as usize) <= 0xFFFF {
-            rt::log(format_args!(
+            rt::log!(format_args!(
                 "LoadCursorW(instance=0x{_instance:X}, resource_id={}) -> 0x{cursor:X}",
                 name as usize
             ));
@@ -5793,8 +5847,8 @@ pub unsafe extern "win64" fn GetIconInfo32(icon: usize, output: *mut [u32; 5]) -
     if output.is_null() {
         return 0;
     }
-    let Some((mask, color)) = icon_info_bitmaps(icon) else { return 0 };
-    unsafe { output.write_unaligned([1, 0, 0, mask as u32, color as u32]) };
+    let Some(([x, y], mask, color)) = icon_info_bitmaps(icon) else { return 0 };
+    unsafe { output.write_unaligned([1, x, y, mask as u32, color as u32]) };
     1
 }
 
@@ -5804,9 +5858,9 @@ pub unsafe extern "win64" fn GetIconInfo(icon: usize, output: *mut u8) -> i32 {
         rt::set_guest_last_error(87);
         return 0;
     }
-    let Some((mask, color)) = icon_info_bitmaps(icon) else { return 0 };
+    let Some(([x, y], mask, color)) = icon_info_bitmaps(icon) else { return 0 };
     unsafe {
-        output.cast::<[u32; 4]>().write_unaligned([1, 0, 0, 0]);
+        output.cast::<[u32; 4]>().write_unaligned([1, x, y, 0]);
         output.add(16).cast::<[usize; 2]>().write_unaligned([mask, color]);
     }
     1
@@ -5822,7 +5876,7 @@ fn icon_image(icon: usize) -> Option<linux_toolbar_bitmap::Image> {
 }
 
 #[cfg(target_os = "linux")]
-fn icon_info_bitmaps(icon: usize) -> Option<(usize, usize)> {
+fn icon_info_bitmaps(icon: usize) -> Option<([u32; 2], usize, usize)> {
     let Some(image) = icon_image(icon) else {
         rt::set_guest_last_error(1402);
         return None;
@@ -5839,13 +5893,14 @@ fn icon_info_bitmaps(icon: usize) -> Option<(usize, usize)> {
     let mask = unsafe {
         linux_gdi::CreateBitmap(image.width as i32, image.height as i32, 1, 1, mask_bits.as_ptr())
     };
+    let hotspot = [(image.width / 2) as u32, (image.height / 2) as u32];
     let color = linux_gdi::load_bitmap(image);
     if color == 0 || mask == 0 {
         DeleteObject(color);
         DeleteObject(mask);
         return None;
     }
-    Some((mask, color))
+    Some((hotspot, mask, color))
 }
 
 #[cfg(target_os = "linux")]
@@ -5935,6 +5990,27 @@ fn mouse_key_flags(state: u32) -> usize {
 }
 
 #[cfg(target_os = "linux")]
+fn post_host_pointer(
+    hwnd: usize, message: u32, x: i32, y: i32, state: u32, timestamp: u32, pressed: bool,
+) {
+    // X11 timestamps use the monotonic clock. Preserve the physical interval
+    // between clicks even if the guest drains both events in one batch.
+    let mut monotonic: libc::timespec = unsafe { std::mem::zeroed() };
+    let mut time = message_ticks();
+    if timestamp != 0 && unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut monotonic) } == 0 {
+        let monotonic_ms = (monotonic.tv_sec as u64 * 1000 + monotonic.tv_nsec as u64 / 1_000_000) as u32;
+        let age = monotonic_ms.wrapping_sub(timestamp);
+        // Ignore timestamps outside the local clock domain, such as remote X servers.
+        if age < 60_000 {
+            time = time.wrapping_sub(age);
+        }
+    }
+    linux_send_input::with_metadata(time, 0, || {
+        post_pointer(hwnd, message, x, y, state, pressed.then_some(timestamp));
+    });
+}
+
+#[cfg(target_os = "linux")]
 fn post_pointer(root: usize, message: u32, x: i32, y: i32, state: u32, timestamp: Option<u32>) {
     post_pointer_with_button(root, message, x, y, state, timestamp, 0);
 }
@@ -6009,8 +6085,8 @@ pub extern "win64" fn SetCapture(window: usize) -> usize {
     {
         let previous = unsafe { host_set_capture(window) };
         refresh_guest_tls_after_host_call();
-        if std::env::var_os("MEAD_TRACE_INPUT").is_some() {
-            rt::log(format_args!(
+        if mead_rt::trace_enabled("MEAD_TRACE_INPUT") {
+            rt::log!(format_args!(
                 "SetCapture(hwnd=0x{window:X}) -> 0x{previous:X}"
             ));
         }
@@ -6052,8 +6128,8 @@ pub extern "win64" fn ReleaseCapture() -> i32 {
     {
         let result = unsafe { host_release_capture() };
         refresh_guest_tls_after_host_call();
-        if std::env::var_os("MEAD_TRACE_INPUT").is_some() {
-            rt::log(format_args!("ReleaseCapture() -> {result}"));
+        if mead_rt::trace_enabled("MEAD_TRACE_INPUT") {
+            rt::log!(format_args!("ReleaseCapture() -> {result}"));
         }
         return result;
     }
@@ -6074,10 +6150,10 @@ pub unsafe extern "win64" fn TrackMouseEvent(event: *mut u8) -> i32 {
     {
         let result = unsafe { host_track_mouse_event(event) };
         refresh_guest_tls_after_host_call();
-        if std::env::var_os("MEAD_TRACE_INPUT").is_some() && !event.is_null() {
+        if mead_rt::trace_enabled("MEAD_TRACE_INPUT") && !event.is_null() {
             let flags = unsafe { event.add(4).cast::<u32>().read_unaligned() };
             let window = unsafe { event.add(8).cast::<usize>().read_unaligned() };
-            rt::log(format_args!(
+            rt::log!(format_args!(
                 "TrackMouseEvent(hwnd=0x{window:X}, flags=0x{flags:X}) -> {result}"
             ));
         }
@@ -6432,8 +6508,8 @@ pub extern "win64" fn GetKeyState(key: i32) -> i16 {
     {
         let state = unsafe { host_get_key_state(key) };
         refresh_guest_tls_after_host_call();
-        if std::env::var_os("MEAD_TRACE_INPUT").is_some() {
-            rt::log(format_args!(
+        if mead_rt::trace_enabled("MEAD_TRACE_INPUT") {
+            rt::log!(format_args!(
                 "GetKeyState(vk=0x{key:X}) -> 0x{:04X}",
                 state as u16
             ));
@@ -6456,8 +6532,8 @@ pub extern "win64" fn GetAsyncKeyState(key: i32) -> i16 {
     {
         let state = unsafe { host_get_async_key_state(key) };
         refresh_guest_tls_after_host_call();
-        if std::env::var_os("MEAD_TRACE_INPUT").is_some() {
-            rt::log(format_args!(
+        if mead_rt::trace_enabled("MEAD_TRACE_INPUT") {
+            rt::log!(format_args!(
                 "GetAsyncKeyState(vk=0x{key:X}) -> 0x{:04X}",
                 state as u16
             ));
@@ -6622,7 +6698,7 @@ pub unsafe extern "win64" fn RegisterRawInputDevices(
     count: u32,
     size: u32,
 ) -> i32 {
-    rt::log(format_args!(
+    rt::log!(format_args!(
         "RegisterRawInputDevices(n={count}, size={size}) -> accepted"
     ));
     let _ = devices;
@@ -7353,7 +7429,7 @@ pub unsafe extern "win64" fn LoadMenuW(instance: usize, menu_name: *const u16) -
         let menu = linux_ui::load_menu(unsafe { std::slice::from_raw_parts(ptr, _size as usize) }).unwrap_or(0);
         #[cfg(not(target_os = "linux"))]
         let menu = unsafe { LoadMenuIndirectW(ptr) };
-        rt::log(format_args!(
+        rt::log!(format_args!(
             "LoadMenuW(0x{:X}) -> 0x{menu:X} (from guest RT_MENU)",
             menu_name as usize
         ));
@@ -7497,7 +7573,7 @@ pub unsafe extern "win64" fn LoadAcceleratorsW(instance: usize, table_name: *con
         let handle = NEXT_HACCEL.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let count = list.len();
         ACCEL_TABLES.lock().unwrap().insert(handle, list);
-        rt::log(format_args!(
+        rt::log!(format_args!(
             "LoadAcceleratorsW(0x{:X}) -> 0x{handle:X} ({count} entries)",
             table_name as usize
         ));
@@ -7718,7 +7794,7 @@ pub unsafe extern "win64" fn DialogBoxParamW(
     if let Some((ptr, _size)) =
         unsafe { crate::resources::find_resource_by_name_or_id(instance, mead_pe::RT_DIALOG, template_name) }
     {
-        rt::log(format_args!(
+        rt::log!(format_args!(
             "DialogBoxParamW(0x{:X}) -> launching from guest RT_DIALOG",
             template_name as usize
         ));
@@ -7773,7 +7849,7 @@ pub unsafe extern "win64" fn CreateDialogIndirectParamW(
     #[cfg(target_os = "linux")]
     {
         let size = rt::arena().tracked_size(template as usize);
-        rt::log(format_args!("CreateDialogIndirectParamW(template={template:p}, size={size:?})"));
+        rt::log!(format_args!("CreateDialogIndirectParamW(template={template:p}, size={size:?})"));
         if let Some(size) = size {
             let data = unsafe { std::slice::from_raw_parts(template, size) };
             return unsafe { linux_dialog_template::create(data, _instance, parent, dialog_proc, init_param, false) };
@@ -7798,7 +7874,7 @@ pub unsafe extern "win64" fn CreateDialogParamW(
     if let Some((ptr, _size)) =
         unsafe { crate::resources::find_resource_by_name_or_id(instance, mead_pe::RT_DIALOG, template_name) }
     {
-        rt::log(format_args!(
+        rt::log!(format_args!(
             "CreateDialogParamW(0x{:X}) -> creating from guest RT_DIALOG",
             template_name as usize
         ));
@@ -8023,7 +8099,7 @@ pub(crate) fn dialog_guest_path(path: &std::path::Path, save: bool) -> Option<St
 
 pub unsafe extern "win64" fn GetOpenFileNameW(ofn: *mut u8) -> i32 {
     if let Ok(path) = std::env::var("MEAD_FILE_DIALOG_PATH") {
-        rt::log(format_args!(
+        rt::log!(format_args!(
             "GetOpenFileNameW -> synthetic path {path:?} (from MEAD_FILE_DIALOG_PATH)"
         ));
         #[cfg(target_os = "linux")]
@@ -8053,7 +8129,7 @@ pub unsafe extern "win64" fn GetOpenFileNameW(ofn: *mut u8) -> i32 {
 
 pub unsafe extern "win64" fn GetSaveFileNameW(ofn: *mut u8) -> i32 {
     if let Ok(path) = std::env::var("MEAD_FILE_DIALOG_PATH") {
-        rt::log(format_args!(
+        rt::log!(format_args!(
             "GetSaveFileNameW -> synthetic path {path:?} (from MEAD_FILE_DIALOG_PATH)"
         ));
         #[cfg(target_os = "linux")]

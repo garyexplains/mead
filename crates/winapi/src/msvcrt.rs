@@ -134,7 +134,7 @@ pub unsafe extern "win64" fn __wgetmainargs(
 }
 
 pub extern "win64" fn terminate_() {
-    rt::log(format_args!("?terminate@@YAXXZ -> abort run"));
+    rt::log!(format_args!("?terminate@@YAXXZ -> abort run"));
     rt::set_guest_exit_code(3);
     std::process::exit(3);
 }
@@ -151,15 +151,15 @@ pub extern "win64" fn __set_app_type(app_type: i32) {
         2 => "GUI",
         _ => "unknown",
     };
-    rt::log(format_args!("msvcrt!__set_app_type(app={kind})"));
+    rt::log!(format_args!("msvcrt!__set_app_type(app={kind})"));
 }
 
 pub extern "win64" fn __setusermatherr(_handler: usize) {
-    rt::log(format_args!("__setusermatherr(handler=0x{_handler:X})"));
+    rt::log!(format_args!("__setusermatherr(handler=0x{_handler:X})"));
 }
 
 pub extern "win64" fn _amsg_exit(code: i32) {
-    rt::log(format_args!(
+    rt::log!(format_args!(
         "msvcrt!_amsg_exit(code={code}) -> fatal startup failure"
     ));
     rt::set_guest_exit_code(3);
@@ -181,7 +181,7 @@ pub extern "win64" fn _cexit() {
 pub extern "win64" fn _c_exit() {}
 
 pub extern "win64" fn _exit(exit_code: i32) {
-    rt::log(format_args!("msvcrt!_exit(code={exit_code})"));
+    rt::log!(format_args!("msvcrt!_exit(code={exit_code})"));
     rt::set_guest_exit_code(exit_code as i64);
     std::process::exit(exit_code);
 }
@@ -204,7 +204,7 @@ pub extern "win64" fn _initterm(start: *mut usize, end: *mut usize) {
         }
     }
     if count > 0 {
-        rt::log(format_args!("msvcrt!_initterm ran {count} initializers"));
+        rt::log!(format_args!("msvcrt!_initterm ran {count} initializers"));
     }
 }
 
@@ -215,8 +215,11 @@ pub extern "win64" fn _XcptFilter(_xcode: u64, _info: *mut u8) -> i64 {
 #[inline(never)]
 pub unsafe extern "win64" fn exit(exit_code: i32) {
     _cexit();
-    trap_backtrace("msvcrt!exit");
-    rt::log(format_args!("msvcrt!exit(code={exit_code})"));
+    #[cfg(debug_assertions)]
+    if rt::trace_output_enabled() {
+        trap_backtrace("msvcrt!exit");
+    }
+    rt::log!(format_args!("msvcrt!exit(code={exit_code})"));
     rt::set_guest_exit_code(exit_code as i64);
     std::process::exit(exit_code);
 }
@@ -225,6 +228,7 @@ pub unsafe extern "win64" fn exit(exit_code: i32) {
 /// frames; a raw upward stack scan finds the guest return addresses (the
 /// manually mapped image is invisible to the module list, so symbolication
 /// can't see it — but its addresses are right there on the stack).
+#[cfg(debug_assertions)]
 pub(crate) fn trap_backtrace(trap: &'static str) {
     let base = rt::guest_image_base();
     let size = rt::guest_image_size();
@@ -249,11 +253,11 @@ pub(crate) fn trap_backtrace(trap: &'static str) {
     }
 
     let bt = std::backtrace::Backtrace::force_capture();
-    rt::log(format_args!(
+    rt::log!(format_args!(
         "--- backtrace at {trap} (guest base 0x{base:X}, size 0x{size:X}) ---"
     ));
     for (addr, value) in &guest_hits {
-        rt::log(format_args!(
+        rt::log!(format_args!(
             "  guest-ret [stack 0x{addr:X}] -> guest rva 0x{:X}",
             value - base
         ));
@@ -264,7 +268,7 @@ pub(crate) fn trap_backtrace(trap: &'static str) {
         let trimmed = line.trim();
         if trimmed.starts_with("mead::") || trimmed.starts_with("std::sys::backtrace::__rust_begin")
         {
-            rt::log(format_args!("  host: {trimmed}"));
+            rt::log!(format_args!("  host: {trimmed}"));
         }
     }
 }
@@ -330,13 +334,13 @@ fn allocate_malloc(size: usize) -> *mut u8 {
     if crate::kernel32::has_commit_limit() {
         return crate::kernel32::HeapAlloc(crate::kernel32::PROCESS_HEAP, 0, size.max(1)) as *mut u8;
     }
-    // Cap runaway allocations; phase 1 never reclaims (leak pool).
+    // Cap runaway allocations before requesting host memory.
     const MAX_ALLOC: usize = 256 * 1024 * 1024;
     if size == 0 {
         return rt::arena().alloc_tracked(16, 16);
     }
     if size > MAX_ALLOC {
-        rt::log(format_args!("malloc({size:#X}) refuses oversized request"));
+        rt::log!(format_args!("malloc({size:#X}) refuses oversized request"));
         return std::ptr::null_mut();
     }
     rt::arena().alloc_tracked(size, 16)
@@ -698,7 +702,7 @@ pub extern "win64" fn abort() -> ! {
     if let Some(handler) = take_signal(SIGABRT) {
         call_signal_handler(SIGABRT, handler);
     }
-    rt::log(format_args!("msvcrt!abort -> exit(3)"));
+    rt::log!(format_args!("msvcrt!abort -> exit(3)"));
     std::process::exit(3)
 }
 
@@ -1461,11 +1465,11 @@ pub unsafe extern "win64" fn _wfopen(path: *const u16, _mode: *const u16) -> usi
     let path_text = rt::wide_to_string(path).unwrap_or_default();
     let lower = path_text.to_ascii_lowercase();
     if lower.ends_with("conin$") {
-        rt::log(format_args!("_wfopen({path_text:?}) -> console input"));
+        rt::log!(format_args!("_wfopen({path_text:?}) -> console input"));
         return std_files()[0];
     }
     if lower.ends_with("conout$") {
-        rt::log(format_args!("_wfopen({path_text:?}) -> console output"));
+        rt::log!(format_args!("_wfopen({path_text:?}) -> console output"));
         return std_files()[1];
     }
     #[cfg(target_os = "linux")]
@@ -1510,10 +1514,10 @@ pub unsafe extern "win64" fn fgetwc(_file: usize) -> i32 {
     }
     let mut queue = INPUT_QUEUE.lock().unwrap();
     if queue.is_empty() {
-        rt::log(format_args!("msvcrt!fgetwc waiting for host input"));
+        rt::log!(format_args!("msvcrt!fgetwc waiting for host input"));
         match mead_console::read_line_stdin() {
             Some(units) => {
-                rt::log(format_args!(
+                rt::log!(format_args!(
                     "msvcrt!fgetwc received {:?}",
                     String::from_utf16_lossy(&units)
                 ));
@@ -1527,7 +1531,7 @@ pub unsafe extern "win64" fn fgetwc(_file: usize) -> i32 {
     }
     let value = queue.pop_front().unwrap_or(WEOF);
     if value == WEOF || value == b'\n' as i32 {
-        rt::log(format_args!("msvcrt!fgetwc -> {value}"));
+        rt::log!(format_args!("msvcrt!fgetwc -> {value}"));
     }
     value
 }
@@ -1546,7 +1550,7 @@ pub unsafe extern "win64" fn swscanf(
 ) -> i32 {
     let text = wide_text(src);
     let fmt_text = wide_text(fmt);
-    rt::log(format_args!("swscanf(src={text:?}, fmt={fmt_text:?})"));
+    rt::log!(format_args!("swscanf(src={text:?}, fmt={fmt_text:?})"));
     convert_scan(&text, &fmt_text, [a, b, c, d].into_iter(), true, false)
 }
 
@@ -1751,7 +1755,7 @@ pub unsafe extern "win64" fn exception_what(this: *const u8) -> *const u8 {
 pub extern "win64" fn type_info_dtor(_this: *mut u8) {}
 pub extern "win64" fn operator_delete_sym(_ptr: *mut u8) {}
 pub extern "win64" fn _purecall() -> i32 {
-    rt::log(format_args!("_purecall -> guest bug"));
+    rt::log!(format_args!("_purecall -> guest bug"));
     rt::set_guest_exit_code(3);
     std::process::exit(3);
 }
@@ -1788,7 +1792,7 @@ pub extern "win64" fn __CxxFrameHandler4(_a: usize, _b: usize, _c: usize, _d: us
 }
 
 pub extern "win64" fn _CxxThrowException(_object: *mut u8, _info: *const u8) -> ! {
-    rt::log(format_args!(
+    rt::log!(format_args!(
         "_CxxThrowException -> unhandled or unsupported guest C++ exception"
     ));
     rt::set_guest_exit_code(3);
@@ -1806,7 +1810,7 @@ pub unsafe extern "win64" fn _vsnwprintf(
     } else {
         wide_text(fmt)
     };
-    rt::log(format_args!(
+    rt::log!(format_args!(
         "msvcrt!_vsnwprintf(count={count}, fmt={format_text:?}, va=0x{va:X})"
     ));
     if dst.is_null() || fmt.is_null() {
@@ -1819,9 +1823,9 @@ pub unsafe extern "win64" fn _vsnwprintf(
     let Some(text) = (unsafe { format_printf(&format_text, va, true) }) else {
         return -1;
     };
-    let preview: String = text.chars().take(160).collect();
-    rt::log(format_args!(
-        "msvcrt!_vsnwprintf rendered {} chars: {preview:?}", text.encode_utf16().count()
+    rt::log!(format_args!(
+        "msvcrt!_vsnwprintf rendered {} chars: {:?}", text.encode_utf16().count(),
+        text.chars().take(160).collect::<String>()
     ));
     let units: Vec<u16> = text.encode_utf16().collect();
     let take = units.len().min(count);
@@ -1959,12 +1963,39 @@ pub(crate) unsafe fn format_narrow_printf(fmt: *const u8, va: usize) -> Option<V
 }
 
 pub(crate) unsafe fn format_printf(fmt: &str, va: usize, wide: bool) -> Option<String> {
+    unsafe { format_printf_with(fmt, wide, false, |index, _| {
+        (va != 0).then(|| (va as *const u64).add(index).read_unaligned())
+    }) }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe fn format_printf32(fmt: &str, va: u32, wide: bool) -> Option<String> {
+    let mut slot = va as usize as *const u32;
+    unsafe { format_printf_with(fmt, wide, true, |_, double| {
+        if slot.is_null() {
+            return None;
+        }
+        let value = if double { slot.cast::<u64>().read_unaligned() } else { u64::from(slot.read_unaligned()) };
+        slot = slot.add(if double { 2 } else { 1 });
+        Some(value)
+    }) }
+}
+
+unsafe fn format_printf_with(
+    fmt: &str, wide: bool, x86: bool, mut read: impl FnMut(usize, bool) -> Option<u64>,
+) -> Option<String> {
     const MAX_FIELD: usize = 4096;
 
     let mut out = String::new();
-    let mut args = (0..64).map(|index| {
-        (va != 0).then(|| unsafe { (va as *const usize).add(index).read_unaligned() })
-    });
+    let mut index = 0;
+    let mut next = |double| {
+        if index == 64 {
+            return None;
+        }
+        let value = read(index, double);
+        index += 1;
+        value
+    };
     let mut chars = fmt.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch != '%' {
@@ -1992,7 +2023,7 @@ pub(crate) unsafe fn format_printf(fmt: &str, va: usize, wide: bool) -> Option<S
         }
         let width = if chars.peek() == Some(&'*') {
             chars.next();
-            let width = args.next()?? as i32;
+            let width = next(false)? as i32;
             left_align |= width < 0;
             width.unsigned_abs() as usize
         } else {
@@ -2002,7 +2033,7 @@ pub(crate) unsafe fn format_printf(fmt: &str, va: usize, wide: bool) -> Option<S
             chars.next();
             if chars.peek() == Some(&'*') {
                 chars.next();
-                usize::try_from(args.next()?? as i32).ok()
+                usize::try_from(next(false)? as i32).ok()
             } else {
                 Some(printf_field(&mut chars)?)
             }
@@ -2028,14 +2059,18 @@ pub(crate) unsafe fn format_printf(fmt: &str, va: usize, wide: bool) -> Option<S
             Some('I') => {
                 if chars.next_if_eq(&'6').is_some() {
                     chars.next_if_eq(&'4')?;
+                    true
+                } else {
+                    !x86
                 }
-                true
             }
-            Some('j' | 'z' | 't') => true,
+            Some('j') => true,
+            Some('z' | 't') => !x86,
             _ => false,
         };
         let spec = chars.next()?;
-        let slot = args.next()??;
+        let floating = matches!(spec, 'f' | 'F' | 'e' | 'E' | 'g' | 'G');
+        let slot = next(floating || long_long && matches!(spec, 'd' | 'i' | 'u' | 'x' | 'X' | 'o'))?;
         let mut formatted = match spec {
             's' | 'S' => {
                 let string_wide = match modifier {

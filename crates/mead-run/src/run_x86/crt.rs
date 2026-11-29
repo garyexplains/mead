@@ -54,6 +54,14 @@ pub(super) fn is_crt(name: &str) -> bool {
     matches!(name.as_str(), "ucrtbase.dll" | "msvcrt.dll") || name.starts_with("api-ms-win-crt-")
 }
 
+pub(super) fn handles_export(dll: &str, name: &[u8]) -> bool {
+    is_crt(dll)
+        || (dll.eq_ignore_ascii_case("vcruntime140.dll")
+            && matches!(name, b"memcmp" | b"memcpy" | b"memmove" | b"memset"
+                | b"__current_exception" | b"__current_exception_context"
+                | b"__std_exception_copy" | b"__std_exception_destroy" | b"__std_terminate" | b"_purecall"))
+}
+
 pub(super) const EXPORTS: &[&str] = &[
     "_invalid_parameter",
     "_get_invalid_parameter_handler",
@@ -109,6 +117,17 @@ pub(super) const EXPORTS: &[&str] = &[
     "terminate",
     "set_terminate",
     "_seh_filter_exe",
+    "_seh_filter_dll",
+    "__std_terminate",
+    "_purecall",
+    "_malloc_base",
+    "_calloc_base",
+    "_free_base",
+    "strcpy_s",
+    "atol",
+    "__stdio_common_vsprintf_s",
+    "__stdio_common_vsnprintf_s",
+    "__stdio_common_vswprintf",
     "_controlfp_s",
     "_controlfp",
     "__setusermatherr",
@@ -586,7 +605,7 @@ pub(super) fn dispatch(runtime: &Arc<Runtime>, name: &str, a: &[u32]) -> io::Res
             cleanup(runtime)?;
             0
         }
-        "_c_exit" | "_seh_filter_exe" => 0,
+        "_c_exit" | "_seh_filter_exe" | "_seh_filter_dll" => 0,
         "_register_thread_local_exe_atexit_callback" => {
             runtime.crt.lock().unwrap().tls_exit = a[0];
             0
@@ -781,7 +800,7 @@ pub(super) fn dispatch(runtime: &Arc<Runtime>, name: &str, a: &[u32]) -> io::Res
                 0
             }
         }
-        "malloc" => loop {
+        "malloc" | "_malloc_base" => loop {
             let block = low_allocate(&runtime.allocations, (a[0] as usize).max(1));
             if block != 0 {
                 break block;
@@ -798,11 +817,11 @@ pub(super) fn dispatch(runtime: &Arc<Runtime>, name: &str, a: &[u32]) -> io::Res
                 break 0;
             }
         },
-        "calloc" => a[0].checked_mul(a[1]).map_or(0, |size| {
+        "calloc" | "_calloc_base" => a[0].checked_mul(a[1]).map_or(0, |size| {
             low_allocate(&runtime.allocations, (size as usize).max(1))
         }),
         "realloc" => reallocate(runtime, a[0], a[1] as usize),
-        "free" => {
+        "free" | "_free_base" => {
             runtime.allocations.lock().unwrap().remove(&a[0]);
             0
         }
@@ -812,6 +831,35 @@ pub(super) fn dispatch(runtime: &Arc<Runtime>, name: &str, a: &[u32]) -> io::Res
             .unwrap()
             .get(&a[0])
             .map_or(u32::MAX, |block| block.requested as u32),
+        "atol" => {
+            if a[0] == 0 {
+                0
+            } else {
+                let input = unsafe { CStr::from_ptr(a[0] as *const i8) }.to_bytes();
+                let input = input.trim_ascii_start();
+                let (negative, digits) = match input.first() {
+                    Some(b'-') => (true, &input[1..]),
+                    Some(b'+') => (false, &input[1..]),
+                    _ => (false, input),
+                };
+                let magnitude = digits.iter().take_while(|byte| byte.is_ascii_digit())
+                    .fold(0i64, |n, digit| n.saturating_mul(10).saturating_add(i64::from(*digit - b'0')));
+                let number = if negative { -magnitude } else { magnitude };
+                number.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as u32
+            }
+        }
+        "strcpy_s" => {
+            let result = unsafe { mead_winapi::msvcrt::strcpy_s(a[0] as *mut u8, a[1] as usize, a[2] as *const u8) };
+            if result != 0 {
+                let errno = runtime.crt.lock().unwrap().errno(runtime);
+                if errno != 0 { set(errno, result as u32); }
+                invalid_parameter(runtime, &[0; 5])?;
+            }
+            result as u32
+        }
+        "__stdio_common_vsprintf_s" | "__stdio_common_vsnprintf_s" | "__stdio_common_vswprintf" => unsafe {
+            common_printf(name, a)
+        },
         "memmove" | "memcpy" | "memset" => {
             if a[2] != 0 {
                 unsafe {
@@ -899,6 +947,51 @@ fn command_tail(addresses: [u32; 2], wide: bool) -> u32 {
     address
 }
 
+unsafe fn common_printf(name: &str, a: &[u32]) -> u32 {
+    let wide = name == "__stdio_common_vswprintf";
+    let counted = name == "__stdio_common_vsnprintf_s";
+    let format_index = if counted { 5 } else { 4 };
+    let output = a[2] as *mut u8;
+    let capacity = a[3] as usize;
+    let format = a[format_index];
+    if format == 0 || (output.is_null() && !(wide && capacity == 0)) {
+        return u32::MAX;
+    }
+    let format = if wide {
+        unsafe { mead_rt::wide_to_string(format as *const u16) }.unwrap_or_default()
+    } else {
+        unsafe { CStr::from_ptr(format as *const i8) }.to_bytes().iter().copied().map(char::from).collect()
+    };
+    let Some(text) = (unsafe { mead_winapi::msvcrt::format_printf32(&format, a[format_index + 2], wide) }) else {
+        return u32::MAX;
+    };
+    if wide {
+        let units: Vec<_> = text.encode_utf16().collect();
+        if output.is_null() { return units.len() as u32; }
+        if units.len() >= capacity {
+            if capacity != 0 { unsafe { output.cast::<u16>().write_unaligned(0) }; }
+            return u32::MAX;
+        }
+        unsafe { mead_winapi::kernel32::write_wide_zero_terminated(output.cast(), &units) }.unwrap_or(0)
+    } else {
+        let bytes: Vec<_> = text.chars().map(|ch| u8::try_from(ch as u32).unwrap_or(b'?')).collect();
+        let count = if counted { a[4] as usize } else { usize::MAX };
+        let length = bytes.len().min(count).min(capacity.saturating_sub(1));
+        if capacity != 0 {
+            let copy = if bytes.len() < capacity || counted && (count < capacity || a[4] == u32::MAX) {
+                length
+            } else {
+                0
+            };
+            unsafe {
+                ptr::copy_nonoverlapping(bytes.as_ptr(), output, copy);
+                output.add(copy).write(0);
+            }
+        }
+        if bytes.len() >= capacity || length < bytes.len() { u32::MAX } else { length as u32 }
+    }
+}
+
 pub(super) fn exit_status(
     runtime: &Arc<Runtime>,
     name: &str,
@@ -915,8 +1008,8 @@ pub(super) fn exit_status(
             Some(mead_winapi::ucrt::STATUS_INVALID_CRUNTIME_PARAMETER)
         }
         "_invoke_watson" => Some(mead_winapi::ucrt::STATUS_INVALID_CRUNTIME_PARAMETER),
-        "abort" => Some(3),
-        "terminate" => {
+        "abort" | "_purecall" => Some(3),
+        "terminate" | "__std_terminate" => {
             let handler = runtime.crt.lock().unwrap().terminate_handler;
             if handler != 0 {
                 runtime.call_guest(handler, &[])?;

@@ -615,7 +615,7 @@ unsafe extern "win64" fn capture_error_context(
 }
 
 pub fn terminate_winrt_error(status: u32) -> ! {
-    mead_rt::log(format_args!(
+    mead_rt::log!(format_args!(
         "RoFailFastWithErrorContext(HRESULT {status:#010x})"
     ));
     unsafe { crate::kernel32::RaiseFailFastException(std::ptr::null(), std::ptr::null(), 0) }
@@ -629,7 +629,7 @@ pub unsafe extern "win64" fn RoFailFastWithErrorContext(status: i32) -> ! {
                 let error = unsafe { &*from_classic(classic) };
                 if let Ok(frames) = error.context.frames.try_lock() {
                     if !frames.is_empty() {
-                        mead_rt::log(format_args!("WinRT fail-fast stack: {frames:016x?}"));
+                        mead_rt::log!(format_args!("WinRT fail-fast stack: {frames:016x?}"));
                     }
                 }
             }
@@ -646,14 +646,14 @@ pub unsafe extern "win64" fn RoReportUnhandledError(info: usize) -> i32 {
     let result = unsafe { SetRestrictedErrorInfo(info) };
     if result >= 0 {
         if let Some(status) = unsafe { reported_status(info) } {
-            mead_rt::log(format_args!(
+            mead_rt::log!(format_args!(
                 "Unhandled WinRT error (HRESULT {:#010x})",
                 status as u32
             ));
             if let Some(frames) = unsafe { originated_frames(info) } {
                 let frames = frames.lock().unwrap();
                 if !frames.is_empty() {
-                    mead_rt::log(format_args!("WinRT error stack: {frames:016x?}"));
+                    mead_rt::log!(format_args!("WinRT error stack: {frames:016x?}"));
                 }
             }
         }

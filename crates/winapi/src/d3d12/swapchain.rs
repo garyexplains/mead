@@ -510,7 +510,7 @@ unsafe fn create_window_chain(
     fullscreen: *const Fullscreen, restrict: *const Object, out: *mut *const Object,
     core_window: Option<CoreWindow>,
 ) -> i32 {
-    super::trace(format_args!("DXGI CreateSwapChainForHwnd({hwnd:#x})"));
+    super::trace!(format_args!("DXGI CreateSwapChainForHwnd({hwnd:#x})"));
     if let Err(error) = unsafe { output(out) } {
         return error;
     }
@@ -539,7 +539,7 @@ unsafe fn create_window_chain(
         }
     };
     let mut desc = unsafe { desc.read_unaligned() };
-    super::trace(format_args!("DXGI swap chain description {desc:?}"));
+    super::trace!(format_args!("DXGI swap chain description {desc:?}"));
     if let Err(error) = size_for(hwnd, &mut desc) {
         return error;
     }
@@ -549,7 +549,7 @@ unsafe fn create_window_chain(
     let frames = match Frames::new(device, desc) {
         Ok(frames) => frames,
         Err(error) => {
-            super::trace(format_args!("DXGI swap chain buffers failed: {error:#x}"));
+            super::trace!(format_args!("DXGI swap chain buffers failed: {error:#x}"));
             return error;
         }
     };
@@ -761,7 +761,7 @@ fn resize_buffers(
                 != 0
         })
     {
-        super::trace(format_args!(
+        super::trace!(format_args!(
             "DXGI ResizeBuffers rejected: width={width}, height={height}, flags={flags:#x}"
         ));
         return INVALID_CALL;
@@ -1189,7 +1189,7 @@ unsafe fn present_frame(
         sync_qpc_time: (refresh * period) as i64,
         sync_gpu_time: 0,
     });
-    super::trace(format_args!("DXGI presented frame {}", state.presents));
+    super::trace!(format_args!("DXGI presented frame {}", state.presents));
     0
 }
 

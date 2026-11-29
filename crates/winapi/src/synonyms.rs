@@ -16,7 +16,7 @@ pub extern "win64" fn Sleep(ms: u32) {
 /// - `0x50`: `hStdInput`, `0x58`: `hStdOutput`, `0x60`: `hStdError`
 pub unsafe extern "win64" fn GetStartupInfoW(info: *mut u8) {
     const STARTUPINFO_SIZE: usize = 104;
-    rt::log(format_args!("GetStartupInfoW(info=0x{:X?})", info as usize));
+    rt::log!(format_args!("GetStartupInfoW(info=0x{:X?})", info as usize));
     unsafe {
         std::ptr::write_bytes(info, 0, STARTUPINFO_SIZE);
         (info as *mut u32).write(STARTUPINFO_SIZE as u32);
@@ -50,7 +50,7 @@ pub unsafe extern "win64" fn GetModuleHandleW(module_name: *const u16) -> usize 
         {
             return 0x2_0900;
         }
-        rt::log(format_args!(
+        rt::log!(format_args!(
             "GetModuleHandleW(\"{name}\") -> 0 (unimplemented for named modules)"
         ));
         0

@@ -155,7 +155,7 @@ pub(super) unsafe extern "win64" fn set_interface(
 pub(super) unsafe extern "win64" fn set_name(this: *const Object, name: *const u16) -> i32 {
     let text = unsafe { mead_rt::wide_to_string(name) };
     if let Some(text) = text {
-        super::trace(format_args!("D3D12 SetName({text:?})"));
+        super::trace!(format_args!("D3D12 SetName({text:?})"));
         let bytes: Vec<_> = text
             .encode_utf16()
             .chain([0])

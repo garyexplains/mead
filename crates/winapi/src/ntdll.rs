@@ -1351,11 +1351,9 @@ unsafe fn object_name(attributes: *const u8) -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
-pub unsafe fn query_file_attributes(
-    attributes: *const u8, output: *mut u8, full: bool, guest_x86: bool,
-) -> NtStatus {
-    if attributes.is_null() || output.is_null() {
-        return STATUS_INVALID_PARAMETER;
+unsafe fn file_object_name(attributes: *const u8, guest_x86: bool) -> Result<(usize, String), NtStatus> {
+    if attributes.is_null() {
+        return Err(STATUS_INVALID_PARAMETER);
     }
     let length = unsafe { attributes.cast::<u32>().read_unaligned() };
     let (root, name, buffer_offset) = if guest_x86 && length == 24 {
@@ -1369,16 +1367,19 @@ pub unsafe fn query_file_attributes(
              attributes.add(16).cast::<usize>().read_unaligned(), 8)
         }
     } else {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     };
     if name == 0 {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
     let name = name as *const u8;
     let length = unsafe { name.cast::<u16>().read_unaligned() };
     let maximum = unsafe { name.add(2).cast::<u16>().read_unaligned() };
-    if length == 0 || length % 2 != 0 || length > maximum {
-        return STATUS_INVALID_PARAMETER;
+    if length % 2 != 0 || length > maximum {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    if length == 0 {
+        return if root == 0 { Err(STATUS_INVALID_PARAMETER) } else { Ok((root, String::new())) };
     }
     let buffer = unsafe {
         if guest_x86 {
@@ -1388,12 +1389,34 @@ pub unsafe fn query_file_attributes(
         }
     } as *const u16;
     if buffer.is_null() {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
     let units: Vec<u16> = (0..usize::from(length / 2))
         .map(|index| unsafe { buffer.add(index).read_unaligned() })
         .collect();
     let name = String::from_utf16_lossy(&units);
+    Ok((root, name))
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe fn open_file32(
+    attributes: *const u8, access: u32, share: u32, options: u32,
+) -> Result<usize, NtStatus> {
+    let (root, name) = unsafe { file_object_name(attributes, true) }?;
+    crate::storage::nt_open_existing(root, &name, access, share, options)
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe fn query_file_attributes(
+    attributes: *const u8, output: *mut u8, full: bool, guest_x86: bool,
+) -> NtStatus {
+    if output.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let (root, name) = match unsafe { file_object_name(attributes, guest_x86) } {
+        Ok(value) => value,
+        Err(status) => return status,
+    };
     let path = if root == 0 { name.strip_prefix("\\??\\").unwrap_or(&name) } else { &name };
     let fields = match crate::storage::nt_path_information(root, path) {
         Ok(fields) => fields,
@@ -1491,13 +1514,13 @@ pub unsafe extern "win64" fn NtCreateNamedPipeFile(
     if file_handle.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let name = unsafe { object_name(object_attributes) }.unwrap_or_default();
     let writing = desired_access & 0x4000_0000 != 0; // GENERIC_WRITE
     let handle = if writing { HANDLE_STDOUT } else { HANDLE_STDIN };
     unsafe { file_handle.write(handle) };
     unsafe { write_io_status(io_status, STATUS_SUCCESS, 0) };
-    rt::log(format_args!(
-        "ntdll!NtCreateNamedPipeFile(name={name:?}, access=0x{desired_access:X}) -> 0x{handle:X}"
+    rt::log!(format_args!(
+        "ntdll!NtCreateNamedPipeFile(name={:?}, access=0x{desired_access:X}) -> 0x{handle:X}",
+        unsafe { object_name(object_attributes) }.unwrap_or_default()
     ));
     STATUS_SUCCESS
 }
@@ -1528,7 +1551,7 @@ pub unsafe extern "win64" fn NtOpenFile(
         "CONIN$" | "\\DEVICE\\CONDRV\\CONIN$" | "CONSOLE" => HANDLE_STDIN,
         "CONOUT$" | "\\DEVICE\\CONDRV\\CONOUT$" | "CONSOLE-OUT" => HANDLE_STDOUT,
         _ => {
-            rt::log(format_args!("ntdll!NtOpenFile({name:?}) -> not found"));
+            rt::log!(format_args!("ntdll!NtOpenFile({name:?}) -> not found"));
             unsafe { write_io_status(io_status, STATUS_OBJECT_NAME_NOT_FOUND, 0) };
             rt::set_guest_last_error(2); // ERROR_FILE_NOT_FOUND
             return STATUS_OBJECT_NAME_NOT_FOUND;
@@ -1537,7 +1560,7 @@ pub unsafe extern "win64" fn NtOpenFile(
     let _ = desired_access;
     unsafe { file_handle.write(handle) };
     unsafe { write_io_status(io_status, STATUS_SUCCESS, 0) };
-    rt::log(format_args!("ntdll!NtOpenFile({name:?}) -> 0x{handle:X}"));
+    rt::log!(format_args!("ntdll!NtOpenFile({name:?}) -> 0x{handle:X}"));
     STATUS_SUCCESS
 }
 
@@ -1566,7 +1589,7 @@ pub unsafe extern "win64" fn NtWriteFile(
         Some(2) => std::io::stderr().write_all(bytes),
         Some(_) => std::io::stdout().write_all(bytes),
         None => {
-            rt::log(format_args!(
+            rt::log!(format_args!(
                 "ntdll!NtWriteFile(handle 0x{file_handle:X}) unknown handle"
             ));
             unsafe { write_io_status(io_status, STATUS_UNSUCCESSFUL, 0) };
@@ -1579,7 +1602,7 @@ pub unsafe extern "win64" fn NtWriteFile(
             STATUS_SUCCESS
         }
         Err(err) => {
-            rt::log(format_args!(
+            rt::log!(format_args!(
                 "ntdll!NtWriteFile(fd={}) failed: {err}",
                 host_fd(file_handle).unwrap_or(-1)
             ));
@@ -1614,7 +1637,7 @@ pub unsafe extern "win64" fn NtReadFile(
             STATUS_SUCCESS
         }
         Err(err) => {
-            rt::log(format_args!("ntdll!NtReadFile failed: {err}"));
+            rt::log!(format_args!("ntdll!NtReadFile failed: {err}"));
             unsafe { write_io_status(io_status, STATUS_UNSUCCESSFUL, 0) };
             STATUS_UNSUCCESSFUL
         }

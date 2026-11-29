@@ -180,7 +180,7 @@ pub(super) unsafe extern "win64" fn create(
     if *iid != UNKNOWN && !pipeline::supports(iid) {
         return E_NOINTERFACE;
     }
-    super::trace(format_args!(
+    super::trace!(format_args!(
         "D3D12 CreateGraphicsPipelineState(elements={}, targets={}, format={}, topology={}, samples={})",
         desc.input.count, desc.target_count, desc.targets[0], desc.topology, desc.sample_count,
     ));
@@ -325,7 +325,7 @@ pub(super) unsafe extern "win64" fn create(
         Err(error) => return error,
     };
     let Some(native) = host::graphics::Pipeline::new(&device.native, &config, cache.handle) else {
-        super::trace(format_args!(
+        super::trace!(format_args!(
             "D3D12 Vulkan graphics pipeline creation failed"
         ));
         return E_NOTIMPL;

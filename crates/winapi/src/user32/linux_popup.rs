@@ -171,7 +171,7 @@ fn track(
                     hovered = row.filter(|&index| selectable(&items[index]))
                 }
                 HostEventKind::MouseDown { .. } if row.is_none() => return Some(Action::Dismiss),
-                HostEventKind::MouseUp { screen }
+                HostEventKind::MouseUp { screen, .. }
                     if event.param == 1 || (event.param == 3 && flags & RIGHTBUTTON != 0) =>
                 {
                     if let Some(index) = row.filter(|&index| selectable(&items[index])) {

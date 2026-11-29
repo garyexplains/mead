@@ -35,6 +35,7 @@ fn serialized<T>(f: impl FnOnce() -> T) -> T {
 pub struct Modules {
     entries: HashMap<u32, Module>,
     pub imports: Vec<Import>,
+    runtime_imports: HashMap<String, u32>,
 }
 
 struct Module {
@@ -66,12 +67,35 @@ fn path(name: &str) -> Option<PathBuf> {
     }
     candidates.push(file.clone());
     if bare {
+        if cxx_runtime(&file) {
+            candidates.push(format!(r"C:\Windows\SysWOW64\{file}"));
+        }
         candidates.push(format!(r"C:\Windows\System32\{file}"));
     }
     candidates
         .into_iter()
         .filter_map(|path| mead_winapi::storage::host_path(&path).ok())
         .find(|path| path.is_file() && mead_winapi::storage::guest_dll_allowed(path))
+}
+
+pub(super) fn cxx_runtime(name: &str) -> bool {
+    ["vcruntime140.dll", "msvcp140.dll"].iter().any(|dll| name.eq_ignore_ascii_case(dll))
+}
+
+pub(super) fn runtime_import(runtime: &Arc<Runtime>, import: &Import) -> Option<u32> {
+    serialized(|| {
+        let key = import.dll.to_ascii_lowercase();
+        let pinned = runtime.dlls.lock().unwrap().runtime_imports.get(&key).copied();
+        let base = match pinned {
+            Some(base) => base,
+            None => {
+                let base = load(runtime, &import.dll)?;
+                runtime.dlls.lock().unwrap().runtime_imports.insert(key, base);
+                base
+            }
+        };
+        export(runtime, base, Some(import.name.as_bytes()), 0)
+    })
 }
 
 pub fn path_from_address(runtime: &Runtime, address: u32) -> Option<String> {
@@ -271,7 +295,7 @@ fn map(runtime: &Arc<Runtime>, path: &Path) -> io::Result<u32> {
                 .get_mut(&base)
                 .unwrap()
                 .attached = true;
-            mead_rt::log(format_args!(
+            mead_rt::log!(format_args!(
                 "mapped x86 guest DLL {} at {base:#x}",
                 path.display()
             ));
@@ -290,7 +314,7 @@ pub fn load(runtime: &Arc<Runtime>, name: &str) -> Option<u32> {
         match map(runtime, &path) {
             Ok(base) => Some(base),
             Err(error) => {
-                mead_rt::log(format_args!(
+                mead_rt::log!(format_args!(
                     "cannot initialize x86 guest DLL {}: {error}",
                     path.display()
                 ));
@@ -307,12 +331,16 @@ pub fn free(runtime: &Arc<Runtime>, base: u32) -> Option<u32> {
     serialized(|| {
         let entry = {
             let mut dlls = runtime.dlls.lock().unwrap();
+            let pinned = dlls.runtime_imports.values().any(|&module| module == base);
             let module = dlls.entries.get_mut(&base)?;
             if !module.attached {
                 return Some(1);
             }
             if module.refs > 1 {
                 module.refs -= 1;
+                return Some(1);
+            }
+            if pinned {
                 return Some(1);
             }
             module.attached = false;

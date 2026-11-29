@@ -205,7 +205,7 @@ unsafe extern "win64" fn create_swapchain(
     } else {
         unsafe { call(device, info, allocator, output) }
     };
-    mead_rt::log(format_args!(
+    mead_rt::log!(format_args!(
         "vkCreateSwapchainKHR(surface={surface:#x}, extent={width}x{height}, readback={}) -> {result}",
         swapchain.is_some()
     ));
@@ -317,7 +317,7 @@ unsafe extern "win64" fn queue_present(queue: usize, info: *const PresentInfo) -
         let shown =
             linux_desktop::present_browser_frame(chain.hwnd, chain.width, chain.height, &pixels)
                 .is_some();
-        mead_rt::log(format_args!(
+        mead_rt::log!(format_args!(
             "vkQueuePresentKHR(hwnd={:#x}, extent={}x{}, displayed={shown}) -> {result}",
             chain.hwnd, chain.width, chain.height,
         ));

@@ -5,6 +5,8 @@
 #[cfg(target_os = "linux")]
 mod registry_file;
 #[cfg(target_os = "linux")]
+mod registry_watch;
+#[cfg(target_os = "linux")]
 pub(crate) mod group_policy;
 
 use std::collections::HashMap;
@@ -248,6 +250,11 @@ const TCPIP_PARAMETERS: &str = r"HKLM\system\currentcontrolset\services\tcpip\pa
 #[cfg(target_os = "linux")]
 fn add_tcpip_defaults(values: &mut HashMap<String, RegValue>) {
     let config = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+    add_tcpip_defaults_from_config(values, &config);
+}
+
+#[cfg(target_os = "linux")]
+fn add_tcpip_defaults_from_config(values: &mut HashMap<String, RegValue>, config: &str) {
     let mut servers = Vec::new();
     let mut search = Vec::new();
     for line in config.lines() {
@@ -915,6 +922,10 @@ fn legacy_registry_values_use_the_unnamed_utf16_value() {
 }
 
 fn query_registry_value(path: &str, name: &str) -> Result<RegValue, i32> {
+    #[cfg(target_os = "linux")]
+    if !matches!(path, TCPIP_PARAMETERS | WINDOWS_FONTS) {
+        return registry_file::read(|store| read_registry_value(store, path, name));
+    }
     with_registry(false, |store| registry_value_in(store, path, name))
 }
 
@@ -923,6 +934,10 @@ fn registry_value_in(store: &mut Registry, path: &str, name: &str) -> Result<Reg
     if path == TCPIP_PARAMETERS && matches!(name, "nameserver" | "searchlist") {
         add_tcpip_defaults(store.entry(path.to_owned()).or_default());
     }
+    read_registry_value(store, path, name)
+}
+
+fn read_registry_value(store: &Registry, path: &str, name: &str) -> Result<RegValue, i32> {
     let value = store.get(path).and_then(|values| values.get(name)).cloned();
     #[cfg(target_os = "linux")]
     let value = value.or_else(|| {
@@ -1697,32 +1712,39 @@ pub unsafe extern "win64" fn RegOpenCurrentUser(_access: u32, output: *mut usize
 }
 
 pub extern "win64" fn RegCloseKey(handle: usize) -> i32 {
-    OPEN_KEYS.lock().unwrap().remove(&handle);
+    let _removed = OPEN_KEYS.lock().unwrap().remove(&handle);
+    #[cfg(target_os = "linux")]
+    if _removed.is_some() {
+        registry_watch::key_closed(handle);
+    }
     0 // ERROR_SUCCESS
 }
 
 #[cfg(target_os = "linux")]
 fn registry_watch_snapshot(
-    path: &str, recursive: bool, filter: u32,
-) -> Result<(bool, Registry), i32> {
-    registry_file::access(false, |store| {
-        if path == TCPIP_PARAMETERS || recursive && TCPIP_PARAMETERS.strip_prefix(path)
-            .is_some_and(|suffix| suffix.starts_with('\\'))
-        {
-            add_tcpip_defaults(store.entry(TCPIP_PARAMETERS.into()).or_default());
+    store: &Registry, path: &str, recursive: bool, filter: u32, resolver: Option<&str>,
+) -> (bool, Registry) {
+    let mut snapshot = Registry::new();
+    let mut include = |key: &str, values: &HashMap<String, RegValue>| {
+        let child = key.strip_prefix(path).and_then(|suffix| suffix.strip_prefix('\\'));
+        let direct_child = child.is_some_and(|suffix| !suffix.contains('\\'));
+        let watch_values = filter & 4 != 0 && (key == path || recursive && child.is_some());
+        let watch_names = filter & 1 != 0 && (direct_child || recursive && child.is_some());
+        if watch_values || watch_names {
+            snapshot.insert(key.to_owned(), if watch_values { values.clone() } else { HashMap::new() });
         }
-        let mut snapshot = Registry::new();
-        for (key, values) in store.iter() {
-            let child = key.strip_prefix(path).and_then(|suffix| suffix.strip_prefix('\\'));
-            let direct_child = child.is_some_and(|suffix| !suffix.contains('\\'));
-            let watch_values = filter & 4 != 0 && (key == path || recursive && child.is_some());
-            let watch_names = filter & 1 != 0 && (direct_child || recursive && child.is_some());
-            if watch_values || watch_names {
-                snapshot.insert(key.clone(), if watch_values { values.clone() } else { HashMap::new() });
-            }
+    };
+    for (key, values) in store {
+        if resolver.is_none() || key != TCPIP_PARAMETERS {
+            include(key, values);
         }
-        Ok((store.contains_key(path), snapshot))
-    })
+    }
+    if let Some(config) = resolver {
+        let mut values = store.get(TCPIP_PARAMETERS).cloned().unwrap_or_default();
+        add_tcpip_defaults_from_config(&mut values, config);
+        include(TCPIP_PARAMETERS, &values);
+    }
+    (path == TCPIP_PARAMETERS || store.contains_key(path), snapshot)
 }
 
 #[cfg(target_os = "linux")]
@@ -1738,42 +1760,7 @@ pub extern "win64" fn RegNotifyChangeKeyValue(
     }
     let predefined = matches!(key as u32, 0x8000_0000..=0x8000_0003)
         && (key == key as u32 as usize || key == key as u32 as i32 as isize as usize);
-    if !predefined && !OPEN_KEYS.lock().unwrap().contains_key(&key) {
-        return 6;
-    }
-    let path = resolve_key_path(key, std::ptr::null());
-    let snapshot = match registry_watch_snapshot(&path, subtree != 0, filter) {
-        Ok(snapshot) => snapshot,
-        Err(error) => return error,
-    };
-    let wait = move || loop {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        if !predefined && !OPEN_KEYS.lock().unwrap().contains_key(&key) {
-            return 0;
-        }
-        match registry_watch_snapshot(&path, subtree != 0, filter) {
-            Ok(current) if current == snapshot => {}
-            Ok(_) => return 0,
-            Err(error) => return error,
-        }
-    };
-    if asynchronous == 0 {
-        return wait();
-    }
-    let event = match crate::sync::duplicate_event_for_signal(event) {
-        Ok(event) => event,
-        Err(error) => return error as i32,
-    };
-    crate::sync::ResetEvent(event);
-    if std::thread::Builder::new().name("mead-registry-watch".into()).spawn(move || {
-        let _ = wait();
-        crate::sync::SetEvent(event);
-        crate::storage::CloseHandle(event);
-    }).is_err() {
-        crate::storage::CloseHandle(event);
-        return 8;
-    }
-    0
+    registry_watch::register_key(key, predefined, subtree != 0, filter, event, asynchronous != 0)
 }
 
 fn registry_key_sizes(store: &Registry, path: &str, ansi: bool) -> [usize; 7] {
@@ -1914,8 +1901,8 @@ fn enumerated_registry_value(key: usize, index: u32) -> Result<(String, RegValue
         let mut values: Vec<_> = values.iter().collect();
         values.sort_unstable_by_key(|&(name, _)| name);
         let &(name, value) = values.get(index as usize).ok_or(259)?;
-        if path.ends_with(r"\fonts") && std::env::var_os("MEAD_TRACE_FONTS").is_some() {
-            rt::log(format_args!("RegEnumValue({path:?}, {index}) -> {name:?}"));
+        if path.ends_with(r"\fonts") && mead_rt::trace_enabled("MEAD_TRACE_FONTS") {
+            rt::log!(format_args!("RegEnumValue({path:?}, {index}) -> {name:?}"));
         }
         Ok((name.clone(), value.clone()))
     })
@@ -2325,8 +2312,8 @@ pub unsafe extern "win64" fn SetSecurityInfo(
         return unsafe { crate::user32::linux_desktop::set_label(handle, sacl) };
     }
     if kind != 6 || information != 0x10 {
-        if std::env::var_os("MEAD_TRACE_ISOLATED_CHILD").is_some() {
-            rt::log(format_args!(
+        if mead_rt::trace_enabled("MEAD_TRACE_ISOLATED_CHILD") {
+            rt::log!(format_args!(
                 "SetSecurityInfo(handle={handle:#x}, type={kind}, information={information:#x}) -> ERROR_NOT_SUPPORTED"
             ));
         }
@@ -2362,7 +2349,7 @@ pub unsafe extern "win64" fn SetSecurityInfo(
         return 50;
     }
     TOKEN_OBJECT_POLICY.store(mask, std::sync::atomic::Ordering::Relaxed);
-    rt::log(format_args!("SetSecurityInfo: current token object policy = {mask:#x}"));
+    rt::log!(format_args!("SetSecurityInfo: current token object policy = {mask:#x}"));
     0
 }
 
@@ -2430,7 +2417,7 @@ pub unsafe extern "win64" fn GetSecurityInfo(
     } {
         return status;
     }
-    rt::log(format_args!(
+    rt::log!(format_args!(
         "GetSecurityInfo(handle={handle:#X}, type={kind}, information={information:#X}) -> ERROR_NOT_SUPPORTED"
     ));
     50 // ERROR_NOT_SUPPORTED

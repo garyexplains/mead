@@ -53,6 +53,11 @@ pub unsafe extern "win64" fn SleepConditionVariableSRW(
     milliseconds: u32,
     flags: u32,
 ) -> i32 {
+    #[cfg(all(target_os = "linux", debug_assertions))]
+    let _span = crate::hang_trace::Span::begin(
+        "SleepConditionVariableSRW",
+        format_args!("condition={condition:p} lock={lock:p} timeout_ms={milliseconds} flags={flags:#x}"),
+    );
     let result =
         unsafe { backend::SleepConditionVariableSRW(condition, lock, milliseconds, flags) };
     #[cfg(windows)]
@@ -68,6 +73,11 @@ pub unsafe extern "win64" fn SleepConditionVariableCS(
     lock: *mut u8,
     milliseconds: u32,
 ) -> i32 {
+    #[cfg(debug_assertions)]
+    let _span = crate::hang_trace::Span::begin(
+        "SleepConditionVariableCS",
+        format_args!("condition={condition:p} lock={lock:p} timeout_ms={milliseconds}"),
+    );
     unsafe { backend::SleepConditionVariableCS(condition as usize, lock, milliseconds, 8) }
 }
 

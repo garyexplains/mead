@@ -235,7 +235,7 @@ fn create_context(dc: usize, share: usize, attrs: *const i32) -> Option<usize> {
 
 extern "win64" fn wglCreateContext(dc: usize) -> usize {
     let result = create_context(dc, 0, std::ptr::null()).unwrap_or(0);
-    mead_rt::log(format_args!("wglCreateContext(dc={dc:#x}) -> {result:#x}"));
+    mead_rt::log!(format_args!("wglCreateContext(dc={dc:#x}) -> {result:#x}"));
     result
 }
 
@@ -290,7 +290,7 @@ extern "win64" fn wglMakeCurrent(dc: usize, context: usize) -> i32 {
     if unsafe { make_current(gl.display, xid, host) } == 0 {
         return 0;
     }
-    mead_rt::log(format_args!(
+    mead_rt::log!(format_args!(
         "wglMakeCurrent(dc={dc:#x}, context={context:#x})"
     ));
     CURRENT.set(if context == 0 { (0, 0) } else { (context, dc) });

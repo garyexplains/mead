@@ -29,6 +29,7 @@ pub(super) fn set(window: usize, id: usize, interval: u32, callback: usize) -> u
             callback,
         },
     );
+    super::linux_message_wait::notify();
     id
 }
 
@@ -52,4 +53,13 @@ pub(super) fn pump() {
         timer.next = now + timer.interval;
         post_queued(window, 0x0113, id, timer.callback as isize);
     }
+}
+
+pub(super) fn next_delay_ms() -> Option<u64> {
+    let now = Instant::now();
+    TIMERS.lock().unwrap().values().map(|timer| {
+        // Round up to avoid spinning just before a timer becomes due.
+        u64::try_from(timer.next.saturating_duration_since(now).as_nanos().div_ceil(1_000_000))
+            .unwrap_or(u64::MAX)
+    }).min()
 }

@@ -25,7 +25,7 @@ pub(super) fn queued_metadata() -> (u32, isize) {
         .unwrap_or_else(|| (super::message_ticks(), 0))
 }
 
-fn with_metadata<T>(time: u32, extra: isize, run: impl FnOnce() -> T) -> T {
+pub(super) fn with_metadata<T>(time: u32, extra: isize, run: impl FnOnce() -> T) -> T {
     struct Restore(Option<(u32, isize)>);
     impl Drop for Restore {
         fn drop(&mut self) {

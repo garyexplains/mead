@@ -605,9 +605,35 @@ fn folder_icon_query_provides_a_valid_image_list_slot_and_icon_info() {
         unsafe { user32::GetIconInfo(info.icon, icon_info.as_mut_ptr().cast()) },
         1
     );
-    assert_eq!(icon_info[0], 1);
+    assert_eq!(icon_info[0], 1 | (8 << 32));
+    assert_eq!(icon_info[1], 8);
+    let mut icon_info32 = [0; 5];
+    assert_eq!(unsafe { user32::GetIconInfo32(info.icon, &mut icon_info32) }, 1);
+    assert_eq!(&icon_info32[..3], &[1, 8, 8]);
+    assert_eq!(user32::DeleteObject(icon_info32[3] as usize), 1);
+    assert_eq!(user32::DeleteObject(icon_info32[4] as usize), 1);
     assert_eq!(user32::DeleteObject(icon_info[2]), 1);
     assert_eq!(user32::DeleteObject(icon_info[3]), 1);
+    let dc = user32::CreateCompatibleDC(0);
+    let mut header = [40u32, 16, (-16i32) as u32, (32 << 16) | 1, 0, 0, 0, 0, 0, 0];
+    let mut bits = std::ptr::null_mut();
+    let bitmap = unsafe {
+        user32::CreateDIBSection(dc, header.as_ptr().cast(), 0, &mut bits, 0, 0)
+    };
+    assert_ne!(bitmap, 0);
+    let previous = user32::SelectObject(dc, bitmap);
+    assert_eq!(user32::DrawIconEx(dc, 0, 0, info.icon, 16, 16, 0, 0, 3), 1);
+    let mut pixels = [0u32; 16 * 16];
+    assert_eq!(
+        unsafe {
+            user32::GetDIBits(dc, bitmap, 0, 16, pixels.as_mut_ptr().cast(), header.as_mut_ptr().cast(), 0)
+        },
+        16,
+    );
+    assert_eq!(pixels[8 * 16 + 8], 0xffed_b24e);
+    assert_eq!(user32::SelectObject(dc, previous), bitmap);
+    assert_eq!(user32::DeleteObject(bitmap), 1);
+    assert_eq!(user32::DeleteDC(dc), 1);
     assert_eq!(user32::DestroyIcon(info.icon), 1);
     assert_eq!(user32::DestroyIcon(from_list), 1);
 }

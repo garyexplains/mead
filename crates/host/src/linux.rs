@@ -656,6 +656,7 @@ unsafe fn libc_exit(code: i32) -> ! {
 ///
 /// The tracer is process-global because it is touched from a signal handler.
 /// Only a single guest thread is supported, matching current mead semantics.
+#[cfg(debug_assertions)]
 mod tracer {
     use super::{libc_exit, libc_write, SigAction, UContext};
 
@@ -827,6 +828,7 @@ mod tracer {
 ///
 /// # Safety
 /// The image bytes must be writable and not executing during arming.
+#[cfg(debug_assertions)]
 pub unsafe fn arm_guest_watchpoints(image_base: u64, rvas: &[u64]) {
     unsafe { tracer::arm(image_base, rvas) }
 }

@@ -1,10 +1,66 @@
 use super::{initial_registry, RegValue, Registry};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::path::Path;
 
 const HEADER: &[u8] = b"MEADREG\x01";
+
+// Writers replace the registry file while holding registry.lock. Include inode
+// and change time so readers also notice in-place changes to the snapshot.
+#[derive(PartialEq, Eq)]
+struct SnapshotId {
+    device: u64,
+    inode: u64,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl From<fs::Metadata> for SnapshotId {
+    fn from(metadata: fs::Metadata) -> Self {
+        Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            size: metadata.len(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        }
+    }
+}
+
+static READ_SNAPSHOT: Mutex<Option<(SnapshotId, Arc<Registry>)>> = Mutex::new(None);
+
+pub(super) fn read<T>(operation: impl FnOnce(&Registry) -> Result<T, i32>) -> Result<T, i32> {
+    let store = snapshot()?;
+    operation(&store)
+}
+
+pub(super) fn snapshot() -> Result<Arc<Registry>, i32> {
+    let dir = crate::storage::config_dir().map_err(registry_error)?;
+    snapshot_at(&dir)
+}
+
+fn snapshot_at(dir: &Path) -> Result<Arc<Registry>, i32> {
+    static DEFAULT: LazyLock<Arc<Registry>> = LazyLock::new(|| Arc::new(initial_registry()));
+    let _lock = lock_registry(dir, false)?;
+    let mut file = match File::open(dir.join("registry.dat")) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Arc::clone(&DEFAULT)),
+        Err(error) => return Err(registry_error(error)),
+    };
+    let id = SnapshotId::from(file.metadata().map_err(registry_error)?);
+    let mut cache = READ_SNAPSHOT.lock().unwrap();
+    if let Some((_, store)) = cache.as_ref().filter(|(cached, _)| *cached == id) {
+        return Ok(Arc::clone(store));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(registry_error)?;
+    let store = Arc::new(decode(&bytes).ok_or(1015)?);
+    *cache = Some((id, Arc::clone(&store)));
+    Ok(store)
+}
 
 pub(super) fn access<T>(
     write: bool,
@@ -201,7 +257,9 @@ mod tests {
         let mut second = worker("second");
         assert!(first.wait().unwrap().success());
         assert!(second.wait().unwrap().success());
+        assert!(snapshot_at(&dir).unwrap()[KEY].contains_key("second"));
         assert!(worker("delete").wait().unwrap().success());
+        assert!(!snapshot_at(&dir).unwrap()[KEY].contains_key("second"));
         assert!(worker("query").wait().unwrap().success());
         fs::remove_dir_all(dir).unwrap();
     }

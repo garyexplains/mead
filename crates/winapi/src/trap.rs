@@ -7,6 +7,7 @@
 
 use std::sync::{Mutex, OnceLock};
 
+#[cfg(debug_assertions)]
 use mead_rt as rt;
 
 struct ImportTrap {
@@ -43,14 +44,16 @@ pub fn handler_address() -> usize {
 /// The stub records the guest's return address before jumping to the
 /// handler, so diagnostics can name the guest call site that reached an
 /// unimplemented API.
+#[cfg(debug_assertions)]
 static LAST_TRAP_RETURN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The guest return address recorded by the most recent trap stub.
-pub fn last_trap_return() -> u64 {
+#[cfg(debug_assertions)]
+fn last_trap_return() -> u64 {
     LAST_TRAP_RETURN.load(std::sync::atomic::Ordering::SeqCst)
 }
 
-/// Write a 31-byte x86-64 tail-jump stub at `destination`.
+/// Write an x86-64 tail-jump stub at `destination`. Debug builds also record the call site.
 ///
 /// `mov ecx, import_id; mov rax, [rsp]; mov [abs64], rax; mov rax, handler;
 /// jmp rax` adapts the guest's Win64 entry state to the handler's single
@@ -70,73 +73,68 @@ pub unsafe fn write_stub(destination: *mut u8, import_id: u32, handler: usize) {
     //   0x09 48 A3 imm64   mov [abs64], rax
     //   0x13 48 B8 imm64   mov rax, handler
     //   0x1D FF E0         jmp rax
-    const STUB_LEN: usize = 0x1F;
-    let slot = (&LAST_TRAP_RETURN as *const std::sync::atomic::AtomicU64) as usize;
-
-    let mut code = [0u8; STUB_LEN];
+    #[cfg(debug_assertions)]
+    let diagnostic = {
+        let slot = (&LAST_TRAP_RETURN as *const std::sync::atomic::AtomicU64) as u64;
+        let mut bytes = [0x48, 0x8B, 0x04, 0x24, 0x48, 0xA3, 0, 0, 0, 0, 0, 0, 0, 0];
+        bytes[6..].copy_from_slice(&slot.to_le_bytes());
+        bytes
+    };
+    #[cfg(not(debug_assertions))]
+    let diagnostic = [];
+    let mut code = [0u8; 31];
     code[0] = 0xB9;
     code[1..5].copy_from_slice(&import_id.to_le_bytes());
-    code[5] = 0x48;
-    code[6] = 0x8B;
-    code[7] = 0x04;
-    code[8] = 0x24; // mov rax, [rsp]
-    code[9] = 0x48;
-    code[10] = 0xA3; // mov [abs64], rax
-    code[11..19].copy_from_slice(&(slot as u64).to_le_bytes());
-    code[19] = 0x48;
-    code[20] = 0xB8; // mov rax, imm64
-    code[21..29].copy_from_slice(&handler.to_le_bytes());
-    code[29] = 0xFF;
-    code[30] = 0xE0; // jmp rax
-    std::ptr::copy_nonoverlapping(code.as_ptr(), destination, code.len());
+    let offset = 5 + diagnostic.len();
+    code[5..offset].copy_from_slice(&diagnostic);
+    code[offset..offset + 2].copy_from_slice(&[0x48, 0xB8]);
+    code[offset + 2..offset + 10].copy_from_slice(&(handler as u64).to_le_bytes());
+    code[offset + 10..offset + 12].copy_from_slice(&[0xFF, 0xE0]);
+    std::ptr::copy_nonoverlapping(code.as_ptr(), destination, offset + 12);
+
 }
 
 /// Generic Win64 ABI import trap. Unimplemented APIs return zero after logging.
 pub extern "win64" fn unimplemented_import(import_id: u32) -> u64 {
-    let (report, trace_nt_write) = {
+    let report = {
         let mut imports = imports().lock().unwrap();
-        let report = imports.get_mut(import_id as usize).map(|trap| {
-            trap.calls += 1;
-            if trap.calls == 1 || trap.calls.is_power_of_two() && trap.calls >= 1024 {
-                Some((trap.dll.clone(), trap.symbol.clone(), trap.calls))
-            } else {
-                None
+        imports.get_mut(import_id as usize).and_then(|trap| {
+            let first = trap.calls == 0;
+            if first || cfg!(debug_assertions) {
+                trap.calls += 1;
             }
-        });
-        let trace = imports.get(import_id as usize).is_some_and(|trap| {
-            trap.calls == 1
-                && trap.dll.eq_ignore_ascii_case("ntdll.dll")
-                && trap.symbol == "NtWriteFile"
-        });
-        (report, trace)
+            let repeat = cfg!(debug_assertions) && trap.calls >= 1024 && trap.calls.is_power_of_two();
+            (first || repeat).then(|| (trap.dll.clone(), trap.symbol.clone(), trap.calls))
+        })
     };
-    if trace_nt_write {
-        crate::msvcrt::trap_backtrace("unimplemented ntdll!NtWriteFile");
-    }
-    match report.flatten() {
-        Some((dll, name, calls)) if calls > 1 => {
-            if calls.is_power_of_two() && calls >= 1024 {
-                rt::log(format_args!(
-                    "UNIMPLEMENTED {dll}!{name} called {calls} times"
-                ));
+    if let Some((dll, symbol, calls)) = report {
+        if calls == 1 {
+            #[cfg(not(debug_assertions))]
+            eprintln!("error: unimplemented import {dll}!{symbol}");
+            #[cfg(debug_assertions)]
+            {
+                rt::log!(format_args!("UNIMPLEMENTED {dll}!{symbol} -> 0"));
+                log_trap_call_site();
+                if rt::trace_output_enabled() && dll.eq_ignore_ascii_case("ntdll.dll") && symbol == "NtWriteFile" {
+                    crate::msvcrt::trap_backtrace("unimplemented ntdll!NtWriteFile");
+                }
             }
+        } else {
+            #[cfg(debug_assertions)]
+            rt::log!(format_args!("UNIMPLEMENTED {dll}!{symbol} called {calls} times"));
         }
-        Some((dll, name, _)) => {
-            rt::log(format_args!("UNIMPLEMENTED {dll}!{name} -> 0"));
-            log_trap_call_site();
-        }
-        None => {}
     }
     0
 }
 
 /// Log the guest call site that reached a trap, mapped to a guest RVA.
-pub fn log_trap_call_site() {
+#[cfg(debug_assertions)]
+fn log_trap_call_site() {
     let base = rt::guest_image_base();
     let size = rt::guest_image_size();
     let return_address = last_trap_return();
     if base != 0 && return_address >= base && return_address < base + size {
-        rt::log(format_args!(
+        rt::log!(format_args!(
             "  ...called from guest rva 0x{:X}",
             return_address - base
         ));

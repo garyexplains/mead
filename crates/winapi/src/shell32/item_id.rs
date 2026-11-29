@@ -248,7 +248,7 @@ unsafe extern "win64" fn realloc(this: usize, pointer: usize, size: usize) -> us
 }
 
 extern "win64" fn free(_: usize, pointer: *mut u8) {
-    rt::arena().forget_tracked(pointer as usize);
+    rt::arena().free_tracked(pointer as usize);
     crate::ole::CoTaskMemFree(pointer);
 }
 

@@ -314,13 +314,13 @@ pub unsafe extern "win64" fn vkCreateInstance(
         unsafe { std::mem::transmute(shim_for(host_address)) };
     let result = unsafe { host_create(rewrite as *const u8, std::ptr::null(), instance_out) };
     if result == 0 {
-        rt::log(format_args!(
+        rt::log!(format_args!(
             "vkCreateInstance -> success ({} extensions, Win32 surface mapped to {:?})",
             names.len(),
             win32_requested.then_some(surface_extension)
         ));
     } else {
-        rt::log(format_args!("vkCreateInstance -> {result}"));
+        rt::log!(format_args!("vkCreateInstance -> {result}"));
     }
     result
 }
@@ -408,7 +408,7 @@ pub unsafe extern "win64" fn vkCreateWin32SurfaceKHR(
             crate::user32::linux_desktop::presentation_extent(hwnd)
         };
         if (!known || visible) && browser_extent.is_none() {
-            rt::log(format_args!(
+            rt::log!(format_args!(
                 "vkCreateWin32SurfaceKHR(hwnd 0x{hwnd:X}): rejected by isolated window lookup (known={known}, visible={visible})"
             ));
             return VK_ERROR_SURFACE_LOST_KHR;
@@ -417,7 +417,7 @@ pub unsafe extern "win64" fn vkCreateWin32SurfaceKHR(
             (host.get_instance_proc_addr)(instance, c"vkCreateHeadlessSurfaceEXT".as_ptr().cast())
         };
         if address == 0 {
-            rt::log(format_args!(
+            rt::log!(format_args!(
                 "vkCreateWin32SurfaceKHR(hwnd 0x{hwnd:X}): host has no headless surface entry point"
             ));
             return VK_ERROR_SURFACE_LOST_KHR;
@@ -430,13 +430,13 @@ pub unsafe extern "win64" fn vkCreateWin32SurfaceKHR(
         if result == 0 && browser_extent.is_some() {
             presentation::register_surface(unsafe { surface_out.read() }, hwnd);
         }
-        rt::log(format_args!(
+        rt::log!(format_args!(
             "vkCreateWin32SurfaceKHR(hwnd 0x{hwnd:X}, headless, browser={browser_extent:?}) -> {result}"
         ));
         return result;
     }
     let Some(xid) = mead_host::linux_x11::window_xid(hwnd) else {
-        rt::log(format_args!(
+        rt::log!(format_args!(
             "vkCreateWin32SurfaceKHR(hwnd 0x{hwnd:X}) -> no host window"
         ));
         return VK_ERROR_SURFACE_LOST_KHR;
@@ -470,7 +470,7 @@ pub unsafe extern "win64" fn vkCreateWin32SurfaceKHR(
             surface_out,
         )
     };
-    rt::log(format_args!(
+    rt::log!(format_args!(
         "vkCreateWin32SurfaceKHR(hwnd 0x{hwnd:X} -> xid 0x{xid:X}) -> {result}"
     ));
     result

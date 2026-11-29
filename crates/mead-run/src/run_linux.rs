@@ -84,7 +84,7 @@ pub fn run(image_path: &Path, guest_args: &[String]) -> i32 {
     );
     install_guest_string_resources(image_path, &image);
 
-    rt::log(format_args!(
+    rt::log!(format_args!(
         "Linux x86-64 host: guest {} ({} bytes, image size 0x{:X}, entry RVA 0x{:X})",
         image_path.display(),
         bytes.len(),
@@ -129,6 +129,7 @@ pub fn run(image_path: &Path, guest_args: &[String]) -> i32 {
     mead_host::linux::install_breakpoint_reporter();
     mead_host::linux::set_crash_guest_image(actual_base, image.optional.size_of_image as u64);
     // Optional watchpoints for on-host debugging: MEAD_WATCH_RVAS="0x1,0x2,..."
+    #[cfg(debug_assertions)]
     if let Ok(list) = std::env::var("MEAD_WATCH_RVAS") {
         let rvas: Vec<u64> = list
             .split(',')
@@ -152,7 +153,7 @@ pub fn run(image_path: &Path, guest_args: &[String]) -> i32 {
             | "--disable-software-rasterizer"))
     }) && mead_winapi::user32::chromium_has_software_graphics(image_path)
     {
-        rt::log(format_args!("Using bundled SwiftShader for Chromium graphics on Linux"));
+        rt::log!(format_args!("Using bundled SwiftShader for Chromium graphics on Linux"));
         let delimiter = arguments.iter().position(|arg| arg == "--").unwrap_or(arguments.len());
         arguments.splice(delimiter..delimiter, ["--use-gl=angle".into(), "--use-angle=swiftshader".into()]);
     }
@@ -179,14 +180,14 @@ pub fn run(image_path: &Path, guest_args: &[String]) -> i32 {
                 let teb = GuestThreadEnvironment::new(actual_base);
                 if let Some(tls) = &tls {
                     if let Err(err) = tls.install(&teb) {
-                        rt::log(format_args!("TLS block allocation failed: {err}"));
+                        eprintln!("error: TLS block allocation failed: {err}");
                         return 3;
                     }
                 }
                 let _gs = match teb.activate() {
                     Ok(guard) => guard,
                     Err(err) => {
-                        rt::log(format_args!("arch_prctl(ARCH_SET_GS) failed: {err}"));
+                        eprintln!("error: arch_prctl(ARCH_SET_GS) failed: {err}");
                         return 3;
                     }
                 };
@@ -210,10 +211,10 @@ pub fn run(image_path: &Path, guest_args: &[String]) -> i32 {
                     };
                     let status = mead_winapi::bind_image(&image, write);
                     let delay = mead_winapi::bind_delay_imports(&image, write);
-                    if std::env::var_os("MEAD_TRACE_IMPORTS").is_some() {
+                    if mead_rt::trace_enabled("MEAD_TRACE_IMPORTS") {
                         for (kind, bindings) in [("static", &status), ("delay", &delay)] {
                             for (dll, symbol) in &bindings.missed {
-                                rt::log(format_args!(
+                                rt::log!(format_args!(
                                     "unresolved {kind} import in {}: {dll}!{symbol}",
                                     image_path.display()
                                 ));
@@ -221,7 +222,7 @@ pub fn run(image_path: &Path, guest_args: &[String]) -> i32 {
                         }
                     }
                     let pool = install_import_traps(size, &[&status, &delay], write)?;
-                    rt::log(format_args!(
+                    rt::log!(format_args!(
                         "bound {} implemented imports; installed {} diagnostic traps ({} total) at image 0x{actual_base:X}",
                         status.bound + delay.bound, status.missed.len() + delay.missed.len(),
                         image.imported_symbol_count() + image.delay_imported_symbol_count()
@@ -230,7 +231,7 @@ pub fn run(image_path: &Path, guest_args: &[String]) -> i32 {
                 }) {
                     Ok(pool) => pool,
                     Err(err) => {
-                        rt::log(format_args!("Guest import initialization failed: {err}"));
+                        eprintln!("error: Guest import initialization failed: {err}");
                         return 3;
                     }
                 };
@@ -240,11 +241,11 @@ pub fn run(image_path: &Path, guest_args: &[String]) -> i32 {
                         actual_base as usize, size, image.optional.size_of_headers as usize, &image.sections,
                     )
                 } {
-                    rt::log(format_args!("Could not apply main image section protections: {error}"));
+                    eprintln!("error: could not apply main image section protections: {error}");
                     return 3;
                 }
 
-                rt::log(format_args!(
+                rt::log!(format_args!(
                     "entering guest entry at 0x{entry_va:X} with Win64 ABI and mead TEB"
                 ));
                 notify_linux_exe_tls(1);
@@ -262,7 +263,7 @@ pub fn run(image_path: &Path, guest_args: &[String]) -> i32 {
     if rt::guest_exit_code() == 0 {
         rt::set_guest_exit_code(exit_code as i64);
     }
-    rt::log(format_args!(
+    rt::log!(format_args!(
         "guest entry returned 0x{exit_code:X}; exit code {}",
         rt::guest_exit_code()
     ));
@@ -301,14 +302,14 @@ fn install_guest_string_resources(image_path: &Path, image: &Image<'_>) {
         };
         let count = mead_winapi::resources::merge_string_resources(mui_image.resources());
         if count > 0 {
-            rt::log(format_args!(
+            rt::log!(format_args!(
                 "loaded {count} RT_STRING entries from MUI satellite {}",
                 candidate.display()
             ));
             return;
         }
     }
-    rt::log(format_args!(
+    rt::log!(format_args!(
         "no embedded or discoverable MUI resources for {} (searched app-local paths; set MEAD_MUI_DIR / MEAD_UI_LANGUAGE)",
         image_path.display()
     ));

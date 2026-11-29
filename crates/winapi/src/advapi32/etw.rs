@@ -68,7 +68,7 @@ pub unsafe extern "win64" fn EventActivityIdControl(operation: u32, activity: *m
 }
 
 pub fn local_etw_trace_enabled() -> bool {
-    *TRACE
+    cfg!(debug_assertions) && *TRACE
 }
 
 pub unsafe extern "win64" fn EventRegister(
@@ -169,7 +169,7 @@ pub unsafe extern "win64" fn EventSetInformation(
 }
 
 pub extern "win64" fn EventProviderEnabled(handle: u64, _level: u8, _keyword: u64) -> u8 {
-    u8::from(*TRACE && PROVIDERS.lock().unwrap().contains_key(&handle))
+    u8::from(local_etw_trace_enabled() && PROVIDERS.lock().unwrap().contains_key(&handle))
 }
 
 pub extern "win64" fn EventEnabled(handle: u64, descriptor: *const u8) -> u8 {
@@ -201,7 +201,7 @@ pub unsafe extern "win64" fn EventWriteString(
     if !PROVIDERS.lock().unwrap().contains_key(&handle) {
         return INVALID_HANDLE;
     }
-    if !*TRACE {
+    if !local_etw_trace_enabled() {
         return 0;
     }
     let Some(length) =
@@ -248,7 +248,7 @@ pub unsafe extern "win64" fn EventWriteEx(
     count: u32,
     data: *const u8,
 ) -> u32 {
-    let enabled = match local_trace_enabled(*TRACE, filter, flags) {
+    let enabled = match local_trace_enabled(local_etw_trace_enabled(), filter, flags) {
         Ok(enabled) => enabled,
         Err(status) => return status,
     };
@@ -262,7 +262,7 @@ pub unsafe extern "win64" fn EventWriteEx(
             data,
             enabled,
             |event| {
-                mead_rt::log(event);
+                mead_rt::log!(event);
             },
         )
     }

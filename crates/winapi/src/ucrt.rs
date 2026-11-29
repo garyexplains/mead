@@ -672,9 +672,9 @@ pub unsafe extern "win64" fn stdio_common_vsprintf_s(
     }
     let result = unsafe { stdio_common_vsprintf(options & !3, dst, count, fmt, locale, va) };
     if result < 0 {
-        if std::env::var_os("MEAD_TRACE_EXCEPTIONS").is_some() && !fmt.is_null() {
+        if mead_rt::trace_enabled("MEAD_TRACE_EXCEPTIONS") && !fmt.is_null() {
             let format = unsafe { std::ffi::CStr::from_ptr(fmt.cast()) };
-            rt::log(format_args!("secure printf failed for {format:?}, buffer length {count}"));
+            rt::log!(format_args!("secure printf failed for {format:?}, buffer length {count}"));
         }
         unsafe { dst.write(0) };
     }

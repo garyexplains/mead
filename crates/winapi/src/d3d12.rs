@@ -308,7 +308,7 @@ unsafe extern "win64" fn query(
         return E_INVALIDARG;
     }
     if !Object::supports(unsafe { &(*this).state }, unsafe { &*iid }) {
-        mead_rt::log(format_args!(
+        mead_rt::log!(format_args!(
             "DXGI/D3D12 QueryInterface: unsupported IID {:x?}",
             unsafe { &*iid }
         ));
@@ -460,11 +460,14 @@ fn adapter_vtable() -> &'static [usize] {
     })
 }
 
-fn trace(message: std::fmt::Arguments<'_>) {
-    if std::env::var_os("MEAD_TRACE_D3D12").is_some() {
-        mead_rt::log(message);
-    }
+macro_rules! trace {
+    ($message:expr) => {
+        if mead_rt::trace_enabled("MEAD_TRACE_D3D12") {
+            mead_rt::log!($message);
+        }
+    };
 }
+use trace;
 
 fn device_vtable() -> &'static [usize] {
     static TABLE: OnceLock<[usize; 44]> = OnceLock::new();
@@ -677,7 +680,7 @@ unsafe fn trace_event(
     data: *const u8,
     size: u32,
 ) {
-    if std::env::var_os("MEAD_TRACE_D3D12").is_none() {
+    if !mead_rt::trace_enabled("MEAD_TRACE_D3D12") {
         return;
     }
     // PIX event payloads are opaque. Limit the preview in the diagnostic log.
@@ -686,7 +689,7 @@ unsafe fn trace_event(
     } else {
         unsafe { std::slice::from_raw_parts(data, size.min(64) as usize) }
     };
-    mead_rt::log(format_args!(
+    mead_rt::log!(format_args!(
         "D3D12 {event} object={this:p} metadata={metadata:#x} size={size} payload={preview:02x?}"
     ));
 }
@@ -704,7 +707,7 @@ unsafe extern "win64" fn begin_event(
 }
 
 extern "win64" fn end_event(this: *const Object) {
-    trace(format_args!("D3D12 EndEvent object={this:p}"));
+    trace!(format_args!("D3D12 EndEvent object={this:p}"));
 }
 
 pub(crate) unsafe extern "win64" fn CreateDXGIFactory1(
@@ -739,7 +742,7 @@ pub(crate) unsafe extern "win64" fn CreateDXGIFactory2(
     }
     let factory = State::Factory(FactoryState { flags, ..FactoryState::default() });
     if !Object::supports(&factory, unsafe { &*iid }) {
-        mead_rt::log(format_args!(
+        mead_rt::log!(format_args!(
             "CreateDXGIFactory2: unsupported IID {:x?}",
             unsafe { &*iid }
         ));
@@ -1291,7 +1294,7 @@ unsafe extern "win64" fn device_check_feature(
             let format = unsafe { data.cast::<u32>().read_unaligned() };
             let (first, second) =
                 host::image::format_support(host::adapters()[device.index].physical, format);
-            trace(format_args!(
+            trace!(format_args!(
                 "D3D12 format {format}: {first:#x}, {second:#x}"
             ));
             unsafe {
@@ -1368,7 +1371,7 @@ unsafe extern "win64" fn create_queue(
         return E_NOINTERFACE;
     }
     let desc = unsafe { desc.read() };
-    trace(format_args!(
+    trace!(format_args!(
         "D3D12 CreateCommandQueue(type={}, priority={}, flags={:#x}, node={})",
         desc.kind, desc.priority, desc.flags, desc.node_mask
     ));

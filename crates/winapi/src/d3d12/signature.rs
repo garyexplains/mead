@@ -101,7 +101,7 @@ pub(super) unsafe extern "win64" fn create(
         2 | 10 => 12, // DISPATCH or DISPATCH_MESH
         _ => return E_INVALIDARG,
     };
-    super::trace(format_args!(
+    super::trace!(format_args!(
         "D3D12 CreateCommandSignature(kind={kind}, stride={})",
         desc.stride
     ));
@@ -148,7 +148,7 @@ pub(super) unsafe fn trace_execution(signature: *const Object) {
         return;
     }
     if let State::CommandSignature(signature) = unsafe { &(*signature).state } {
-        super::trace(format_args!(
+        super::trace!(format_args!(
             "D3D12 ExecuteIndirect unsupported (kind={}, stride={}, constants={:?})",
             signature.kind,
             signature.stride,

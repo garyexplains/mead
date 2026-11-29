@@ -219,7 +219,7 @@ pub fn close_sync_handle(handle: usize) -> Option<i32> {
     }
     #[cfg(not(windows))]
     if OBJECTS.lock().unwrap().close(handle) {
-        OBJECT_CHANGED.notify_all();
+        notify_object_changed();
         return Some(1);
     }
     let _ = handle;
@@ -261,6 +261,13 @@ pub unsafe extern "win64" fn WaitOnAddress(
             host_wait_on_address(address, compare_address, address_size, milliseconds)
         };
     }
+    #[cfg(all(target_os = "linux", debug_assertions))]
+    let _span = (milliseconds != 0).then(|| {
+        crate::hang_trace::Span::begin(
+            "WaitOnAddress",
+            format_args!("address={address:p} size={address_size} timeout_ms={milliseconds}"),
+        )
+    });
     #[cfg(not(windows))]
     {
         let Some(expected) = (unsafe { address_value(compare_address, address_size) }) else {
@@ -358,7 +365,7 @@ enum KernelObject {
     #[cfg(target_os = "linux")]
     NamedEvent(named_event::Event),
     #[cfg(target_os = "linux")]
-    SharedEvent(shared_event::Event),
+    SharedEvent(std::sync::Arc<shared_event::Event>),
     #[cfg(target_os = "linux")]
     SharedMutex(shared_mutex::Mutex),
     Semaphore { count: i32, maximum: i32 },
@@ -380,6 +387,21 @@ enum KernelObject {
     },
 }
 
+#[cfg(all(target_os = "linux", debug_assertions))]
+impl KernelObject {
+    fn trace_state(&self) -> String {
+        match self {
+            Self::Event { manual_reset, signaled } => format!("event(manual={manual_reset},signaled={signaled})"),
+            Self::NamedEvent(_) => "named_event".into(),
+            Self::SharedEvent(_) => "shared_event".into(),
+            Self::SharedMutex(_) => "mutex".into(),
+            Self::Semaphore { count, maximum } => format!("semaphore(count={count},max={maximum})"),
+            Self::NamedSemaphore(_) => "named_semaphore".into(),
+            Self::Timer { due, .. } => format!("timer(armed={})", due.is_some()),
+        }
+    }
+}
+
 /// Each handle refers to an object ID, which is retained until its last handle closes.
 #[cfg(not(windows))]
 #[derive(Default)]
@@ -397,7 +419,12 @@ impl ObjectTable {
 
     fn close(&mut self, handle: usize) -> bool {
         let Some(id) = self.handles.remove(&handle) else { return false };
-        let (_, count) = self.objects.get_mut(&id).unwrap();
+        let (object, count) = self.objects.get_mut(&id).unwrap();
+        #[cfg(target_os = "linux")]
+        if let KernelObject::SharedEvent(event) = object {
+            event.handle_closed();
+        }
+        let _ = object;
         *count -= 1;
         if *count == 0 {
             self.objects.remove(&id);
@@ -459,6 +486,10 @@ pub(crate) fn duplicate_sync_handle(handle: usize) -> Option<usize> {
     let duplicate = next_handle();
     table.objects.get_mut(&id)?.1 += 1;
     table.handles.insert(duplicate, id);
+    #[cfg(debug_assertions)]
+    crate::hang_trace::event(format_args!(
+        "DuplicateHandle source={handle:#x} handle={duplicate:#x} object_id={id:#x}"
+    ));
     Some(duplicate)
 }
 
@@ -474,7 +505,7 @@ pub(crate) fn export_event(
     if let KernelObject::Event { manual_reset, signaled } = object {
         let event = shared_event::Event::create(*manual_reset, *signaled)
             .map_err(|error| crate::storage::file_error(&error))?;
-        *object = KernelObject::SharedEvent(event);
+        *object = KernelObject::SharedEvent(std::sync::Arc::new(event));
     }
     let KernelObject::SharedEvent(event) = object else { return Err(50) };
     let access = if same_access { event.access } else { access };
@@ -489,7 +520,7 @@ pub(crate) fn export_event(
 pub(crate) fn restore_event(fd: std::os::fd::OwnedFd, access: u32) -> std::io::Result<usize> {
     let event = shared_event::Event::restore(fd, access)?;
     let handle = next_handle();
-    OBJECTS.lock().unwrap().insert(handle, KernelObject::SharedEvent(event));
+    OBJECTS.lock().unwrap().insert(handle, KernelObject::SharedEvent(std::sync::Arc::new(event)));
     Ok(handle)
 }
 
@@ -517,6 +548,13 @@ pub(crate) fn restore_mutex(fd: std::os::fd::OwnedFd, access: u32) -> std::io::R
 
 #[cfg(not(windows))]
 static OBJECT_CHANGED: std::sync::Condvar = std::sync::Condvar::new();
+
+#[cfg(not(windows))]
+fn notify_object_changed() {
+    OBJECT_CHANGED.notify_all();
+    #[cfg(target_os = "linux")]
+    crate::user32::linux_message_wait::notify();
+}
 
 #[cfg(not(windows))]
 fn next_handle() -> usize {
@@ -561,7 +599,7 @@ pub unsafe extern "win64" fn CreateEventW(
         );
         let text = unsafe { rt::wide_to_string(name) }.unwrap_or_default();
         if !text.is_empty() {
-            rt::log(format_args!("CreateEventW({text:?}) -> 0x{handle:X}"));
+            rt::log!(format_args!("CreateEventW({text:?}) -> 0x{handle:X}"));
         }
         handle
     }
@@ -599,7 +637,7 @@ pub unsafe extern "win64" fn CreateEventA(
         );
         let text = unsafe { crate::kernel32::ms_string(name) };
         if !text.is_empty() {
-            rt::log(format_args!("CreateEventA({text:?}) -> 0x{handle:X}"));
+            rt::log!(format_args!("CreateEventA({text:?}) -> 0x{handle:X}"));
         }
         handle
     }
@@ -686,9 +724,14 @@ pub(crate) fn query_event(handle: usize) -> Result<(bool, bool), i32> {
 
 #[cfg(not(windows))]
 pub(crate) fn update_event(handle: usize, state: bool) -> Result<bool, u32> {
+    #[cfg(all(target_os = "linux", debug_assertions))]
+    let _trace = crate::hang_trace::Span::begin(
+        "UpdateEvent",
+        format_args!("handle={handle:#x} signaled={state}"),
+    );
     let previous = with_object(handle, |object| set_event_state(object, state)).ok_or(6u32)??;
     if state {
-        OBJECT_CHANGED.notify_all();
+        notify_object_changed();
     }
     Ok(previous)
 }
@@ -854,7 +897,7 @@ pub(crate) fn release_mutant(handle: usize) -> Result<i32, i32> {
         _ => Err(0xc000_0024u32 as i32), // STATUS_OBJECT_TYPE_MISMATCH
     }).ok_or(0xc000_0008u32 as i32)?;
     if result.is_ok() {
-        OBJECT_CHANGED.notify_all();
+        notify_object_changed();
     }
     result
 }
@@ -887,7 +930,7 @@ pub extern "win64" fn ReleaseMutex(handle: usize) -> i32 {
         _ => 0,
     }) {
         Some(1) => {
-            OBJECT_CHANGED.notify_all();
+            notify_object_changed();
             1
         }
         Some(result) => result,
@@ -926,7 +969,7 @@ pub unsafe extern "win64" fn CreateWaitableTimerExW(
         );
         let text = unsafe { rt::wide_to_string(name) }.unwrap_or_default();
         if !text.is_empty() {
-            rt::log(format_args!(
+            rt::log!(format_args!(
                 "CreateWaitableTimerExW({text:?}) -> 0x{handle:X}"
             ));
         }
@@ -985,7 +1028,7 @@ pub unsafe extern "win64" fn SetWaitableTimer(
             return 0;
         }
         if completion != 0 {
-            rt::log(format_args!(
+            rt::log!(format_args!(
                 "SetWaitableTimer(completion=0x{completion:X}) APCs are not delivered in phase 1"
             ));
         }
@@ -1011,8 +1054,8 @@ pub unsafe extern "win64" fn SetWaitableTimer(
         });
         match updated {
             Some(1) => {
-                OBJECT_CHANGED.notify_all();
-                rt::log(format_args!(
+                notify_object_changed();
+                rt::log!(format_args!(
                 "SetWaitableTimer(handle 0x{handle:X}) due in {delay_ms:?} ms, period={period_ms}",
                 delay_ms = due.saturating_duration_since(Instant::now()).as_millis()
             ));
@@ -1132,10 +1175,29 @@ fn wait_objects_with_signal(
         rt::set_guest_last_error(5); // ERROR_ACCESS_DENIED
         return WAIT_FAILED;
     }
+    #[cfg(all(target_os = "linux", debug_assertions))]
+    let _span = (timeout_ms != 0).then(|| {
+        crate::hang_trace::Span::begin(
+            "WaitForObjects",
+            format_args!("handles={handles:x?} timeout_ms={timeout_ms} all={wait_all} alertable={_alertable} signal={signal:x?}"),
+        )
+    });
     let start = Instant::now();
     let timeout = (timeout_ms != WAIT_INFINITE)
         .then(|| Duration::from_millis(u64::from(timeout_ms)));
     let mut objects = OBJECTS.lock().unwrap();
+    #[cfg(all(target_os = "linux", debug_assertions))]
+    if timeout_ms != 0 && crate::hang_trace::enabled() {
+        for handle in handles {
+            let state = objects.get(handle).map(KernelObject::trace_state);
+            let object_id = objects.handles.get(handle);
+            crate::hang_trace::event(format_args!(
+                "wait object handle={handle:#x} object_id={object_id:x?} state={state:?}"
+            ));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    let mut futex_unavailable = false;
     loop {
         if handles.iter().any(|handle| objects.get(handle).is_none()) {
             rt::set_guest_last_error(6); // ERROR_INVALID_HANDLE
@@ -1192,7 +1254,7 @@ fn wait_objects_with_signal(
                 rt::set_guest_last_error(error);
                 return WAIT_FAILED;
             }
-            OBJECT_CHANGED.notify_all();
+            notify_object_changed();
         }
         #[cfg(target_os = "linux")]
         if _alertable && crate::kernel32::linux_apc::has_pending_apc() {
@@ -1224,6 +1286,17 @@ fn wait_objects_with_signal(
         let remaining = timeout.map(|timeout| timeout.saturating_sub(start.elapsed()));
         if remaining == Some(Duration::ZERO) {
             return WAIT_TIMEOUT;
+        }
+        #[cfg(target_os = "linux")]
+        if !_alertable && handles.len() == 1 && !futex_unavailable {
+            if let Some(KernelObject::SharedEvent(event)) = objects.get(&handles[0]) {
+                let event = std::sync::Arc::clone(event);
+                let value = event.wait_value();
+                drop(objects);
+                futex_unavailable = !event.wait(value, remaining);
+                objects = OBJECTS.lock().unwrap();
+                continue;
+            }
         }
         let timer = handles.iter().filter_map(|handle| {
             let object = objects.get(handle).unwrap();
@@ -1261,7 +1334,7 @@ pub extern "win64" fn WaitForSingleObject(handle: usize, timeout_ms: u32) -> u32
     #[cfg(not(windows))]
     {
         let result = wait_single(handle, timeout_ms);
-        rt::log(format_args!(
+        rt::log!(format_args!(
             "WaitForSingleObject(handle 0x{handle:X}, {timeout_ms} ms) -> 0x{result:X}"
         ));
         result
@@ -1272,7 +1345,7 @@ pub extern "win64" fn WaitForSingleObject(handle: usize, timeout_ms: u32) -> u32
 pub(crate) fn notify_apc() {
     // Pair the wakeup with the APC check under the object table lock.
     let _objects = OBJECTS.lock().unwrap();
-    OBJECT_CHANGED.notify_all();
+    notify_object_changed();
 }
 
 #[cfg(not(windows))]
@@ -1650,7 +1723,7 @@ pub unsafe extern "win64" fn CreateEventExW(
         };
         event.access = event_access(_desired_access);
         let handle = next_handle();
-        OBJECTS.lock().unwrap().insert(handle, KernelObject::SharedEvent(event));
+        OBJECTS.lock().unwrap().insert(handle, KernelObject::SharedEvent(std::sync::Arc::new(event)));
         rt::set_guest_last_error(0);
         handle
     }
@@ -1955,7 +2028,11 @@ pub unsafe extern "win64" fn ReleaseSemaphore(
                 if !previous_count.is_null() {
                     unsafe { previous_count.write_unaligned(previous) };
                 }
-                OBJECT_CHANGED.notify_all();
+                #[cfg(all(target_os = "linux", debug_assertions))]
+                crate::hang_trace::event(format_args!(
+                    "ReleaseSemaphore handle={handle:#x} count={release_count} previous={previous}"
+                ));
+                notify_object_changed();
                 1
             }
             Err(error) => {

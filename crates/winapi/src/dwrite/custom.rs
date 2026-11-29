@@ -93,8 +93,8 @@ pub(super) unsafe extern "win64" fn custom_collection(
     out: *mut *mut Object,
 ) -> i32 {
     let result = unsafe { custom_collection_inner(factory, loader, key, size, out) };
-    if std::env::var_os("MEAD_TRACE_ISOLATED_CHILD").is_some() {
-        mead_rt::log(format_args!(
+    if mead_rt::trace_enabled("MEAD_TRACE_ISOLATED_CHILD") {
+        mead_rt::log!(format_args!(
             "DirectWrite custom_collection(key size={size}) -> {result:#010x}"
         ));
     }
@@ -169,8 +169,8 @@ pub(super) unsafe extern "win64" fn custom_file(
     out: *mut *mut Object,
 ) -> i32 {
     let result = unsafe { custom_file_inner(factory, key, size, loader, out) };
-    if std::env::var_os("MEAD_TRACE_ISOLATED_CHILD").is_some() {
-        mead_rt::log(format_args!(
+    if mead_rt::trace_enabled("MEAD_TRACE_ISOLATED_CHILD") {
+        mead_rt::log!(format_args!(
             "DirectWrite custom_file(key size={size}) -> {result:#010x}"
         ));
     }
@@ -241,8 +241,8 @@ unsafe fn custom_file_inner(
         }
     };
     unsafe { release_fragment(stream.0, context) };
-    if std::env::var_os("MEAD_TRACE_ISOLATED_CHILD").is_some() {
-        mead_rt::log(format_args!(
+    if mead_rt::trace_enabled("MEAD_TRACE_ISOLATED_CHILD") {
+        mead_rt::log!(format_args!(
             "DirectWrite custom stream length={length}, family={:?}",
             font.as_ref().map(|font| &font.metadata().family)
         ));

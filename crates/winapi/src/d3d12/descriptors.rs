@@ -143,7 +143,7 @@ pub(super) unsafe extern "win64" fn create_heap(
         return E_NOINTERFACE;
     }
     let desc = unsafe { desc.read_unaligned() };
-    super::trace(format_args!(
+    super::trace!(format_args!(
         "D3D12 CreateDescriptorHeap(type={}, count={}, flags={:#x})",
         desc.kind, desc.count, desc.flags
     ));

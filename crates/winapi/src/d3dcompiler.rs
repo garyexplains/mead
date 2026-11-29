@@ -144,7 +144,7 @@ pub(crate) unsafe extern "win64" fn D3DCompile(
     }
     let entry = unsafe { CStr::from_ptr(entry.cast()) };
     let target = unsafe { CStr::from_ptr(target.cast()) };
-    mead_rt::log(format_args!(
+    mead_rt::log!(format_args!(
         "D3DCompile(entry={entry:?}, profile={target:?}, bytes={size})"
     ));
     let bytes = unsafe { std::slice::from_raw_parts(source, size) };

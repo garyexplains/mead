@@ -187,7 +187,7 @@ impl Extraction<'_> {
         }
         file.seek(SeekFrom::Start(0)).map_err(|_| CORRUPT_CABINET)?;
         let mut cabinet = cab::Cabinet::new(file).map_err(|error| {
-            mead_rt::log(format_args!("FDICopy: {error}"));
+            mead_rt::log!(format_args!("FDICopy: {error}"));
             if error.kind() == io::ErrorKind::Unsupported {
                 BAD_COMPRESSION
             } else {
@@ -286,7 +286,7 @@ impl Extraction<'_> {
                 return Err(USER_ABORT);
             }
             if self.runtime.trace {
-                mead_rt::log(format_args!(
+                mead_rt::log!(format_args!(
                     "FDICopy extracted {:?} ({} bytes)",
                     file.name(),
                     file.uncompressed_size(),

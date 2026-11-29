@@ -143,8 +143,8 @@ pub(crate) fn complete_file_status(file: usize, bytes: usize, overlapped: *mut u
         return;
     };
     if let Some(port) = handles.ports.get(&port) {
-        if status != 0 && std::env::var_os("MEAD_TRACE_ISOLATED_CHILD").is_some() {
-            rt::log(format_args!(
+        if status != 0 && mead_rt::trace_enabled("MEAD_TRACE_ISOLATED_CHILD") {
+            rt::log!(format_args!(
                 "I/O completion file={file:#x}, key={key:#x}, overlapped={overlapped:p}, status={status:#x}"
             ));
         }

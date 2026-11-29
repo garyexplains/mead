@@ -2109,7 +2109,7 @@ fn read_node(
                 vec![]
             };
             if runtime.trace {
-                mead_rt::log(format_args!(
+                mead_rt::log!(format_args!(
                     "MSXML select {query:?} on node {id}: {} results",
                     results.len()
                 ));
@@ -2565,7 +2565,7 @@ fn invoke(
                     (decode_byte_array(a[3])?, String::new())
                 } else {
                     if runtime.trace {
-                        mead_rt::log(format_args!(
+                        mead_rt::log!(format_args!(
                             "IXMLDOMDocument::load unsupported VARIANT type {:#x}",
                             a[1] & 0xffff
                         ));
@@ -3853,7 +3853,7 @@ pub fn call(runtime: &Arc<Runtime>, slot: usize, a: &[u32]) -> u32 {
         mead_rt::set_guest_last_error(0);
     }
     if runtime.trace && result & 0x8000_0000 != 0 {
-        mead_rt::log(format_args!(
+        mead_rt::log!(format_args!(
             "MSXML slot {slot} failed with HRESULT {result:#x}"
         ));
     }

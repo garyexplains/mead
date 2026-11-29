@@ -1257,7 +1257,7 @@ impl QueuedSubmission {
         let State::Device(device) = &self.parent.state else { unreachable!() };
         for recording in &self.recordings {
             if !submit_recording(&self.parent, device, recording) {
-                mead_rt::log(format_args!("D3D12 ExecuteCommandLists: invalid or unsupported command list"));
+                mead_rt::log!(format_args!("D3D12 ExecuteCommandLists: invalid or unsupported command list"));
                 break;
             }
         }
@@ -1915,7 +1915,9 @@ pub(super) unsafe extern "win64" fn execute_indirect(
     _: u64,
 ) {
     if max_count != 0 {
-        unsafe { super::signature::trace_execution(signature) };
+        if mead_rt::trace_enabled("MEAD_TRACE_D3D12") {
+            unsafe { super::signature::trace_execution(signature) };
+        }
         unsafe { unsupported(this) };
     }
 }
@@ -2070,7 +2072,7 @@ unsafe fn draw_internal(
     if kind != 0
         || record_draw(list, &mut recording, count, instances, first, base, first_instance).is_none()
     {
-        super::trace(format_args!("D3D12 draw rejected by graphics recording"));
+        super::trace!(format_args!("D3D12 draw rejected by graphics recording"));
         recording.invalid = true;
     }
 }

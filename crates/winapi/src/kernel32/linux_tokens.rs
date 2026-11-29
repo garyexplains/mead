@@ -238,11 +238,11 @@ pub unsafe extern "win64" fn SetThreadToken(thread: *const usize, handle: usize)
     } else {
         let Some(token) = process_token(handle) else { return fail(6) };
         if token.access & TOKEN_IMPERSONATE == 0 {
-            rt::log(format_args!("SetThreadToken: token lacks TOKEN_IMPERSONATE ({:#x})", token.access));
+            rt::log!(format_args!("SetThreadToken: token lacks TOKEN_IMPERSONATE ({:#x})", token.access));
             return fail(5);
         }
         if token.state.lock().unwrap().kind != 2 {
-            rt::log(format_args!("SetThreadToken: supplied token is primary"));
+            rt::log!(format_args!("SetThreadToken: supplied token is primary"));
             return fail(1349);
         }
         Some(token.state)
@@ -264,7 +264,7 @@ pub unsafe extern "win64" fn SetThreadToken(thread: *const usize, handle: usize)
     match gate.send_impersonation_token(state.as_deref()) {
         Ok(()) => 1,
         Err(error) => {
-            rt::log(format_args!("SetThreadToken: isolated child rejected token: {error}"));
+            rt::log!(format_args!("SetThreadToken: isolated child rejected token: {error}"));
             fail(crate::storage::file_error(&error))
         }
     }
@@ -309,9 +309,9 @@ pub unsafe extern "win64" fn OpenThreadToken(
 
 #[track_caller]
 fn fail(error: u32) -> i32 {
-    if error != 122 && std::env::var_os("MEAD_TRACE_ISOLATED_CHILD").is_some() {
+    if error != 122 && mead_rt::trace_enabled("MEAD_TRACE_ISOLATED_CHILD") {
         let location = std::panic::Location::caller();
-        rt::log(format_args!("Guest token operation failed at {location} with error {error}"));
+        rt::log!(format_args!("Guest token operation failed at {location} with error {error}"));
     }
     rt::set_guest_last_error(error);
     0
@@ -466,8 +466,8 @@ pub unsafe extern "win64" fn CreateRestrictedToken(
     output: *mut usize,
 ) -> i32 {
     const DISABLE_MAX_PRIVILEGE: u32 = 1;
-    if std::env::var_os("MEAD_TRACE_ISOLATED_CHILD").is_some() {
-        rt::log(format_args!(
+    if mead_rt::trace_enabled("MEAD_TRACE_ISOLATED_CHILD") {
+        rt::log!(format_args!(
             "CreateRestrictedToken flags={flags:#x}, disabled={disable_count}, deleted={delete_count}, restricting={restrict_count}"
         ));
     }
@@ -810,8 +810,8 @@ pub(super) unsafe fn query_handle(
     size: u32,
     required: *mut u32,
 ) -> Option<i32> {
-    if size != 0 && std::env::var_os("MEAD_TRACE_ISOLATED_CHILD").is_some() {
-        rt::log(format_args!("GetTokenInformation({handle:#x}, class={class}, size={size})"));
+    if size != 0 && mead_rt::trace_enabled("MEAD_TRACE_ISOLATED_CHILD") {
+        rt::log!(format_args!("GetTokenInformation({handle:#x}, class={class}, size={size})"));
     }
     if handle == (-4isize) as usize {
         return unsafe { query(&primary().lock().unwrap(), class, out, size, required) };

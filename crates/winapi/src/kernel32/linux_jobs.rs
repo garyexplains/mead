@@ -145,9 +145,9 @@ pub(super) fn launch<T>(
             // display a Windows crash dialog.
             const SUPPORTED: u32 = ACTIVE_PROCESS | PROCESS_MEMORY | DIE_ON_UNHANDLED_EXCEPTION | KILL_ON_CLOSE;
             if !restrict_children || job.flags() & !SUPPORTED != 0 {
-                if std::env::var_os("MEAD_TRACE_ISOLATED_CHILD").is_some() {
+                if mead_rt::trace_enabled("MEAD_TRACE_ISOLATED_CHILD") {
                     let ui = u32::from_le_bytes(job.ui);
-                    rt::log(format_args!(
+                    rt::log!(format_args!(
                         "Job launch rejected: flags={:#x}, UI restrictions={ui:#x}, child restriction={restrict_children}",
                         job.flags()
                     ));
@@ -255,7 +255,7 @@ pub unsafe extern "win64" fn SetInformationJobObject(
             return fail(87);
         }
         let active = u32::from_le_bytes(source[40..44].try_into().unwrap());
-        rt::log(format_args!(
+        rt::log!(format_args!(
             "SetInformationJobObject: flags={flags:#x}, active_process_limit={active}, process_memory_limit={memory}"
         ));
     }
@@ -358,7 +358,7 @@ fn assign(handle: usize, child: Arc<Mutex<super::ChildProcess>>, pid: u32) -> Re
         supported |= BREAKAWAY_OK | SILENT_BREAKAWAY_OK;
     }
     if job.flags() & !supported != 0 || job.ui != [0; 4] {
-        rt::log(format_args!(
+        rt::log!(format_args!(
             "AssignProcessToJobObject: job {handle:#x} requires launch-time limits, flags={:#x}, ui={:?}",
             job.flags(), job.ui
         ));

@@ -77,6 +77,7 @@ struct Xlib {
     XOpenDisplay: unsafe extern "C" fn(name: *const u8) -> usize,
     #[allow(dead_code)] // kept for the shutdown path
     XCloseDisplay: unsafe extern "C" fn(display: usize) -> i32,
+    XConnectionNumber: unsafe extern "C" fn(display: usize) -> i32,
     XDefaultScreen: unsafe extern "C" fn(display: usize) -> i32,
     XDisplayWidth: unsafe extern "C" fn(usize, i32) -> i32,
     XDisplayHeight: unsafe extern "C" fn(usize, i32) -> i32,
@@ -172,6 +173,7 @@ fn resolve() -> Option<Xlib> {
         XPutImage: transmute_symbol(&library, "XPutImage")?,
         XOpenDisplay: transmute_symbol(&library, "XOpenDisplay")?,
         XCloseDisplay: transmute_symbol(&library, "XCloseDisplay")?,
+        XConnectionNumber: transmute_symbol(&library, "XConnectionNumber")?,
         XDefaultScreen: transmute_symbol(&library, "XDefaultScreen")?,
         XDisplayWidth: transmute_symbol(&library, "XDisplayWidth")?,
         XDisplayHeight: transmute_symbol(&library, "XDisplayHeight")?,
@@ -1208,8 +1210,8 @@ pub enum HostEventKind {
     CloseRequested,
     Destroyed,
     MouseDown { timestamp: u32, screen: [i32; 2] },
-    MouseUp { screen: [i32; 2] },
-    MouseMove { screen: [i32; 2] },
+    MouseUp { timestamp: u32, screen: [i32; 2] },
+    MouseMove { timestamp: u32, screen: [i32; 2] },
     KeyDown { text: Option<char>, shift: bool, control: bool, alt: bool },
     KeyUp { alt: bool },
     Focus(bool),
@@ -1355,9 +1357,13 @@ fn guest_minimized(state: &X11State, xid: usize) -> Option<bool> {
     }).flatten()
 }
 
-/// Drain every pending X11 event, translating them into [`HostEvent`]s.
-///
-/// Non-blocking: returns an empty vector when the server queue is empty.
+/// File descriptor used to wait for X11 traffic.
+pub fn connection_fd() -> Option<i32> {
+    let state = state()?;
+    Some(unsafe { (state.lib.XConnectionNumber)(state.display) })
+}
+
+/// Drain and translate pending X11 events without blocking.
 pub fn poll_events() -> Vec<HostEvent> {
     let Some(state) = state() else {
         return Vec::new();
@@ -1365,8 +1371,17 @@ pub fn poll_events() -> Vec<HostEvent> {
     let mut events = Vec::new();
     let mut event = [0u8; 192];
     unsafe {
-        while (state.lib.XPending)(state.display) > 0 {
-            (state.lib.XNextEvent)(state.display, event.as_mut_ptr());
+        loop {
+            // Another message pump can wake on the same X11 descriptor. Keep
+            // the pending check and removal together so XNextEvent cannot block.
+            static EVENT_READ: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            {
+                let _guard = EVENT_READ.lock().unwrap();
+                if (state.lib.XPending)(state.display) <= 0 {
+                    break;
+                }
+                (state.lib.XNextEvent)(state.display, event.as_mut_ptr());
+            }
             let event_type = little_i32(&event, 0);
             let xid = little_usize(&event, 32);
             // XKeyEvent, XButtonEvent and XMotionEvent share the Time field.
@@ -1436,7 +1451,7 @@ pub fn poll_events() -> Vec<HostEvent> {
                     let kind = if event_type == X_BUTTON_PRESS {
                         HostEventKind::MouseDown { timestamp: little_u32(&event, 56), screen }
                     } else {
-                        HostEventKind::MouseUp { screen }
+                        HostEventKind::MouseUp { timestamp: little_u32(&event, 56), screen }
                     };
                     events.push(HostEvent {
                         kind,
@@ -1449,6 +1464,7 @@ pub fn poll_events() -> Vec<HostEvent> {
                 }
                 X_MOTION_NOTIFY => events.push(HostEvent {
                     kind: HostEventKind::MouseMove {
+                        timestamp: little_u32(&event, 56),
                         screen: [little_i32(&event, OFFSET_X_ROOT), little_i32(&event, OFFSET_Y_ROOT)],
                     },
                     xid,

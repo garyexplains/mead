@@ -206,7 +206,7 @@ pub(super) fn load(name: &str, imported: bool, flags: u32) -> Option<usize> {
     match with_dll_initialization(|| Ok(map(name, imported, flags))) {
         Ok(module) => module,
         Err(err) => {
-            rt::log(format_args!("Cannot initialize guest DLL {name}: {err}"));
+            rt::log!(format_args!("Cannot initialize guest DLL {name}: {err}"));
             None
         }
     }
@@ -289,7 +289,7 @@ fn map(name: &str, imported: bool, flags: u32) -> Option<usize> {
         }
     }
     if super::BINARY_SIGNATURE.load(Ordering::Acquire) & 1 != 0 {
-        rt::log(format_args!("Binary signature policy blocked DLL {}", path.display()));
+        rt::log!(format_args!("Binary signature policy blocked DLL {}", path.display()));
         return None;
     }
     let bytes = std::fs::read(&path).ok()?;
@@ -318,7 +318,7 @@ fn map(name: &str, imported: bool, flags: u32) -> Option<usize> {
         match unsafe { StaticTls::prepare(&image, &mapped, base, index) } {
             Ok(tls) => tls,
             Err(err) => {
-                rt::log(format_args!(
+                rt::log!(format_args!(
                     "Cannot prepare TLS for {}: {err}",
                     path.display()
                 ));
@@ -394,14 +394,14 @@ fn map(name: &str, imported: bool, flags: u32) -> Option<usize> {
         .get_mut(&base)?
         .linux
         .trap_pool = trap_pool;
-    rt::log(format_args!(
+    rt::log!(format_args!(
         "mapped guest DLL {} at 0x{base:X} (size 0x{size:X}, bound {} static + {} delay imports, {} missed)",
         path.display(), status.bound, delay.bound, status.missed.len() + delay.missed.len()
     ));
-    if std::env::var_os("MEAD_TRACE_IMPORTS").is_some() {
+    if mead_rt::trace_enabled("MEAD_TRACE_IMPORTS") {
         for (kind, bindings) in [("static", &status), ("delay", &delay)] {
             for (dll, symbol) in &bindings.missed {
-                rt::log(format_args!(
+                rt::log!(format_args!(
                     "unresolved {kind} import in {}: {dll}!{symbol}", path.display()
                 ));
             }
@@ -464,12 +464,12 @@ fn attach(base: usize) -> Result<(), String> {
             module.linux.pinned,
         )
     };
-    rt::log(format_args!("attaching guest DLL {name} at 0x{base:X}"));
+    rt::log!(format_args!("attaching guest DLL {name} at 0x{base:X}"));
     if let Some(tls) = &tls {
         unsafe { tls.run_callbacks(base, DLL_PROCESS_ATTACH, usize::from(pinned)) };
     }
     let ok = call_entry(base, entry, DLL_PROCESS_ATTACH, usize::from(pinned));
-    rt::log(format_args!(
+    rt::log!(format_args!(
         "guest DLL {name} DllMain(DLL_PROCESS_ATTACH) -> {ok}"
     ));
     if ok == 0 {
@@ -524,7 +524,7 @@ fn unload(base: usize, rollback: bool) {
             if let Err(err) =
                 GuestThreadEnvironment::install_active_tls(tls.index, &tls.template, tls.zero_fill)
             {
-                rt::log(format_args!(
+                rt::log!(format_args!(
                     "Cannot set up TLS for guest DLL detach at 0x{base:X}: {err}"
                 ));
                 return;

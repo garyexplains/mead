@@ -224,8 +224,8 @@ fn pages(base: usize, allocation: &Allocation, span: &Range<usize>) -> Option<Ra
 
 pub(super) fn allocate(address: usize, size: usize, kind: u32, flags: u32) -> usize {
     let result = allocate_impl(&mut MEMORY.lock().unwrap(), address, size, kind, flags);
-    if std::env::var_os("MEAD_TRACE_VIRTUAL_MEMORY").is_some() {
-        mead_rt::log(format_args!(
+    if mead_rt::trace_enabled("MEAD_TRACE_VIRTUAL_MEMORY") {
+        mead_rt::log!(format_args!(
             "VirtualAlloc(address={address:#x}, size={size:#x}, type={kind:#x}, protect={flags:#x}) -> {result:#x}"
         ));
     }

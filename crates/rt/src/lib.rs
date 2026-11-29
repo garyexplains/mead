@@ -6,9 +6,8 @@
 //! and the call log. Deliberately tiny — threading, handles, and the TEB/PEB
 //! emulation grow into their own modules later.
 
-use core::fmt;
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::Mutex;
 
 /// Exit code recorded by guest `exit`-family traps when the guest does not
 /// return from its entry point. Defaults to 0.
@@ -144,14 +143,37 @@ fn guest_last_error_is_independent_on_each_thread() {
     assert_eq!(guest_last_error(), 535);
 }
 
-static QUIET: LazyLock<bool> =
-    LazyLock::new(|| std::env::var_os("MEAD_QUIET").is_some_and(|value| value == "1"));
+/// Trace controls are folded away in release builds.
+#[inline(always)]
+pub fn trace_enabled(variable: &str) -> bool {
+    cfg!(debug_assertions) && std::env::var_os(variable).is_some()
+}
 
-/// Log a guest API trace to stderr unless `MEAD_QUIET=1` is set.
-pub fn log(args: fmt::Arguments<'_>) {
-    if !*QUIET {
-        eprintln!("[guest] {args}");
-    }
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn trace_output_enabled() -> bool {
+    static QUIET: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var_os("MEAD_QUIET").is_some_and(|value| value == "1")
+    });
+    !*QUIET
+}
+
+/// Emit a diagnostic only in debug builds. Formatting and argument
+/// evaluation are skipped in release builds and when MEAD_QUIET=1.
+#[macro_export]
+macro_rules! log {
+    ($args:expr $(,)?) => {{
+        #[cfg(debug_assertions)]
+        if $crate::trace_output_enabled() {
+            eprintln!("[guest] {}", $args);
+        }
+        // Type-check the same arguments without evaluating them so callers
+        // can share variables between trace output and the surrounding code.
+        #[cfg(not(debug_assertions))]
+        if false {
+            let _ = $args;
+        }
+    }};
 }
 
 /// Guest command line (`argv`) as provided by the runner, in program order.
@@ -188,12 +210,17 @@ pub unsafe fn wide_to_string(ptr: *const u16) -> Option<String> {
     Some(String::from_utf16_lossy(&out))
 }
 
+struct TrackedAllocation {
+    layout: std::alloc::Layout,
+    size: usize,
+}
+
 /// Arena for guest-visible allocations that must be stable for the life of
-/// the process (CRT globals, `argv` arrays, string storage). Everything leaks
-/// by design: the host process *is* the guest lifetime for now.
+/// the process (CRT globals, `argv` arrays, string storage), and separately
+/// tracks reclaimable allocations returned by guest allocators.
 pub struct Arena {
-    /// Sizes of tracked allocations, keyed by address.
-    sizes: std::sync::LazyLock<Mutex<std::collections::HashMap<usize, usize>>>,
+    /// Layouts and logical sizes of tracked allocations, keyed by address.
+    sizes: std::sync::LazyLock<Mutex<std::collections::HashMap<usize, TrackedAllocation>>>,
 }
 
 impl Default for Arena {
@@ -244,9 +271,7 @@ impl Arena {
         Box::leak(vec![0usize; n].into_boxed_slice()).as_mut_ptr()
     }
 
-    /// Allocate `n` bytes with `align` alignment (16-byte alignment for guest
-    /// `malloc`). Freed memory is not reclaimed — phase 1 uses a leak pool,
-    /// which is fine while guest lifetimes equal process lifetimes.
+    /// Allocate stable, process-lifetime bytes with the given alignment.
     pub fn alloc_bytes_aligned(&self, n: usize, align: usize) -> *mut u8 {
         let align = align.max(1);
         let total = n.saturating_add(align.saturating_sub(1));
@@ -259,14 +284,18 @@ impl Arena {
     /// Allocate `n` bytes with `align` alignment and remember the size, so
     /// reallocation-style APIs can copy exactly the right number of bytes.
     pub fn alloc_tracked(&self, n: usize, align: usize) -> *mut u8 {
-        let pointer = self.alloc_bytes_aligned(n, align);
-        self.sizes.lock().unwrap().insert(pointer as usize, n);
+        let layout = std::alloc::Layout::from_size_align(n.max(1), align).expect("valid allocation layout");
+        let pointer = unsafe { std::alloc::alloc_zeroed(layout) };
+        if pointer.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        self.sizes.lock().unwrap().insert(pointer as usize, TrackedAllocation { layout, size: n });
         pointer
     }
 
     /// Size previously recorded for a tracked allocation.
     pub fn tracked_size(&self, pointer: usize) -> Option<usize> {
-        self.sizes.lock().unwrap().get(&pointer).copied()
+        self.sizes.lock().unwrap().get(&pointer).map(|allocation| allocation.size)
     }
 
     /// Shorten a tracked block without moving its address.
@@ -275,18 +304,32 @@ impl Arena {
         let Some(size) = sizes.get_mut(&pointer) else {
             return false;
         };
-        if length > *size {
+        if length > size.size {
             return false;
         }
-        *size = length;
+        size.size = length;
         true
     }
 
-    /// Forget a tracked allocation's size record.
-    pub fn forget_tracked(&self, pointer: usize) {
-        self.sizes.lock().unwrap().remove(&pointer);
+    /// Release a tracked allocation. Untracked process-lifetime pointers are ignored.
+    pub fn free_tracked(&self, pointer: usize) {
+        let allocation = self.sizes.lock().unwrap().remove(&pointer);
+        if let Some(allocation) = allocation {
+            unsafe { std::alloc::dealloc(pointer as *mut u8, allocation.layout) };
+        }
     }
 }
 
 /// Pseudo-handle constant used by stubs that must return "no handle yet".
 pub const NULL_HANDLE: usize = 0;
+
+#[cfg(all(test, not(debug_assertions)))]
+#[test]
+fn release_logging_does_not_evaluate_arguments() {
+    let evaluated = std::cell::Cell::new(false);
+    crate::log!(format_args!("{}", {
+        evaluated.set(true);
+        "diagnostic"
+    }));
+    assert!(!evaluated.get());
+}

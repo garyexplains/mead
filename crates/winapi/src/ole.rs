@@ -718,7 +718,7 @@ unsafe extern "win64" fn vds_service_query_providers(
     masks: u32,
     pp_enum: *mut usize,
 ) -> i32 {
-    rt::log(format_args!(
+    rt::log!(format_args!(
         "IVdsService::QueryProviders(masks=0x{masks:X}) -> empty enumerator"
     ));
     unsafe { vds_service_query_disks(_this, pp_enum) }
@@ -964,9 +964,9 @@ unsafe extern "win64" fn vds_loader_load_service(
     machine_name: *const u16,
     pp_service: *mut usize,
 ) -> i32 {
-    let machine = rt::wide_to_string(machine_name).unwrap_or_default();
-    rt::log(format_args!(
-        "IVdsServiceLoader::LoadService(machine={machine:?}) -> S_OK (diskless IVdsService)"
+    rt::log!(format_args!(
+        "IVdsServiceLoader::LoadService(machine={:?}) -> S_OK (diskless IVdsService)",
+        unsafe { rt::wide_to_string(machine_name) }.unwrap_or_default()
     ));
     if pp_service.is_null() {
         return 0x8000_4003u32 as i32; // E_POINTER
@@ -1117,7 +1117,7 @@ pub unsafe extern "win64" fn CoCreateInstance(
         unsafe { out.cast::<usize>().write_unaligned(vds_loader_object()) };
         return 0;
     }
-    rt::log(format_args!(
+    rt::log!(format_args!(
         "CoCreateInstance(CLSID={clsid}, context=0x{_context:X}, IID={iid}) -> E_NOINTERFACE"
     ));
     rt::set_guest_last_error(0x80004002);
@@ -1164,7 +1164,7 @@ pub unsafe extern "win64" fn CLSIDFromProgID(prog_id: *const u16, clsid: *mut [u
         unsafe { clsid.write_unaligned(id.to_le_bytes()) };
         return 0;
     }
-    rt::log(format_args!("CLSIDFromProgID({prog_id:?}) -> CO_E_CLASSSTRING"));
+    rt::log!(format_args!("CLSIDFromProgID({prog_id:?}) -> CO_E_CLASSSTRING"));
     INVALID_CLASS_STRING
 }
 
@@ -1364,7 +1364,7 @@ pub unsafe extern "win64" fn StringFromCLSID(guid: *const u8, output: *mut *mut 
 }
 
 pub extern "win64" fn CoTaskMemFree(pointer: *mut u8) {
-    rt::arena().forget_tracked(pointer as usize);
+    rt::arena().free_tracked(pointer as usize);
 }
 
 pub extern "win64" fn CoTaskMemRealloc(pointer: usize, bytes: usize) -> usize {

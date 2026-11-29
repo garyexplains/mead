@@ -177,8 +177,8 @@ pub unsafe fn dispatch(
         "SetEntriesInAclW" => (4, unsafe { set_entries(a, allocations) }),
         "SetNamedSecurityInfoW" => {
             let result = unsafe { set_named_security(a) };
-            if result != 0 && std::env::var_os("MEAD_TRACE_X86").is_some() {
-                mead_rt::log(format_args!(
+            if result != 0 && mead_rt::trace_enabled("MEAD_TRACE_X86") {
+                mead_rt::log!(format_args!(
                     "SetNamedSecurityInfoW status {result}, fields {:x?}",
                     &a[1..7]
                 ));

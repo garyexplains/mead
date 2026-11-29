@@ -73,7 +73,7 @@ pub fn record(name: &str, a: &[u32]) -> Option<(u32, u32)> {
             match result {
                 Ok(()) => 0,
                 Err(error) => {
-                    mead_rt::log(format_args!("MsiInstallProductW({path:?}): {error}"));
+                    mead_rt::log!(format_args!("MsiInstallProductW({path:?}): {error}"));
                     match error.kind() {
                         std::io::ErrorKind::NotFound => 1619,
                         std::io::ErrorKind::AlreadyExists => 1638,

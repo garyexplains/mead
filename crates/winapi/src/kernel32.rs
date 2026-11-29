@@ -113,7 +113,7 @@ fn refresh_guest_static_tls() {
     let mut highest_host_index = u32::MAX;
     let mut host_tls_slots = 0usize;
     if unsafe { (context.layout)(&mut highest_host_index, &mut host_tls_slots) } == 0 {
-        rt::log(format_args!(
+        rt::log!(format_args!(
             "could not refresh guest TLS after host DLL load"
         ));
         return;
@@ -124,17 +124,17 @@ fn refresh_guest_static_tls() {
         highest_host_index
     };
     let Some(index) = host_last.checked_add(GUEST_STATIC_TLS_INDEX_GAP) else {
-        rt::log(format_args!("guest TLS index overflow after host DLL load"));
+        rt::log!(format_args!("guest TLS index overflow after host DLL load"));
         return;
     };
     if index > 65_535 {
-        rt::log(format_args!("guest TLS index {index} exceeds safety limit"));
+        rt::log!(format_args!("guest TLS index {index} exceeds safety limit"));
         return;
     }
 
     let host_vector = current_vector;
     if host_tls_slots != 0 && host_vector.is_null() {
-        rt::log(format_args!("host loader left a null static TLS vector"));
+        rt::log!(format_args!("host loader left a null static TLS vector"));
         return;
     }
     let mut vector = vec![0usize; index as usize + 1].into_boxed_slice();
@@ -158,7 +158,7 @@ fn refresh_guest_static_tls() {
             layout: context.layout,
         });
     });
-    rt::log(format_args!(
+    rt::log!(format_args!(
         "refreshed guest static TLS after host DLL load: slot {index}, preserved {host_tls_slots} host slots"
     ));
 }
@@ -296,7 +296,7 @@ pub extern "win64" fn GetCurrentProcessId() -> u32 {
 pub extern "win64" fn FlushProcessWriteBuffers() {
     if crate::ntdll::NtFlushProcessWriteBuffers() != 0 {
         static REPORT: std::sync::Once = std::sync::Once::new();
-        REPORT.call_once(|| rt::log(format_args!("FlushProcessWriteBuffers: host memory barrier unavailable")));
+        REPORT.call_once(|| rt::log!(format_args!("FlushProcessWriteBuffers: host memory barrier unavailable")));
     }
 }
 
@@ -603,7 +603,7 @@ pub unsafe extern "win64" fn GetSystemTimeAsFileTime(out: *mut u64) {
     if !out.is_null() {
         unsafe { out.write_unaligned(guest_filetime_now()) };
     }
-    rt::log(format_args!("GetSystemTimeAsFileTime"));
+    rt::log!(format_args!("GetSystemTimeAsFileTime"));
 }
 
 #[cfg(target_os = "linux")]
@@ -627,7 +627,7 @@ pub unsafe extern "win64" fn GetSystemTimeAdjustment(
 }
 
 pub extern "win64" fn GetTickCount() -> u32 {
-    rt::log(format_args!("GetTickCount"));
+    rt::log!(format_args!("GetTickCount"));
     unsafe { host::GetTickCount() }
 }
 
@@ -1145,12 +1145,12 @@ pub extern "win64" fn TerminateProcess(_handle: usize, exit_code: u32) -> i32 {
                 rt::set_guest_last_error(crate::storage::file_error(&error));
                 return 0;
             }
-            rt::log(format_args!("TerminateProcess(pid={}, code={exit_code:#x})", process.pid));
+            rt::log!(format_args!("TerminateProcess(pid={}, code={exit_code:#x})", process.pid));
             child.termination_code = Some(exit_code);
             return 1;
         }
     }
-    rt::log(format_args!("TerminateProcess(code={exit_code})"));
+    rt::log!(format_args!("TerminateProcess(code={exit_code})"));
     rt::set_guest_exit_code(exit_code as i64);
     #[cfg(target_os = "linux")]
     notify_linux_exe_tls(0);
@@ -1210,15 +1210,18 @@ pub unsafe extern "win64" fn DeviceIoControl(
         return success;
     }
     rt::set_guest_last_error(1); // ERROR_INVALID_FUNCTION
-    rt::log(format_args!(
+    rt::log!(format_args!(
         "DeviceIoControl(code=0x{code:X}) -> not implemented (diskless runtime)"
     ));
     0
 }
 
 pub extern "win64" fn ExitProcess(exit_code: u32) -> i32 {
-    crate::msvcrt::trap_backtrace("kernel32!ExitProcess");
-    rt::log(format_args!("ExitProcess(code={exit_code})"));
+    #[cfg(debug_assertions)]
+    if rt::trace_output_enabled() {
+        crate::msvcrt::trap_backtrace("kernel32!ExitProcess");
+    }
+    rt::log!(format_args!("ExitProcess(code={exit_code})"));
     rt::set_guest_exit_code(exit_code as i64);
     std::process::exit(exit_code as i32);
 }
@@ -1293,6 +1296,12 @@ pub unsafe fn format_message_wide(
 ) -> Vec<u16> {
     unsafe { render_format_message(flags, source, message_id, false, &mut argument) }
         .encode_utf16().collect()
+}
+
+pub unsafe fn format_message_ansi(
+    flags: u32, source: *const u8, message_id: u32, mut argument: impl FnMut(usize) -> Option<usize>,
+) -> Vec<u8> {
+    unsafe { render_format_message(flags, source, message_id, true, &mut argument) }.into_bytes()
 }
 
 unsafe fn render_format_message(
@@ -2415,17 +2424,17 @@ pub fn load_or_find_guest_dll(name: &str) -> Option<usize> {
         }
     }
 
-    if std::env::var_os("MEAD_TRACE_IMPORTS").is_some() {
+    if mead_rt::trace_enabled("MEAD_TRACE_IMPORTS") {
         for (kind, bindings) in [("static", &status), ("delay", &delay_status)] {
             for (dll, symbol) in &bindings.missed {
-                rt::log(format_args!(
+                rt::log!(format_args!(
                     "unresolved {kind} import in {}: {dll}!{symbol}",
                     path.display()
                 ));
             }
         }
     }
-    rt::log(format_args!(
+    rt::log!(format_args!(
         "mapped guest DLL {} at 0x{actual_base:X} (size 0x{size:X}, bound {} static + {} delay imports, {} missed)",
         path.display(),
         status.bound,
@@ -2437,7 +2446,7 @@ pub fn load_or_find_guest_dll(name: &str) -> Option<usize> {
         let dll_main: unsafe extern "win64" fn(usize, u32, usize) -> i32 =
             unsafe { std::mem::transmute(actual_base + entry_rva as usize) };
         let ok = unsafe { dll_main(actual_base, 1 /* DLL_PROCESS_ATTACH */, 0) };
-        rt::log(format_args!(
+        rt::log!(format_args!(
             "guest DLL {file_label} DllMain(DLL_PROCESS_ATTACH) -> {ok}"
         ));
         if ok == 0 {
@@ -2541,7 +2550,7 @@ pub unsafe extern "win64" fn LoadLibraryA(name: *const u8) -> usize {
             HOST_BACKEND_MODULES.lock().unwrap().insert(module);
             refresh_guest_static_tls();
         }
-        rt::log(format_args!(
+        rt::log!(format_args!(
             "LoadLibraryA({text:?}) -> host module 0x{module:X}"
         ));
         return module;
@@ -2549,18 +2558,18 @@ pub unsafe extern "win64" fn LoadLibraryA(name: *const u8) -> usize {
     if !mead_module(&text) {
         if let Some(guest_dll) = load_or_find_guest_dll(&text) {
             rt::set_guest_last_error(0);
-            rt::log(format_args!(
+            rt::log!(format_args!(
                 "LoadLibraryA({text:?}) -> guest DLL 0x{guest_dll:X}"
             ));
             return guest_dll;
         }
         rt::set_guest_last_error(126); // ERROR_MOD_NOT_FOUND
-        rt::log(format_args!("LoadLibraryA({text:?}) -> 0 (not translated)"));
+        rt::log!(format_args!("LoadLibraryA({text:?}) -> 0 (not translated)"));
         return 0;
     }
     let token = next_module_token();
     remember_module(token, &text);
-    rt::log(format_args!("LoadLibraryA({text:?}) -> token 0x{token:X}"));
+    rt::log!(format_args!("LoadLibraryA({text:?}) -> token 0x{token:X}"));
     token
 }
 
@@ -2578,7 +2587,7 @@ pub unsafe extern "win64" fn LoadLibraryW(name: *const u16) -> usize {
             HOST_BACKEND_MODULES.lock().unwrap().insert(module);
             refresh_guest_static_tls();
         }
-        rt::log(format_args!(
+        rt::log!(format_args!(
             "LoadLibraryW({text:?}) -> host module 0x{module:X}"
         ));
         return module;
@@ -2586,18 +2595,18 @@ pub unsafe extern "win64" fn LoadLibraryW(name: *const u16) -> usize {
     if !mead_module(&text) {
         if let Some(guest_dll) = load_or_find_guest_dll(&text) {
             rt::set_guest_last_error(0);
-            rt::log(format_args!(
+            rt::log!(format_args!(
                 "LoadLibraryW({text:?}) -> guest DLL 0x{guest_dll:X}"
             ));
             return guest_dll;
         }
         rt::set_guest_last_error(126); // ERROR_MOD_NOT_FOUND
-        rt::log(format_args!("LoadLibraryW({text:?}) -> 0 (not translated)"));
+        rt::log!(format_args!("LoadLibraryW({text:?}) -> 0 (not translated)"));
         return 0;
     }
     let token = next_module_token();
     remember_module(token, &text);
-    rt::log(format_args!("LoadLibraryW({text:?}) -> token 0x{token:X}"));
+    rt::log!(format_args!("LoadLibraryW({text:?}) -> token 0x{token:X}"));
     token
 }
 
@@ -2615,7 +2624,7 @@ pub unsafe extern "win64" fn LoadLibraryExW(name: *const u16, _file: usize, _fla
             HOST_BACKEND_MODULES.lock().unwrap().insert(module);
             refresh_guest_static_tls();
         }
-        rt::log(format_args!(
+        rt::log!(format_args!(
             "LoadLibraryExW({text:?}) -> host module 0x{module:X}"
         ));
         return module;
@@ -2627,20 +2636,20 @@ pub unsafe extern "win64" fn LoadLibraryExW(name: *const u16, _file: usize, _fla
         let module = load_or_find_guest_dll(&text);
         if let Some(guest_dll) = module {
             rt::set_guest_last_error(0);
-            rt::log(format_args!(
+            rt::log!(format_args!(
                 "LoadLibraryExW({text:?}, flags={_flags:#x}) -> guest DLL 0x{guest_dll:X}"
             ));
             return guest_dll;
         }
         rt::set_guest_last_error(126); // ERROR_MOD_NOT_FOUND
-        rt::log(format_args!(
+        rt::log!(format_args!(
             "LoadLibraryExW({text:?}) -> 0 (not translated)"
         ));
         return 0;
     }
     let token = next_module_token();
     remember_module(token, &text);
-    rt::log(format_args!(
+    rt::log!(format_args!(
         "LoadLibraryExW({text:?}) -> token 0x{token:X}"
     ));
     token
@@ -2660,7 +2669,7 @@ pub unsafe extern "win64" fn LoadLibraryExA(name: *const u8, _file: usize, _flag
             HOST_BACKEND_MODULES.lock().unwrap().insert(module);
             refresh_guest_static_tls();
         }
-        rt::log(format_args!(
+        rt::log!(format_args!(
             "LoadLibraryExA({text:?}) -> host module 0x{module:X}"
         ));
         return module;
@@ -2672,20 +2681,20 @@ pub unsafe extern "win64" fn LoadLibraryExA(name: *const u8, _file: usize, _flag
         let module = load_or_find_guest_dll(&text);
         if let Some(guest_dll) = module {
             rt::set_guest_last_error(0);
-            rt::log(format_args!(
+            rt::log!(format_args!(
                 "LoadLibraryExA({text:?}, flags={_flags:#x}) -> guest DLL 0x{guest_dll:X}"
             ));
             return guest_dll;
         }
         rt::set_guest_last_error(126); // ERROR_MOD_NOT_FOUND
-        rt::log(format_args!(
+        rt::log!(format_args!(
             "LoadLibraryExA({text:?}) -> 0 (not translated)"
         ));
         return 0;
     }
     let token = next_module_token();
     remember_module(token, &text);
-    rt::log(format_args!(
+    rt::log!(format_args!(
         "LoadLibraryExA({text:?}) -> token 0x{token:X}"
     ));
     token
@@ -2898,7 +2907,6 @@ pub extern "win64" fn GlobalSize(pointer: usize) -> usize {
 
 pub extern "win64" fn GlobalFree(pointer: usize) -> usize {
     HeapFree(PROCESS_HEAP, 0, pointer);
-    mead_rt::arena().forget_tracked(pointer);
     0
 }
 
@@ -3008,7 +3016,7 @@ pub unsafe extern "win64" fn GetProcAddress(module: usize, procedure: *const u8)
             return address;
         }
         if let Some(addr) = resolve_guest_dll_export_by_ordinal(module, ordinal) {
-            rt::log(format_args!(
+            rt::log!(format_args!(
                 "GetProcAddress(guest DLL 0x{module:X}, ordinal {ordinal}) -> 0x{addr:X}"
             ));
             return addr;
@@ -3019,7 +3027,7 @@ pub unsafe extern "win64" fn GetProcAddress(module: usize, procedure: *const u8)
         {
             return address;
         }
-        rt::log(format_args!("GetProcAddress(ordinal {ordinal}) -> 0"));
+        rt::log!(format_args!("GetProcAddress(ordinal {ordinal}) -> 0"));
         return 0;
     }
     let mut bytes = Vec::new();
@@ -3038,7 +3046,7 @@ pub unsafe extern "win64" fn GetProcAddress(module: usize, procedure: *const u8)
     }
 
     if let Some(addr) = resolve_guest_dll_export_by_name(module, &name) {
-        rt::log(format_args!(
+        rt::log!(format_args!(
             "GetProcAddress(guest DLL 0x{module:X}, {name}) -> 0x{addr:X}"
         ));
         return addr;
@@ -3069,7 +3077,7 @@ pub unsafe extern "win64" fn GetProcAddress(module: usize, procedure: *const u8)
             }
             _ => native_address,
         };
-        rt::log(format_args!(
+        rt::log!(format_args!(
             "GetProcAddress(host module 0x{module:X}, {name}) -> 0x{address:X}"
         ));
         return address;
@@ -3087,10 +3095,10 @@ pub unsafe extern "win64" fn GetProcAddress(module: usize, procedure: *const u8)
         }
         Some(dll) if normalize_dll_stem(&dll) == "vulkan-1" => {
             if let Some(address) = crate::vulkan::resolve_export(&name) {
-                rt::log(format_args!("GetProcAddress(vulkan!{name}) -> translated"));
+                rt::log!(format_args!("GetProcAddress(vulkan!{name}) -> translated"));
                 return address;
             }
-            rt::log(format_args!(
+            rt::log!(format_args!(
                 "GetProcAddress(vulkan!{name}) -> 0 (guest fallback expected)"
             ));
             return 0;
@@ -3105,13 +3113,13 @@ pub unsafe extern "win64" fn GetProcAddress(module: usize, procedure: *const u8)
 
     match crate::resolve_function(&name) {
         Some(address) => {
-            rt::log(format_args!(
+            rt::log!(format_args!(
                 "GetProcAddress({name}) -> mead handler 0x{address:X}"
             ));
             address
         }
         None => {
-            rt::log(format_args!(
+            rt::log!(format_args!(
                 "GetProcAddress({name}) -> 0 (guest fallback expected)"
             ));
             0
@@ -3175,7 +3183,7 @@ pub unsafe extern "win64" fn DCompositionCreateDevice2(
     ) -> i32 = unsafe { std::mem::transmute(address) };
     let status = unsafe { create(rendering_device, iid, composition_device) };
     refresh_guest_static_tls();
-    rt::log(format_args!(
+    rt::log!(format_args!(
         "DCompositionCreateDevice2 -> 0x{:08X}",
         status as u32
     ));
@@ -3213,7 +3221,7 @@ unsafe fn log_d3d12_resource_result(
     } else {
         unsafe { heap_properties.cast::<u32>().read_unaligned() }
     };
-    rt::log(format_args!(
+    rt::log!(format_args!(
         "D3D12 {operation} #{sequence}: HRESULT=0x{:08X}, heap={heap_type}, dimension={dimension}, {width}x{height}x{depth}, mips={mips}, format={format}, samples={samples}",
         result as u32
     ));
@@ -3242,7 +3250,7 @@ unsafe extern "win64" fn trace_check_feature_support(
         let format = unsafe { values.read_unaligned() };
         let support1 = unsafe { values.add(1).read_unaligned() };
         let support2 = unsafe { values.add(2).read_unaligned() };
-        rt::log(format_args!(
+        rt::log!(format_args!(
             "D3D12 CheckFeatureSupport(FORMAT_SUPPORT, format={format}) -> 0x{:08X}, support1=0x{support1:X}, support2=0x{support2:X}",
             result as u32
         ));
@@ -3384,7 +3392,7 @@ unsafe fn trace_d3d12_device_vtable(device: *mut std::ffi::c_void) {
     table[CREATE_PLACED_RESOURCE_SLOT] = placed_wrapper;
     let table = Box::leak(table);
     unsafe { vtable_field.write(table.as_mut_ptr()) };
-    rt::log(format_args!(
+    rt::log!(format_args!(
         "enabled D3D12 resource-call tracing on device 0x{:X}",
         device as usize
     ));
@@ -3415,11 +3423,11 @@ pub unsafe extern "win64" fn D3D12CreateDevice(
     if status >= 0
         && !device.is_null()
         && unsafe { !(*device).is_null() }
-        && std::env::var_os("MEAD_D3D12_TRACE").is_some()
+        && mead_rt::trace_enabled("MEAD_D3D12_TRACE")
     {
         unsafe { trace_d3d12_device_vtable(*device) };
     }
-    rt::log(format_args!(
+    rt::log!(format_args!(
         "D3D12CreateDevice(feature_level=0x{minimum_feature_level:X}, device=0x{:X}) -> 0x{:08X}",
         if device.is_null() {
             0
@@ -3503,7 +3511,7 @@ pub unsafe extern "win64" fn GetTempPathA(size: u32, buffer: *mut u8) -> u32 {
 pub unsafe extern "win64" fn GetTempPathW(size: u32, buffer: *mut u16) -> u32 {
     let units: Vec<u16> = GUEST_TEMP_PATH.encode_utf16().collect();
     let needed = units.len() as u32 + 1;
-    rt::log(format_args!(
+    rt::log!(format_args!(
         "GetTempPathW(size={size}, buffer=0x{:X}, needed={needed})",
         buffer as usize
     ));
@@ -3516,7 +3524,7 @@ pub unsafe extern "win64" fn GetTempPathW(size: u32, buffer: *mut u16) -> u32 {
     }
     buffer.add(units.len()).write(0);
     rt::set_guest_last_error(0);
-    rt::log(format_args!(
+    rt::log!(format_args!(
         "GetTempPathW wrote {} path units",
         units.len()
     ));
@@ -3529,12 +3537,12 @@ pub unsafe extern "win64" fn GetTempPathW(size: u32, buffer: *mut u16) -> u32 {
 /// resolve it dynamically and call it directly, so an extra flags argument
 /// here corrupts the size with whatever happened to be in `r8`.
 pub unsafe extern "win64" fn GetTempPath2W(buffer_length: u32, buffer: *mut u16) -> u32 {
-    rt::log(format_args!(
+    rt::log!(format_args!(
         "GetTempPath2W(buffer_length={buffer_length}, buffer=0x{:X})",
         buffer as usize
     ));
     let result = GetTempPathW(buffer_length, buffer);
-    rt::log(format_args!("GetTempPath2W -> {result}"));
+    rt::log!(format_args!("GetTempPath2W -> {result}"));
     result
 }
 
@@ -3745,7 +3753,7 @@ pub extern "win64" fn HeapReAlloc(heap: usize, flags: u32, pointer: usize, bytes
                 std::ptr::copy_nonoverlapping(pointer as *const u8, new_block as *mut u8, copy);
             }
         }
-        arena.forget_tracked(pointer);
+        arena.free_tracked(pointer);
     }
     new_block
 }
@@ -3759,10 +3767,10 @@ pub extern "win64" fn HeapFree(heap: usize, _flags: u32, _pointer: usize) -> i32
         return 1;
     }
     #[cfg(target_os = "linux")]
-    if has_commit_limit() {
-        linux_virtual_memory::heap_free(_pointer);
+    if has_commit_limit() && linux_virtual_memory::heap_free(_pointer) {
+        return 1;
     }
-    rt::arena().forget_tracked(_pointer);
+    rt::arena().free_tracked(_pointer);
     1
 }
 
@@ -4515,8 +4523,9 @@ pub unsafe extern "win64" fn WriteConsoleW(
     if buffer.is_null() {
         return 0;
     }
-    if chars == 0 {
-        rt::log(format_args!(
+    #[cfg(debug_assertions)]
+    if chars == 0 && rt::trace_output_enabled() {
+        rt::log!(format_args!(
             "WriteConsoleW received zero chars (handle=0x{handle:X}, buffer=0x{:X}, written=0x{:X})",
             buffer as usize,
             written as usize,
@@ -4537,11 +4546,11 @@ pub unsafe extern "win64" fn WriteConsoleW(
         return 0;
     }
     if chars <= 160 {
-        rt::log(format_args!(
+        rt::log!(format_args!(
             "WriteConsoleW(h=0x{handle:X}, chars={chars}) text={text:?}"
         ));
     } else {
-        rt::log(format_args!("WriteConsoleW(h=0x{handle:X}, chars={chars})"));
+        rt::log!(format_args!("WriteConsoleW(h=0x{handle:X}, chars={chars})"));
     }
     if !written.is_null() {
         *written = chars;
@@ -4961,13 +4970,11 @@ pub use idn::{IdnToAscii, IdnToNameprepUnicode, IdnToUnicode};
 pub use fold_string::{FoldStringA, FoldStringW, IsNormalizedString, NormalizeString};
 
 pub unsafe extern "win64" fn OutputDebugStringA(msg: *const u8) {
-    let text = unsafe { ms_string(msg) };
-    rt::log(format_args!("OutputDebugStringA({text:?})"));
+    rt::log!(format_args!("OutputDebugStringA({:?})", unsafe { ms_string(msg) }));
 }
 
 pub unsafe extern "win64" fn OutputDebugStringW(msg: *const u16) {
-    let text = rt::wide_to_string(msg).unwrap_or_default();
-    rt::log(format_args!("OutputDebugStringW({text:?})"));
+    rt::log!(format_args!("OutputDebugStringW({:?})", unsafe { rt::wide_to_string(msg) }.unwrap_or_default()));
 }
 
 #[unsafe(naked)]
@@ -5608,7 +5615,7 @@ pub unsafe extern "win64" fn SetProcessMitigationPolicy(
 ) -> i32 {
     if !matches!(policy, STRICT_HANDLE_CHECK_POLICY | BINARY_SIGNATURE_POLICY) {
         rt::set_guest_last_error(50);
-        rt::log(format_args!("SetProcessMitigationPolicy: unsupported policy {policy}"));
+        rt::log!(format_args!("SetProcessMitigationPolicy: unsupported policy {policy}"));
         return 0;
     }
     if buffer.is_null() || length != size_of::<u32>() {
@@ -5648,6 +5655,8 @@ static PROCESS_TOKEN_HANDLES: std::sync::LazyLock<
 
 #[cfg(target_os = "linux")]
 pub(crate) mod linux_tokens;
+#[cfg(target_os = "linux")]
+pub use linux_tokens::AdjustTokenPrivileges;
 
 #[cfg(target_os = "linux")]
 pub(crate) mod linux_jobs;
@@ -5829,7 +5838,7 @@ pub unsafe extern "win64" fn GetTokenInformation(
         }
         return 1;
     }
-    rt::log(format_args!("GetTokenInformation: unimplemented class {class}"));
+    rt::log!(format_args!("GetTokenInformation: unimplemented class {class}"));
     if !return_len.is_null() {
         return_len.write(4);
     }
@@ -6125,14 +6134,14 @@ unsafe fn create_process(
         return 0;
     };
 
-    rt::log(format_args!(
+    rt::log!(format_args!(
         "CreateProcessW(target={target_exe:?}, args={child_args:?}) -> spawning recursive mead"
     ));
 
     let target = match crate::storage::host_path(&target_exe) {
         Ok(path) => path,
         Err(error) => {
-            rt::log(format_args!("CreateProcessW: cannot resolve executable {target_exe:?}: {error}"));
+            rt::log!(format_args!("CreateProcessW: cannot resolve executable {target_exe:?}: {error}"));
             rt::set_guest_last_error(crate::storage::file_error(&error));
             return 0;
         }
@@ -6145,7 +6154,7 @@ unsafe fn create_process(
             return 0;
         }
         Err(error) => {
-            rt::log(format_args!("CreateProcessW: cannot inspect executable {target_exe:?}: {error}"));
+            rt::log!(format_args!("CreateProcessW: cannot inspect executable {target_exe:?}: {error}"));
             rt::set_guest_last_error(crate::storage::file_error(&error));
             return 0;
         }
@@ -6157,7 +6166,7 @@ unsafe fn create_process(
         } else {
             let size = unsafe { _startup_info.cast::<u32>().read_unaligned() };
             if size < 104 {
-                rt::log(format_args!("CreateProcessW: unsupported STARTUPINFO size {size}"));
+                rt::log!(format_args!("CreateProcessW: unsupported STARTUPINFO size {size}"));
                 rt::set_guest_last_error(87);
                 return 0;
             }
@@ -6173,7 +6182,7 @@ unsafe fn create_process(
                 ("MeadRestricted".into(), "Default".into())
             })),
             Err(error) => {
-                rt::log(format_args!("CreateProcessW: desktop {desktop_name:?} unavailable (error {error})"));
+                rt::log!(format_args!("CreateProcessW: desktop {desktop_name:?} unavailable (error {error})"));
                 rt::set_guest_last_error(error);
                 return 0;
             }
@@ -6192,7 +6201,7 @@ unsafe fn create_process(
             if !current_dir.is_null()
                 || (token.is_some() && (!_proc_attrs.is_null() || !_thread_attrs.is_null()))
             {
-                rt::log(format_args!(
+                rt::log!(format_args!(
                     "CreateProcessW: isolated launch does not support working directory={} or restricted security attributes={}",
                     !current_dir.is_null(),
                     token.is_some() && (!_proc_attrs.is_null() || !_thread_attrs.is_null()),
@@ -6218,12 +6227,12 @@ unsafe fn create_process(
                     Ok(Some(attributes)) if attributes.isolation_supported() => attributes,
                     Ok(None) => ProcessAttributes::default(),
                     Ok(Some(_)) => {
-                        rt::log(format_args!("CreateProcessW: unsupported isolated startup attributes"));
+                        rt::log!(format_args!("CreateProcessW: unsupported isolated startup attributes"));
                         rt::set_guest_last_error(50);
                         return 0;
                     }
                     Err(error) => {
-                        rt::log(format_args!("CreateProcessW: invalid startup attribute list (error {error})"));
+                        rt::log!(format_args!("CreateProcessW: invalid startup attribute list (error {error})"));
                         rt::set_guest_last_error(error);
                         return 0;
                     }
@@ -6237,14 +6246,14 @@ unsafe fn create_process(
                     match crate::storage::inherited_files::export_isolated(&handles) {
                         Ok(objects) => objects,
                         Err(error) => {
-                            rt::log(format_args!("CreateProcessW: could not export isolated handles: {error}"));
+                            rt::log!(format_args!("CreateProcessW: could not export isolated handles: {error}"));
                             rt::set_guest_last_error(crate::storage::file_error(&error));
                             return 0;
                         }
                     }
                 }
                 _ => {
-                    rt::log(format_args!("CreateProcessW: isolated handle inheritance requires a matching explicit handle list"));
+                    rt::log!(format_args!("CreateProcessW: isolated handle inheritance requires a matching explicit handle list"));
                     rt::set_guest_last_error(50);
                     return 0;
                 }
@@ -6263,7 +6272,7 @@ unsafe fn create_process(
                     child
                 }
                 Err(error) => {
-                    rt::log(format_args!("CreateProcessW: isolated launch failed (error {error})"));
+                    rt::log!(format_args!("CreateProcessW: isolated launch failed (error {error})"));
                     rt::set_guest_last_error(error);
                     return 0;
                 }
@@ -6288,7 +6297,7 @@ unsafe fn create_process(
             let handle_list = if _creation_flags & 0x0008_0000 != 0 {
                 match unsafe { process_startup_attributes(_startup_info) } {
                     Ok(Some(attributes)) if attributes.jobs.is_some() => {
-                        rt::log(format_args!("CreateProcessW: job list supplied for a non-isolated child"));
+                        rt::log!(format_args!("CreateProcessW: job list supplied for a non-isolated child"));
                         rt::set_guest_last_error(50);
                         return 0;
                     }
@@ -6299,7 +6308,7 @@ unsafe fn create_process(
                         attributes.handles
                     }),
                     Err(error) => {
-                        rt::log(format_args!("CreateProcessW: invalid startup attribute list (error {error})"));
+                        rt::log!(format_args!("CreateProcessW: invalid startup attribute list (error {error})"));
                         rt::set_guest_last_error(error);
                         return 0;
                     }
@@ -6310,7 +6319,7 @@ unsafe fn create_process(
             if let Err(error) = crate::storage::inherited_files::pass(
                 &mut command, _inherit_handles != 0, handle_list.as_deref(),
             ) {
-                rt::log(format_args!("CreateProcessW: could not inherit child handles: {error}"));
+                rt::log!(format_args!("CreateProcessW: could not inherit child handles: {error}"));
                 rt::set_guest_last_error(crate::storage::file_error(&error));
                 return 0;
             }
@@ -6330,7 +6339,7 @@ unsafe fn create_process(
             match crate::storage::host_path(&directory) {
                 Ok(dir) => { command.current_dir(dir); }
                 Err(error) => {
-                    rt::log(format_args!("CreateProcessW: cannot resolve child directory {directory:?}: {error}"));
+                    rt::log!(format_args!("CreateProcessW: cannot resolve child directory {directory:?}: {error}"));
                     rt::set_guest_last_error(crate::storage::file_error(&error));
                     return 0;
                 }
@@ -6345,7 +6354,7 @@ unsafe fn create_process(
         }
 
         #[cfg(target_os = "linux")]
-        let trace_child = std::env::var_os("MEAD_TRACE_ISOLATED_CHILD").is_some();
+        let trace_child = mead_rt::trace_enabled("MEAD_TRACE_ISOLATED_CHILD");
         #[cfg(target_os = "linux")]
         if trace_child {
             command.stderr(std::process::Stdio::piped());
@@ -6353,14 +6362,14 @@ unsafe fn create_process(
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {
-                rt::log(format_args!("CreateProcessW: child launch failed: {error}"));
+                rt::log!(format_args!("CreateProcessW: child launch failed: {error}"));
                 rt::set_guest_last_error(crate::storage::file_error(&error));
                 return 0;
             }
         };
         // Close the parent's copy of the child endpoint before waiting for readiness.
         drop(command);
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", debug_assertions))]
         if let Some(stderr) = child.stderr.take() {
             use std::io::{BufRead, BufReader};
             let pid = child.id();
@@ -6379,7 +6388,7 @@ unsafe fn create_process(
             if let Err(error) = prepared {
                 let _ = child.kill();
                 let _ = child.wait();
-                rt::log(format_args!("CreateProcessW: recursive child bootstrap failed: {error}"));
+                rt::log!(format_args!("CreateProcessW: recursive child bootstrap failed: {error}"));
                 rt::set_guest_last_error(crate::storage::file_error(&error));
                 return 0;
             }
@@ -6396,7 +6405,7 @@ unsafe fn create_process(
     let child_pid = child.id();
     #[cfg(target_os = "linux")]
     let (h_process, h_thread) = {
-        rt::log(format_args!(
+        rt::log!(format_args!(
             "CreateProcessW: started pid={child_pid}, flags={_creation_flags:#x}, gated={}",
             startup_gate.is_some()
         ));
@@ -6442,7 +6451,7 @@ unsafe fn create_process(
                     }
                     match child.process.try_wait() {
                         Ok(Some(result)) => {
-                            rt::log(format_args!("CreateProcessW: pid={child_pid} host status {result}"));
+                            rt::log!(format_args!("CreateProcessW: pid={child_pid} host status {result}"));
                             break child.termination_code.unwrap_or_else(|| result.code().unwrap_or(1) as u32);
                         }
                         Err(error) if error.kind() != std::io::ErrorKind::Interrupted => break 1,
@@ -6452,7 +6461,7 @@ unsafe fn create_process(
                 std::thread::sleep(std::time::Duration::from_millis(10));
             };
             child_thread.startup_gate.lock().unwrap().take();
-            rt::log(format_args!("CreateProcessW: pid={child_pid} exited with code {code:#x}"));
+            rt::log!(format_args!("CreateProcessW: pid={child_pid} exited with code {code:#x}"));
             if let Some(sample) = times.lock().unwrap().as_mut() {
                 unsafe { host::GetSystemTimeAsFileTime(&mut sample.exit) };
             }
@@ -6719,8 +6728,8 @@ pub unsafe extern "win64" fn ReadProcessMemory(
             }
             Ok(1)
         });
-        if std::env::var_os("MEAD_TRACE_VIRTUAL_MEMORY").is_some() {
-            rt::log(format_args!(
+        if mead_rt::trace_enabled("MEAD_TRACE_VIRTUAL_MEMORY") {
+            rt::log!(format_args!(
                 "ReadProcessMemory(process={_process:#x}, address={base_address:p}, size={size:#x}) -> {result:?}"
             ));
         }
@@ -7097,14 +7106,14 @@ pub unsafe extern "win64" fn CreateThread(
             let setup = LINUX_TLS_TEMPLATE.get().map_or(Ok(()), |tls| tls.install(&teb))
                 .and_then(|()| linux_dll::install_worker_tls(&teb));
             if let Err(err) = setup {
-                rt::log(format_args!("Worker TLS setup failed: {err}"));
+                rt::log!(format_args!("Worker TLS setup failed: {err}"));
                 let _ = tid_tx.send(Err(8));
                 return;
             }
             match teb.activate() {
                 Ok(guard) => guard,
                 Err(err) => {
-                    rt::log(format_args!("Worker TEB setup failed: {err}"));
+                    rt::log!(format_args!("Worker TEB setup failed: {err}"));
                     let _ = tid_tx.send(Err(8));
                     return;
                 }
@@ -7210,7 +7219,11 @@ pub unsafe extern "win64" fn CreateThread(
     if !thread_id_out.is_null() {
         thread_id_out.write(tid);
     }
-    rt::log(format_args!(
+    #[cfg(all(target_os = "linux", debug_assertions))]
+    crate::hang_trace::event(format_args!(
+        "CreateThread handle={h_thread:#x} worker_tid={tid} start={start_address:#x} flags={creation_flags:#x}"
+    ));
+    rt::log!(format_args!(
         "CreateThread(start=0x{start_address:X}, param=0x{parameter:X}, flags=0x{creation_flags:X}) -> handle=0x{h_thread:X}, tid={tid}"
     ));
     rt::set_guest_last_error(0);
@@ -7554,6 +7567,11 @@ pub extern "win64" fn SuspendThread(thread: usize) -> u32 {
 pub extern "win64" fn ResumeThread(thread: usize) -> u32 {
     #[cfg(target_os = "linux")]
     {
+        #[cfg(debug_assertions)]
+        let _trace = crate::hang_trace::Span::begin(
+            "ResumeThread",
+            format_args!("handle={thread:#x}"),
+        );
         if let Some(child) = child_thread_handle(thread) {
             if child.access & 2 == 0 {
                 rt::set_guest_last_error(5);
@@ -8153,8 +8171,8 @@ pub unsafe extern "win64" fn DuplicateHandle(
             let result = with_child_transfer(_source_process, |gate| {
                 gate.export_object(source_handle, _options & CLOSE_SOURCE != 0)
             });
-            if std::env::var_os("MEAD_TRACE_ISOLATED_CHILD").is_some() {
-                rt::log(format_args!(
+            if mead_rt::trace_enabled("MEAD_TRACE_ISOLATED_CHILD") {
+                rt::log!(format_args!(
                     "DuplicateHandle from isolated child: source={source_handle:#x}, result={result:?}"
                 ));
             }
@@ -8200,9 +8218,9 @@ pub unsafe extern "win64" fn DuplicateHandle(
                 };
                 let handle = gate.duplicate_object(access, fd)?;
                 if (access == linux_startup_gate::PIPE_TAG || linux_startup_gate::is_disk_file_tag(access))
-                    && std::env::var_os("MEAD_TRACE_ISOLATED_CHILD").is_some()
+                    && mead_rt::trace_enabled("MEAD_TRACE_ISOLATED_CHILD")
                 {
-                    rt::log(format_args!(
+                    rt::log!(format_args!(
                         "DuplicateHandle into isolated child: source={source_handle:#x}, target={handle:#x}, kind={access:#x}"
                     ));
                 }
@@ -8212,7 +8230,7 @@ pub unsafe extern "win64" fn DuplicateHandle(
                 crate::storage::CloseHandle(source_handle);
             }
             if let Err(error) = result {
-                rt::log(format_args!(
+                rt::log!(format_args!(
                     "DuplicateHandle into isolated child: source={source_handle:#x}, access={_desired_access:#x}, error={error}"
                 ));
             }
@@ -8308,8 +8326,8 @@ pub unsafe extern "win64" fn DuplicateHandle(
             || _options & !(CLOSE_SOURCE | SAME_ACCESS) != 0
             || (_options & SAME_ACCESS == 0 && _desired_access != 0)
         {
-            if std::env::var_os("MEAD_TRACE_ISOLATED_CHILD").is_some() {
-                rt::log(format_args!(
+            if mead_rt::trace_enabled("MEAD_TRACE_ISOLATED_CHILD") {
+                rt::log!(format_args!(
                     "Unsupported DuplicateHandle: process={_source_process:#x}, source={source_handle:#x}, target_process={_target_process:#x}, options={_options:#x}, access={_desired_access:#x}"
                 ));
             }
@@ -9972,6 +9990,11 @@ pub extern "win64" fn EnterCriticalSection(cs: *mut u8) {
     if acquire_critical_section(&mut owners, key, thread) {
         return;
     }
+    #[cfg(all(target_os = "linux", debug_assertions))]
+    let _span = crate::hang_trace::Span::begin(
+        "EnterCriticalSection",
+        format_args!("address={cs:p} owner={:?}", owners.get(&key).map(|entry| entry.0)),
+    );
     let spins = CRITICAL_SECTION_SPINS.lock().unwrap().get(&key).copied().unwrap_or(0);
     if spins != 0 {
         drop(owners);
@@ -10778,8 +10801,8 @@ pub unsafe extern "win64" fn VirtualProtect(
     {
         let result = linux_virtual_memory::protect(_address, _size, _new_protect, old_protect)
             .or_else(|| linux_virtual_memory::protect_image(_address, _size, _new_protect, old_protect));
-        if std::env::var_os("MEAD_TRACE_VIRTUAL_MEMORY").is_some() {
-            rt::log(format_args!(
+        if mead_rt::trace_enabled("MEAD_TRACE_VIRTUAL_MEMORY") {
+            rt::log!(format_args!(
                 "VirtualProtect(address={_address:#x}, size={_size:#x}, protection={_new_protect:#x}) -> {result:?}"
             ));
         }
@@ -10938,8 +10961,8 @@ pub unsafe extern "win64" fn VirtualQuery(address: usize, buffer: *mut u8, lengt
     }
     let page_base = address & !0xFFFusize;
     #[cfg(target_os = "linux")]
-    if std::env::var_os("MEAD_TRACE_VIRTUAL_MEMORY").is_some() {
-        rt::log(format_args!("VirtualQuery({address:#x}): using fallback image page"));
+    if mead_rt::trace_enabled("MEAD_TRACE_VIRTUAL_MEMORY") {
+        rt::log!(format_args!("VirtualQuery({address:#x}): using fallback image page"));
     }
     let alloc_base = (mead_rt::guest_image_base() as usize).max(page_base);
     buffer.cast::<usize>().write_unaligned(page_base); // BaseAddress
@@ -11377,7 +11400,7 @@ pub extern "win64" fn RtlUnwindEx(
         refresh_guest_static_tls_after_host_call();
     }
     #[cfg(not(windows))]
-    rt::log(format_args!("RtlUnwindEx called"));
+    rt::log!(format_args!("RtlUnwindEx called"));
 }
 
 /// Terminate without calling guest exception handlers or running guest cleanup.
@@ -11401,7 +11424,7 @@ pub unsafe extern "win64" fn RaiseFailFastException(
         } else {
             unsafe { record.cast::<u32>().read_unaligned() }
         };
-        rt::log(format_args!("RaiseFailFastException(status={status:#010x})"));
+        rt::log!(format_args!("RaiseFailFastException(status={status:#010x})"));
         rt::set_guest_exit_code(i64::from(status));
         std::process::exit(status as i32);
     }
@@ -11765,7 +11788,7 @@ unsafe extern "win64" fn dispatch_raised_exception64(context: *mut u8) -> i32 {
             }
         }
     }
-    rt::log(format_args!("RaiseException(code=0x{code:08X}, flags=0x{flags:X})"));
+    rt::log!(format_args!("RaiseException(code=0x{code:08X}, flags=0x{flags:X})"));
     0
 }
 
@@ -11844,7 +11867,7 @@ pub unsafe extern "win64" fn ResolveDelayLoadedAPI(
     if resolved != 0 {
         unsafe { thunk_address.write(resolved) };
     }
-    rt::log(format_args!(
+    rt::log!(format_args!(
         "ResolveDelayLoadedAPI({symbol:?}) -> 0x{resolved:X}"
     ));
     resolved

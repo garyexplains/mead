@@ -173,13 +173,13 @@ pub unsafe extern "win64" fn GetFileVersionInfoSizeExW(
     let path = unsafe { rt::wide_to_string(path) }.unwrap_or_default();
     let size = with_version_resource(&path, |resource| resource.map_or(0, <[u8]>::len));
     if size == 0 {
-        rt::log(format_args!(
+        rt::log!(format_args!(
             "version.dll!GetFileVersionInfoSizeExW -> no RT_VERSION resource"
         ));
         rt::set_guest_last_error(ERROR_RESOURCE_DATA_NOT_FOUND);
         0
     } else {
-        rt::log(format_args!(
+        rt::log!(format_args!(
             "version.dll!GetFileVersionInfoSizeExW({path:?}) -> {size} bytes"
         ));
         rt::set_guest_last_error(0);
@@ -224,7 +224,7 @@ pub unsafe extern "win64" fn GetFileVersionInfoExW(
                 }
             }
         }
-        rt::log(format_args!(
+        rt::log!(format_args!(
             "version.dll!GetFileVersionInfoExW copied {} bytes",
             resource.len()
         ));
@@ -245,7 +245,7 @@ pub unsafe extern "win64" fn VerQueryValueW(
         return 0;
     }
     let query = rt::wide_to_string(sub_block).unwrap_or_default();
-    rt::log(format_args!("version.dll!VerQueryValueW({query:?})"));
+    rt::log!(format_args!("version.dll!VerQueryValueW({query:?})"));
     let total_len = u16::from_le_bytes([block.read(), block.add(1).read()]) as usize;
     if !(6..=MAX_VERSION_BLOB_SIZE).contains(&total_len) {
         rt::set_guest_last_error(ERROR_RESOURCE_DATA_NOT_FOUND);

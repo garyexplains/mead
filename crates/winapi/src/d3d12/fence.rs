@@ -397,7 +397,7 @@ pub(super) unsafe extern "win64" fn create(
     if let Err(error) = unsafe { output(out) } {
         return error;
     }
-    super::trace(format_args!(
+    super::trace!(format_args!(
         "D3D12 CreateFence(initial={initial}, flags={flags:#x})"
     ));
     if flags & !1 != 0 {
