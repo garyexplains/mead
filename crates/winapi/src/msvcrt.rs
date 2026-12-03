@@ -1782,19 +1782,22 @@ pub extern "win64" fn _callnewh(size: usize) -> i32 {
 #[cfg(target_os = "linux")]
 pub(crate) mod linux_eh;
 
+#[cfg(target_os = "linux")]
+pub(crate) use linux_eh::{__CxxFrameHandler3, __CxxFrameHandler4};
+
 /// Frame handlers: "not our frame" so foreign frames keep unwinding.
+#[cfg(not(target_os = "linux"))]
 pub extern "win64" fn __CxxFrameHandler3(_a: usize, _b: usize, _c: usize, _d: usize) -> usize {
     0
 }
 
+#[cfg(not(target_os = "linux"))]
 pub extern "win64" fn __CxxFrameHandler4(_a: usize, _b: usize, _c: usize, _d: usize) -> usize {
     0
 }
 
 pub extern "win64" fn _CxxThrowException(_object: *mut u8, _info: *const u8) -> ! {
-    rt::log!(format_args!(
-        "_CxxThrowException -> unhandled or unsupported guest C++ exception"
-    ));
+    eprintln!("error: unhandled or unsupported guest C++ exception");
     rt::set_guest_exit_code(3);
     std::process::exit(3);
 }

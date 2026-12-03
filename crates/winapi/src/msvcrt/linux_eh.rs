@@ -6,6 +6,35 @@
 use std::arch::naked_asm;
 use std::ops::Range;
 
+// The guest IAT and the unwinder must see the same two distinct addresses.
+// Define the entry points outside Rust codegen so identical-function merging
+// cannot alias the handlers or give different codegen units different copies.
+std::arch::global_asm!(
+    ".text",
+    ".globl mead_cxx_frame_handler3",
+    ".hidden mead_cxx_frame_handler3",
+    ".type mead_cxx_frame_handler3,@function",
+    "mead_cxx_frame_handler3:",
+    "xor eax, eax",
+    "ret",
+    ".size mead_cxx_frame_handler3, . - mead_cxx_frame_handler3",
+    ".globl mead_cxx_frame_handler4",
+    ".hidden mead_cxx_frame_handler4",
+    ".type mead_cxx_frame_handler4,@function",
+    "mead_cxx_frame_handler4:",
+    "nop",
+    "xor eax, eax",
+    "ret",
+    ".size mead_cxx_frame_handler4, . - mead_cxx_frame_handler4",
+);
+
+unsafe extern "win64" {
+    #[link_name = "mead_cxx_frame_handler3"]
+    pub(crate) fn __CxxFrameHandler3(a: usize, b: usize, c: usize, d: usize) -> usize;
+    #[link_name = "mead_cxx_frame_handler4"]
+    pub(crate) fn __CxxFrameHandler4(a: usize, b: usize, c: usize, d: usize) -> usize;
+}
+
 #[derive(Clone)]
 #[repr(C, align(16))]
 struct Context {
@@ -886,6 +915,17 @@ extern "win64" fn dispatch(object: *mut u8, info: *const u8, context: &Context) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bound_cpp_frame_handlers_keep_distinct_addresses() {
+        let eh3 = crate::resolve_function("__CxxFrameHandler3").unwrap();
+        let eh4 = crate::resolve_function("__CxxFrameHandler4").unwrap();
+        assert_ne!(eh3, eh4);
+        assert_eq!(eh3, __CxxFrameHandler3 as *const () as usize);
+        assert_eq!(eh4, __CxxFrameHandler4 as *const () as usize);
+        assert_eq!(unsafe { __CxxFrameHandler3(0, 0, 0, 0) }, 0);
+        assert_eq!(unsafe { __CxxFrameHandler4(0, 0, 0, 0) }, 0);
+    }
 
     #[test]
     fn frame_pointer_is_used_only_after_the_prologue_sets_it() {
